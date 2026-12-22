@@ -1,0 +1,131 @@
+import { extractBlockerFromRun, formatBlockerReply } from '../../../shared/blocker.mjs';
+
+const excluded = new Set(['waiting_approval', 'approval_required', 'auth_required', 'paused_quota',
+  'completed', 'delivery-unknown', 'submission-unknown', 'pre-send-ax-error', 'click-send-ax-error',
+  'quota-exceeded', 'backend-quota-cooldown']);
+
+export function getBlockerQuestion(run, events, row) {
+  if (run?.status !== 'input_required') return null;
+  const list = Array.isArray(events) ? events : [];
+  const phase = list.findLast(e => e?.itemId === 'status_line')?.payload?.phase;
+  if ([phase, run.statusPhase, run.errorCode, row?.latestStatusPhase, row?.latestRunStatus, row?.status,
+    row?.latestErrorCode].some(value => excluded.has(value))) return null;
+  return extractBlockerFromRun(run, list);
+}
+
+export function createBlockerQuestionCard({ R, h }) {
+  return function BlockerQuestionCard({ blocker, sending, sendPrompt, fill }) {
+    const prefix = R.useId?.() ?? 'asub-question-' + blocker.questionId;
+    const headingId = prefix + '-heading';
+    const [answers, setAnswers] = R.useState({});
+    const [empty, setEmpty] = R.useState(false);
+    const busy = R.useRef(false);
+    const customInputRefs = R.useRef([]);
+    const fieldsetRefs = R.useRef([]);
+
+    function change(id, patch) {
+      setEmpty(false);
+      setAnswers(prev => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+    }
+    function reply() {
+      const text = formatBlockerReply(blocker, answers);
+      setEmpty(!text);
+      return text;
+    }
+    async function submit(e) {
+      e.preventDefault();
+      if (sending || busy.current) return;
+      const text = reply();
+      if (!text) return;
+      busy.current = true;
+      try {
+        if (await sendPrompt(text)) setAnswers({});
+      } finally {
+        busy.current = false;
+      }
+    }
+    const questions = Array.isArray(blocker?.questions) ? blocker.questions : [];
+    const firstQuestion = questions[0]?.question || '';
+    return h('form', {
+      className: 'asub-blocker-card', 'data-testid': 'agysub-blocker-card',
+      'aria-labelledby': headingId, onSubmit: submit
+    },
+      h('strong', { id: headingId }, '子代理等待答复'),
+      blocker?.summary && blocker.summary !== firstQuestion && h('div', null, blocker.summary),
+      ...questions.map((q, i) => {
+        const name = prefix + '-q' + i;
+        const { selected = [], custom = '' } = answers[q.id] || {};
+        return h('fieldset', { key: q.id, ref: el => { fieldsetRefs.current[i] = el; }, disabled: sending },
+          h('legend', null, (i + 1) + '. ' + q.question + (q.multiSelect ? '（可多选）' : '')),
+          ...(Array.isArray(q.options) ? q.options : []).map((opt, j) => {
+            const id = name + '-opt' + j;
+            return h('div', { key: opt.id, className: 'asub-blocker-option' },
+              h('input', {
+                type: q.multiSelect ? 'checkbox' : 'radio', id, name, value: opt.id,
+                checked: selected.includes(opt.id),
+                onChange: e => change(q.id, { selected: !q.multiSelect ? [opt.id]
+                  : e.target.checked ? [...selected, opt.id] : selected.filter(v => v !== opt.id) })
+              }),
+              h('label', { htmlFor: id }, opt.label, opt.description && h('small', null, opt.description))
+            );
+          }),
+          q.allowCustom !== false && h('div', { className: 'asub-blocker-custom' },
+            h('label', { htmlFor: name + '-custom' }, '补充说明'),
+            h('input', {
+              ref: el => { customInputRefs.current[i] = el; },
+              type: 'text', id: name + '-custom', value: custom, autoComplete: 'off',
+              onChange: e => change(q.id, { custom: e.target.value }),
+              onKeyDown: e => {
+                if (e.key !== 'Enter') return;
+                if (e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229) {
+                  e.preventDefault();
+                  return;
+                }
+                if (e.metaKey || e.ctrlKey) {
+                  e.preventDefault();
+                  void submit(e);
+                  return;
+                }
+                if (questions.length > 1) {
+                  const isAnsweredAt = idx => {
+                    const qItem = questions[idx];
+                    const a = answers[qItem.id] || {};
+                    const c = idx === i ? String(e.target?.value ?? a.custom ?? '') : String(a.custom ?? '');
+                    return (Array.isArray(a.selected) && a.selected.length > 0) || Boolean(c.trim());
+                  };
+                  const nextUnanswered = questions.findIndex((_, idx) => idx > i && !isAnsweredAt(idx));
+                  const anyUnanswered = nextUnanswered >= 0
+                    ? nextUnanswered
+                    : questions.findIndex((_, idx) => idx !== i && !isAnsweredAt(idx));
+                  if (anyUnanswered >= 0) {
+                    e.preventDefault();
+                    const targetInput = customInputRefs.current[anyUnanswered]
+                      || fieldsetRefs.current[anyUnanswered]?.querySelector?.('input:not([disabled])');
+                    targetInput?.focus?.();
+                  }
+                }
+              }
+            })
+          )
+        );
+      }),
+      blocker.requestedImages?.length > 0 && h('div', { className: 'asub-blocker-images' },
+        ...blocker.requestedImages.map(path => h('code', { key: path }, path)),
+        h('div', null, '如需附带图片，请确认路径后在原宿主或新任务中附上')
+      ),
+      blocker.truncated && h('div', { className: 'asub-composer-notice' }, '问题或选项较多，已仅展示前 5 问 / 6 项'),
+      empty && h('div', { role: 'alert' }, '请至少选择一个选项或输入补充说明'),
+      h('div', { className: 'asub-composer-actions' },
+        h('button', {
+          type: 'submit', className: 'asub-btn asub-btn-primary asub-btn-sm',
+          'data-testid': 'agysub-blocker-submit', disabled: sending
+        }, '发送答复'),
+        h('button', {
+          type: 'button', className: 'asub-btn asub-btn-secondary asub-btn-sm',
+          'data-testid': 'agysub-blocker-fill', disabled: sending,
+          onClick: () => { const text = reply(); if (text) fill(text); }
+        }, '填入输入框编辑')
+      )
+    );
+  };
+}

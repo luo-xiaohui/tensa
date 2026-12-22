@@ -1,0 +1,1353 @@
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { randomUUID, createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { inspectCliPath, ownsCliLink, pendingDryRun, resolveInstallLayout } from './install-layout.mjs';
+import { replaceLink } from './transaction.mjs';
+import { parse } from 'smol-toml';
+import {
+  LEGACY_PLUGIN_ID,
+  PLUGIN_ID,
+  PLUGIN_VERSION,
+  getDataPaths,
+  getDefaultPluginDataDir,
+  getLegacyPluginDataDir,
+  getPluginRoot, getTensaHomeDir
+} from '../shared/constants.mjs';
+import { acquireIdleOwnerLock, finalizeLegacyMigration, planLegacyMigration, migrateLegacyToTensa } from '../core/migration.mjs';
+import { kernelProcessInfo } from '../shared/peer-auth.mjs';
+import { buildTrustedDesktopLaunchEnv } from '../shared/env.mjs';
+import { resolveGeminiLaunchGuards } from '../shared/profiles.mjs';
+import { verifyNativeHelper } from '../backends/gemini-desktop/native-helper.mjs';
+import { ALL_HOST_TOOL_NAMES, DEFAULT_HOST_CONNECTOR_ID } from '../shared/host-contract.mjs';
+import { readEndpoint } from '../mac-agent-host/discovery.mjs';
+import { MARCH } from '../mac-agent-host/protocol.mjs';
+import {
+  SELECTION_REQUIRED_EXIT_CODE,
+  UNSUPPORTED_PLATFORM_EXIT_CODE,
+  UNSUPPORTED_PLATFORM_MESSAGE,
+  assertSupportedAction,
+  detectClientCandidates,
+  isExecutableFile,
+  isReadableFile as policyIsReadableFile,
+  probeHostsysAbi,
+  resolveBuildRequirements,
+  resolveLaunchDomain,
+  resolvePlatformCapabilities,
+  verifyLayer1CoreJs,
+  verifyLayer2MacNative,
+  verifyLayer3GeminiDriver
+} from '../../scripts/install-policy.mjs';
+
+export { resolveLaunchDomain };
+
+/**
+ * `process.execPath` of a Homebrew Node is the versioned Cellar path, which `brew upgrade`/`brew cleanup`
+ * deletes. Prefer the stable Homebrew symlink when it currently resolves to the very same binary, so the
+ * LaunchAgent and the Claude/Codex MCP entries keep working across upgrades. nvm and other paths are kept.
+ */
+export const STABLE_NODE_LINKS=Object.freeze(['/opt/homebrew/bin/node','/usr/local/bin/node']);
+export function stableNodePath(execPath=process.execPath,{candidates=STABLE_NODE_LINKS,realpath=realpathSync}={}) {
+  let real;
+  try{real=realpath(execPath);}catch{return execPath;}
+  for(const link of candidates){
+    if(link===execPath)return link;
+    try{if(realpath(link)===real)return link;}catch{}
+  }
+  return execPath;
+}
+export function isExecutable(path) {
+  try{
+    if(typeof path!=='string'||!path.startsWith('/')||!statSync(path).isFile())return false;
+    accessSync(path,fsConstants.X_OK);return true;
+  }catch{return false;}
+}
+export function isReadableFile(path) {
+  try{
+    if(typeof path!=='string'||!path.startsWith('/')||!statSync(path).isFile())return false;
+    accessSync(path,fsConstants.R_OK);return true;
+  }catch{return false;}
+}
+const key=PLUGIN_ID, legacyKey=LEGACY_PLUGIN_ID, DEFAULT_LABEL='io.tensa.daemon', LEGACY_LABEL='local.agy-subagents';
+const node=stableNodePath(), root=getPluginRoot();
+const hash=text=>createHash('sha256').update(text).digest('hex');
+const json=x=>JSON.stringify(x,null,2)+'\n';
+function read(path) {
+  const s=lstatSync(path,{throwIfNoEntry:false});
+  if(!s)return null;
+  if(!s.isFile() || (typeof process.getuid==='function' && s.uid!==process.getuid()))throw Error('Unsafe file '+path);
+  return readFileSync(path, path.endsWith('.icns') || path.endsWith('/MacOS/Tensa') || path.endsWith('/MacOS/Subagents') ? null : 'utf8');
+}
+function write(path,text,mode=0o600) {
+  if(text===null){if(existsSync(path))unlinkSync(path);return;}
+  mkdirSync(dirname(path),{recursive:true,mode:0o700});
+  const temp=path+'.'+randomUUID();
+  try {
+    writeFileSync(temp,text,{flag:'wx',mode});
+    chmodSync(temp,mode);
+    renameSync(temp,path);
+  } catch(error) {
+    try{unlinkSync(temp);}catch{}
+    throw error;
+  }
+}
+function launch(...args){return execFileSync('/bin/launchctl',args,{stdio:'pipe',timeout:12000});}
+const PROXY_ENV_KEYS=['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy'];
+function isSafeProxyEnv(k,v){
+  return typeof v==='string'&&Boolean(v)&&!v.includes('@')&&(/^no_proxy$/i.test(k)||/^(?:https?|socks5h?):\/\/(?:127\.0\.0\.1|localhost):\d+\/?$/.test(v));
+}
+function extractPlistEnv(text){
+  const m=/<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text||'');
+  if(!m)return {};
+  const un=v=>v.replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&');
+  const out={};
+  for(const pair of m[1].matchAll(/<key>([^<]+)<\/key>\s*<string>([\s\S]*?)<\/string>/g))out[pair[1]]=un(pair[2]);
+  return out;
+}
+function readOptionalJson(path){
+  try{
+    return path ? JSON.parse(read(path)||'null') : null;
+  }catch{return null;}
+}
+function hostMode(settings) {
+  return settings?.platforms?.['gemini-desktop']?.hostMode ?? 'auto';
+}
+export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root}) {
+  const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  const env={HOME:home,PATH:[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':'),
+    LANG:'en_US.UTF-8',TENSA_DATA_DIR:dataDir};
+  const cfg=settings?.global?.serviceProxyEnv;
+  const configuredProxy=cfg&&typeof cfg==='object'&&!Array.isArray(cfg)?cfg:null;
+  const resident=geminiHost || hostMode(settings)==='builtin' ? '<true/>' : '<false/>';
+  const shellHasProxy=PROXY_ENV_KEYS.some(k=>isSafeProxyEnv(k,process.env[k]));
+  const proxySource=configuredProxy??(shellHasProxy?process.env:extractPlistEnv(existingPlist));
+  for(const k of PROXY_ENV_KEYS){
+    const v=proxySource?.[k];
+    if(isSafeProxyEnv(k,v))env[k]=v;
+  }
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n'+
+    '<key>Label</key><string>'+esc(label)+'</string>\n<key>ProgramArguments</key><array>'+
+    [node,join(pluginRoot,'sidecars/core/main.mjs'),'--standalone'].map(v=>'<string>'+esc(v)+'</string>').join('')+
+    '</array>\n<key>EnvironmentVariables</key><dict>'+Object.entries(env).map(([k,v])=>'<key>'+k+'</key><string>'+esc(v)+'</string>').join('')+
+    '</dict>\n<key>ThrottleInterval</key><integer>2</integer><key>RunAtLoad</key>'+resident+'<key>KeepAlive</key>'+resident+'\n</dict></plist>\n';
+}
+
+// Keep legacy apps only as migration targets, never create them again.
+const launchers=[
+  {name:'Tensa', id:'Tensa'},
+  {name:'Subagents', id:'Subagents', legacy:true},
+  {name:'子智能体设置', id:'settings', legacy:true},
+  {name:'子智能体工作台', id:'workbench', legacy:true}
+];
+function resolveLauncherBinaryPath(pluginRoot){
+  const primary=join(pluginRoot,'dist/tensa-launcher');
+  return existsSync(primary)?primary:join(pluginRoot,'dist/subagents-launcher');
+}
+function resolveLauncherIconPath(pluginRoot){
+  const primary=join(pluginRoot,'assets/Tensa.icns');
+  return existsSync(primary)?primary:join(pluginRoot,'assets/Subagents.icns');
+}
+function launcherPlist(pluginRoot=root){
+  const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Tensa</string>
+<key>CFBundleDisplayName</key><string>Tensa</string>
+<key>CFBundleIdentifier</key><string>io.tensa.launcher</string>
+<key>CFBundleExecutable</key><string>Tensa</string>
+<key>CFBundleIconFile</key><string>Tensa.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>${PLUGIN_VERSION}</string>
+<key>CFBundleVersion</key><string>${PLUGIN_VERSION}</string>
+<key>LSUIElement</key><true/>
+<key>TensaNode</key><string>${esc(node)}</string>
+<key>TensaManager</key><string>${esc(join(pluginRoot,'scripts/universal.mjs'))}</string>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>tensa</string></array></dict></array>
+</dict></plist>
+`;
+}
+
+function stripLegacyTomlEntries(src) {
+  let out = String(src || '');
+  out = out.replace(/\n?# BEGIN agy-subagents managed[\s\S]*?# END agy-subagents managed\n?/g, '\n');
+  // Also strip any bare [mcp_servers.agy-subagents] section if present without markers.
+  out = out.replace(/(?:^|\n)\[mcp_servers\.agy-subagents\][^\[]*/g, '\n');
+  return out.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n');
+}
+
+function merge(text,kind,prior,remove,pluginRoot=root,force=false) {
+  const toml=kind==='codex', field=toml?'mcp_servers':'mcpServers';
+  const parseConfig=src=>toml?parse(src||''):JSON.parse(src||'{}');
+  const doc=parseConfig(text);
+  if(!doc||typeof doc!=='object'||Array.isArray(doc)) throw Error('Invalid '+kind+' config');
+  const existing=doc[field]?.[key];
+  const existingLegacy=doc[field]?.[legacyKey];
+  const entry={command:node,args:[join(pluginRoot,'dist/mcp-server.mjs')],...(toml?{tool_timeout_sec:300}:{})};
+  const isLegacyMigration=!remove && existing===undefined && Boolean(prior?.entry) && isDeepStrictEqual(existingLegacy,prior.entry,true);
+  const repair=force&&Boolean(prior?.entry);
+  if(!repair && !isLegacyMigration && !isDeepStrictEqual(existing,prior?.entry,true))throw Error('Unmanaged or modified '+kind+' entry. No changes made.');
+  const had=prior?.had??Object.hasOwn(doc,field);
+  let result;
+  if(toml){
+    const block='\n# BEGIN tensa managed\n[mcp_servers.tensa]\ncommand = '+JSON.stringify(node)+'\nargs = '+JSON.stringify(entry.args)+'\ntool_timeout_sec = 300\n# END tensa managed\n';
+    let managedBlock=prior?.block;
+    if(prior && !text?.includes(managedBlock)){
+      // Only replace an unambiguous managed block. The parsed comparison
+      // below also rejects removing unrelated keys added inside it.
+      const blocks=repair&&text?.match(/\n# BEGIN tensa managed\n[\s\S]*?\n# END tensa managed\n/g);
+      if(blocks?.length!==1)throw Error('Modified managed TOML block');
+      managedBlock=blocks[0];
+    }
+    let rest=prior?text.replace(managedBlock,''):text||'';
+    if(!remove){
+      rest=stripLegacyTomlEntries(rest);
+      delete doc[field]?.[legacyKey];
+    }
+    result=remove?rest:rest+block;
+    delete doc[field]?.[key];
+    if(!had && !Object.keys(doc[field]||{}).length)delete doc[field];
+    const check=parseConfig(result);
+    if(!remove){
+      if(!isDeepStrictEqual(check[field]?.[key],entry,true))throw Error('Invalid generated TOML');
+      delete check[field][key];
+      if(!had && !Object.keys(check[field]).length)delete check[field];
+    }
+    if(!isDeepStrictEqual(doc,check))throw Error('Unexpected TOML change');
+    return {result,entry,block,had,migrated:isLegacyMigration};
+  }
+  if(!remove){
+    doc[field]??={};
+    if(typeof doc[field]!=='object'||Array.isArray(doc[field]))throw Error('Invalid MCP configuration');
+    delete doc[field][legacyKey];
+    doc[field][key]=entry;
+  }else{
+    delete doc[field]?.[key];
+    if(!had&&!Object.keys(doc[field] ?? {}).length)delete doc[field];
+  }
+  result=json(doc);
+  return {result,entry,had,migrated:isLegacyMigration};
+}
+
+/** Commands and scripts our managed registrations point at, so --doctor can flag a dangling Node/MCP path. */
+function registeredExecutables({agent,configs,home}) {
+  const out=[];
+  const add=(source,role,path,exec=true)=>{
+    const clean=typeof path==='string'?path.trim():'';
+    out.push({source,role,path:clean,ok:Boolean(clean)&&(exec?isExecutable(clean):isReadableFile(clean))});
+  };
+  const safe=fn=>{try{return fn();}catch{return null;}};
+  const plistStrings=(text,k)=>{
+    const m=new RegExp('<key>'+k+'</key>\\s*(<array>[\\s\\S]*?</array>|<string>[\\s\\S]*?</string>)').exec(text||'');
+    const un=v=>v.replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&');
+    return m?[...m[1].matchAll(/<string>([\s\S]*?)<\/string>/g)].map(x=>un(x[1])):[];
+  };
+  const agentText=safe(()=>read(agent));
+  if(agentText){
+    const [cmd,script]=plistStrings(agentText,'ProgramArguments');
+    add('LaunchAgent','node',cmd);add('LaunchAgent','sidecar',script,false);
+  }
+  for(const [kind,path] of Object.entries(configs)){
+    const text=safe(()=>read(path));
+    if(text===null||text===undefined)continue;
+    const entry=safe(()=>(kind==='codex'?parse(text).mcp_servers:JSON.parse(text).mcpServers)?.[key]);
+    if(!entry||typeof entry!=='object')continue;
+    add(kind+' MCP','command',entry.command);
+    add(kind+' MCP','server',Array.isArray(entry.args)?entry.args[0]:'',false);
+  }
+  const info=safe(()=>read(join(home,'Applications','Tensa.app','Contents','Info.plist')));
+  if(info){
+    add('Tensa.app','node',plistStrings(info,'TensaNode')[0]||plistStrings(info,'SubagentsNode')[0]);
+    add('Tensa.app','manager',plistStrings(info,'TensaManager')[0]||plistStrings(info,'SubagentsManager')[0],false);
+  }
+  return out;
+}
+
+function geminiConfig(home,paths,{settings=null}={}) {
+  const useLegacy=Boolean(settings?.platforms?.['gemini-desktop']?.useLegacyBridgeDir);
+  const endpointDir=useLegacy&&paths.legacyBridgeDir?paths.legacyBridgeDir:join(paths.runtimeDir,'mac-agent-bridge');
+  const bridgePath=join(endpointDir,'bridge.mjs');
+  const legacyDetected=(()=>{
+    try{if(lstatSync(join(home,'.mac-agent-mcp'),{throwIfNoEntry:false}))return true;}catch{return true;}
+    try{
+      const agentsDir=join(home,'Library','LaunchAgents');
+      if(lstatSync(agentsDir,{throwIfNoEntry:false})?.isDirectory()){
+        return readdirSync(agentsDir).some(name=>/\.mac-agent-mcp\.plist$/i.test(name));
+      }
+    }catch{return true;}
+    return false;
+  })();
+  const name=legacyDetected?'mac-agent-host-next':DEFAULT_HOST_CONNECTOR_ID;
+  const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+  const custom=!useLegacy&&paths.root!==getDefaultPluginDataDir(home);
+  const env=custom?{TENSA_BRIDGE_DIR:endpointDir}:{};
+  return {
+    target:'Gemini.app → Custom Local MCP',legacyDetected,useLegacyBridgeDir:useLegacy,
+    ...(legacyDetected?{migration:'Keep the legacy host online. Use @mac-agent-host-next with hostMode=builtin and hostConnectorId=mac-agent-host-next for parallel verification before cutover.'}:{}),
+    commandLine:(custom?'TENSA_BRIDGE_DIR='+quote(endpointDir)+' ':'')+quote(node)+' '+quote(bridgePath),
+    serverId:name,name,command:node,args:[bridgePath],env,allowNetwork:true,readOnlyPaths:[endpointDir],writePaths:[],
+    form:{'Server ID':name,Name:name,Command:node,Arguments:[bridgePath],Environment:env,
+      'Allow Network':'ON','Read-only Paths':[endpointDir],'Write Paths':[]}
+  };
+}
+
+function hostBuild(pluginRoot,platform,{probeAbi=probeHostsysAbi}={}) {
+  const l1=verifyLayer1CoreJs({pluginRoot,requireHost:true});
+  const l2=verifyLayer2MacNative({pluginRoot,platform,requireHost:true,probeAbi});
+  const problems=[...l1.problems,...l2.problems];
+  return {bridge:l1.bridge,bridgeProtocol:l1.bridgeProtocol,hostsysAbi:l2.hostsysAbi,buildId:l1.buildId,problems};
+}
+
+// Pre-B3 binary-only layouts have neither host artifacts nor package metadata.
+// Preserve the standalone legacy driver check. Installation always requires B3.
+function legacyLayout(pluginRoot){
+  return !['package.json','src/mac-agent-host','dist/build-manifest.json','dist/mac-agent-bridge.mjs']
+    .some(p=>existsSync(join(pluginRoot,p)));
+}
+
+export function ensureBuilt({ pluginRoot = root, platform = process.platform, verifyHelper = verifyNativeHelper,
+  requireHost = !legacyLayout(pluginRoot), requirements = undefined, skipAbiProbe = false, probeAbi = probeHostsysAbi } = {}) {
+  const l1 = verifyLayer1CoreJs({ pluginRoot, requireHost });
+  const l2 = verifyLayer2MacNative({ pluginRoot, platform, requireHost, probeAbi, skipAbiProbe });
+  const isLegacyCall = requirements === undefined;
+  const l3 = verifyLayer3GeminiDriver({
+    pluginRoot,
+    platform,
+    verifyHelper,
+    cuaBin: requirements?.cuaBin || '',
+    desktopDriver: requirements?.desktopDriver || 'auto',
+    required: isLegacyCall ? true : Boolean(requirements?.l3),
+    legacyStrict: isLegacyCall
+  });
+
+  const missing = [...l1.missing, ...l2.missing, ...l3.missing];
+  if (missing.length) {
+    throw Error(`Build the plugin first (missing: ${missing.join(', ')}).`);
+  }
+  const problems = [...l1.problems, ...l2.problems, ...l3.problems];
+  if (problems.length) {
+    throw Error(`Build the plugin first (${problems.join(', ')}).`);
+  }
+  if (isLegacyCall) return true;
+  return { ok: true, l1, l2, l3, warnings: [...l3.warnings] };
+}
+
+function plistPolicy(plist){
+  return {runAtLoad:/<key>RunAtLoad<\/key>\s*<true\s*\/>/.test(plist),
+    keepAlive:/<key>KeepAlive<\/key>\s*<true\s*\/>/.test(plist)};
+}
+
+async function probeBridge(pluginRoot,endpointDir) {
+  const child=spawn(node,[join(pluginRoot,'dist/mac-agent-bridge.mjs')],{
+    env:buildTrustedDesktopLaunchEnv(process.env,{overrides:{TENSA_BRIDGE_DIR:endpointDir,AGY_MAC_AGENT_BRIDGE_DIR:endpointDir}}),stdio:['pipe','pipe','ignore'],
+    timeout:8000,killSignal:'SIGKILL'
+  });
+  const closed=new Promise(resolve=>{
+    child.on('error',()=>resolve(false));
+    child.on('close',code=>resolve(code===0));
+  });
+  child.stdin.on('error',()=>{}); // A failed startup also closes stdout.
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
+  let stage='initialize';
+  async function send(id,method,params={}){
+    stage=method;
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
+    if(id===undefined)return;
+    const {value}=await lines.next();
+    const msg=JSON.parse(value);
+    if(msg?.jsonrpc!=='2.0'||msg.id!==id||msg.error||!msg.result)throw Error();
+    return msg.result;
+  }
+  try {
+    const init=await send(1,'initialize',{protocolVersion:MARCH,capabilities:{},clientInfo:{name:'tensa-doctor',version:PLUGIN_VERSION}});
+    if(init.protocolVersion!==MARCH)throw Error();
+    await send(undefined,'notifications/initialized');
+    const {tools}=await send(2,'tools/list');
+    const names=new Set(tools.map(t=>t.name));
+    if(tools.length!==18||!ALL_HOST_TOOL_NAMES.every(name=>names.has(name)))throw Error();
+    const result=await send(3,'tools/call',{name:'host_info',arguments:{}});
+    const info=JSON.parse(result.content.find(c=>c.type==='text').text);
+    if(result.isError||info?.hostsys_abi!==1)throw Error();
+    stage='DELETE';
+    // EOF makes runBridge await its session DELETE before exiting.
+    child.stdin.end();
+    if(!await closed)throw Error();
+    return {status:'ok',toolCount:tools.length,hostInfo:true};
+  } catch {
+    // Never echo MCP content, credentials, or stderr from the host.
+    return {status:stage==='initialize'?'offline':'failed',stage};
+  } finally {
+    if(!child.stdin.writableEnded)child.stdin.end();
+    await closed;
+  }
+}
+
+async function diagnoseHost({config,agent,pluginRoot,platform,mode,probe,probeAbi=probeHostsysAbi}) {
+  const [bridgePath]=config.args, [endpointDir]=config.readOnlyPaths;
+  const build=hostBuild(pluginRoot,platform,{probeAbi});
+  const launchAgent=plistPolicy(read(agent));
+  let endpoint='offline';
+  try { readEndpoint(endpointDir); endpoint='present'; }
+  catch(error){if(error.code!=='ENOENT')endpoint='invalid';}
+  const deployed=isReadableFile(bridgePath);
+  const result={build,bridgePath,endpointDir,deployed,launchAgent,hostMode:mode,
+    legacyDetected:config.legacyDetected,endpoint,probe:{status:'passive'}};
+  if(probe){
+    result.probe=endpoint!=='present'?{status:'offline'}:!build.bridge?{status:'failed',stage:'build'}:
+      await probeBridge(pluginRoot,endpointDir);
+  }
+  return result;
+}
+
+const parseLaunchPid=text=>Number(/^[ \t]*pid = (\d+)/m.exec(String(text||''))?.[1])||0;
+const launchPid=(ctl,service)=>parseLaunchPid(ctl('print',service));
+function matchesOwner(owner,pid,pidInfo=kernelProcessInfo){
+  return pid>1 && owner?.standalone===true && owner.pid===pid && owner.startUs>0 &&
+    pidInfo(pid)?.startUs===owner.startUs;
+}
+
+async function ownerHealth(owner,timeout=2000,fetchImpl=globalThis.fetch){
+  if(!Number.isSafeInteger(owner.webPort)||owner.webPort<1||owner.webPort>65535)return null;
+  const response=await fetchImpl('http://127.0.0.1:'+owner.webPort+'/health',
+    {redirect:'error',signal:AbortSignal.timeout(timeout)});
+  const h=await response.json();
+  return response.ok && h.status==='ok' && h.pid===owner.pid && h.isOwner===true && h.ownerEpoch===owner.ownerEpoch ? h : null;
+}
+
+export async function probeOwnerHealth({
+  installed = false,
+  serviceLoaded = false,
+  launchState = '',
+  keepAlive = false,
+  ctl = null,
+  service = '',
+  daemonJsonPath = '',
+  expectedBuildId = null,
+  owner = undefined,
+  pidInfo = kernelProcessInfo,
+  fetchImpl = globalThis.fetch,
+  timeout = 2000
+} = {}) {
+  if (!installed && !serviceLoaded) {
+    return { status: 'not-installed', pid: 0, detail: 'Service is not installed.' };
+  }
+  if (!serviceLoaded) {
+    return { status: 'unloaded', pid: 0, detail: 'LaunchAgent is installed but not loaded in launchd.' };
+  }
+
+  let stateText = launchState;
+  if (!stateText && ctl && service) {
+    try {
+      stateText = String(ctl('print', service) || '');
+    } catch (err) {
+      return { status: 'inspection-failed', pid: 0, detail: err?.message || 'Failed to inspect LaunchAgent.' };
+    }
+  }
+  const pid = parseLaunchPid(stateText);
+
+  let resolvedOwner = owner;
+  if (resolvedOwner === undefined) {
+    if (daemonJsonPath && existsSync(daemonJsonPath)) {
+      try {
+        const raw = read(daemonJsonPath);
+        resolvedOwner = raw ? JSON.parse(raw) : null;
+      } catch (err) {
+        return { status: 'inspection-failed', pid, detail: err?.message || 'Failed to read or parse daemon.json.' };
+      }
+    } else {
+      resolvedOwner = null;
+    }
+  }
+
+  if (pid <= 0) {
+    if (resolvedOwner?.standalone) {
+      return {
+        status: 'identity-mismatch',
+        pid: 0,
+        ownerPid: resolvedOwner.pid ?? 0,
+        detail: 'daemon.json reports a standalone owner but LaunchAgent has no active PID.'
+      };
+    }
+    if (!keepAlive) {
+      return { status: 'sleeping', pid: 0, detail: 'On-demand LaunchAgent is loaded and sleeping.' };
+    }
+    return { status: 'unreachable', pid: 0, detail: 'Resident LaunchAgent is loaded but not running.' };
+  }
+
+  let procInfo;
+  try {
+    procInfo = pidInfo(pid);
+  } catch (err) {
+    return { status: 'inspection-failed', pid, detail: err?.message || 'Failed to inspect owner process.' };
+  }
+  if (!resolvedOwner || resolvedOwner.standalone !== true || resolvedOwner.pid !== pid ||
+      !(resolvedOwner.startUs > 0) || procInfo?.startUs !== resolvedOwner.startUs) {
+    return {
+      status: 'identity-mismatch',
+      pid,
+      ownerPid: resolvedOwner?.pid ?? 0,
+      detail: 'Running LaunchAgent PID does not match daemon.json identity.'
+    };
+  }
+
+  if (!Number.isSafeInteger(resolvedOwner.webPort) || resolvedOwner.webPort < 1 || resolvedOwner.webPort > 65535) {
+    return {
+      status: 'unreachable',
+      pid,
+      ownerEpoch: resolvedOwner.ownerEpoch ?? 0,
+      detail: 'Owner webPort is missing or invalid.'
+    };
+  }
+
+  let response;
+  try {
+    response = await fetchImpl('http://127.0.0.1:' + resolvedOwner.webPort + '/health', {
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeout)
+    });
+  } catch (err) {
+    return {
+      status: 'unreachable',
+      pid,
+      ownerEpoch: resolvedOwner.ownerEpoch ?? 0,
+      detail: err?.message || 'Owner /health endpoint is unreachable.'
+    };
+  }
+
+  if (!response?.ok) {
+    return {
+      status: 'invalid-response',
+      pid,
+      ownerEpoch: resolvedOwner.ownerEpoch ?? 0,
+      httpStatus: response?.status ?? 0,
+      detail: `Owner /health returned HTTP ${response?.status ?? 'unknown'}.`
+    };
+  }
+
+  let h;
+  try {
+    h = await response.json();
+  } catch {
+    return {
+      status: 'invalid-response',
+      pid,
+      ownerEpoch: resolvedOwner.ownerEpoch ?? 0,
+      detail: 'Owner /health returned malformed JSON.'
+    };
+  }
+
+  if (!h || typeof h !== 'object' || Array.isArray(h) || h.status !== 'ok') {
+    return {
+      status: 'invalid-response',
+      pid,
+      ownerEpoch: resolvedOwner.ownerEpoch ?? 0,
+      detail: 'Owner /health returned an invalid status payload.'
+    };
+  }
+
+  if (h.pid !== resolvedOwner.pid || h.isOwner !== true || h.ownerEpoch !== resolvedOwner.ownerEpoch) {
+    return {
+      status: 'identity-mismatch',
+      pid,
+      ownerEpoch: resolvedOwner.ownerEpoch ?? 0,
+      reportedPid: h.pid,
+      reportedEpoch: h.ownerEpoch,
+      detail: 'Owner /health identity does not match daemon.json.'
+    };
+  }
+
+  if (expectedBuildId && h.buildId !== expectedBuildId) {
+    return {
+      status: 'build-mismatch',
+      pid,
+      ownerEpoch: h.ownerEpoch,
+      buildId: h.buildId,
+      expectedBuildId,
+      health: h,
+      detail: `Running buildId (${h.buildId}) differs from expected (${expectedBuildId}).`
+    };
+  }
+
+  return {
+    status: 'healthy',
+    pid,
+    ownerEpoch: h.ownerEpoch,
+    buildId: h.buildId,
+    expectedBuildId,
+    health: h,
+    detail: 'Owner is running and healthy.'
+  };
+}
+
+// daemon.drain is restricted to authenticated sidecars. The standalone SIGINFO
+// handler runs canStop(admin), checks in-flight RPCs, then enters draining. It
+// removes daemon.json *before* releasing the SQLite owner lock. Wait on that
+// same lock and fence KeepAlive/on-demand contenders through bootout/restart without
+// bumping the epoch. A busy owner, crash (stale json), or intervening owner fails closed.
+async function drainOwner(paths,owner,ctl,service,timeout){
+  const { DatabaseSync }=await import('node:sqlite');
+  const epoch=()=>Number(read(join(paths.runtimeDir,'owner.epoch')));
+  if(!Number.isSafeInteger(owner.ownerEpoch)||owner.ownerEpoch<1||epoch()!==owner.ownerEpoch||
+     !lstatSync(paths.ownerLockDb,{throwIfNoEntry:false})?.isFile())throw Error('Cannot verify running owner lock.');
+  const db=new DatabaseSync(paths.ownerLockDb);
+  try{
+    try{
+      db.exec('BEGIN EXCLUSIVE');
+      throw Error('Running owner is not holding the owner lock.');
+    }catch(error){if(error.errcode!==5)throw error;}
+    if(!matchesOwner(owner,launchPid(ctl,service)))throw Error('Unexpected active owner.');
+    process.kill(owner.pid,'SIGINFO');
+    db.exec('PRAGMA busy_timeout = '+Math.max(1,Math.trunc(timeout)));
+    db.exec('BEGIN EXCLUSIVE');
+    if(existsSync(paths.daemonJson)||epoch()!==owner.ownerEpoch)
+      throw Error('Running owner changed or did not drain cleanly.');
+    return db;
+  }catch(error){
+    db.close();
+    if(error.errcode===5)throw Error('Running owner busy. Drain timed out. Retry when idle.');
+    throw error;
+  }
+}
+
+async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
+  const deadline=Date.now()+timeout;
+  do {
+    try{
+      const owner=JSON.parse(read(paths.daemonJson)||'{}');
+      if(Number.isSafeInteger(owner.ownerEpoch)&&owner.ownerEpoch>(previous.ownerEpoch||0) && matchesOwner(owner,launchPid(ctl,service)) &&
+          (owner.pid!==previous.pid || owner.startUs!==previous.startUs)){
+        const health=await ownerHealth(owner,Math.max(1,Math.min(1500,deadline-Date.now())));
+        if(health&&(!buildId||health.buildId===buildId))return health;
+      }
+    }catch{} // launchd and the discovery file may appear at different times.
+    await delay(100);
+  }while(Date.now()<deadline);
+  throw Error('New owner not ready. Check launchd and the installed build.');
+}
+
+export async function manage(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
+  pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,
+  drainTimeout=5000,readyTimeout=12000,bootstrapRetryDelayMs=400,getuid=process.getuid,
+  probeAbi=probeHostsysAbi,cuaBin='',pidInfo=kernelProcessInfo,fetchImpl=globalThis.fetch,
+  legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined}={}) {
+  const [action,...flags]=args;
+  dryRun ||= action==='--dry-run';
+  const tensaHome=getTensaHomeDir(home);
+  const layout=resolveInstallLayout({home,pluginRoot});
+  pluginRoot=layout.registrationRoot;
+  skillSource??=join(pluginRoot,'skills/universal.md');
+  const cli=inspectCliPath({home,env});
+  const geminiHost=flags.includes('--gemini-host');
+  const force=flags.includes('--force');
+  const serviceOnly=flags.includes('--service-only');
+  const strict=flags.includes('--strict');
+  const clientFlags=flags.filter(f=>!['--force','--gemini-host','--service-only','--strict'].includes(f));
+  const validActions=['--print-gemini-mcp','--install','--upgrade','--dry-run','--doctor','--uninstall','--open','--settings','--open-session'];
+  if(!validActions.includes(action)||
+    (action==='--print-gemini-mcp'&&flags.length>0)||
+    (force&&!['--upgrade','--uninstall'].includes(action))||
+    (strict&&action!=='--doctor')||
+    (serviceOnly&&(!['--install','--upgrade','--dry-run'].includes(action)||clientFlags.length>0))||
+    (geminiHost&&!['--install','--upgrade','--dry-run','--doctor'].includes(action))||
+    (action!=='--open-session' && clientFlags.some(f=>!['--codex','--claude','--claude-desktop'].includes(f)))) {
+    throw Error('Use --print-gemini-mcp | --dry-run|--install [--service-only]|--upgrade [--force] [--service-only]|--doctor [--gemini-host] [--strict] | --uninstall [--force]|--open|--settings|--open-session <id> [--claude] [--codex] [--claude-desktop]');
+  }
+  const capabilities=resolvePlatformCapabilities(platform);
+  assertSupportedAction(action,capabilities);
+  if(dryRun){
+    const pending=pendingDryRun(tensaHome,action.slice(2));
+    if(pending)return pending;
+  }
+  if(action==='--doctor'&&!capabilities.platformSupported){
+    return {
+      ...cli,...layout,node,
+      version:process.version,
+      platform,
+      platformSupported:false,
+      supportedScope:capabilities.supportedScope,
+      message:UNSUPPORTED_PLATFORM_MESSAGE,
+      installed:false,
+      clients:[],
+      paths:{},
+      configs:{},
+      serviceLoaded:false,
+      serviceState:{status:'unsupported-platform',detail:UNSUPPORTED_PLATFORM_MESSAGE},
+      changes:[],
+      problems:[],
+      warnings:[UNSUPPORTED_PLATFORM_MESSAGE],
+      checks:[{id:'platform',layer:'platform',required:true,status:'unsupported',detail:UNSUPPORTED_PLATFORM_MESSAGE}],
+      exitCode:strict?UNSUPPORTED_PLATFORM_EXIT_CODE:0
+    };
+  }
+  let savedSettings=readOptionalJson(paths.settingsJson);
+  let config=geminiConfig(home,paths,{settings:savedSettings});
+  if(action==='--print-gemini-mcp')return config;
+  const domain=resolveLaunchDomain({platform,getuid});
+  if(!domain)throw Object.assign(new Error(UNSUPPORTED_PLATFORM_MESSAGE),{code:'unsupported-platform',exitCode:UNSUPPORTED_PLATFORM_EXIT_CODE});
+  const service=domain+'/'+label;
+  const manifest=join(paths.stateDir,'universal-install.json');
+  const marker=join(paths.stateDir,'service.json');
+  const legacyAgent=label!==LEGACY_LABEL?join(home,'Library/LaunchAgents',LEGACY_LABEL+'.plist'):'';
+  const legacyService=label!==LEGACY_LABEL?domain+'/'+LEGACY_LABEL:'';
+  function reconcileMigratedPrior(rawPrior) {
+    if (!rawPrior || rawPrior.label !== LEGACY_LABEL || label === LEGACY_LABEL) return rawPrior;
+    const legacyMarkerPath = join(legacyDataDir, 'state', 'service.json');
+    const reconciledFiles = {};
+    for (const [p, meta] of Object.entries(rawPrior.files || {})) {
+      if (p === legacyAgent || p === legacyMarkerPath) continue;
+      reconciledFiles[p] = meta;
+    }
+    const migratedMarkerText = read(marker);
+    if (migratedMarkerText !== null) {
+      reconciledFiles[marker] = {
+        edited: false,
+        digest: hash(migratedMarkerText),
+        original: null,
+        originalHash: hash('')
+      };
+    }
+    return {
+      ...rawPrior,
+      label,
+      clients: Array.isArray(rawPrior.clients) ? rawPrior.clients : [],
+      files: reconciledFiles
+    };
+  }
+  let old,prior,manifestError;
+  try{
+    old=read(manifest);
+    prior=old===null?{files:{},clients:[]}:JSON.parse(old);
+    if(!Array.isArray(prior?.clients)||!prior.files||typeof prior.files!=='object'||Array.isArray(prior.files)||
+       Object.values(prior.files).some(item=>!item||typeof item.digest!=='string'))throw Error('Invalid manifest');
+  }catch(error){
+    if(action!=='--doctor')throw error;
+    manifestError='universal-install.json 损坏或无法读取';
+    prior={files:{},clients:[],label};
+  }
+  const needsMigration=planLegacyMigration(action,{newPaths:paths,legacyDataDir});
+  if(old&&prior.label!==label){
+    if(['--install','--upgrade','--dry-run'].includes(action)&&prior.label===LEGACY_LABEL&&(existsSync(paths.migrationSentinel)||needsMigration)){
+      prior=reconcileMigratedPrior(prior);
+    }else if(action==='--doctor'){
+      manifestError='universal-install.json 服务标识不匹配';
+      prior={files:{},clients:[],label};
+    }else{
+      throw Error('Another service owns the manifest.');
+    }
+  }
+  const remove=action==='--uninstall';
+  const cliLink=cli.cliPath;
+  const ownsCli=()=>ownsCliLink(cliLink,tensaHome,pluginRoot);
+  if(remove&&!old){
+    if(!dryRun&&ownsCli())unlinkSync(cliLink);
+    return {installed:false};
+  }
+  let clients=[...new Set([...prior.clients,...clientFlags.map(f=>f.slice(2))])];
+  const agent=join(home,'Library/LaunchAgents',label+'.plist');
+  const bins=[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin'];
+  const report={...layout,...cli,action:action.slice(2),dryRun,node,version:process.version,platform,platformSupported:true,installed:!!old,clients,paths:{},
+    serviceLoaded:false,changes:[],warnings:[]};
+  if(layout.installHint&&action==='--install')report.warnings.push(layout.installHint);
+  if(needsMigration&&dryRun)report.migration={needed:true,legacyDataDir,newDataDir:paths.root};
+  for(const name of ['claude','codex','agy'])report.paths[name]=bins.map(p=>join(p,name)).find(existsSync)||null;
+  for(const name of ['Antigravity','Claude','ChatGPT','Codex','Gemini']){
+    report.paths[name]=['/Applications',join(home,'Applications')].map(p=>join(p,name+'.app')).find(existsSync)||null;
+  }
+  let mode=hostMode(savedSettings);
+  let resident=geminiHost||mode==='builtin';
+  let buildReqs=resolveBuildRequirements({geminiHost,settings:savedSettings,platform,home,cuaBin});
+  const resolvedGuards=resolveGeminiLaunchGuards(savedSettings,{home});
+  if(resolvedGuards.customLauncher&&existsSync(resolvedGuards.launcherAppPath)){
+    report.paths.geminiLauncher=resolvedGuards.launcherAppPath;
+  }
+  const configs={claude:join(home,'.claude.json'),codex:join(home,'.codex/config.toml'),
+    'claude-desktop':join(home,'Library/Application Support/Claude/claude_desktop_config.json')};
+  report.configs=Object.fromEntries(Object.entries(configs).map(([k,p])=>{
+    let text;
+    try{text=read(p);}catch(err){
+      return [k,{exists:true,registered:false,corrupted:true,error:err?.message||String(err)}];
+    }
+    if(text===null)return [k,{exists:false,registered:false}];
+    try{
+      return [k,{exists:true,registered:!!(k==='codex'?parse(text||'').mcp_servers:JSON.parse(text||'{}').mcpServers)?.[key]}];
+    }catch(err){
+      return [k,{exists:true,registered:false,corrupted:true,error:err?.message||String(err)}];
+    }
+  }));
+  const selectionRequired=(action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&
+    clientFlags.length===0&&!geminiHost&&!serviceOnly;
+  if(selectionRequired){
+    const {detectedClients,candidates,recommendedCommands}=detectClientCandidates({paths:report.paths,configs:report.configs});
+    return {
+      ...report,
+      selectionRequired:true,
+      detectedClients,
+      candidates,
+      recommendedCommands,
+      message:'No clients selected for initial install. Choose one of the recommended commands or pass --service-only.',
+      ...(!dryRun?{exitCode:SELECTION_REQUIRED_EXIT_CODE}:{})
+    };
+  }
+  let launchState='';
+  try{launchState=String(ctl('print',service));report.serviceLoaded=true;}catch{}
+  if(action==='--doctor'){
+    // Never start a dormant service during diagnostics. Only contact the registered, live owner.
+    const existingPlistText=read(agent)||'';
+    const plistPol=plistPolicy(existingPlistText);
+    const isLegacy=legacyLayout(pluginRoot);
+    const l1=verifyLayer1CoreJs({pluginRoot,requireHost:!isLegacy});
+    const l2=verifyLayer2MacNative({pluginRoot,platform,requireHost:!isLegacy,probeAbi});
+    const l3=verifyLayer3GeminiDriver({
+      pluginRoot,
+      platform,
+      verifyHelper,
+      cuaBin:buildReqs.cuaBin,
+      desktopDriver:buildReqs.desktopDriver,
+      required:buildReqs.l3,
+      legacyStrict:false
+    });
+    const expectedBuildId=l1.buildId||null;
+    const serviceState=await probeOwnerHealth({
+      installed:!!old||Boolean(existingPlistText),
+      serviceLoaded:report.serviceLoaded,
+      launchState,
+      keepAlive:plistPol.keepAlive,
+      daemonJsonPath:paths.daemonJson,
+      expectedBuildId,
+      pidInfo,
+      fetchImpl
+    });
+    report.serviceState=serviceState;
+    if(serviceState.health){
+      const h=serviceState.health;
+      report.runtime={pluginVersion:h.version,buildId:h.buildId,ownerEpoch:h.ownerEpoch,sidecar:h.readiness?.sidecar===true,
+        nativePanel:h.readiness?.nativePanel===true,nativeWake:h.readiness?.nativeWake===true};
+    }else if(serviceState.status==='unreachable'){
+      report.runtime={unreachable:true};
+    }
+    report.executables=registeredExecutables({agent,configs,home});
+    const missingExecs=report.executables.filter(x=>!x.ok);
+    report.problems=missingExecs.map(x=>`${x.source}: ${x.role} ${x.path} is missing or not executable. Run --upgrade to re-register the current Node and plugin paths.`);
+    report.warnings=[...l3.warnings];
+    const host=report.macAgentHost=await diagnoseHost({config,agent,pluginRoot,platform,mode,probe:geminiHost,probeAbi});
+    host.useLegacyBridgeDir=Boolean(savedSettings?.platforms?.['gemini-desktop']?.useLegacyBridgeDir);
+    if(geminiHost&&host.useLegacyBridgeDir){
+      report.warnings.push('Gemini host is using the legacy bridge directory (useLegacyBridgeDir=true). Note: removing or renaming the old agy-subagents plugin causes Antigravity to clean up its legacy plugin_data directory; switch to the default Tensa bridge path when convenient.');
+    }
+    if(manifestError){
+      report.manifestError=manifestError;
+      report.problems.push(manifestError);
+    }
+    if(geminiHost||!isLegacy)report.problems.push(...host.build.problems);
+    if(geminiHost&&host.probe.status!=='ok')report.problems.push('mac-agent-host probe: '+host.probe.status);
+    for(const [k,info] of Object.entries(report.configs)){
+      if(info.corrupted&&clients.includes(k))report.problems.push(`${k} config is corrupted: ${info.error||'invalid syntax'}`);
+    }
+    if(platform==='darwin'){
+      report.nativeHelper=l3.nativeHelper;
+      if(l3.problems.length)report.problems.push(...l3.problems);
+    }
+    if(resolvedGuards.customLauncher&&!existsSync(resolvedGuards.launcherAppPath)){
+      report.problems.push(`gemini-desktop launchGuards.launcherAppPath does not exist: ${resolvedGuards.launcherAppPath}`);
+    }
+    const latestSkill = read(skillSource);
+    const managedSkills = new Set(prior.clients.filter(c => c !== 'claude-desktop')
+      .map(c => join(home, c === 'codex' ? '.agents' : '.claude', 'skills', key, 'SKILL.md')));
+    report.outdated = [];
+    report.missing = [];
+    report.modified = Object.keys(prior.files).filter(p => {
+      const prev = prior.files[p];
+      let before;
+      try{before=read(p);}
+      catch(error){
+        report.problems.push(error.message);
+        return true;
+      }
+      if (before === null) {
+        report.missing.push(p);
+        return true;
+      }
+      if (hash(before) === prev.digest) {
+        if (managedSkills.has(p) && latestSkill && hash(before) !== hash(latestSkill)) {
+          report.outdated.push(p);
+        }
+        return false;
+      }
+      const kind = Object.keys(configs).find(k => configs[k] === p);
+      if (!kind || !prev.entry) return true;
+      // Host-owned settings and session activity change between invocations.
+      // Validate only our entry (including the exact managed TOML block).
+      try { merge(before, kind, prev, false); return false; } catch { return true; }
+    });
+    const serviceOk=['healthy','sleeping'].includes(serviceState.status);
+    report.checks=[
+      {id:'platform',layer:'platform',required:true,status:'ok',detail:`macOS (${platform})`},
+      {id:'l1-core-js',layer:'L1',required:true,status:l1.ok?'ok':'fail',detail:l1.ok?'Core JS artifacts verified':l1.problems.concat(l1.missing).join('; ')},
+      {id:'l2-macos-native',layer:'L2',required:platform==='darwin',status:l2.ok?'ok':'fail',detail:l2.ok?'macOS native artifacts verified':l2.problems.concat(l2.missing).join('; ')},
+      {id:'l3-gemini-driver',layer:'L3',required:buildReqs.l3,status:l3.ok?(l3.warnings.length?'warn':'ok'):'fail',detail:l3.ok?(l3.warnings[0]||'Gemini desktop driver ready'):l3.problems.concat(l3.missing).join('; ')},
+      {id:'service-health',layer:'runtime',required:true,status:serviceOk?'ok':'fail',detail:serviceState.detail||serviceState.status},
+      {id:'executables',layer:'install',required:true,status:missingExecs.length?'fail':'ok',detail:missingExecs.length?`${missingExecs.length} registered path(s) invalid`:'All registered paths valid'},
+      {id:'managed-files',layer:'install',required:true,status:(report.missing.length||report.modified.length)?'fail':(report.outdated.length?'warn':'ok'),detail:`missing=${report.missing.length}, modified=${report.modified.length}, outdated=${report.outdated.length}`}
+    ];
+    if(strict){
+      const requiredCheckFailed=report.checks.some(c=>c.required&&c.status==='fail');
+      const strictFail=requiredCheckFailed||report.problems.length>0||report.missing.length>0||report.modified.length>0||!serviceOk;
+      report.exitCode=strictFail?1:0;
+    }
+    return report;
+  }
+  if(action==='--open'||action==='--settings'||action==='--open-session'){
+    if(!old||!report.serviceLoaded)throw Error('Service unavailable.');
+    let openSessionId='';
+    if(action==='--open-session'){
+      const cand=String(flags[0]||'').trim();
+      if(cand && /^[A-Za-z0-9._:-]{1,128}$/.test(cand)) openSessionId=cand;
+    }
+    ctl('kickstart',service);
+    for(let i=0;i<50;i++){
+      await new Promise(r=>setTimeout(r,200));
+      const d=JSON.parse(read(paths.daemonJson)||'{}');
+      if(d.standalone && d.pid>1 && d.startUs && d.startUs===kernelProcessInfo(d.pid)?.startUs
+        && new RegExp('pid = '+d.pid+'\\b').test(ctl('print',service).toString())){
+        if(openSessionId){
+          try{write(join(paths.runtimeDir,'open-target.json'),JSON.stringify({sessionId:openSessionId,ts:Date.now()}),0o600);}catch{}
+        }
+        process.kill(d.pid,action==='--settings'?'SIGURG':'SIGUSR2');return {requested:true};
+      }
+    }
+    throw Error('Standalone service not ready.');
+  }
+  if(!old&&report.serviceLoaded)throw Error('LaunchAgent label in use');
+  if(!remove){
+    const buildCheck=ensureBuilt({pluginRoot,platform,verifyHelper,requireHost:true,requirements:buildReqs,skipAbiProbe:dryRun,probeAbi});
+    if(buildCheck?.warnings?.length)report.warnings.push(...buildCheck.warnings);
+  }
+  let stoppedLegacyService=false;
+  let wasLegacyResident=false;
+  try{
+    return await applyChanges();
+  }catch(error){
+    // Never restart the legacy writer alongside a replacement we failed to unload.
+    if(error.rollback?.status==='blocked')throw error;
+    if(report.migration?.migrated||existsSync(paths.migrationSentinel)){
+      // Ensure migration.done is never left committed if we are about to restore 7.25.
+      // With deferFinalize: true, .migration-tx.json is already on disk and sentinel was not yet written.
+      const txPath=join(paths.root,'.migration-tx.json');
+      try{
+        if(existsSync(paths.migrationSentinel)&&report.migration?.migrated){
+          renameSync(paths.migrationSentinel,txPath);
+        }else if(report.migration?.migrated&&!existsSync(txPath)){
+          writeFileSync(txPath,JSON.stringify({v:1,legacyDataDir:resolve(legacyDataDir)})+'\n',{mode:0o600});
+        }
+      }catch(cause){
+        throw Object.assign(new AggregateError([error,cause],'Cannot re-arm legacy migration. Legacy service kept stopped.'),
+          {rollback:{status:'blocked',restored:false,failures:['re-arm migration']}});
+      }
+    }
+    if(stoppedLegacyService&&legacyAgent){
+      if(!existsSync(legacyAgent)){
+        error.rollback={attempted:true,status:'incomplete',restored:false,
+          failures:[...(error.rollback?.failures||[]),'legacy plist missing']};
+      }else{
+        try{ctl('bootstrap',domain,legacyAgent);}
+        catch{
+          error.rollback={attempted:true,status:'incomplete',restored:false,
+            failures:[...(error.rollback?.failures||[]),'restore legacy service']};
+        }
+      }
+    }
+    throw error;
+  }
+
+  async function applyChanges(){
+    if(!dryRun&&needsMigration){
+      const legacyPaths=getDataPaths(legacyDataDir,{home});
+      const legacyExistingPlist=legacyAgent?read(legacyAgent)||'':'';
+      wasLegacyResident=plistPolicy(legacyExistingPlist).keepAlive||
+        readOptionalJson(join(legacyDataDir,'state','service.json'))?.keepAlive===true;
+      const defaultStopLegacy=async ()=>{
+        if(!legacyService)return;
+        let legacyLoaded=false;
+        try{ctl('print',legacyService);legacyLoaded=true;}catch{}
+        if(!legacyLoaded)return;
+        const legacyPid=launchPid(ctl,legacyService);
+        let legacyFence;
+        if(legacyPid){
+          const legacyOwner=readOptionalJson(legacyPaths.daemonJson)||{};
+          if(!matchesOwner(legacyOwner,legacyPid))throw Error('Cannot verify running legacy owner.');
+          legacyFence=await drainOwner(legacyPaths,legacyOwner,ctl,legacyService,drainTimeout);
+        }
+        try{
+          ctl('bootout',legacyService);
+          stoppedLegacyService=true;
+        }finally{legacyFence?.close();}
+      };
+      report.migration=await migrateLegacyToTensa({
+        legacyDataDir,
+        newDataDir:paths.root,
+        canStop,
+        stopLegacyService:stopLegacyService ? async ()=>{
+          await stopLegacyService();
+          stoppedLegacyService=true;
+        } : defaultStopLegacy,
+        home,
+        deferFinalize:true
+      });
+      savedSettings=readOptionalJson(paths.settingsJson);
+      config=geminiConfig(home,paths,{settings:savedSettings});
+      const migratedManifestText=read(manifest);
+      if(migratedManifestText!==null){
+        old=migratedManifestText;
+        const migratedPrior=JSON.parse(migratedManifestText);
+        if(![label,LEGACY_LABEL].includes(migratedPrior.label))throw Error('Another service owns the manifest.');
+        prior=reconcileMigratedPrior(migratedPrior);
+      }else if(existsSync(marker)){
+        const migratedMarkerText=read(marker);
+        if(migratedMarkerText!==null){
+          prior.files[marker]={edited:false,digest:hash(migratedMarkerText),original:null,originalHash:hash('')};
+        }
+      }
+      const migratedBridgePath=config.args[0];
+      if(migratedBridgePath&&!prior.files[migratedBridgePath]&&existsSync(migratedBridgePath)){
+        const existingBridgeText=read(migratedBridgePath);
+        if(typeof existingBridgeText==='string'&&/(?:mac-agent-host|AGY_SUBAGENTS|TENSA)/.test(existingBridgeText)){
+          prior.files[migratedBridgePath]={edited:false,digest:hash(existingBridgeText),original:null,originalHash:hash('')};
+        }
+      }
+      clients=[...new Set([...prior.clients,...clientFlags.map(f=>f.slice(2))])];
+      report.clients=clients;
+      report.installed=!!old;
+      mode=hostMode(savedSettings);
+      resident=geminiHost||mode==='builtin'||wasLegacyResident;
+      buildReqs=resolveBuildRequirements({geminiHost,settings:savedSettings,platform,home,cuaBin});
+
+    }
+    const files={}, batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
+    const [bridgePath]=config.args, [endpointDir]=config.readOnlyPaths;
+    const existingPlist=read(agent)||'';
+    const owner=readOptionalJson(paths.daemonJson)||{};
+    const wasResident=plistPolicy(existingPlist).keepAlive||readOptionalJson(marker)?.keepAlive===true||
+      /^[ \t]*properties = .*\bkeepalive\b/im.test(launchState)||
+      (owner.standalone&&existsSync(join(endpointDir,'endpoint.json')));
+    const runningPid=report.serviceLoaded?parseLaunchPid(launchState):0;
+    const wasRunning=runningPid>0;
+    const hotUpgrade=action==='--upgrade' && wasResident && !!old;
+    const verifyActiveUpgrade=transactional || (action==='--upgrade' && !!old && (wasResident || wasRunning));
+    const deploy=(!remove&&resident)||hotUpgrade||!!prior.files[bridgePath];
+    function checkBridgeDirs(){
+      for(const dir of [paths.runtimeDir,endpointDir]){
+        const st=lstatSync(dir,{throwIfNoEntry:false});
+        if(st&&(!st.isDirectory()||(typeof process.getuid==='function'&&st.uid!==process.getuid())))throw Error('Unsafe bridge directory '+dir);
+      }
+    }
+    function stage(path,next,kind,retire=remove){
+      const before=read(path), prev=prior.files[path];
+      let info={};
+      if(kind && remove && force && before===null)return;
+      if(kind){
+        const {result,migrated,...meta}=merge(before,kind,prev,remove,pluginRoot,force);
+        // Preserve unrelated edits byte-for-byte. Keep the old digest so that
+        // uninstall still detects the edit and only removes our managed entry.
+        if(!force && !remove && !migrated && prev && isDeepStrictEqual(meta.entry,prev.entry,true) && meta.block===prev.block){
+          files[path]=prev;
+          return;
+        }
+        info=meta;next=result;
+      }else if(path===bridgePath&&!retire&&before===next){
+        // The built-in host also publishes this exact artifact on startup.
+        files[path]={edited:false,digest:hash(next),original:null,originalHash:hash('')};
+        if((statSync(path).mode&0o777)!==0o755)
+          batch.push({path,before,next,copy:join(backup,String(batch.length))});
+        return;
+      }else if(path===bridgePath&&!retire&&before===null){
+        // Recreate derived bridge artifact if the directory was externally pruned (e.g. legacy plugin_data cleanup).
+      }else if(prev?before===null||hash(before)!==prev.digest:before!==null){
+        if(!(force&&prev))throw Error('File conflict '+path);
+      }
+      // Never restore a whole original config after an upgrade has seen
+      // unrelated edits, even if the upgraded file has not changed since.
+      const edited=!!(kind && prev && (prev.edited || before===null || hash(before)!==prev.digest));
+      if(retire && !edited) {
+        next=prev.original?read(prev.original):null;
+        if(prev.original && (next===null || hash(next)!==prev.originalHash))throw Error('Backup missing or changed');
+      }
+      const copy=join(backup,String(batch.length));
+      if(!retire)files[path]={...info,edited,digest:hash(next),original:prev?prev.original:before===null?null:copy,originalHash:prev?prev.originalHash:hash(before||'')};
+      if(!isDeepStrictEqual(next,before))batch.push({path,before,next,copy});
+    }
+    const skillClients = clients.filter(c => c !== 'claude-desktop');
+    const universalSkillText = skillClients.length ? read(skillSource) : '';
+    if (!remove && skillClients.length && (!universalSkillText || !universalSkillText.trim())) {
+      throw Error(`Missing or empty universal skill source: ${skillSource}`);
+    }
+    stage(agent,servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,geminiHost,pluginRoot}));
+    if(deploy){
+      checkBridgeDirs();
+      stage(bridgePath,remove?null:readFileSync(join(pluginRoot,'dist/mac-agent-bridge.mjs'),'utf8'));
+      if(!remove)report.geminiMcp=config;
+    }
+    for(const c of clients){
+      stage(configs[c],null,c);
+      if(c!=='claude-desktop'){
+        const legacySkillPath=join(home,c==='codex'?'.agents':'.claude','skills',legacyKey,'SKILL.md');
+        if(!remove && prior.files[legacySkillPath])stage(legacySkillPath,null,null,true);
+        stage(join(home,c==='codex'?'.agents':'.claude','skills',key,'SKILL.md'),remove?null:universalSkillText);
+      }
+    }
+    const bundles=[], executables=new Set(), retiredAppFiles=new Set();
+    for(const launcher of launchers){
+      const app=join(home,'Applications',launcher.name+'.app');
+      const executable=join(app,'Contents/MacOS',launcher.id);
+      const plist=join(app,'Contents/Info.plist');
+      const ownsLauncher=!!prior.files[executable];
+      const retire=remove || launcher.legacy===true;
+      if(!ownsLauncher && (retire || !clients.length))continue;
+      const resources=join(app,'Contents/Resources');
+      bundles.push({app,executable,plist,ownsLauncher,retire,resources});
+      executables.add(executable);
+      if(!ownsLauncher&&existsSync(app))throw Error('Unmanaged launcher '+app);
+      for(const dir of [app,dirname(plist),dirname(executable),resources]){
+        const st=lstatSync(dir,{throwIfNoEntry:false});
+        if(st&&(!st.isDirectory()||(typeof process.getuid==='function'&&st.uid!==process.getuid())))throw Error('Unsafe launcher directory '+dir);
+      }
+      stage(plist,retire?null:launcherPlist(pluginRoot),null,retire);
+      stage(executable,retire?null:readFileSync(resolveLauncherBinaryPath(pluginRoot)),null,retire);
+      if(launcher.legacy){
+        const legacyIcon=join(resources,'Subagents.icns');
+        if(prior.files[legacyIcon])stage(legacyIcon,null,null,true);
+        if(!remove)for(const path of [plist,executable,legacyIcon])retiredAppFiles.add(path);
+      }else{
+        stage(join(resources,'Tensa.icns'),remove?null:readFileSync(resolveLauncherIconPath(pluginRoot)));
+      }
+    }
+    stage(marker,json(resident?{label,keepAlive:true}:{label}));
+    const record=remove?null:json({label,clients,files});
+    if(record!==old)batch.push({path:manifest,before:old,next:record,copy:join(backup,'manifest')});
+    const legacySubagentsApp=join(home,'Applications','Subagents.app');
+    const legacySubagentsPlist=join(legacySubagentsApp,'Contents/Info.plist');
+    const legacySubagentsExec=join(legacySubagentsApp,'Contents/MacOS/Subagents');
+    const legacySubagentsIcon=join(legacySubagentsApp,'Contents/Resources/Subagents.icns');
+    const hasUnmanagedLegacySubagentsApp=!remove && !prior.files[legacySubagentsExec] && existsSync(legacySubagentsPlist) &&
+      (() => { try { return String(read(legacySubagentsPlist)||'').includes('local.agy-subagents.launcher'); } catch { return false; } })();
+    const cliSource=join(pluginRoot,'bin','tensa.mjs');
+    const cliLinkStat=lstatSync(cliLink,{throwIfNoEntry:false});
+    const cliConflict=cliLinkStat&&!ownsCli();
+    const cliNeedsLink=!transactional&&!remove&&existsSync(cliSource)&&
+      (!cliLinkStat||(cliConflict?force&&!cliLinkStat.isDirectory():readlinkSync(cliLink)!==cliSource));
+    if(cliConflict&&!cliNeedsLink)report.warnings.push('已保留外部命令 '+cliLink);
+    report.changes=batch.map(x=>x.path);
+    if(!remove&&legacyAgent&&existsSync(legacyAgent))report.changes.push(legacyAgent);
+    if(hasUnmanagedLegacySubagentsApp)report.changes.push(legacySubagentsApp);
+    if(cliNeedsLink||(remove&&ownsCli()))report.changes.push(cliLink);
+    if(dryRun)return report;
+    const hasTransition=typeof beforeServiceStart==='function';
+    const reload=transactional||hasTransition||remove||hotUpgrade||batch.some(x=>x.path===agent);
+    const buildId=!remove&&(verifyActiveUpgrade||resident)?(readOptionalJson(join(pluginRoot,'dist/build-manifest.json'))?.buildId??null):null;
+    function verifyBridge(){
+      checkBridgeDirs();
+      const content=read(bridgePath);
+      if(content===null||hash(content)!==files[bridgePath].digest)
+        throw Error('Stable bridge changed during startup.');
+      if((statSync(bridgePath).mode&0o777)!==0o755)chmodSync(bridgePath,0o755);
+    }
+    const fileMode=path=>path===bridgePath?0o755:executables.has(path)?0o700:0o600;
+    let stoppedRunning=false;
+    async function bootstrap(retry){
+      for(let n=0;;n++){
+        try{ctl('bootstrap',domain,agent);return;}
+        catch(err){
+          if(!retry||n>=15)throw err;
+          await delay(bootstrapRetryDelayMs);
+        }
+      }
+    }
+    function tidyLauncher({app,plist,executable,resources}){
+      for(const dir of [dirname(executable),resources,dirname(plist),app].filter(Boolean)){
+        try{rmdirSync(dir);}catch{} // never remove user additions
+      }
+    }
+    const applied=[];
+    let unloaded=false,loaded=false,fence,linked=false;
+    const oldCli=cliNeedsLink&&cliLinkStat&&!cliConflict?readlinkSync(cliLink):null;
+    try{
+      for(const item of batch)if(item.before!==null){
+        item.mode=statSync(item.path).mode&0o777;
+        write(item.copy,item.before);
+      }
+      if((transactional||hotUpgrade)&&!report.serviceLoaded&&matchesOwner(owner,owner.pid))
+        throw Error('Cannot verify running LaunchAgent. Retry after startup.');
+      if((reload||action==='--upgrade')&&report.serviceLoaded){
+        const pid=launchPid(ctl,service);
+        if((pid&&!matchesOwner(owner,pid)) || (!pid&&matchesOwner(owner,owner.pid)))
+          throw Error('Cannot verify running owner. Retry after startup.');
+        if(pid){
+          if(wasResident||action==='--upgrade'||hasTransition){
+            fence=await drainOwner(paths,owner,ctl,service,drainTimeout);
+          }else{
+            process.kill(pid,'SIGINFO');
+            for(let i=0;i<50&&existsSync(paths.daemonJson);i++)await delay(100);
+            if(existsSync(paths.daemonJson))throw Error('Owner busy. Retry when idle.');
+          }
+          stoppedRunning=true;
+        }
+      }
+      if(hasTransition)fence??=acquireIdleOwnerLock(paths);
+      if(reload&&report.serviceLoaded){ctl('bootout',service);unloaded=true;}
+      if(deploy&&!remove){
+        checkBridgeDirs();
+        mkdirSync(endpointDir,{recursive:true,mode:0o700});
+        chmodSync(endpointDir,0o700);
+      }
+      function applyItem(item){
+        if(!isDeepStrictEqual(read(item.path),item.before))throw Error('Configuration changed during install');
+        write(item.path,item.next,fileMode(item.path));
+        applied.push(item);
+      }
+      for(const item of batch)if(!retiredAppFiles.has(item.path))applyItem(item);
+      if(hasTransition)await beforeServiceStart();
+      fence?.close(); fence=null;
+      if(!remove&&(!report.serviceLoaded||reload)){
+        await bootstrap(unloaded);
+        loaded=true;
+        // On a fresh install launchd may still be scheduling the first spawn.
+        // Wait when it reports a start, and always require health for active upgrades.
+        if(verifyActiveUpgrade || (resident && /^[ \t]*(?:pid|state) = /m.test(String(ctl('print',service))))){
+          if(!resident)ctl('kickstart',service);
+          const h=await waitForOwner({paths,ctl,service,previous:owner,buildId,timeout:readyTimeout});
+          report.runtime={ownerEpoch:h.ownerEpoch,buildId:h.buildId};
+        }
+      }else if(!remove&&report.serviceLoaded&&stoppedRunning){
+        ctl('kickstart',service);
+        if(verifyActiveUpgrade){
+          const h=await waitForOwner({paths,ctl,service,previous:owner,buildId,timeout:readyTimeout});
+          report.runtime={ownerEpoch:h.ownerEpoch,buildId:h.buildId};
+        }
+      }
+      if(deploy&&!remove)verifyBridge();
+      if(cliNeedsLink){
+        mkdirSync(dirname(cliLink),{recursive:true,mode:0o755});
+        const latest=lstatSync(cliLink,{throwIfNoEntry:false});
+        if(latest?.ino!==cliLinkStat?.ino||latest?.dev!==cliLinkStat?.dev)throw Error('CLI changed during install');
+        if(cliConflict){
+          report.cliBackup=cliLink+'.backup-'+randomUUID();
+          renameSync(cliLink,report.cliBackup);
+        }
+        try{replaceLink(cliLink,cliSource);linked=true;}
+        catch(error){
+          if(report.cliBackup)renameSync(report.cliBackup,cliLink);
+          throw error;
+        }
+      }else if(remove&&ownsCli())unlinkSync(cliLink);
+      if(!remove&&legacyService&&legacyAgent&&existsSync(legacyAgent)){
+        let legacyLoaded=false;
+        try{ctl('print',legacyService);legacyLoaded=true;}catch{}
+        if(legacyLoaded){
+          ctl('bootout',legacyService);
+          stoppedLegacyService=true;
+        }
+        if(!stoppedLegacyService)report.warnings.push('未确认旧服务已卸载，保留 '+legacyAgent);
+      }
+      if(report.migration?.pendingFinalize){
+        finalizeLegacyMigration(report.migration.pendingFinalize);
+        delete report.migration.pendingFinalize;
+      }
+      for(const item of batch)if(retiredAppFiles.has(item.path))applyItem(item);
+      if(stoppedLegacyService&&legacyAgent&&existsSync(legacyAgent)){
+        try{
+          if(lstatSync(legacyAgent).isFile())unlinkSync(legacyAgent);
+        }catch{report.warnings.push('保留旧服务清单 '+legacyAgent);}
+      }
+      for(const bundle of bundles)if(bundle.retire)tidyLauncher(bundle);
+      if(hasUnmanagedLegacySubagentsApp){
+        for(const f of [legacySubagentsPlist,legacySubagentsExec,legacySubagentsIcon]){
+          try{
+            const st=lstatSync(f,{throwIfNoEntry:false});
+            if(st&&st.isFile()&&!st.isSymbolicLink())unlinkSync(f);
+          }catch{}
+        }
+        tidyLauncher({
+          app:legacySubagentsApp,
+          plist:legacySubagentsPlist,
+          executable:legacySubagentsExec,
+          resources:join(legacySubagentsApp,'Contents/Resources')
+        });
+      }
+      if(force&&batch.some(item=>item.before!==null))report.backupDir=backup;
+      report.installed=!remove;report.serviceLoaded=!remove;
+      return report;
+    }catch(e){
+      const failures=[];
+      if(linked){
+        try{
+          if(readlinkSync(cliLink)!==cliSource)throw Error();
+          if(report.cliBackup)renameSync(report.cliBackup,cliLink);
+          else replaceLink(cliLink,oldCli);
+        }catch{failures.push(cliLink);}
+      }
+      if(force&&batch.some(item=>item.before!==null))e.backupDir=backup;
+      const failedOwner=loaded||stoppedRunning?readOptionalJson(paths.daemonJson):null;
+      if(loaded){
+        try{ctl('bootout',service);}
+        catch{
+          const blocked=Error(e.message+' Rollback blocked: could not unload the new service.',{cause:e});
+          blocked.rollback={attempted:true,status:'blocked',restored:false,failures:['unload new service']};
+          throw blocked;
+        }
+      }else if(stoppedRunning&&report.serviceLoaded){
+        const runningPid=launchPid(ctl,service);
+        if(runningPid&&failedOwner&&matchesOwner(failedOwner,runningPid)){
+          try{
+            const stopFence=await drainOwner(paths,failedOwner,ctl,service,drainTimeout);
+            stopFence?.close();
+          }catch{
+            try{
+              process.kill(runningPid,'SIGTERM');
+              for(let i=0;i<50&&launchPid(ctl,service)===runningPid;i++)await delay(100);
+            }catch{}
+            if(launchPid(ctl,service)===runningPid){
+              const blocked=Error(e.message+' Rollback blocked: could not stop the failed replacement service.',{cause:e});
+              blocked.rollback={attempted:true,status:'blocked',restored:false,failures:['stop failed replacement service']};
+              throw blocked;
+            }
+          }
+        }
+      }
+      for(const x of applied.reverse()){
+        try{
+          if(!isDeepStrictEqual(read(x.path),x.next))throw Error();
+          write(x.path,x.before,x.mode??fileMode(x.path));
+        }catch{failures.push(x.path);}
+      }
+      for(const bundle of bundles){
+        if(!bundle.ownsLauncher&&applied.some(x=>x.path===bundle.plist))tidyLauncher(bundle);
+      }
+      fence?.close();
+      if(!transactional&&unloaded){
+        try{
+          await bootstrap(true);
+          if(stoppedRunning&&!plistPolicy(existingPlist).keepAlive)ctl('kickstart',service);
+          if(stoppedRunning&&verifyActiveUpgrade){
+            await waitForOwner({paths,ctl,service,previous:failedOwner||owner,buildId:owner.buildId,timeout:readyTimeout});
+          }
+        }catch{failures.push('restore service');}
+      }else if(!transactional&&stoppedRunning&&report.serviceLoaded){
+        try{
+          ctl('kickstart',service);
+          if(verifyActiveUpgrade){
+            await waitForOwner({paths,ctl,service,previous:failedOwner||owner,buildId:owner.buildId,timeout:readyTimeout});
+          }
+        }catch{failures.push('restart service');}
+      }
+      if(failures.length){
+        const inc=Error(e.message+' Rollback incomplete: '+failures.join(', '),{cause:e});
+        inc.rollback={attempted:true,status:'incomplete',restored:false,failures};
+        throw inc;
+      }
+      e.rollback={attempted:true,status:'rolled-back',restored:true,failures:[]};
+      throw e;
+    }
+  }
+}

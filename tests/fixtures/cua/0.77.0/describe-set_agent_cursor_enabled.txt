@@ -1,0 +1,24 @@
+name: set_agent_cursor_enabled
+
+description:
+Show or hide the agent cursor owned by a session.
+
+input_schema:
+{
+  "additionalProperties": false,
+  "properties": {
+    "enabled": {
+      "description": "`true` shows the session's agent cursor overlay; `false` hides it.",
+      "type": "boolean"
+    },
+    "session": {
+      "description": "Public label of the session that owns the cursor.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session",
+    "enabled"
+  ],
+  "type": "object"
+}

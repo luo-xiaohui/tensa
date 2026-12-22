@@ -1,0 +1,3021 @@
+/**
+ * `/subagents` default page body: Subagent Settings & Diagnostics.
+ * Powertools-style native `UP`/`XP`/`VP` settings rows + live three-backend health diagnostics.
+ * The probe trigger lives in the page header and shares the store's diagnostic state.
+ */
+
+import {
+  BACKEND_FULL_LABEL,
+  MODEL_CATALOG,
+  PERMISSION_OPTIONS,
+  backendIconName,
+  formatModelLabel
+} from '../shared.mjs';
+import { formatQuotaHealthPills } from '../../shared/attention-inbox.mjs';
+import { createQuotaReminder } from './quota-reminder.mjs';
+import {folderCompareKey, foldersOverlap} from '../../../shared/relay-folders.mjs';
+import { AGY_DEFAULT_MODEL } from '../../../shared/model-catalog.mjs';
+import { renderReleaseInfo } from '../../shared/release-info.mjs';
+import { createStorageCleanupPanel } from './storage-cleanup-panel.mjs';
+import { createUsageInsightsPanel } from './usage-insights-panel.mjs';
+import { createIsolatedSlotsNotice } from './isolated-slots.mjs';
+import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails, formatMacAgentHostSummary, healthLabels, geminiChecks, cooldownLabel } from '../../shared/diagnostics-model.mjs';
+import { subscribeSettingsNavigation } from '../../shared/settings-index.mjs';
+import { useStoreSlices } from '../rpc-store.mjs';
+
+// The daemon redacts credentials before publishing maintenance health. Also hide
+// home paths and legacy inline credentials in diagnostic text on screen.
+function maintenanceText(value) {
+  return String(value || '').slice(0, 300)
+    .replace(/\/(?:Users|home)\/[^/\s]+/g, '~')
+    .replace(/\b(?:bearer\s+|(?:[\w-]*token|password|secret|api[_-]?key)\s*[:=]\s*)\S+/gi, '<redacted>');
+}
+
+// Shared model catalog fallback for older bridges without modelCatalog.
+export const MODEL_OPTIONS = MODEL_CATALOG;
+
+export function buildGeminiMcpReadiness({ macHost = null, hostVerifyResult = null, connectorId = '' } = {}) {
+  const mode = typeof macHost?.mode === 'string' ? macHost.mode : '';
+  const port = Number.isFinite(macHost?.port) && macHost.port > 0 ? Number(macHost.port) : 0;
+  const normConnector = String(connectorId || '').trim();
+
+  const hostOnline = macHost?.ok === true && (mode === 'builtin' || mode === 'external');
+  const step1 = {
+    key: 'host',
+    label: '宿主状态',
+    ready: hostOnline,
+    icon: hostOnline ? '✓' : '○',
+    text: hostOnline ? `✓ 宿主在线${port > 0 ? ` · 端口 ${port}` : ''}` : '○ 宿主未就绪'
+  };
+
+  let step2;
+  if (mode === 'builtin' && macHost?.armed === true) {
+    step2 = { key: 'bridge', label: '桥接状态', ready: true, icon: '✓', text: '✓ 桥接已挂载' };
+  } else if (mode === 'external' && macHost?.ok === true && macHost?.armed === true) {
+    step2 = { key: 'bridge', label: '桥接状态', ready: true, icon: '✓', text: '✓ 外部主机可用' };
+  } else {
+    step2 = { key: 'bridge', label: '桥接状态', ready: false, icon: '○', text: '○ 等待 Gemini 挂载' };
+  }
+
+  const snap = hostVerifyResult?._snapshot || null;
+  const snapMode = snap ? snap.mode : (typeof hostVerifyResult?.mode === 'string' ? hostVerifyResult.mode : '');
+  const snapPort = snap ? Number(snap.port || 0) : (Number.isFinite(hostVerifyResult?.port) ? Number(hostVerifyResult.port) : 0);
+  const snapConnector = snap ? String(snap.connectorId || '').trim() : normConnector;
+  const verifyMatches = hostVerifyResult?.ok === true
+    && snapMode === mode
+    && snapPort === port
+    && snapConnector === normConnector;
+  const rttSuffix = Number.isFinite(hostVerifyResult?.rttMs) ? ` · ${Math.round(hostVerifyResult.rttMs)} ms` : '';
+  const step3 = verifyMatches
+    ? { key: 'verify', label: '连通验证', ready: true, icon: '✓', text: `✓ 本次连通验证通过${rttSuffix}` }
+    : { key: 'verify', label: '连通验证', ready: false, icon: '○', text: '○ 尚未验证' };
+
+  return [step1, step2, step3];
+}
+
+export function buildSaveFeedbackMessage({ saveResult = null, probes = null, daemonStatus = null } = {}) {
+  const macHost = saveResult?.macAgentHost
+    || probes?.['gemini-desktop']?.checks?.macAgentHost
+    || daemonStatus?.macAgentHost
+    || null;
+  if (macHost?.fallbackReason === 'active-work') {
+    return {
+      tone: 'warn',
+      text: '已保存。当前仍有运行中的宿主任务，Gemini 连接方式将在任务结束后切换；新任务暂不可用新模式'
+    };
+  }
+  return { tone: 'ok', text: '已保存，新任务将使用新设置' };
+}
+
+export const BACKEND_KEYS = ['claude', 'codex', 'agy', 'gemini-desktop'];
+export const GEMINI_VISION_FOLDERS_MAX = 12;
+export const GEMINI_RELAY_FOLDERS_MAX = 2;
+export const GEMINI_DESKTOP_DRIVER_OPTIONS = Object.freeze([
+  { value: 'auto', label: '自动（原生优先，CUA 可选辅助）' },
+  { value: 'cua', label: 'CUA' },
+  { value: 'native', label: '原生驱动' }
+]);
+const GEMINI_DESKTOP_DRIVER_SET = new Set(GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => option.value));
+export const GEMINI_HOST_MODE_OPTIONS = Object.freeze([
+  { value: 'auto', label: '自动（存量保持外部，全新启用内置）' },
+  { value: 'builtin', label: '内置（Node.js 守护进程直连）' },
+  { value: 'external', label: '外部（兼容 ~/.mac-agent-mcp）' }
+]);
+const GEMINI_HOST_MODE_SET = new Set(GEMINI_HOST_MODE_OPTIONS.map(option => option.value));
+const DEFAULT_GEMINI_HOST_CONNECTOR_ID = 'mac-agent-host';
+const AGY_DEFAULT_CONCURRENCY = 3;
+const AGY_MAX_CONCURRENCY = 32;
+const BACKEND_TIMEOUT_DEFAULT_LABEL = Object.freeze({
+  claude: { hard: '默认（60 分钟）', idle: '默认（11 分钟）' },
+  codex: { hard: '默认（60 分钟）', idle: '默认（11 分钟）' },
+  agy: { hard: '默认（10 分钟）', idle: '默认（5 分钟）' },
+  'gemini-desktop': { hard: '默认（60 分钟）', idle: '默认（20 分钟）' }
+});
+const HARD_TIMEOUT_PRESETS_MS = Object.freeze([
+  5 * 60_000, 10 * 60_000, 20 * 60_000, 30 * 60_000, 60 * 60_000, 120 * 60_000, 240 * 60_000
+]);
+const IDLE_TIMEOUT_PRESETS_MS = Object.freeze([
+  2 * 60_000, 5 * 60_000, 11 * 60_000, 15 * 60_000, 20 * 60_000, 30 * 60_000, 60 * 60_000
+]);
+function formatTimeoutPresetLabel(ms) {
+  const mins = Math.round(ms / 60_000);
+  return mins >= 60 && mins % 60 === 0 ? `${mins / 60} 小时` : `${mins} 分钟`;
+}
+const HEALTH_SUBTITLES = Object.freeze({
+  claude: '无头 CLI · 本地代码执行与思考链',
+  codex: '无头 CLI · 沙箱工程与代码审查',
+  agy: '无头 CLI · 自动执行 · 完整 Token 遥测',
+  'gemini-desktop': '桌面端 Gemini.app · 需辅助功能与弹窗审批'
+});
+const DEFAULT_LAUNCH_GUARDS = Object.freeze({
+  launcherAppPath: '',
+  requireTunPrefix: '',
+  timezoneFile: ''
+});
+const DEFAULT_PLATFORM_POLICY = Object.freeze({
+  claude: { enabled: true, defaultModel: '', defaultEffort: '', defaultPermission: 'workspace-exec', permissionCeiling: 'full-access' },
+  codex: { enabled: true, defaultModel: '', defaultEffort: '', defaultPermission: 'workspace-exec', permissionCeiling: 'full-access' },
+  agy: { enabled: true, defaultModel: 'default', defaultEffort: '', defaultPermission: 'workspace-exec', permissionCeiling: 'full-access', maxConcurrent: AGY_DEFAULT_CONCURRENCY },
+  'gemini-desktop': {
+    enabled: true,
+    defaultModel: '',
+    defaultEffort: '',
+    defaultPermission: 'workspace-exec',
+    permissionCeiling: 'full-access',
+    maxConcurrent: 2,
+    autoLaunch: true,
+    desktopDriver: 'auto',
+    hostMode: 'auto',
+    hostPort: 0,
+    hostConnectorId: DEFAULT_GEMINI_HOST_CONNECTOR_ID,
+    hostStrictSession: false,
+    autoImages: true,
+    structuredDelivery: true,
+    visionFolders: [],
+    relayFolders: [],
+    visionAutoConnect: true,
+    launchGuards: { ...DEFAULT_LAUNCH_GUARDS }
+  }
+});
+
+export function normalizeLaunchGuards(raw, { trim = true } = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const clean = val => (typeof val === 'string' ? (trim ? val.trim() : val) : '');
+  return {
+    launcherAppPath: clean(src.launcherAppPath),
+    requireTunPrefix: clean(src.requireTunPrefix),
+    timezoneFile: clean(src.timezoneFile)
+  };
+}
+
+export function normalizeGeminiDesktopDriver(raw) {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return GEMINI_DESKTOP_DRIVER_SET.has(value) ? value : 'auto';
+}
+
+export function normalizeGeminiHostMode(raw) {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return GEMINI_HOST_MODE_SET.has(value) ? value : 'auto';
+}
+
+function normalizeGeminiHostPort(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && (n === 0 || (n >= 1024 && n <= 65535)) ? n : 0;
+}
+
+function normalizeGeminiHostConnectorId(raw, { trim = true } = {}) {
+  if (typeof raw !== 'string') return DEFAULT_GEMINI_HOST_CONNECTOR_ID;
+  return trim ? (raw.trim() || DEFAULT_GEMINI_HOST_CONNECTOR_ID) : raw;
+}
+
+export function buildGeminiDiagnostics({ policy, probe, probing = false, probeError = '' } = {}) {
+  const driver = normalizeGeminiDesktopDriver(policy?.desktopDriver);
+  const autoImages = policy?.autoImages !== false;
+  const structuredDelivery = policy?.structuredDelivery !== false;
+  const activeRaw = typeof probe?.activeDriver === 'string'
+    ? probe.activeDriver
+    : typeof probe?.driver === 'string'
+      ? probe.driver
+      : typeof probe?.effectiveDriver === 'string'
+        ? probe.effectiveDriver
+        : '';
+  const activeDriver = activeRaw.trim().toLowerCase();
+
+  let statusLabel = '待探测';
+  let statusTone = 'muted';
+  if (probing) {
+    statusLabel = '探测中';
+    statusTone = 'muted';
+  } else if (probeError) {
+    statusLabel = '探测失败';
+    statusTone = 'warn';
+  } else if (probe) {
+    if (probe.available) {
+      const ver = probe.version
+        ? (/^\d/.test(String(probe.version)) ? `v${probe.version}` : String(probe.version))
+        : '';
+      statusLabel = ver ? `就绪 ${ver}` : '已就绪';
+      statusTone = 'ok';
+    } else {
+      statusLabel = '未就绪';
+      statusTone = 'warn';
+    }
+  }
+
+  const driverInfo = describeGeminiDriver(driver, probe);
+  const driverLabel = driverInfo.long;
+  const driverTone = driverInfo.tone === 'warn'
+    ? (driver === 'cua' && (probe?.available === false || probe?.checks?.cuaCompat?.ok === false) ? 'err' : 'warn')
+    : (driverInfo.tone === 'neutral' ? 'muted' : 'ok');
+
+  const chips = [
+    { key: 'status', testId: 'agysub-gemini-diag-status', label: statusLabel, tone: statusTone },
+    { key: 'driver', testId: 'agysub-gemini-diag-driver', label: driverLabel, tone: driverTone },
+    {
+      key: 'auto-images',
+      testId: 'agysub-gemini-diag-images',
+      label: autoImages ? '自动附图 开' : '自动附图 关',
+      tone: autoImages ? 'ok' : 'muted'
+    },
+    {
+      key: 'structured-delivery',
+      testId: 'agysub-gemini-diag-delivery',
+      label: structuredDelivery ? '结构化交付 开' : '结构化交付 关',
+      tone: structuredDelivery ? 'ok' : 'muted'
+    }
+  ];
+
+  const macHost = probe?.checks?.macAgentHost;
+  if (macHost && typeof macHost === 'object') {
+    let hostLabel = 'MCP 主机 · 未连接';
+    let hostTone = 'warn';
+    if (macHost.ok === false) {
+      hostLabel = macHost.mode === 'builtin' && macHost.armed === false
+        ? '内置主机 · 未连接桥接'
+        : 'MCP 主机 · 未就绪';
+      hostTone = 'warn';
+    } else if (macHost.mode === 'builtin') {
+      if (macHost.armed === false) {
+        hostLabel = '内置主机 · 未连接桥接';
+        hostTone = 'warn';
+      } else {
+        hostLabel = macHost.port ? `内置主机 :${macHost.port}` : '内置主机';
+        hostTone = 'ok';
+      }
+    } else if (macHost.mode === 'external') {
+      const isFallback = macHost.configuredMode === 'auto' && Boolean(macHost.fallbackReason);
+      hostLabel = isFallback ? '外部回退' : '外部主机';
+      hostTone = isFallback ? 'muted' : 'ok';
+    }
+    chips.push({
+      key: 'mac-agent-host',
+      testId: 'agysub-gemini-diag-host',
+      label: hostLabel,
+      tone: hostTone
+    });
+  }
+
+  const metrics = probe?.lastMetrics;
+  const attachmentIssue = {
+    'ambiguous-no-retry': '附件可能已受理，已停止重贴',
+    'no-effect': '未检测到附件，请检查输入框',
+    'client-rejected': '附件被拒绝',
+    'upload-late': '附件上传未确认',
+    'composer-busy': '附图时会话恢复运行，请检查附件',
+    'window-changed': '附图时窗口已变化',
+    'paste-inserted-text': '附图时出现文字，已保留草稿'
+  }[metrics?.attachmentIssue];
+  const summary = metrics && Number.isFinite(metrics.startupMs)
+    ? [attachmentIssue || ('上次投递 ' + (metrics.startupMs / 1000).toFixed(1) + ' 秒'),
+       ...(Number.isFinite(metrics.lockMs) ? ['等待界面 ' + (metrics.lockMs / 1000).toFixed(1) + ' 秒'] : []),
+       ...(metrics.busyRetries > 0 && Number.isFinite(metrics.busyWaitMs)
+         ? ['会话忙碌等待 ' + (metrics.busyWaitMs / 1000).toFixed(1) + ' 秒（' + metrics.busyRetries + ' 次）'] : []),
+       ...(metrics.attachmentMs > 0 ? ['附图 ' + (metrics.attachmentMs / 1000).toFixed(1) + ' 秒'] : []),
+       ...(Number.isFinite(metrics.approvals) ? ['审批 ' + metrics.approvals + ' 次'] : []),
+       ...(metrics.inlineResult ? ['单次文件交付'] : []),
+       ...(metrics.pickupMs == null ? [] : ['回收 ' + Math.round(metrics.pickupMs) + ' 毫秒'])].join(' · ')
+    : '';
+  const cuaCompat = probe?.checks?.cuaCompat;
+  const nativeFallbackReady = !probe?.available
+    && cuaCompat?.ok === false
+    && probe?.checks?.nativeBinary?.ok === true
+    && probe?.checks?.accessibility?.axTrusted === true
+    && driver !== 'native';
+  const fallbackGuide = '可将桌面驱动切至 Native 以继续运行';
+  let detail = probeError
+    ? String(probeError)
+    : (!probe?.available && probe?.error ? String(probe.error) : summary);
+  if (!probeError && nativeFallbackReady) {
+    detail = detail ? `${detail}；${fallbackGuide}` : fallbackGuide;
+  } else if (!probeError && probe?.available && !detail && cuaCompat) {
+    const notices = [];
+    if (cuaCompat.versionMismatch) {
+      notices.push('cua-driver CLI 与守护进程版本不一致，建议重启守护进程');
+    }
+    if (Array.isArray(cuaCompat.deprecatedTools) && cuaCompat.deprecatedTools.length > 0) {
+      notices.push(`检测到已弃用 CUA 工具：${cuaCompat.deprecatedTools.join(', ')}`);
+    }
+    if (notices.length > 0) detail = notices.join('；');
+  } else if (!probeError && probe?.available && !detail && probe?.checks?.cuaOptional && probe.checks.cuaOptional.active !== true) {
+    detail = '原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）';
+  }
+
+  return { driver, autoImages, structuredDelivery, chips, detail };
+}
+
+export function normalizeVisionFolderPath(raw) {
+  if (typeof raw !== 'string') return '';
+  let p = raw.trim();
+  if (!p || p.length > 4096 || !p.startsWith('/') || /[\x00-\x1f\x7f`]/.test(p)) return '';
+  p = p.replace(/\/+$/, '').replace(/\/{2,}/g, '/');
+  if (!p || p.split('/').some(part => part === '..' || part === '.')) return '';
+  return p;
+}
+
+function normalizeFolderList(raw, max) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const normalized = normalizeVisionFolderPath(item);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+export function normalizeVisionFolders(raw) {
+  return normalizeFolderList(raw, GEMINI_VISION_FOLDERS_MAX);
+}
+
+export function normalizeRelayFolders(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const normalized = normalizeVisionFolderPath(item);
+    if (!normalized || out.some(existing => foldersOverlap(existing, normalized))) continue;
+    out.push(normalized);
+    if (out.length >= GEMINI_RELAY_FOLDERS_MAX) break;
+  }
+  return out;
+}
+
+function resolvePlatformPolicy(draft, bk) {
+  const base = DEFAULT_PLATFORM_POLICY[bk] || {};
+  const raw = draft?.platforms?.[bk] || draft?.backends?.[bk] || null;
+  const merged = raw && typeof raw === 'object' ? { ...base, ...raw } : { ...base };
+  if (bk === 'gemini-desktop') {
+    merged.visionFolders = normalizeVisionFolders(merged.visionFolders);
+    merged.relayFolders = normalizeRelayFolders(merged.relayFolders);
+    merged.visionAutoConnect = merged.visionAutoConnect !== false;
+    merged.desktopDriver = normalizeGeminiDesktopDriver(merged.desktopDriver);
+    merged.hostMode = normalizeGeminiHostMode(merged.hostMode);
+    merged.hostPort = normalizeGeminiHostPort(merged.hostPort);
+    merged.hostConnectorId = typeof merged.hostConnectorId === 'string'
+      ? merged.hostConnectorId
+      : DEFAULT_GEMINI_HOST_CONNECTOR_ID;
+    merged.hostStrictSession = Boolean(merged.hostStrictSession);
+    merged.autoImages = merged.autoImages !== false;
+    merged.structuredDelivery = merged.structuredDelivery !== false;
+    merged.launchGuards = normalizeLaunchGuards(merged.launchGuards, { trim: false });
+  }
+  return merged;
+}
+
+function ensurePlatformPolicy(draft, bk) {
+  draft.platforms = draft.platforms || {};
+  if (!draft.platforms[bk] || typeof draft.platforms[bk] !== 'object') {
+    const legacy = draft.backends?.[bk];
+    draft.platforms[bk] = {
+      ...(DEFAULT_PLATFORM_POLICY[bk] || {}),
+      ...(legacy && typeof legacy === 'object' ? legacy : {})
+    };
+    if (bk === 'gemini-desktop') {
+      draft.platforms[bk].visionFolders = normalizeVisionFolders(draft.platforms[bk].visionFolders);
+      draft.platforms[bk].relayFolders = normalizeRelayFolders(draft.platforms[bk].relayFolders);
+      draft.platforms[bk].visionAutoConnect = draft.platforms[bk].visionAutoConnect !== false;
+      draft.platforms[bk].desktopDriver = normalizeGeminiDesktopDriver(draft.platforms[bk].desktopDriver);
+      draft.platforms[bk].hostMode = normalizeGeminiHostMode(draft.platforms[bk].hostMode);
+      draft.platforms[bk].hostPort = normalizeGeminiHostPort(draft.platforms[bk].hostPort);
+      draft.platforms[bk].hostConnectorId = typeof draft.platforms[bk].hostConnectorId === 'string'
+        ? draft.platforms[bk].hostConnectorId
+        : DEFAULT_GEMINI_HOST_CONNECTOR_ID;
+      draft.platforms[bk].hostStrictSession = Boolean(draft.platforms[bk].hostStrictSession);
+      draft.platforms[bk].autoImages = draft.platforms[bk].autoImages !== false;
+      draft.platforms[bk].structuredDelivery = draft.platforms[bk].structuredDelivery !== false;
+      draft.platforms[bk].launchGuards = normalizeLaunchGuards(draft.platforms[bk].launchGuards, { trim: false });
+    }
+  } else if (bk === 'gemini-desktop' && Object.hasOwn(draft.platforms[bk], 'launchGuards')) {
+    draft.platforms[bk].launchGuards = normalizeLaunchGuards(draft.platforms[bk].launchGuards, { trim: false });
+  }
+  return draft.platforms[bk];
+}
+
+function ensureGeminiLaunchGuards(draft) {
+  const policy = ensurePlatformPolicy(draft, 'gemini-desktop');
+  policy.launchGuards = normalizeLaunchGuards(policy.launchGuards, { trim: false });
+  return policy.launchGuards;
+}
+const permissionRank = value => PERMISSION_OPTIONS.findIndex(option => option.value === value);
+
+function clampDefaultPermission(policy, allowed) {
+  if (!allowed.some(option => option.value === policy.defaultPermission)) {
+    policy.defaultPermission = allowed.at(-1).value;
+  }
+}
+
+function permissionsWithin(perms, ...ceilings) {
+  return perms.filter(option => ceilings.every(ceiling =>
+    permissionRank(option.value) <= permissionRank(ceiling || 'full-access')));
+}
+
+const backendPermissions = backend => backend === 'codex'
+  ? PERMISSION_OPTIONS.filter(option => option.value !== 'workspace-write')
+  : PERMISSION_OPTIONS;
+
+export function clampIntDraft(raw, min, max, fallback) {
+  const s = String(raw ?? '').trim();
+  if (!s) return fallback;
+  const num = Number(s);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(num)));
+}
+
+export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
+  const QuotaReminder = createQuotaReminder({ UI, store });
+  const { R, h } = UI;
+  const StorageCleanupPanel = createStorageCleanupPanel({ R, h, store });
+  const IsolatedSlotsNotice = createIsolatedSlotsNotice({ UI, store });
+  const UsageInsightsPanel = createUsageInsightsPanel({ R, h, store });
+
+  // macOS System Settings / Linear-style grouped inset primitives (pure `.asub-*` markup so the look
+  // stays identical whether or not Antigravity exposes its own SettingRow / Section components).
+  function Row({ label, description, rightElement }) {
+    return h('div', { className: 'asub-setting-row' },
+      h('div', { className: 'asub-setting-copy' },
+        h('div', { className: 'asub-setting-label' }, label),
+        description && h('div', { className: 'asub-setting-desc' }, description)
+      ),
+      rightElement && h('div', { className: 'asub-setting-ctrl' }, rightElement)
+    );
+  }
+
+  function Group({ anchor, title, desc, children }) {
+    return h('section', { className: 'asub-settings-sec', id: anchor ? 'pref-' + anchor : undefined },
+      h('div', { className: 'asub-settings-sec-head' },
+        h('h2', { className: 'asub-settings-sec-title' }, title),
+        desc && h('span', { className: 'asub-settings-sec-desc' }, desc)
+      ),
+      children
+    );
+  }
+
+  function renderBackendMark(backend, size = 14) {
+    const iconName = backendIconName(backend);
+    if (iconName) {
+      return h('span', {
+        className: 'asub-backend-icon',
+        'data-backend': backend,
+        'aria-hidden': true
+      }, h(UI.Icon, { name: iconName, size }));
+    }
+    return h('span', { className: 'asub-backend-dot', 'data-backend': backend, 'aria-hidden': true });
+  }
+
+  function InsetCard({ backend, title, sub, enabled, headerRight, testId, collapsible = false, collapsed = false, onToggleCollapse, badge = '', children }) {
+    const headCopy = h('div', { className: 'asub-inset-head-copy' },
+      h('span', { className: 'asub-inset-head-title' }, title),
+      sub && h('span', { className: 'asub-inset-head-sub' }, sub)
+    );
+    return h('div', {
+      className: 'asub-inset-card',
+      'data-backend': backend || undefined,
+      'data-enabled': enabled === false ? 'false' : undefined,
+      'data-collapsed': collapsible && collapsed ? 'true' : undefined,
+      'data-testid': testId
+    },
+      title && h('div', { className: 'asub-inset-head' },
+        collapsible
+          ? h('button', {
+              type: 'button',
+              className: 'asub-inset-toggle',
+              'aria-expanded': !collapsed,
+              'data-testid': backend ? `agysub-backend-toggle-${backend}` : undefined,
+              onClick: onToggleCollapse
+            },
+              h(UI.Icon, { name: 'chevron_right', size: 14, className: 'asub-inset-chev' }),
+              backend && renderBackendMark(backend, 14),
+              headCopy,
+              badge && h('span', { className: 'asub-inset-head-badge' }, badge)
+            )
+          : h(R.Fragment, null,
+              backend && renderBackendMark(backend, 14),
+              headCopy,
+              badge && h('span', { className: 'asub-inset-head-badge' }, badge)
+            ),
+        headerRight
+      ),
+      (!collapsible || !collapsed) && h('div', { className: 'asub-inset-body' }, children)
+    );
+  }
+
+  function Cooldown({ health }) {
+    const [now, setNow] = R.useState(Date.now);
+    R.useEffect(() => {
+      if (!(health.resetAtMs > Date.now())) return;
+      const timer = setInterval(() => {
+        const next = Date.now();
+        setNow(next);
+        if (next >= health.resetAtMs) {
+          clearInterval(timer);
+          void store.loadStatus?.().catch(() => {});
+        }
+      }, 1000);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    }, [health.resetAtMs]);
+    return h('span', { className: 'asub-health-err' }, cooldownLabel(health, now));
+  }
+
+  function SettingsView({ onBack, registerBackGuard, onCancelLeave, onNavigateSession } = {}) {
+    useStoreSlices(R, store, ['settings', 'probes', 'status', 'storage']);
+    const hasDirectoryPicker = typeof pickDirectory === 'function'
+      && (adapter?.web || store.supportsMethod?.('workspaces.pickDirectory') !== false);
+    const liveSettings = store.state.settings;
+    const clampAgyConcurrency = raw => clampIntDraft(raw, 1, AGY_MAX_CONCURRENCY,
+      Number(resolvePlatformPolicy(liveSettings, 'agy').maxConcurrent) || AGY_DEFAULT_CONCURRENCY);
+    const agyCatalog = store.state.modelCatalog?.agy || MODEL_OPTIONS.agy;
+    const probes = store.state.probes;
+    const probing = Boolean(store.state.probing);
+    const probeError = store.state.probeError;
+    const daemonStatus = store.state.status || null;
+    const tamperedAlert = store.state.tamperedAlert;
+    const tamperedNotice = tamperedAlert && h('div', { className: 'asub-alert', 'data-tone': 'warn', role: 'alert' },
+      '检测到配置文件异常，守护进程已保护当前配置。',
+      tamperedAlert.message && h('small', { className: 'asub-error-detail' }, tamperedAlert.message)
+    );
+    const [draft, setDraft] = R.useState(() => (liveSettings ? structuredClone(liveSettings) : null));
+    const [dirty, setDirty] = R.useState(false);
+    const [confirmBack, setConfirmBack] = R.useState(false);
+    const [copyDepsText, setCopyDepsText] = R.useState(null);
+    const [globalMaxText, setGlobalMaxText] = R.useState(null);
+    const [agyMaxText, setAgyMaxText] = R.useState(null);
+    const [geminiMaxText, setGeminiMaxText] = R.useState(null);
+    const [visionFolderInput, setVisionFolderInput] = R.useState('');
+    const [visionFolderError, setVisionFolderError] = R.useState('');
+    const [relayFolderInput, setRelayFolderInput] = R.useState('');
+    const [relayFolderError, setRelayFolderError] = R.useState('');
+    const [pickingFolderKind, setPickingFolderKind] = R.useState('');
+    const pickingFolderRef = R.useRef(false);
+    const [compactWindowText, setCompactWindowText] = R.useState(null);
+    const [collapsedOverrides, setCollapsedOverrides] = R.useState({});
+    const [showDaemonDetails, setShowDaemonDetails] = R.useState(false);
+    const [checksOpenOverride, setChecksOpenOverride] = R.useState(null);
+    const [quotaNow, setQuotaNow] = R.useState(Date.now);
+    const [refreshingQuota, setRefreshingQuota] = R.useState(false);
+    const refreshingQuotaRef = R.useRef(false);
+    const [verifyingHost, setVerifyingHost] = R.useState(false);
+    const verifyingHostRef = R.useRef(false);
+    const [hostVerifyResult, setHostVerifyResult] = R.useState(null);
+    const [copiedKey, setCopiedKey] = R.useState('');
+    const copiedTimerRef = R.useRef(null);
+    const [testNotifState, setTestNotifState] = R.useState({ status: 'idle', text: '' });
+    const testNotifTimerRef = R.useRef(null);
+    const [saving, setSaving] = R.useState(false);
+    const [msg, setMsg] = R.useState(null);
+    const [loadError, setLoadError] = R.useState('');
+    const [mode, setMode] = R.useState('all');
+    const [seenWarningSig, setSeenWarningSig] = R.useState(() => store.state.dismissedDiagnosticsSig || '');
+    const pendingJumpRef = R.useRef(null);
+    const draftRef = R.useRef(draft);
+    draftRef.current = draft;
+
+    const isolatedSlots = Array.isArray(daemonStatus?.slots?.isolated) ? daemonStatus.slots.isolated : [];
+    const backendHealth = daemonStatus?.backendHealth || {};
+    const quotaDisplayMode = draft?.global?.quotaDisplayMode || liveSettings?.global?.quotaDisplayMode || 'remaining';
+    const quotaPills = formatQuotaHealthPills(backendHealth, quotaNow, { displayMode: quotaDisplayMode });
+    const maintenance = daemonStatus?.maintenance;
+    const lastError = maintenance?.lastError;
+    const maintenanceAlert = Number(maintenance?.consecutiveFailures || 0) > 0
+      || (maintenance?.consecutiveFailures == null && Boolean(lastError));
+    const maintenanceAt = lastError?.at || maintenance?.lastRunAt;
+    const maintenanceDate = maintenanceAt != null ? new Date(maintenanceAt) : null;
+    const maintenanceAtLabel = maintenanceDate && !Number.isNaN(maintenanceDate.getTime())
+      ? maintenanceDate.toLocaleString()
+      : '';
+    const buildDrift = Boolean(daemonStatus?.buildDrift);
+    const checks = geminiChecks(probes?.['gemini-desktop']);
+    const prevChecksAutoOpenRef = R.useRef(Boolean(checks?.open));
+    R.useEffect(() => {
+      const autoOpen = Boolean(checks?.open);
+      if (!prevChecksAutoOpenRef.current && autoOpen) {
+        setChecksOpenOverride(true);
+      }
+      prevChecksAutoOpenRef.current = autoOpen;
+    }, [checks?.open]);
+    R.useEffect(() => {
+      const timer = setInterval(() => setQuotaNow(Date.now()), 60_000);
+      timer?.unref?.();
+      return () => clearInterval(timer);
+    }, []);
+    const checksOpen = checksOpenOverride !== null ? checksOpenOverride : Boolean(checks?.open);
+    const supportsRefreshQuota = typeof store.refreshQuota === 'function'
+      && store.supportsMethod?.('backend.refreshQuota') === true;
+    const handleRefreshCodexQuota = async e => {
+      e?.stopPropagation?.();
+      if (refreshingQuotaRef.current) return;
+      refreshingQuotaRef.current = true;
+      setRefreshingQuota(true);
+      try {
+        const res = await store.refreshQuota('codex');
+        if (res?.ok === false) {
+          const text = res.code === 'method-not-found'
+            ? '后台守护进程尚在旧版本，升级或重启后台后即可手动刷新额度。'
+            : (res.error || '刷新 Codex 额度失败，请稍后重试。');
+          setMsg({ tone: 'err', text });
+        } else {
+          setMsg({ tone: 'ok', text: '已触发 Codex 额度同步。' });
+        }
+      } catch (err) {
+        setMsg({ tone: 'err', text: err?.message || '刷新 Codex 额度失败，请稍后重试。' });
+      } finally {
+        refreshingQuotaRef.current = false;
+        setRefreshingQuota(false);
+      }
+    };
+    R.useEffect(() => () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      if (testNotifTimerRef.current) clearTimeout(testNotifTimerRef.current);
+    }, []);
+    R.useEffect(() => subscribeSettingsNavigation(({ sectionId, mode: targetMode, autoOpen } = {}) => {
+      if (targetMode && targetMode !== 'all') {
+        setMode(prev => (prev === 'all' ? 'all' : targetMode));
+      }
+      if (autoOpen && sectionId === 'advanced' && typeof document !== 'undefined') {
+        const el = document.getElementById('pref-advanced');
+        if (el && 'open' in el) el.open = true;
+      }
+    }), []);
+    const copyToClipboard = async (text, okLabel, fallbackPrefix = '复制失败，请手动复制', { silentMsg = false } = {}) => {
+      const value = typeof text === 'string' ? text.trim() : '';
+      if (!value) {
+        setMsg({ tone: 'warn', text: '暂无可复制的内容，请等待守护进程状态就绪。' });
+        return false;
+      }
+      try {
+        try {
+          if (!globalThis.navigator?.clipboard?.writeText) throw new Error('unavailable');
+          await globalThis.navigator.clipboard.writeText(value);
+        } catch {
+          await store.request('clipboard.copy', { text: value });
+        }
+        if (!silentMsg && okLabel) setMsg({ tone: 'ok', text: okLabel });
+        return true;
+      } catch {
+        setMsg({ tone: 'err', text: `${fallbackPrefix} ${value}` });
+        return false;
+      }
+    };
+    const copyWithKey = async (key, text, okLabel, fallbackPrefix = '复制失败，请手动复制') => {
+      const ok = await copyToClipboard(text, okLabel, fallbackPrefix, { silentMsg: true });
+      if (!ok) return false;
+      setCopiedKey(key);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedKey(curr => (curr === key ? '' : curr)), 1500);
+      copiedTimerRef.current?.unref?.();
+      return true;
+    };
+    const handleTestNotification = async () => {
+      if (testNotifState.status === 'sending' || typeof store.request !== 'function') return;
+      if (testNotifTimerRef.current) clearTimeout(testNotifTimerRef.current);
+      setTestNotifState({ status: 'sending', text: '发送中…' });
+      try {
+        const res = await store.request('notifications.test', {});
+        if (res?.ok === false) {
+          setTestNotifState({ status: 'err', text: '发送失败：请检查系统通知权限' });
+        } else {
+          setTestNotifState({ status: 'ok', text: '已发送测试通知' });
+          testNotifTimerRef.current = setTimeout(() => setTestNotifState({ status: 'idle', text: '' }), 3500);
+          testNotifTimerRef.current?.unref?.();
+        }
+      } catch {
+        setTestNotifState({ status: 'err', text: '发送失败：请检查系统通知权限' });
+      }
+    };
+    const handleVerifyHostBridge = async () => {
+      if (verifyingHostRef.current) return;
+      verifyingHostRef.current = true;
+      setVerifyingHost(true);
+      try {
+        const res = await store.request('macAgentHost.verify', {});
+        const currentMacHost = store.state.probes?.['gemini-desktop']?.checks?.macAgentHost || store.state.status?.macAgentHost || null;
+        const rawNormalized = res && typeof res === 'object' ? res : { ok: false, error: '未收到验证响应' };
+        const verifiedConnectorId = (typeof rawNormalized.connectorId === 'string' && rawNormalized.connectorId.trim())
+          ? rawNormalized.connectorId.trim()
+          : (typeof currentMacHost?.connectorId === 'string' && currentMacHost.connectorId.trim()
+            ? currentMacHost.connectorId.trim()
+            : '');
+        const normalized = {
+          ...rawNormalized,
+          _snapshot: {
+            mode: typeof rawNormalized.mode === 'string' && rawNormalized.mode ? rawNormalized.mode : (typeof currentMacHost?.mode === 'string' ? currentMacHost.mode : ''),
+            port: Number.isFinite(rawNormalized.port) && rawNormalized.port > 0
+              ? Number(rawNormalized.port)
+              : (Number.isFinite(currentMacHost?.port) && currentMacHost.port > 0 ? Number(currentMacHost.port) : 0),
+            connectorId: verifiedConnectorId
+          }
+        };
+        setHostVerifyResult(normalized);
+        if (normalized.ok) {
+          const modeLabel = normalized.mode === 'builtin'
+            ? '内置主机'
+            : (normalized.mode === 'external' ? '外部主机' : (normalized.mode || '未知模式'));
+          const parts = [
+            `MCP 主机连通正常（${modeLabel}）`,
+            Number.isFinite(normalized.port) && normalized.port > 0 ? `端口 ${normalized.port}` : '',
+            Number.isFinite(normalized.rttMs) ? `RTT ${Math.round(normalized.rttMs)} ms` : '',
+            normalized.armed === false ? '未连接桥接' : (normalized.armed === true ? '桥接已就绪' : '')
+          ].filter(Boolean);
+          setMsg({ tone: normalized.armed === false ? 'warn' : 'ok', text: parts.join(' · ') });
+        } else {
+          setMsg({ tone: 'err', text: normalized.error || 'MCP 主机连通性验证失败' });
+        }
+      } catch (err) {
+        const raw = String(err?.message || '');
+        const text = (err?.code === 'method-not-found' || raw.startsWith('Unsupported RPC method:'))
+          ? '后台守护进程尚在旧版本，暂不支持 MCP 主机连通性验证。'
+          : (raw || 'MCP 主机连通性验证失败');
+        setHostVerifyResult({ ok: false, error: text });
+        setMsg({ tone: 'err', text });
+      } finally {
+        verifyingHostRef.current = false;
+        setVerifyingHost(false);
+      }
+    };
+    const alerts = [maintenanceAlert && '维护异常', buildDrift && '构建漂移', isolatedSlots.length && '槽位隔离',
+      BACKEND_KEYS.some(bk => backendHealth?.[bk]?.state === 'cooldown') && '限额冷却'].filter(Boolean);
+    const unavailableBackends = BACKEND_KEYS.filter(bk =>
+      resolvePlatformPolicy(liveSettings, bk).enabled !== false && probes?.[bk]?.available === false
+    );
+    const warningSig = [
+      ...alerts,
+      maintenanceAlert && `maintenance:${lastError?.step || ''}:${maintenanceAt || ''}`,
+      probeError ? `probe:${probeError}` : '',
+      checks?.open ? `gemini:${checks.passed}:${checks.warnings.length}` : '',
+      ...unavailableBackends.map(bk => `unavail:${bk}`)
+    ].filter(Boolean).join('|');
+    const selectMode = nextMode => {
+      if (nextMode === 'diagnostics' && warningSig) {
+        store.state.dismissedDiagnosticsSig = warningSig;
+        setSeenWarningSig(warningSig);
+      }
+      setMode(nextMode);
+    };
+
+    const scrollToBackendCard = bk => {
+      const scrollCard = () => {
+        const el = typeof document !== 'undefined'
+          ? document.querySelector?.(`[data-testid="agysub-backend-card-${bk}"]`)
+          : null;
+        el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      };
+      if (typeof globalThis.requestAnimationFrame === 'function') globalThis.requestAnimationFrame(scrollCard);
+      else scrollCard();
+    };
+
+    const [updateInfo, setUpdateInfo] = R.useState(null);
+    const [copiedUpgrade, setCopiedUpgrade] = R.useState(false);
+    const checkingUpdateRef = R.useRef(false);
+    const supportsUpdateStatus = typeof store.supportsMethod === 'function' ? store.supportsMethod('update.status') : false;
+    const supportsUpdateCheck = typeof store.supportsMethod === 'function' ? store.supportsMethod('update.check') : false;
+
+    const handleCheckUpdate = async () => {
+      if (checkingUpdateRef.current || typeof store.request !== 'function') return;
+      checkingUpdateRef.current = true;
+      setUpdateInfo(prev => ({ ...(prev || {}), checking: true }));
+      try {
+        const res = await store.request('update.check', { manual: true });
+        setUpdateInfo({ ...(res || {}), checking: false, manualChecked: true });
+      } catch {
+        setUpdateInfo(prev => ({ ...(prev || {}), ok: false, offline: true, checking: false, manualChecked: true }));
+      } finally {
+        checkingUpdateRef.current = false;
+      }
+    };
+
+    const handleDismissUpdate = async version => {
+      if (!version || typeof store.request !== 'function') return;
+      setUpdateInfo(prev => (prev ? { ...prev, dismissedVersion: version } : prev));
+      try {
+        const res = await store.request('update.status', { dismissVersion: version });
+        if (res && typeof res === 'object') setUpdateInfo(prev => ({ ...(prev || {}), ...res, checking: false }));
+      } catch {}
+    };
+
+    const handleToggleAutoCheckDaily = async val => {
+      const enabled = Boolean(val);
+      const prevEnabled = updateInfo ? updateInfo.autoCheckDaily !== false : true;
+      setUpdateInfo(prev => ({ ...(prev || {}), autoCheckDaily: enabled }));
+      if (typeof store.request !== 'function') return;
+      try {
+        const res = await store.request('update.status', { autoCheckDaily: enabled });
+        if (!res || typeof res !== 'object' || res.ok === false || res.error) {
+          setUpdateInfo(prev => ({ ...(prev || {}), autoCheckDaily: prevEnabled, checking: false }));
+          setMsg({ tone: 'err', text: res?.error || '更新「每日自动检查更新」设置失败，已恢复原状态。' });
+          return;
+        }
+        setUpdateInfo(prev => ({ ...(prev || {}), ...res, checking: false }));
+      } catch (err) {
+        setUpdateInfo(prev => ({ ...(prev || {}), autoCheckDaily: prevEnabled, checking: false }));
+        setMsg({ tone: 'err', text: err?.message || '更新「每日自动检查更新」设置失败，已恢复原状态。' });
+      }
+    };
+
+    const handleCopyUpgrade = cmd => {
+      const text = typeof cmd === 'string' && cmd.trim() ? cmd.trim() : 'tensa upgrade';
+      void copyToClipboard(text, `已复制升级命令 ${text}`, `复制失败，请手动执行 ${text}`).then(ok => {
+        if (!ok) return;
+        setCopiedUpgrade(true);
+        setTimeout(() => setCopiedUpgrade(false), 1800);
+      });
+    };
+
+    R.useEffect(() => {
+      void store.loadSettings().catch(err => setLoadError(err?.message || '读取配置失败'));
+      if (!store.state.probes && !store.state.probeError) void store.loadProbes(false).catch(() => {});
+      if (typeof store.loadStatus === 'function') void store.loadStatus().catch(() => {});
+      if (typeof store.request === 'function' && (typeof store.supportsMethod !== 'function' || store.supportsMethod('update.status'))) {
+        void store.request('update.status', { autoCheck: true }).then(res => {
+          if (res && typeof res === 'object' && !res.error) setUpdateInfo(res);
+        }).catch(() => {});
+      }
+    }, []);
+
+    R.useEffect(() => {
+      if (liveSettings && !dirty) {
+        setDraft(structuredClone(liveSettings));
+        setCopyDepsText(null);
+        setGlobalMaxText(null);
+        setAgyMaxText(null);
+        setGeminiMaxText(null);
+        setCompactWindowText(null);
+      }
+    }, [liveSettings, dirty]);
+
+    R.useEffect(() => {
+      if (!dirty && confirmBack) setConfirmBack(false);
+    }, [dirty, confirmBack]);
+
+    R.useEffect(() => {
+      if ((mode === 'all' || mode === 'config') && pendingJumpRef.current) {
+        const bk = pendingJumpRef.current;
+        pendingJumpRef.current = null;
+        scrollToBackendCard(bk);
+      }
+    }, [mode]);
+
+    R.useEffect(() => {
+      if (!warningSig && (seenWarningSig || store.state.dismissedDiagnosticsSig)) {
+        store.state.dismissedDiagnosticsSig = '';
+        setSeenWarningSig('');
+      } else if (mode === 'diagnostics' && warningSig && seenWarningSig !== warningSig) {
+        store.state.dismissedDiagnosticsSig = warningSig;
+        setSeenWarningSig(warningSig);
+      }
+    }, [mode, warningSig, seenWarningSig]);
+
+    const patchDraft = fn => {
+      setDraft(prev => {
+        if (!prev) return prev;
+        const next = structuredClone(prev);
+        fn(next);
+        return next;
+      });
+      setDirty(true);
+      setMsg(null);
+    };
+
+    const resetDraft = () => {
+      setDraft(structuredClone(liveSettings));
+      setCopyDepsText(null);
+      setGlobalMaxText(null);
+      setAgyMaxText(null);
+      setGeminiMaxText(null);
+      setVisionFolderInput('');
+      setVisionFolderError('');
+      setRelayFolderInput('');
+      setRelayFolderError('');
+      setCompactWindowText(null);
+      setDirty(false);
+      setConfirmBack(false);
+      setMsg(null);
+    };
+
+    const createGeminiFolderHandlers = ({
+      kind,
+      field,
+      max,
+      normalize,
+      itemLabel,
+      input,
+      setInput,
+      setError
+    }) => {
+      const add = rawPath => {
+        const normalized = normalizeVisionFolderPath(rawPath);
+        if (!normalized) {
+          setError('请输入有效的绝对路径（以 / 开头，且不能为根目录 /）。');
+          return false;
+        }
+        const geminiPolicy = resolvePlatformPolicy(draftRef.current, 'gemini-desktop');
+        const current = normalize(geminiPolicy[field]);
+        const visionList = normalizeVisionFolders(geminiPolicy.visionFolders);
+        const relayList = normalizeRelayFolders(geminiPolicy.relayFolders);
+        if (field === 'relayFolders') {
+          if (relayList.some(item => folderCompareKey(item) === folderCompareKey(normalized))) {
+            setError('该目录已在图片中转目录列表中。');
+            return false;
+          }
+          if (relayList.some(item => foldersOverlap(item, normalized))) {
+            setError('路径冲突：中转目录不能与已有中转目录同名或嵌套。');
+            return false;
+          }
+          if (visionList.some(item => foldersOverlap(item, normalized))) {
+            setError('路径冲突：中转目录不能与图片目录同名或嵌套。');
+            return false;
+          }
+        } else {
+          if (current.includes(normalized)) {
+            setError(`该目录已在${itemLabel}列表中。`);
+            return false;
+          }
+          if (relayList.some(item => foldersOverlap(item, normalized))) {
+            setError('路径冲突：图片目录不能与中转目录同名或嵌套。');
+            return false;
+          }
+        }
+        if (current.length >= max) {
+          setError(`最多可登记 ${max} 个${itemLabel}。`);
+          return false;
+        }
+        patchDraft(d => {
+          const policy = ensurePlatformPolicy(d, 'gemini-desktop');
+          const list = normalize(policy[field]);
+          const latestVision = normalizeVisionFolders(policy.visionFolders);
+          const latestRelay = normalizeRelayFolders(policy.relayFolders);
+          const conflict = field === 'relayFolders'
+            ? latestRelay.some(item => foldersOverlap(item, normalized))
+              || latestVision.some(item => foldersOverlap(item, normalized))
+            : list.includes(normalized)
+              || latestRelay.some(item => foldersOverlap(item, normalized));
+          if (!conflict && list.length < max) {
+            policy[field] = [...list, normalized];
+          }
+        });
+        setError('');
+        return true;
+      };
+
+      const remove = targetPath => {
+        patchDraft(d => {
+          const policy = ensurePlatformPolicy(d, 'gemini-desktop');
+          policy[field] = normalize(policy[field]).filter(item => item !== targetPath);
+        });
+        setError('');
+      };
+
+      const handlePick = async () => {
+        if (!hasDirectoryPicker || pickingFolderRef.current) return;
+        const current = normalize(resolvePlatformPolicy(draftRef.current, 'gemini-desktop')[field]);
+        if (current.length >= max) {
+          setError(`最多可登记 ${max} 个${itemLabel}。`);
+          return;
+        }
+        pickingFolderRef.current = true;
+        setPickingFolderKind(kind);
+        setError('');
+        try {
+          const result = await pickDirectory();
+          if (!result || result.cancelled || result.canceled || !result.path) return;
+          add(result.path);
+        } catch (err) {
+          setError(err?.message || '选择目录失败');
+        } finally {
+          pickingFolderRef.current = false;
+          setPickingFolderKind('');
+        }
+      };
+
+      const handleManualAdd = () => {
+        if (add(input)) {
+          setInput('');
+        }
+      };
+
+      return { add, remove, handlePick, handleManualAdd };
+    };
+
+    const visionFolderHandlers = createGeminiFolderHandlers({
+      kind: 'vision',
+      field: 'visionFolders',
+      max: GEMINI_VISION_FOLDERS_MAX,
+      normalize: normalizeVisionFolders,
+      itemLabel: '图片目录',
+      input: visionFolderInput,
+      setInput: setVisionFolderInput,
+      setError: setVisionFolderError
+    });
+
+    const relayFolderHandlers = createGeminiFolderHandlers({
+      kind: 'relay',
+      field: 'relayFolders',
+      max: GEMINI_RELAY_FOLDERS_MAX,
+      normalize: normalizeRelayFolders,
+      itemLabel: '图片中转目录',
+      input: relayFolderInput,
+      setInput: setRelayFolderInput,
+      setError: setRelayFolderError
+    });
+
+    const renderFolderListSection = ({
+      kind,
+      folders,
+      max,
+      label,
+      description,
+      emptyText,
+      manualAriaLabel,
+      manualPlaceholder,
+      removeAriaPrefix,
+      testIdPrefix,
+      input,
+      setInput,
+      error,
+      setError,
+      handlers
+    }) => h(R.Fragment, null,
+      h(Row, {
+        label: `${label}（${folders.length}/${max}）`,
+        description,
+        rightElement: hasDirectoryPicker
+          ? h(UI.Button, {
+              type: 'button',
+              variant: 'secondary',
+              size: 'sm',
+              'data-testid': `${testIdPrefix}-add-btn`,
+              disabled: Boolean(pickingFolderKind) || folders.length >= max,
+              onClick: () => { void handlers.handlePick(); }
+            }, pickingFolderKind === kind ? '选择中…' : '添加目录')
+          : null
+      }),
+      h('div', {
+        'data-testid': `${testIdPrefix}-folders`,
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          padding: '0 16px 12px',
+          minWidth: 0,
+          boxSizing: 'border-box'
+        }
+      },
+        !hasDirectoryPicker && h('div', {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            minWidth: 0,
+            width: '100%',
+            flexWrap: 'wrap'
+          }
+        },
+          h('input', {
+            type: 'text',
+            className: 'asub-field',
+            'aria-label': manualAriaLabel,
+            'data-testid': `${testIdPrefix}-manual-input`,
+            placeholder: manualPlaceholder,
+            value: input,
+            disabled: folders.length >= max,
+            style: {
+              flex: '1 1 180px',
+              minWidth: 0,
+              maxWidth: '100%',
+              fontFamily: 'var(--asub-mono)',
+              fontSize: 12
+            },
+            onChange: e => {
+              setInput(e.target.value);
+              if (error) setError('');
+            },
+            onKeyDown: e => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handlers.handleManualAdd();
+              }
+            }
+          }),
+          h(UI.Button, {
+            type: 'button',
+            variant: 'secondary',
+            size: 'sm',
+            'data-testid': `${testIdPrefix}-manual-add-btn`,
+            disabled: folders.length >= max || !input.trim(),
+            style: { flex: 'none' },
+            onClick: handlers.handleManualAdd
+          }, '添加')
+        ),
+        error && h('div', {
+          role: 'alert',
+          'data-testid': `${testIdPrefix}-error`,
+          style: {
+            fontSize: 11.5,
+            lineHeight: 1.4,
+            color: 'var(--asub-ctx-danger)',
+            overflowWrap: 'anywhere'
+          }
+        }, error),
+        folders.length === 0
+          ? h('div', {
+              'data-testid': `${testIdPrefix}-empty`,
+              style: { fontSize: 11.5, color: 'var(--muted-foreground)' }
+            }, emptyText)
+          : h('div', {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                minWidth: 0,
+                width: '100%'
+              }
+            },
+              ...folders.map(folderPath => h('div', {
+                key: folderPath,
+                'data-testid': `${testIdPrefix}-folder-item`,
+                'data-path': folderPath,
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  minWidth: 0,
+                  width: '100%',
+                  padding: '5px 6px 5px 10px',
+                  borderRadius: 8,
+                  border: '1px solid var(--asub-hairline-soft)',
+                  background: 'var(--asub-surface-2)',
+                  boxSizing: 'border-box'
+                }
+              },
+                h('span', {
+                  'data-testid': `${testIdPrefix}-folder-path`,
+                  title: folderPath,
+                  dir: 'rtl',
+                  style: {
+                    flex: '1 1 0',
+                    textAlign: 'left',
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    fontFamily: 'var(--asub-mono)',
+                    fontSize: 11.5,
+                    lineHeight: 1.4,
+                    color: 'var(--foreground)'
+                  }
+                }, h('bdi', { dir: 'ltr' }, folderPath)),
+                h(UI.Button, {
+                  type: 'button',
+                  variant: 'ghost',
+                  size: 'sm',
+                  'aria-label': `${removeAriaPrefix} ${folderPath}`,
+                  'data-testid': `${testIdPrefix}-remove-btn`,
+                  style: { flex: 'none', height: 24, padding: '0 7px', fontSize: 11.5 },
+                  onClick: () => handlers.remove(folderPath)
+                }, '移除')
+              ))
+            )
+      )
+    );
+
+    const resolveDraftForSave = () => {
+      const next = structuredClone(draft);
+      if (globalMaxText !== null) {
+        next.global = next.global || {};
+        next.global.maxConcurrent = clampIntDraft(globalMaxText, 1, 32, Number(liveSettings?.global?.maxConcurrent) || 6);
+      }
+      if (agyMaxText !== null) {
+        const agyPolicy = ensurePlatformPolicy(next, 'agy');
+        agyPolicy.maxConcurrent = clampAgyConcurrency(agyMaxText);
+      }
+      const agyPolicy = next.platforms?.agy ?? next.backends?.agy;
+      if (agyPolicy?.defaultEffort && agyPolicy.defaultModel !== 'default' &&
+          agyCatalog.find(model => model?.id === agyPolicy.defaultModel)?.efforts?.length === 0) {
+        ensurePlatformPolicy(next, 'agy').defaultEffort = '';
+      }
+      if (geminiMaxText !== null) {
+        const geminiPolicy = ensurePlatformPolicy(next, 'gemini-desktop');
+        geminiPolicy.maxConcurrent = clampIntDraft(
+          geminiMaxText,
+          1,
+          8,
+          Number(liveSettings?.platforms?.['gemini-desktop']?.maxConcurrent) || 2
+        );
+      }
+      if (compactWindowText !== null) {
+        next.platforms = next.platforms || {};
+        next.platforms.claude = next.platforms.claude || {};
+        const fallbackWindow = Number(liveSettings?.platforms?.claude?.autoCompactWindow) || 500_000;
+        const trimmed = String(compactWindowText).trim();
+        next.platforms.claude.autoCompactWindow = trimmed
+          ? clampIntDraft(trimmed, 50_000, 2_000_000, fallbackWindow)
+          : fallbackWindow;
+      }
+      const geminiDraft = next.platforms?.['gemini-desktop'];
+      if (geminiDraft) {
+        if (Object.hasOwn(geminiDraft, 'visionFolders')) {
+          geminiDraft.visionFolders = normalizeVisionFolders(geminiDraft.visionFolders);
+        }
+        if (Object.hasOwn(geminiDraft, 'relayFolders')) {
+          geminiDraft.relayFolders = normalizeRelayFolders(geminiDraft.relayFolders);
+        }
+        if (Object.hasOwn(geminiDraft, 'desktopDriver')) {
+          geminiDraft.desktopDriver = normalizeGeminiDesktopDriver(geminiDraft.desktopDriver);
+        }
+        if (Object.hasOwn(geminiDraft, 'hostMode')) {
+          geminiDraft.hostMode = normalizeGeminiHostMode(geminiDraft.hostMode);
+        }
+        if (Object.hasOwn(geminiDraft, 'hostPort')) {
+          geminiDraft.hostPort = normalizeGeminiHostPort(geminiDraft.hostPort);
+        }
+        if (Object.hasOwn(geminiDraft, 'hostConnectorId')) {
+          geminiDraft.hostConnectorId = normalizeGeminiHostConnectorId(geminiDraft.hostConnectorId, { trim: true });
+        }
+        if (Object.hasOwn(geminiDraft, 'hostStrictSession')) {
+          geminiDraft.hostStrictSession = Boolean(geminiDraft.hostStrictSession);
+        }
+        if (Object.hasOwn(geminiDraft, 'autoImages')) {
+          geminiDraft.autoImages = Boolean(geminiDraft.autoImages);
+        }
+        if (Object.hasOwn(geminiDraft, 'structuredDelivery')) {
+          geminiDraft.structuredDelivery = Boolean(geminiDraft.structuredDelivery);
+        }
+        if (Object.hasOwn(geminiDraft, 'launchGuards')) {
+          geminiDraft.launchGuards = normalizeLaunchGuards(geminiDraft.launchGuards, { trim: true });
+        }
+      }
+      if (next.platforms?.codex && !Object.hasOwn(liveSettings?.platforms?.codex || {}, 'experimentalAppServer')) {
+        delete next.platforms.codex.experimentalAppServer;
+      }
+      if (next.platforms?.codex && typeof next.platforms.codex.serviceTier === 'string') {
+        next.platforms.codex.serviceTier = next.platforms.codex.serviceTier.trim();
+      }
+      return next;
+    };
+
+    const handleSave = async () => {
+      if (!draft || saving) return;
+      const resolved = resolveDraftForSave();
+      setDraft(resolved);
+      setGlobalMaxText(null);
+      setAgyMaxText(null);
+      setGeminiMaxText(null);
+      setCompactWindowText(null);
+      setSaving(true);
+      setMsg(null);
+      try {
+        const saveResult = await store.saveSettings(
+          { global: resolved.global, platforms: resolved.platforms, worktree: resolved.worktree },
+          liveSettings?.version
+        );
+        setDirty(false);
+        setConfirmBack(false);
+        pendingLeaveRef.current = null;
+        onCancelLeave?.();
+        setVisionFolderError('');
+        setRelayFolderError('');
+        setMsg(buildSaveFeedbackMessage({
+          saveResult,
+          probes: store.state.probes,
+          daemonStatus: store.state.status
+        }));
+      } catch (err) {
+        setMsg({ tone: 'err', text: err?.message || '保存设置失败' });
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const handleSaveRef = R.useRef(handleSave);
+    handleSaveRef.current = handleSave;
+    const pendingLeaveRef = R.useRef(null);
+    const clearPendingLeave = () => {
+      pendingLeaveRef.current = null;
+      onCancelLeave?.();
+    };
+
+    const requestBack = () => {
+      if (saving) return false;
+      if (dirty) {
+        pendingLeaveRef.current = null;
+        setConfirmBack(true);
+        return false;
+      }
+      pendingLeaveRef.current = null;
+      onBack?.();
+      return true;
+    };
+
+    R.useEffect(() => {
+      if (typeof registerBackGuard !== 'function') return;
+      registerBackGuard(requestBack);
+      return () => registerBackGuard(null);
+    }, [registerBackGuard, dirty, saving, onBack]);
+
+    R.useEffect(() => {
+      const onKeyDown = e => {
+        if (e.defaultPrevented) return;
+        if ((e.metaKey || e.ctrlKey) && String(e.key || '').toLowerCase() === 's') {
+          if (!dirty || saving) return;
+          e.preventDefault();
+          void handleSaveRef.current();
+          return;
+        }
+        if (e.key === 'Escape' && !e.repeat && !saving && onBack) {
+          e.preventDefault();
+          if (confirmBack) {
+            setConfirmBack(false);
+            clearPendingLeave();
+          } else if (dirty) {
+            pendingLeaveRef.current = null;
+            setConfirmBack(true);
+          } else {
+            onBack();
+          }
+        }
+      };
+      if (typeof document === 'undefined') return undefined;
+      document.addEventListener('keydown', onKeyDown);
+      return () => document.removeEventListener('keydown', onKeyDown);
+    }, [dirty, saving, confirmBack, onBack, onCancelLeave]);
+
+    const releaseOpts = {
+      updateInfo: updateInfo ? { ...updateInfo, copiedUpgrade } : null,
+      onCheckUpdate: supportsUpdateCheck || typeof store.request === 'function' ? handleCheckUpdate : undefined,
+      onCopyUpgrade: handleCopyUpgrade,
+      onDismissUpdate: handleDismissUpdate
+    };
+
+    if (!draft) {
+      return h('div', { className: 'asub-scroll-page' },
+        h('div', { className: 'asub-container-narrow', style: { color: 'var(--muted-foreground)' } },
+          renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
+          tamperedNotice,
+          loadError
+            ? h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, loadError)
+            : '正在加载 Tensa 配置…'
+        )
+      );
+    }
+
+    const g = draft.global || {};
+    const platforms = draft.platforms || {};
+    const copyDepsStr = copyDepsText ?? (draft.worktree?.copyDependencies || []).join(', ');
+    const globalMaxStr = globalMaxText ?? String(g.maxConcurrent ?? 6);
+    const agyMaxStr = agyMaxText ?? String(resolvePlatformPolicy(draft, 'agy').maxConcurrent ?? AGY_DEFAULT_CONCURRENCY);
+    const geminiMaxStr = geminiMaxText ?? String(resolvePlatformPolicy(draft, 'gemini-desktop').maxConcurrent ?? 2);
+    const claudeCfg = resolvePlatformPolicy(draft, 'claude');
+    const codexCfg = resolvePlatformPolicy(draft, 'codex');
+    const compactWindowStr = compactWindowText ?? (claudeCfg.autoCompactWindow != null ? String(claudeCfg.autoCompactWindow) : '');
+    const bindingSummary = typeof adapter?.getBindingSummary === 'function' ? adapter.getBindingSummary() : null;
+
+    const supportsRestart = typeof store.supportsMethod === 'function' ? store.supportsMethod('daemon.restartIfIdle') : false;
+    const supportsClearCooldown = typeof store.supportsMethod === 'function' ? store.supportsMethod('backend.clearCooldown') : false;
+    const coreStatusItems = [];
+    if (maintenanceAlert) coreStatusItems.push({
+      key: 'maintenance', label: `维护异常 ${maintenance.consecutiveFailures || 1}`, tone: 'warn'
+    });
+    const detailStatusItems = [];
+    if (daemonStatus?.slots?.max != null) {
+      coreStatusItems.push({
+        key: 'slots',
+        label: `槽位 ${daemonStatus.slots.held ?? 0}/${daemonStatus.slots.max}`,
+        tone: isolatedSlots.length > 0 ? 'warn' : undefined
+      });
+    }
+    if (daemonStatus?.wakeup) {
+      const pushOk = Boolean(daemonStatus.wakeup.nativePushAvailable);
+      coreStatusItems.push({
+        key: 'push',
+        label: pushOk ? '原生 Push 就绪' : 'Push 降级轮询',
+        tone: pushOk ? 'ok' : 'muted'
+      });
+      const failedWakeups = Number(daemonStatus.wakeup.failedWakeupsCount || 0);
+      if (failedWakeups > 0) {
+        coreStatusItems.push({
+          key: 'failed-wakeups',
+          label: `唤醒失败 ${failedWakeups}`,
+          tone: 'warn'
+        });
+      }
+    }
+    if (daemonStatus?.storage?.dbBytes != null) {
+      coreStatusItems.push({ key: 'db', label: `DB ${fmtBytes(daemonStatus.storage.dbBytes)}` });
+    }
+    if (isolatedSlots.length > 0) {
+      coreStatusItems.push({
+        key: 'isolated',
+        label: `隔离槽位 ${isolatedSlots.length}`,
+        tone: 'warn'
+      });
+    }
+    if (buildDrift) {
+      coreStatusItems.push({
+        key: 'build-drift',
+        label: `待升级 ${String(daemonStatus.diskBuildId || '').slice(0, 8)}`,
+        tone: 'warn'
+      });
+    }
+    if (daemonStatus?.pid != null) detailStatusItems.push({ key: 'pid', label: `PID ${daemonStatus.pid}` });
+    const epoch = daemonStatus?.ownerEpoch ?? daemonStatus?.owner_epoch;
+    if (epoch != null) detailStatusItems.push({ key: 'epoch', label: `Epoch ${epoch}` });
+    if (daemonStatus?.storage) {
+      const st = daemonStatus.storage;
+      if (st.walBytes != null) detailStatusItems.push({ key: 'wal', label: `WAL ${fmtBytes(st.walBytes)}` });
+      if (st.backupBytes != null || st.backupCount != null) {
+        const bCount = st.backupCount != null ? `${st.backupCount}份` : '';
+        const bSize = st.backupBytes != null ? fmtBytes(st.backupBytes) : '';
+        detailStatusItems.push({ key: 'backup', label: `备份 ${[bCount, bSize].filter(Boolean).join('/')}` });
+      }
+    }
+    if (daemonStatus?.cdp) {
+      const hash = daemonStatus.cdp.bundleHash ? String(daemonStatus.cdp.bundleHash).slice(0, 8) : '';
+      const targets = daemonStatus.cdp.attachedTargets;
+      if (hash) detailStatusItems.push({ key: 'bundle', label: `Bundle ${hash}` });
+      if (targets != null) detailStatusItems.push({ key: 'cdp', label: `CDP ${targets}` });
+    }
+    const hasDetails = detailStatusItems.length > 0 || Boolean(bindingSummary);
+    const showDiagnosticsDot = Boolean(warningSig) && warningSig !== seenWarningSig && mode !== 'diagnostics';
+    const jumpToBackendCard = bk => {
+      setCollapsedOverrides(prev => ({ ...prev, [bk]: false }));
+      if (mode === 'diagnostics') {
+        pendingJumpRef.current = bk;
+        setMode('config');
+        return;
+      }
+      scrollToBackendCard(bk);
+    };
+
+    const showDiagnostics = mode === 'all' || mode === 'diagnostics';
+    const showConfig = mode === 'all' || mode === 'config';
+    const showUsage = mode === 'all' || mode === 'usage';
+    const navigateToSession = sessionId => {
+      if (!sessionId || saving) return;
+      const jump = () => {
+        if (typeof onNavigateSession === 'function') {
+          onNavigateSession(sessionId);
+          return;
+        }
+        if (typeof adapter?.openSession === 'function') {
+          adapter.openSession(sessionId);
+          return;
+        }
+        store.state.fullPageSessionId = sessionId;
+        store.emit();
+        if (typeof onBack === 'function') onBack();
+      };
+      if (dirty) {
+        pendingLeaveRef.current = jump;
+        setConfirmBack(true);
+        return;
+      }
+      jump();
+    };
+
+    return h('div', { className: 'asub-scroll-page', 'data-testid': 'agysub-settings' },
+      h('div', { className: 'asub-container-narrow' },
+        h('div', { className: 'asub-settings-modes', role: 'group', 'aria-label': '设置视图' },
+          ...[['all', '全部'], ['diagnostics', '诊断与清理'], ['usage', '用量'], ['config', '配置']].map(([key, label]) =>
+            h('button', { type: 'button', key, 'data-settings-mode': key, 'aria-pressed': mode === key,
+              'data-testid': 'agysub-settings-mode-' + key, onClick: () => selectMode(key) },
+              label,
+              key === 'diagnostics' && showDiagnosticsDot && h('i', { 'data-testid': 'agysub-diagnostics-dot', 'aria-label': '有异常' })))),
+        mode === 'config' && alerts.length > 0 && h('button', {
+          type: 'button', className: 'asub-diagnostics-hint', onClick: () => selectMode('diagnostics')
+        }, alerts.join(' · ') + ' · 查看诊断与清理 →'),
+        showDiagnostics && renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
+        tamperedNotice,
+        loadError && h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, loadError),
+        msg && h('div', { className: 'asub-alert', 'data-tone': msg.tone, role: msg.tone === 'err' ? 'alert' : undefined }, msg.text),
+
+        // Backend Health Diagnostics (re-probe trigger lives in the page header)
+        showDiagnostics && h(Group, { anchor:'health', title: '后端健康诊断', desc: '本机四端 CLI / 桌面端的可用性与版本' },
+          h('div', { className: 'asub-health-grid' },
+            ...BACKEND_KEYS.map(bk => {
+              const info = probes?.[bk];
+              const health = backendHealth?.[bk];
+              const cooling = health?.state === 'cooldown';
+              const quota = !cooling && quotaPills.find(p => p.backend === bk);
+              const ok = !probeError && Boolean(info?.available);
+              const missing = !probeError && !probes;
+              const status = probing ? '探测中' : cooling ? '限额冷却' : ok ? '就绪' : missing ? '待探测' : info && !probeError ? '不可用' : '探测失败';
+              const sub = HEALTH_SUBTITLES[bk] || '';
+              const agyUnavailableHint = bk === 'agy' && !ok && !probing && !missing && !probeError
+                ? (info?.error
+                    ? (/安装|登录/.test(String(info.error)) ? String(info.error) : `${info.error}（请先安装并登录 agy）`)
+                    : '请先安装并登录 agy')
+                : '';
+              return h('div', {
+                key: bk,
+                className: 'asub-health-card',
+                role: 'button',
+                tabIndex: 0,
+                'data-backend': bk,
+                'data-clickable': 'true',
+                'data-testid': `agysub-health-${bk}`,
+                title: '点击展开并定位到该后端配置',
+                onClick: () => jumpToBackendCard(bk),
+                onKeyDown: e => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    jumpToBackendCard(bk);
+                  }
+                }
+              },
+                h('div', { className: 'asub-health-top' },
+                  h('span', { className: 'asub-health-name', title: BACKEND_FULL_LABEL[bk] },
+                    renderBackendMark(bk, 14),
+                    BACKEND_FULL_LABEL[bk]
+                  ),
+                  h('span', { className: 'asub-health-status', 'data-tone': probing || missing ? 'muted' : cooling ? 'warn' : ok ? 'ok' : 'err' }, status)
+                ),
+                quota && h('div', { className: 'asub-health-quota', 'data-tone': quota.tone }, quota.detail),
+                sub && h('div', { className: 'asub-health-sub', title: sub }, sub),
+                h('div', { className: 'asub-daemon-strip-row' },
+                  ...healthLabels(bk, liveSettings, info, PERMISSION_OPTIONS).map(label =>
+                    h('span', { key: label, className: 'asub-daemon-chip' }, label))),
+                h('div', { className: 'asub-health-foot' },
+                  cooling
+                    ? h(R.Fragment, null,
+                        h(Cooldown, { health }),
+                        h(QuotaReminder, { backend: bk, health, card: true, onMessage: setMsg }),
+                        supportsClearCooldown && typeof store.clearBackendCooldown === 'function' && h('button', {
+                          type: 'button',
+                          className: 'asub-daemon-chip asub-daemon-chip-btn',
+                          'data-testid': `agysub-health-clear-cooldown-${bk}`,
+                          title: '切换账号后点击立即解除冷却',
+                          onClick: e => {
+                            e.stopPropagation();
+                            void store.clearBackendCooldown(bk).then(() => {
+                              setMsg({ tone: 'ok', text: `${BACKEND_FULL_LABEL[bk]} 限额冷却已解除。` });
+                            }).catch(err => {
+                              const raw = String(err?.message || '');
+                              const text = (err?.code === 'method-not-found' || raw.startsWith('Unsupported RPC method:'))
+                                ? '后台守护进程尚在旧版本，空闲自动重启或重启后台后即可使用该功能。'
+                                : (raw || '解除冷却失败');
+                              setMsg({ tone: 'err', text });
+                            });
+                          }
+                        }, '解除冷却')
+                      )
+                    : !probeError && info?.version
+                    ? (() => {
+                      const baseVer = /^\d/.test(String(info.version)) ? `v${info.version}` : String(info.version);
+                      const geminiDriverCfg = bk === 'gemini-desktop'
+                        ? normalizeGeminiDesktopDriver(liveSettings?.platforms?.['gemini-desktop']?.desktopDriver)
+                        : '';
+                      const cuaActive = bk === 'gemini-desktop' && (
+                        info?.checks?.cuaOptional?.active === true
+                        || geminiDriverCfg === 'cua'
+                        || info?.activeDriver === 'cua'
+                        || info?.driver === 'cua'
+                      );
+                      const cuaVerRaw = cuaActive ? (info?.checks?.cuaCompat?.version || info?.checks?.cuaOptional?.version || '') : '';
+                      const cuaVer = cuaVerRaw ? (/^v/i.test(String(cuaVerRaw)) ? String(cuaVerRaw) : `v${cuaVerRaw}`) : '';
+                      const verText = cuaVer ? `${baseVer} · cua ${cuaVer}` : baseVer;
+                      return h('span', { className: 'asub-health-ver', title: `版本 ${verText}` }, verText);
+                    })()
+                    : h('span', { className: 'asub-health-err' }, agyUnavailableHint || probeError || info?.error || (probing || missing ? '等待探测结果' : '暂无版本信息')),
+                  bk === 'codex' && supportsRefreshQuota && h('button', {
+                    type: 'button',
+                    className: 'asub-daemon-chip asub-daemon-chip-btn',
+                    'data-testid': 'agysub-health-refresh-quota-codex',
+                    disabled: refreshingQuota || health?.quotaSync?.state === 'probing',
+                    title: '立即探测并刷新 Codex 额度',
+                    onClick: handleRefreshCodexQuota
+                  }, (refreshingQuota || health?.quotaSync?.state === 'probing') ? '刷新中…' : '刷新额度')
+                )
+              );
+            })
+          ),
+          checks && h('details', {
+            className: 'asub-disclosure asub-gemini-checks',
+            open: checksOpen,
+            'data-testid': 'agysub-gemini-checks',
+            onToggle: e => {
+              setChecksOpenOverride(Boolean(e?.currentTarget?.open));
+            }
+          },
+            h('summary', { className: 'asub-disclosure-summary' },
+              h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev' }),
+              h('span', { className: 'asub-disclosure-title' }, 'Gemini 深度自检 · ' + checks.passed + '/' + checks.items.length + ' 通过')
+            ),
+            h('div', { className: 'asub-check-grid', role: 'list' },
+              ...checks.items.map(item => {
+                const tone = item.tone || (item.ok ? 'ok' : 'danger');
+                return h('div', {
+                  key: item.key,
+                  className: 'asub-check-row',
+                  role: 'listitem',
+                  'data-ok': item.ok,
+                  'data-tone': tone
+                },
+                  h('span', { className: 'asub-status-dot', 'data-tone': tone, 'aria-hidden': 'true' }),
+                  h('span', { className: 'asub-check-label', title: item.meta || undefined }, item.label),
+                  h('span', { className: 'asub-check-detail' },
+                    h('span', { className: 'asub-check-conclusion' }, item.detail),
+                    item.meta && h('span', { className: 'asub-check-meta', title: item.meta }, item.meta),
+                    item.hint && h('span', { className: 'asub-check-hint' }, item.hint)
+                  )
+                );
+              }),
+              ...checks.warnings.map((warning, i) => h('div', {
+                key: `warn-${i}`,
+                className: 'asub-check-row',
+                role: 'listitem',
+                'data-ok': false,
+                'data-tone': 'warn'
+              },
+                h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
+                h('span', { className: 'asub-check-label' }, '运行提示'),
+                h('span', { className: 'asub-check-detail' },
+                  h('span', { className: 'asub-check-conclusion' }, String(warning))
+                )
+              ))
+            )
+          ),
+          (coreStatusItems.length > 0 || hasDetails || isolatedSlots.length > 0 || daemonStatus?.logPath) && h('div', {
+            className: 'asub-daemon-strip',
+            'data-testid': 'agysub-daemon-status-strip'
+          },
+            maintenanceAlert && h('div', {
+              className: 'asub-alert', role: 'alert', 'data-tone': 'warn', 'data-testid': 'agysub-maintenance-alert'
+            }, ['维护异常', maintenanceText(lastError?.step), maintenanceText(lastError?.message || lastError?.code),
+              maintenanceAtLabel].filter(Boolean).join(' · ')),
+            h('div', { className: 'asub-daemon-strip-row' },
+              h('span', { className: 'asub-daemon-strip-title' }, '守护进程与宿主桥接'),
+              ...coreStatusItems.map(item => h('span', {
+                key: item.key,
+                className: 'asub-daemon-chip',
+                'data-tone': item.tone || undefined
+              }, item.label)),
+              buildDrift && supportsRestart && typeof store.restartDaemonIfIdle === 'function' && h('button', {
+                type: 'button',
+                className: 'asub-daemon-chip asub-daemon-chip-btn',
+                'data-testid': 'agysub-daemon-restart-btn',
+                onClick: () => {
+                  void store.restartDaemonIfIdle().then(res => {
+                    if (res?.restarting) {
+                      setMsg({
+                        tone: 'ok',
+                        text: res.webConsoleMayDisconnect
+                          ? '后台空闲，正在安全重启升级（独立网页工作台将在新端口启动，请稍后重新打开工作台）。'
+                          : '后台空闲，正在安全重启升级到最新构建…'
+                      });
+                    } else {
+                      setMsg({ tone: 'warn', text: res?.reason === 'busy' ? '当前仍有活跃任务，空闲后将自动安全重启升级。' : '当前无需重启。' });
+                    }
+                  }).catch(err => {
+                    const raw = String(err?.message || '');
+                    const text = (err?.code === 'method-not-found' || raw.startsWith('Unsupported RPC method:'))
+                      ? '后台守护进程尚在旧版本，当前不支持在线安全升级，请手动重启后台后生效。'
+                      : (raw || '重启升级失败');
+                    setMsg({ tone: 'err', text });
+                  });
+                }
+              }, '立即安全升级'),
+              hasDetails && h('button', {
+                type: 'button',
+                className: 'asub-daemon-chip asub-daemon-chip-btn asub-daemon-toggle',
+                'data-testid': 'agysub-daemon-details-toggle',
+                'aria-expanded': showDaemonDetails,
+                onClick: () => setShowDaemonDetails(v => !v)
+              },
+                h('span', null, showDaemonDetails ? '收起技术诊断' : '技术诊断'),
+                h(UI.Icon, {
+                  name: 'chevron_right',
+                  size: 12,
+                  className: showDaemonDetails ? 'asub-disclosure-chev asub-disclosure-chev-open' : 'asub-disclosure-chev'
+                })
+              )
+            ),
+            h('div', { className: 'asub-daemon-strip-row' },
+              '超过 7 天的日常备份自动滚动，Worktree 与历史迁移备份仅手动清理',
+              daemonStatus?.logPath && h('button', {
+                type: 'button', className: 'asub-daemon-chip asub-daemon-chip-btn', title: daemonStatus.logPath,
+                onClick: async () => {
+                  const text = daemonStatus.logPath;
+                  try {
+                    try {
+                      if (!globalThis.navigator?.clipboard?.writeText) throw new Error('unavailable');
+                      await globalThis.navigator.clipboard.writeText(text);
+                    } catch {
+                      await store.request('clipboard.copy', { text });
+                    }
+                    setMsg({ tone: 'ok', text: '日志路径已复制' });
+                  } catch { setMsg({ tone: 'err', text: '复制失败，请手动复制 ' + daemonStatus.logPath }); }
+                }
+              }, '复制日志路径')),
+            isolatedSlots.length > 0 && h(IsolatedSlotsNotice, {
+              slots: isolatedSlots,
+              maxItems: 4,
+              testId: 'agysub-settings-isolated-slots',
+              jumpTestId: 'agysub-settings-isolated-jump',
+              backendLabels: BACKEND_FULL_LABEL,
+              disabled: saving,
+              onJump: slot => {
+                if (!slot?.sessionId || saving) return;
+                const jump = () => {
+                  if (typeof onNavigateSession === 'function') {
+                    onNavigateSession(slot.sessionId);
+                    return;
+                  }
+                  if (typeof adapter?.openSession === 'function') {
+                    adapter.openSession(slot.sessionId);
+                    return;
+                  }
+                  store.state.fullPageSessionId = slot.sessionId;
+                  store.emit();
+                  if (typeof onBack === 'function') onBack();
+                };
+                if (dirty) {
+                  pendingLeaveRef.current = jump;
+                  setConfirmBack(true);
+                  return;
+                }
+                jump();
+              }
+            }),
+            showDaemonDetails && hasDetails && h('div', { className: 'asub-daemon-details', 'data-testid': 'agysub-daemon-details' },
+              h('div', { className: 'asub-daemon-details-head' },
+                h('span', { className: 'asub-daemon-details-title' }, '技术诊断详情'),
+                h('button', {
+                  type: 'button',
+                  className: 'asub-daemon-chip asub-daemon-chip-btn',
+                  'data-testid': 'agysub-copy-diagnostics-summary',
+                  onClick: () => {
+                    const summaryLines = [
+                      ...coreStatusItems.map(it => it.label),
+                      ...detailStatusItems.map(it => it.label),
+                      ...(bindingSummary ? [`宿主桥接 ${bindingSummary.matched}/${bindingSummary.total}: ${bindingSummary.items.map(it => `${it.key}=${it.ok ? 'ok' : 'miss'}`).join(', ')}`] : [])
+                    ];
+                    void copyWithKey('diag-summary', summaryLines.join(' | '), '诊断摘要已复制');
+                  }
+                }, copiedKey === 'diag-summary' ? '已复制' : '复制诊断摘要')
+              ),
+              detailStatusItems.length > 0 && h('div', { className: 'asub-daemon-detail-chips' },
+                ...detailStatusItems.map(item => h('span', {
+                  key: item.key,
+                  className: 'asub-daemon-chip',
+                  'data-tone': item.tone || undefined
+                }, item.label))
+              ),
+              bindingSummary && h('div', { className: 'asub-daemon-bindings', 'data-testid': 'agysub-host-bindings-list' },
+                h('span', { className: 'asub-daemon-chip' }, `宿主桥接 ${bindingSummary.matched}/${bindingSummary.total}`),
+                ...bindingSummary.items.map(it => h('span', {
+                  key: it.key,
+                  className: 'asub-daemon-binding-item',
+                  'data-ok': it.ok ? 'true' : 'false'
+                },
+                  h('span', { className: 'asub-status-dot', 'data-tone': it.ok ? 'ok' : 'danger', 'aria-hidden': 'true' }),
+                  h('span', null, it.key)
+                ))
+              )
+            )
+          )
+        ),
+
+        showDiagnostics && h(Group, { anchor: 'storage', title: '存储占用与手动清理' },
+          h(StorageCleanupPanel, { focused: mode === 'diagnostics' })),
+
+        showUsage && h(Group, { anchor: 'usage', title: '跨会话用量与缓存洞察', desc: '按时间范围聚合 Token、缓存命中率与已上报账单' },
+          h(UsageInsightsPanel, { focused: true, onNavigateSession: navigateToSession })),
+
+        // Global Defaults
+        showConfig && h(Group, { anchor:'global', title: '全局默认策略' }, h(InsetCard, null,
+          (() => {
+            const defaultBk = g.defaultBackend || 'codex';
+            const defaultUnavailable = !probeError && probes?.[defaultBk]?.available === false;
+            const readyAlt = defaultUnavailable
+              ? (BACKEND_KEYS.find(bk => bk !== defaultBk && probes?.[bk]?.available === true && resolvePlatformPolicy(draft, bk).enabled !== false)
+                || BACKEND_KEYS.find(bk => bk !== defaultBk && probes?.[bk]?.available === true)
+                || '')
+              : '';
+            const optionLabel = bk => {
+              const base = BACKEND_FULL_LABEL[bk] || bk;
+              if (probeError || !probes || !probes[bk]) return base;
+              if (probes[bk].available === true) return `${base} · 已就绪`;
+              if (probes[bk].available === false) return `${base} · 未检测到`;
+              return base;
+            };
+            return h(Row, {
+              label: '默认执行后端',
+              description: '未指定 backend 参数时优先使用的子智能体后端。',
+              rightElement: h('div', { className: 'asub-row-stack' },
+                h('select', {
+                  className: 'asub-field',
+                  'data-testid': 'agysub-default-backend-select',
+                  value: defaultBk,
+                  onChange: e => patchDraft(d => { d.global = d.global || {}; d.global.defaultBackend = e.target.value; })
+                },
+                  h('option', { value: 'claude' }, optionLabel('claude')),
+                  h('option', { value: 'codex' }, optionLabel('codex')),
+                  h('option', { value: 'agy' }, optionLabel('agy')),
+                  h('option', { value: 'gemini-desktop' }, optionLabel('gemini-desktop'))
+                ),
+                readyAlt && h(UI.Button, {
+                  type: 'button',
+                  variant: 'secondary',
+                  size: 'sm',
+                  'data-testid': 'agysub-default-backend-quick-switch',
+                  onClick: () => patchDraft(d => { d.global = d.global || {}; d.global.defaultBackend = readyAlt; })
+                }, `设为 ${BACKEND_FULL_LABEL[readyAlt]}`)
+              )
+            });
+          })(),
+          h(Row, {
+            label: '全局权限上限',
+            description: '所有子智能体可申请的最高权限。',
+            rightElement: h('select', {
+              className: 'asub-field',
+              'aria-label': '全局权限上限',
+              value: g.permissionCeiling || 'full-access',
+              onChange: e => {
+                const ceiling = e.target.value;
+                patchDraft(d => {
+                  d.global = d.global || {};
+                  d.global.permissionCeiling = ceiling;
+                  clampDefaultPermission(d.global, permissionsWithin(PERMISSION_OPTIONS, ceiling));
+                  for (const [backend, policy] of Object.entries(d.platforms || {})) {
+                    if (!policy || typeof policy !== 'object') continue;
+                    clampDefaultPermission(policy, permissionsWithin(backendPermissions(backend), ceiling, policy.permissionCeiling));
+                  }
+                });
+              }
+            }, ...PERMISSION_OPTIONS.map(p => h('option', { key: p.value, value: p.value }, p.title)))
+          }),
+          h(Row, {
+            label: '全局默认权限',
+            description: '新任务未显式指定权限时采用的默认工作区权限。',
+            rightElement: h('select', {
+              className: 'asub-field',
+              'aria-label': '全局默认权限',
+              value: g.defaultPermission || 'workspace-exec',
+              onChange: e => patchDraft(d => { d.global.defaultPermission = e.target.value; })
+            }, ...permissionsWithin(PERMISSION_OPTIONS, g.permissionCeiling).map(p => h('option', { key: p.value, value: p.value }, p.title)))
+          }),
+          h(Row, {
+            label: '允许主会话覆写模型与档位',
+            description: '开启后主会话可按任务复杂度动态指定各子智能体的模型与推理档位。',
+            rightElement: h(UI.Switch, {
+              checked: Boolean(g.allowCallerModelOverride),
+              onCheckedChange: val => patchDraft(d => { d.global.allowCallerModelOverride = val; })
+            })
+          }),
+          h(Row, {
+            label: 'macOS 桌面通知',
+            description: '点击通知自动跳回对应主 Agent（Antigravity / Claude / Codex；Gemini 待审批时直达 Gemini），附带「在控制台查看」按钮。',
+            rightElement: h(UI.Switch, {
+              'aria-label': 'macOS 桌面通知开关',
+              'data-testid': 'agysub-toggle-desktop-notifications',
+              checked: (g.desktopNotifications || 'blockers') !== 'off',
+              onCheckedChange: val => patchDraft(d => {
+                d.global ||= {};
+                d.global.desktopNotifications = val ? 'blockers' : 'off';
+              })
+            })
+          }),
+          (g.desktopNotifications || 'blockers') !== 'off' && h(Row, {
+            label: '通知触发范围',
+            rightElement: h('div', { className: 'asub-row-inline' },
+              h('select', {
+                className: 'asub-field',
+                'aria-label': 'macOS 桌面通知',
+                'data-testid': 'agysub-select-desktop-notifications',
+                value: g.desktopNotifications || 'blockers',
+                onChange: e => patchDraft(d => {
+                  d.global ||= {};
+                  d.global.desktopNotifications = e.target.value;
+                })
+              },
+                h('option', { value: 'blockers' }, '仅人工卡点（审批·认证·提问·限额闹钟，推荐）'),
+                h('option', { value: 'attention' }, '人工卡点 + 失败与整批完成'),
+                h('option', { value: 'all' }, '全部任务完成')
+              ),
+              store.supportsMethod?.('notifications.test') && h(UI.Button, {
+                variant: 'ghost',
+                size: 'sm',
+                'data-testid': 'agysub-test-notification',
+                disabled: testNotifState.status === 'sending',
+                onClick: () => { void handleTestNotification(); }
+              }, testNotifState.status === 'sending' ? '发送中…' : '测试通知'),
+              testNotifState.text && h('span', {
+                className: 'asub-inline-feedback',
+                role: 'status',
+                'data-tone': testNotifState.status,
+                'data-testid': 'agysub-test-notification-feedback'
+              }, testNotifState.text)
+            )
+          }),
+          h(Row, {
+            label: '额度显示方式',
+            description: '设置 5h / 7d 窗口额度默认展示剩余百分比还是已用百分比（健康诊断卡、Overview 额度角标与新建弹窗同步生效）。',
+            rightElement: h('select', {
+              className: 'asub-field',
+              'aria-label': '额度显示方式',
+              'data-testid': 'agysub-select-quota-display-mode',
+              value: g.quotaDisplayMode === 'used' ? 'used' : 'remaining',
+              onChange: e => patchDraft(d => {
+                d.global ||= {};
+                d.global.quotaDisplayMode = e.target.value === 'used' ? 'used' : 'remaining';
+              })
+            },
+              h('option', { value: 'remaining' }, '显示剩余（默认）'),
+              h('option', { value: 'used' }, '显示已用')
+            )
+          }),
+          (supportsUpdateStatus || updateInfo !== null) && h(Row, {
+            label: h('span', { className: 'asub-label-with-badge' },
+              h('span', null, '每日自动检查更新'),
+              h('span', { className: 'asub-inline-badge', 'data-testid': 'agysub-immediate-badge' }, '即时生效')
+            ),
+            description: '每日通过静态发布清单静默检查新版本，不打断运行中的任务。',
+            rightElement: h(UI.Switch, {
+              'aria-label': '每日自动检查更新',
+              'data-testid': 'agysub-toggle-auto-check-daily',
+              checked: updateInfo ? updateInfo.autoCheckDaily !== false : true,
+              onCheckedChange: val => { void handleToggleAutoCheckDaily(val); }
+            })
+          }),
+          h(Row, {
+            label: '显示宿主内置子智能体',
+            description: '在子智能体列表中合并展示 Antigravity、Claude Code 与 Codex 原生调起的子智能体（带「内置」角标，只读观测）',
+            rightElement: h(UI.Switch, {
+              'aria-label': '显示宿主内置子智能体',
+              'data-testid': 'agysub-toggle-host-native',
+              checked: g.showHostNativeSubagents !== false,
+              onCheckedChange: val => patchDraft(d => {
+                d.global = d.global || {};
+                d.global.showHostNativeSubagents = Boolean(val);
+              })
+            })
+          }),
+          h(Row, {
+            label: '最大并发子智能体数量',
+            description: '同时运行的子智能体总槽位上限（1–32）。',
+            rightElement: h('input', {
+              type: 'text',
+              inputMode: 'numeric',
+              'aria-label': '最大并发子智能体数量',
+              'data-testid': 'agysub-global-max-concurrent',
+              className: 'asub-field asub-field-sm',
+              value: globalMaxStr,
+              onChange: e => {
+                const raw = e.target.value;
+                setGlobalMaxText(raw);
+                setDirty(true);
+                setMsg(null);
+              },
+              onBlur: () => {
+                const clamped = clampIntDraft(globalMaxStr, 1, 32, Number(liveSettings?.global?.maxConcurrent) || 6);
+                setGlobalMaxText(null);
+                patchDraft(d => { d.global.maxConcurrent = clamped; });
+              }
+            })
+          }),
+          h(Row, {
+            label: 'Worktree 自动复制依赖文件',
+            description: '填写逗号分隔的仓库内相对路径。创建 Worktree 时复制列表中的普通文件。',
+            rightElement: h('input', {
+              className: 'asub-field asub-field-lg',
+              'aria-label': 'Worktree 自动复制依赖文件',
+              value: copyDepsStr,
+              placeholder: '.env.local, config/local.json',
+              onChange: e => {
+                const text = e.target.value;
+                setCopyDepsText(text);
+                patchDraft(d => {
+                  d.worktree = d.worktree || {};
+                  d.worktree.copyDependencies = text.split(',').map(x => x.trim()).filter(Boolean);
+                });
+              }
+            })
+          })
+        )),
+
+        // Per-Backend Profile Cards (grouped inset cards with brand dot/icon + enable switch + collapse when unavailable)
+        showConfig && (() => {
+          const defaultBk = g.defaultBackend || 'codex';
+          const isFoldedUndetected = bk =>
+            bk !== defaultBk
+            && !probeError
+            && probes?.[bk]?.available === false
+            && collapsedOverrides[bk] !== false;
+          const renderBackendCard = bk => {
+          const p = resolvePlatformPolicy(draft, bk);
+          const rawModels = store.state.modelCatalog?.[bk] || MODEL_OPTIONS[bk] || [];
+          const baseModels = bk === 'agy'
+            ? [
+                { ...AGY_DEFAULT_MODEL, label: '跟随 agy 全局默认' },
+                ...agyCatalog.filter(m => m && m.id !== 'default')
+              ]
+            : rawModels;
+          const selectedModelId = p.defaultModel || (bk === 'agy' ? 'default' : '');
+          const hasSelectedModel = !selectedModelId || baseModels.some(m => m.id === selectedModelId);
+          const fallbackModelEntry = !hasSelectedModel
+            ? ((MODEL_OPTIONS[bk] || []).find(m => m.id === selectedModelId) || { id: selectedModelId, label: formatModelLabel(bk, selectedModelId), efforts: [] })
+            : null;
+          const models = fallbackModelEntry ? [...baseModels, fallbackModelEntry] : baseModels;
+          const activeModel = models.find(m => m.id === selectedModelId) || models[0];
+          const efforts = activeModel?.efforts || [];
+          const effortDisabled = bk === 'agy' && efforts.length === 0;
+          const staleEffort = !effortDisabled && p.defaultEffort && !efforts.includes(p.defaultEffort) ? p.defaultEffort : '';
+          const perms = backendPermissions(bk);
+          const defaultPerms = permissionsWithin(perms, g.permissionCeiling, p.permissionCeiling);
+          const probeUnavailable = !probeError && probes?.[bk]?.available === false;
+          const isDefaultBackend = (g.defaultBackend || 'codex') === bk;
+          const defaultCollapsed = probeUnavailable && !isDefaultBackend;
+          const collapsed = Object.hasOwn(collapsedOverrides, bk) ? Boolean(collapsedOverrides[bk]) : defaultCollapsed;
+          const geminiDiag = bk === 'gemini-desktop'
+            ? buildGeminiDiagnostics({ policy: p, probe: probes?.[bk], probing, probeError })
+            : null;
+          return h(InsetCard, {
+            key: bk,
+            backend: bk,
+            testId: `agysub-backend-card-${bk}`,
+            title: BACKEND_FULL_LABEL[bk],
+            sub: [
+              p.enabled ? '已启用' : '已停用',
+              activeModel?.label || formatModelLabel(bk, selectedModelId),
+              !effortDisabled && p.defaultEffort ? `推理 ${p.defaultEffort}` : ''
+            ].filter(Boolean).join(' · '),
+            enabled: Boolean(p.enabled),
+            collapsible: true,
+            collapsed,
+            badge: probeUnavailable
+              ? (bk === 'gemini-desktop'
+                && probes?.[bk]?.installed !== false
+                && probes?.[bk]?.checks?.launcher?.installed !== false
+                ? '不可用'
+                : '未安装')
+              : '',
+            onToggleCollapse: () => setCollapsedOverrides(prev => ({ ...prev, [bk]: !collapsed })),
+            headerRight: h(UI.Switch, {
+              checked: Boolean(p.enabled),
+              onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).enabled = val; })
+            })
+          },
+            h(Row, {
+              label: '默认模型',
+              rightElement: h('select', {
+                className: 'asub-field',
+                'aria-label': `${BACKEND_FULL_LABEL[bk]} 默认模型`,
+                value: selectedModelId,
+                onChange: e => {
+                  const modelId = e.target.value;
+                  const nextEfforts = models.find(model => model.id === modelId)?.efforts || [];
+                  patchDraft(d => {
+                    const policy = ensurePlatformPolicy(d, bk);
+                    policy.defaultModel = modelId;
+                    if (policy.defaultEffort && !nextEfforts.includes(policy.defaultEffort)) {
+                      policy.defaultEffort = nextEfforts.includes('high') ? 'high' : (nextEfforts[0] || '');
+                    }
+                  });
+                }
+              }, ...models.map(m => h('option', { key: m.id, value: m.id }, m.label || formatModelLabel(bk, m.id))))
+            }),
+            (effortDisabled || efforts.length > 0 || staleEffort) && h(Row, {
+              label: '默认推理档位',
+              rightElement: h('select', {
+                className: 'asub-field',
+                'aria-label': `${BACKEND_FULL_LABEL[bk]} 默认推理档位`,
+                value: effortDisabled ? '' : (p.defaultEffort || ''),
+                disabled: effortDisabled,
+                onChange: e => patchDraft(d => { ensurePlatformPolicy(d, bk).defaultEffort = e.target.value; })
+              },
+                h('option', { value: '' }, effortDisabled ? '当前模型不支持推理档位' : '默认'),
+                ...efforts.map(ef => h('option', { key: ef, value: ef }, ef)),
+                staleEffort && h('option', { key: `stale-${staleEffort}`, value: staleEffort }, `${staleEffort}（当前模型不支持）`)
+              )
+            }),
+            h(Row, {
+              label: '默认权限 / 权限上限',
+              rightElement: h('div', { className: 'asub-row-inline' },
+                h('select', {
+                  className: 'asub-field',
+                  'aria-label': `${BACKEND_FULL_LABEL[bk]} 默认权限`,
+                  value: defaultPerms.some(option => option.value === p.defaultPermission) ? p.defaultPermission : defaultPerms.at(-1).value,
+                  onChange: e => patchDraft(d => { ensurePlatformPolicy(d, bk).defaultPermission = e.target.value; })
+                }, ...defaultPerms.map(o => h('option', { key: o.value, value: o.value }, `默认 · ${o.title}`))),
+                h('select', {
+                  className: 'asub-field',
+                  'aria-label': `${BACKEND_FULL_LABEL[bk]} 权限上限`,
+                  value: bk === 'codex' && p.permissionCeiling === 'workspace-write' ? 'read-only' : p.permissionCeiling || 'full-access',
+                  onChange: e => {
+                    const ceiling = e.target.value;
+                    patchDraft(d => {
+                      const policy = ensurePlatformPolicy(d, bk);
+                      policy.permissionCeiling = ceiling;
+                      clampDefaultPermission(policy, permissionsWithin(perms, d.global?.permissionCeiling, ceiling));
+                    });
+                  }
+                }, ...perms.map(o => h('option', { key: o.value, value: o.value }, `上限 · ${o.title}`)))
+              )
+            }),
+            Object.hasOwn(liveSettings?.platforms?.[bk] || {}, 'quotaTier') && h(Row, {
+              label: '额度充裕度',
+              description: '供主代理在自主分工时参考各后端额度余量；未标注则默认均衡处理。',
+              rightElement: h('select', {
+                className: 'asub-field',
+                'aria-label': `${BACKEND_FULL_LABEL[bk]} 额度充裕度`,
+                value: p.quotaTier || '',
+                onChange: e => patchDraft(d => { ensurePlatformPolicy(d, bk).quotaTier = e.target.value; })
+              },
+                h('option', { value: '' }, '未标注'),
+                h('option', { value: 'abundant' }, '充裕（可高频/并行）'),
+                h('option', { value: 'medium' }, '适中'),
+                h('option', { value: 'scarce' }, '紧张（留给高价值任务）')
+              )
+            }),
+            bk === 'claude' && h(Row, {
+              label: 'Claude MCP 隔离模式',
+              description: '极简模式关闭额外的 MCP 服务，以保持较高的提示词缓存命中率。',
+              rightElement: h('select', {
+                className: 'asub-field',
+                value: p.mcpProfile || 'minimal',
+                onChange: e => patchDraft(d => { ensurePlatformPolicy(d, 'claude').mcpProfile = e.target.value; })
+              },
+                h('option', { value: 'minimal' }, '极简模式（高缓存推荐）'),
+                h('option', { value: 'custom' }, '继承本机 MCP'),
+                p.mcpProfile && p.mcpProfile !== 'minimal' && p.mcpProfile !== 'custom'
+                  && h('option', { value: p.mcpProfile }, p.mcpProfile)
+              )
+            }),
+            bk === 'codex' && Object.hasOwn(liveSettings?.platforms?.codex || {}, 'experimentalAppServer') && h(Row, {
+              label: 'Codex App Server（实时流式）',
+              description: '默认开启，支持逐字流式输出、长回复防超时与不中断插话；关闭后回退至 CLI exec。',
+              rightElement: h(UI.Switch, {
+                checked: p.experimentalAppServer === true,
+                onCheckedChange: val => patchDraft(d => {
+                  if (Object.hasOwn(d.platforms?.codex || {}, 'experimentalAppServer')) d.platforms.codex.experimentalAppServer = val;
+                })
+              })
+            }),
+            bk === 'codex' && h(Row, {
+              label: '禁用多余 Codex 插件',
+              description: '关闭 Codex 额外插件加载以加快子智能体冷启动。',
+              rightElement: h(UI.Switch, {
+                checked: Boolean(p.disablePlugins),
+                onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'codex').disablePlugins = val; })
+              })
+            }),
+            bk === 'agy' && h(Row, {
+              label: `最大并发数（1–${AGY_MAX_CONCURRENCY}）`,
+              description: '同时运行的 Antigravity CLI 子智能体会话上限。',
+              rightElement: h('input', {
+                type: 'text',
+                inputMode: 'numeric',
+                className: 'asub-field asub-field-sm',
+                'aria-label': 'Antigravity CLI 最大并发数',
+                'data-testid': 'agysub-agy-max-concurrent',
+                value: agyMaxStr,
+                onChange: e => {
+                  const raw = e.target.value;
+                  setAgyMaxText(raw);
+                  setDirty(true);
+                  setMsg(null);
+                },
+                onBlur: () => {
+                  const clamped = clampAgyConcurrency(agyMaxStr);
+                  setAgyMaxText(null);
+                  patchDraft(d => { ensurePlatformPolicy(d, 'agy').maxConcurrent = clamped; });
+                }
+              })
+            }),
+            bk === 'agy' && h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-agy-helper-note' },
+              '无头 CLI 模式自动执行工具并上报完整 Token / 思考链遥测，无需桌面弹窗审批；权限在会话启动时锁定。'
+            ),
+            bk === 'gemini-desktop' && geminiDiag && h('div', {
+              className: 'asub-daemon-strip asub-gemini-diag-strip',
+              'data-testid': 'agysub-gemini-diagnostics'
+            },
+              h('div', { className: 'asub-daemon-strip-row' },
+                h('span', { className: 'asub-daemon-strip-title' }, '引擎诊断'),
+                ...geminiDiag.chips.map(chip => h('span', {
+                  key: chip.key,
+                  className: 'asub-daemon-chip asub-daemon-chip-clip',
+                  'data-tone': chip.tone || undefined,
+                  'data-testid': chip.testId
+                }, chip.label))
+              ),
+              geminiDiag.detail && h('div', {
+                className: 'asub-gemini-diag-detail',
+                'data-testid': 'agysub-gemini-diag-detail'
+              }, geminiDiag.detail)
+            ),
+            bk === 'gemini-desktop' && h(Row, {
+              label: '桌面驱动',
+              description: '自动模式优先使用原生驱动完整执行文本、图片与目录操作；如已安装 CUA，则在极长历史会话定位时提供可选辅助。',
+              rightElement: h('select', {
+                className: 'asub-field',
+                'aria-label': 'Gemini Desktop 桌面驱动',
+                'data-testid': 'agysub-gemini-desktop-driver',
+                value: p.desktopDriver,
+                onChange: e => patchDraft(d => {
+                  ensurePlatformPolicy(d, 'gemini-desktop').desktopDriver = normalizeGeminiDesktopDriver(e.target.value);
+                })
+              }, ...GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)))
+            }),
+            bk === 'gemini-desktop' && h(Row, {
+              label: '最大并发数（1–8）',
+              rightElement: h('input', {
+                type: 'text',
+                inputMode: 'numeric',
+                className: 'asub-field asub-field-sm',
+                'aria-label': 'Gemini Desktop 最大并发数',
+                'data-testid': 'agysub-gemini-max-concurrent',
+                value: geminiMaxStr,
+                onChange: e => {
+                  const raw = e.target.value;
+                  setGeminiMaxText(raw);
+                  setDirty(true);
+                  setMsg(null);
+                },
+                onBlur: () => {
+                  const clamped = clampIntDraft(geminiMaxStr, 1, 8, Number(liveSettings?.platforms?.['gemini-desktop']?.maxConcurrent) || 2);
+                  setGeminiMaxText(null);
+                  patchDraft(d => { ensurePlatformPolicy(d, 'gemini-desktop').maxConcurrent = clamped; });
+                }
+              })
+            }),
+            bk === 'gemini-desktop' && h(Row, {
+              label: `自动唤起 ${appBaseName(p.launchGuards?.launcherAppPath, 'Gemini.app')}`,
+              description: '调用 Gemini 桌面端时若尚未打开，按当前启动配置自动拉起。',
+              rightElement: h(UI.Switch, {
+                checked: Boolean(p.autoLaunch),
+                onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'gemini-desktop').autoLaunch = val; })
+              })
+            }),
+            bk === 'gemini-desktop' && h(Row, {
+              label: '自动附图',
+              description: '按需发送已授权图片。关闭后仍可随任务附带最多 8 张图片。',
+              rightElement: h(UI.Switch, {
+                checked: p.autoImages !== false,
+                'aria-label': '自动附图',
+                'data-testid': 'agysub-gemini-auto-images',
+                onCheckedChange: val => patchDraft(d => {
+                  ensurePlatformPolicy(d, 'gemini-desktop').autoImages = Boolean(val);
+                })
+              })
+            }),
+            bk === 'gemini-desktop' && h(Row, {
+              label: '结构化交付',
+              description: '优先使用专用工具。旧版连接器一次写入结果，关闭后使用双文件交付。',
+              rightElement: h(UI.Switch, {
+                checked: p.structuredDelivery !== false,
+                'aria-label': '结构化交付',
+                'data-testid': 'agysub-gemini-structured-delivery',
+                onCheckedChange: val => patchDraft(d => {
+                  ensurePlatformPolicy(d, 'gemini-desktop').structuredDelivery = Boolean(val);
+                })
+              })
+            }),
+            bk === 'gemini-desktop' && h('div', {
+              className: 'asub-setting-helper',
+              'data-testid': 'agysub-gemini-engine-note'
+            }, '免配置附件：图片直接随任务附带，无需预先配置目录；按需附图最多 3 轮；投递状态未知时不自动重发，避免重复执行。'),
+            bk === 'gemini-desktop' && (() => {
+              const macHost = probes?.['gemini-desktop']?.checks?.macAgentHost || daemonStatus?.macAgentHost || null;
+              const hostDetails = formatMacAgentHostDetails(macHost);
+              const desiredMode = normalizeGeminiHostMode(p.hostMode);
+              const desiredModeText = desiredMode === 'builtin' ? '内置' : (desiredMode === 'external' ? '外部' : '自动');
+              const effectiveMode = macHost?.mode || '';
+              const effectiveModeText = effectiveMode === 'builtin'
+                ? '内置主机'
+                : (effectiveMode === 'external'
+                  ? '外部主机'
+                  : (effectiveMode === 'unavailable' ? '离线' : '待探测'));
+              const expectsBuiltin = desiredMode === 'builtin' || effectiveMode === 'builtin';
+              const isUnarmedBuiltin = expectsBuiltin && macHost?.armed === false;
+              const bridgePath = typeof macHost?.bridgePath === 'string' ? macHost.bridgePath.trim() : '';
+              const bridgeCmd = (typeof macHost?.bridgeCommand === 'string' && macHost.bridgeCommand.trim())
+                ? macHost.bridgeCommand.trim()
+                : (bridgePath ? `node ${bridgePath}` : '');
+              const bridgeBin = (() => {
+                if (bridgeCmd && bridgePath) {
+                  const idx = bridgeCmd.lastIndexOf(bridgePath);
+                  if (idx > 0) {
+                    const head = bridgeCmd.slice(0, idx).replace(/['"\s]+$/, '').replace(/^['"]+/, '').trim();
+                    if (head) return head;
+                  }
+                }
+                return bridgePath ? 'node' : bridgeCmd;
+              })();
+              const endpointDir = typeof macHost?.endpointDir === 'string' ? macHost.endpointDir.trim() : '';
+              const connectorName = normalizeGeminiHostConnectorId(p.hostConnectorId, { trim: true }) || 'mac-agent-host';
+              const readinessSteps = buildGeminiMcpReadiness({ macHost, hostVerifyResult, connectorId: connectorName });
+              const mcpFields = [
+                { key: 'name', label: '名称', value: connectorName, testId: 'agysub-copy-field-name', ok: '连接器名称已复制' },
+                { key: 'cmd', label: '命令', value: bridgeBin, testId: 'agysub-copy-field-cmd', ok: '启动命令已复制' },
+                { key: 'args', label: bridgePath ? '参数' : '参数（整条命令）', value: bridgePath || bridgeCmd, testId: 'agysub-copy-field-args', ok: '桥接参数已复制' },
+                { key: 'dir', label: '只读目录', value: endpointDir, testId: 'agysub-copy-sandbox-paths', ok: '沙盒只读目录已复制' }
+              ];
+              const portLabel = Number.isFinite(macHost?.port) && macHost.port > 0
+                ? `${macHost.port}${macHost.portMode === 'fixed' ? '（固定）' : (macHost.portMode === 'dynamic' ? '（动态）' : '')}`
+                : '未分配';
+              const guideHint = isUnarmedBuiltin
+                ? '待在 Gemini.app 中填入参数'
+                : (effectiveMode === 'builtin'
+                  ? `内置 · ${portLabel}`
+                  : (effectiveMode === 'external' ? '外部兼容' : effectiveModeText));
+              const modeHint = desiredMode !== 'auto' && effectiveMode && desiredMode !== effectiveMode
+                ? `期望${desiredModeText} → 实际${effectiveModeText}`
+                : (desiredMode === 'auto' && effectiveMode ? `自动模式（当前${effectiveModeText}）` : '');
+              const verifySummary = hostVerifyResult
+                ? (hostVerifyResult.ok
+                  ? [
+                      '连通正常',
+                      Number.isFinite(hostVerifyResult.port) && hostVerifyResult.port > 0 ? `端口 ${hostVerifyResult.port}` : '',
+                      Number.isFinite(hostVerifyResult.rttMs) ? `RTT ${Math.round(hostVerifyResult.rttMs)} ms` : '',
+                      hostVerifyResult.armed === false ? '未连接桥接' : ''
+                    ].filter(Boolean).join(' · ')
+                  : `验证失败 · ${hostVerifyResult.error || '未知错误'}`)
+                : '';
+              const stepTone = step => {
+                if (step.ready) return 'ok';
+                if (String(step.text || '').startsWith('!')) return step.key === 'verify' ? 'error' : 'warn';
+                return 'idle';
+              };
+              const stepText = step => String(step.text || '').replace(/^[✓○!]\s*/, '');
+              const guards = normalizeLaunchGuards(p.launchGuards, { trim: false });
+              const launcherTrim = guards.launcherAppPath.trim();
+              const tunTrim = guards.requireTunPrefix.trim();
+              const tzTrim = guards.timezoneFile.trim();
+              const guardSummary = [
+                launcherTrim ? '自定义启动器' : '',
+                tunTrim ? `TUN ${tunTrim}` : '',
+                tzTrim ? '时区校验' : ''
+              ].filter(Boolean).join(' · ') || '标准直启 Gemini.app';
+
+              return h('details', {
+                className: 'asub-disclosure asub-advanced-details asub-compat-disclosure',
+                'data-testid': 'agysub-gemini-compat-disclosure'
+              },
+                h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+                  h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
+                  h('span', null, '高级 · MCP 与兼容配置'),
+                  h('span', { className: 'asub-advanced-hint' }, isUnarmedBuiltin ? '待配置 MCP 桥接' : hostDetails.summary)
+                ),
+                h('div', { className: 'asub-advanced-body' },
+                  h(Row, {
+                    label: '本机 MCP 主机模式',
+                    description: '控制 Gemini 桌面端通过内置 Node.js 守护进程或外部 ~/.mac-agent-mcp 访问本机。',
+                    rightElement: h('select', {
+                      className: 'asub-field',
+                      'aria-label': '本机 MCP 主机模式',
+                      'data-testid': 'agysub-gemini-host-mode',
+                      value: p.hostMode,
+                      onChange: e => patchDraft(d => {
+                        ensurePlatformPolicy(d, 'gemini-desktop').hostMode = normalizeGeminiHostMode(e.target.value);
+                      })
+                    }, ...GEMINI_HOST_MODE_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)))
+                  }),
+                  h(Row, {
+                    label: 'MCP 连接器 ID',
+                    description: '默认 mac-agent-host；灰度切换时可填写 mac-agent-host-next 进行并行验证。',
+                    rightElement: h('input', {
+                      type: 'text',
+                      className: 'asub-field asub-field-lg asub-field-mono',
+                      'aria-label': 'MCP 连接器 ID',
+                      'data-testid': 'agysub-gemini-host-connector',
+                      placeholder: DEFAULT_GEMINI_HOST_CONNECTOR_ID,
+                      value: p.hostConnectorId,
+                      onChange: e => patchDraft(d => {
+                        ensurePlatformPolicy(d, 'gemini-desktop').hostConnectorId = e.target.value;
+                      }),
+                      onBlur: e => {
+                        const normalized = normalizeGeminiHostConnectorId(e.target.value, { trim: true });
+                        if (normalized !== e.target.value) {
+                          patchDraft(d => {
+                            ensurePlatformPolicy(d, 'gemini-desktop').hostConnectorId = normalized;
+                          });
+                        }
+                      }
+                    })
+                  }),
+                  h('details', {
+                    className: 'asub-disclosure asub-advanced-details',
+                    'data-testid': 'agysub-gemini-host-guide'
+                  },
+                    h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+                      h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
+                      h('span', null, 'Gemini.app MCP 扩展接入配置'),
+                      h('span', {
+                        className: 'asub-advanced-hint',
+                        'data-testid': 'agysub-gemini-host-guide-summary'
+                      }, guideHint)
+                    ),
+                    h('div', { className: 'asub-advanced-body asub-mcp-guide-body' },
+                      h('div', {
+                        className: 'asub-mcp-readiness',
+                        role: 'list',
+                        'aria-label': 'Gemini MCP 就绪状态',
+                        'data-testid': 'agysub-gemini-mcp-readiness'
+                      },
+                        ...readinessSteps.map(step => {
+                          const tone = stepTone(step);
+                          return h('div', {
+                            key: step.key,
+                            role: 'listitem',
+                            className: 'asub-mcp-readiness-item',
+                            'data-ready': step.ready ? 'true' : 'false',
+                            'data-tone': tone,
+                            'data-testid': `agysub-gemini-mcp-step-${step.key}`
+                          },
+                            h('div', { className: 'asub-mcp-readiness-head' },
+                              h('span', { className: 'asub-status-dot', 'data-tone': tone === 'error' ? 'danger' : (tone === 'idle' ? 'muted' : tone), 'aria-hidden': 'true' }),
+                              h('span', { className: 'asub-mcp-readiness-label' }, step.label)
+                            ),
+                            h('span', { className: 'asub-mcp-readiness-val', 'data-tone': tone }, stepText(step))
+                          );
+                        })
+                      ),
+                      h('div', {
+                        className: 'asub-host-card',
+                        'data-testid': 'agysub-gemini-host-residency'
+                      },
+                        h('div', { className: 'asub-host-card-head' },
+                          h('span', { className: 'asub-status-dot', 'data-tone': hostDetails.tone, 'aria-hidden': 'true' }),
+                          h('span', { className: 'asub-host-card-summary' }, hostDetails.summary),
+                          modeHint && h('span', { className: 'asub-host-card-mode' }, modeHint)
+                        ),
+                        hostDetails.kpis.length > 0 && h('div', { className: 'asub-host-kpis' },
+                          ...hostDetails.kpis.map(kpi => h('span', { key: kpi.key, className: 'asub-host-kpi' },
+                            h('span', { className: 'asub-host-kpi-label' }, kpi.label),
+                            h('span', { className: 'asub-host-kpi-val' }, String(kpi.value))
+                          ))
+                        ),
+                        hostDetails.techItems.length > 0 && h('details', { className: 'asub-disclosure asub-host-tech' },
+                          h('summary', { className: 'asub-disclosure-summary asub-host-tech-summary' },
+                            h(UI.Icon, { name: 'chevron_right', size: 12, className: 'asub-disclosure-chev' }),
+                            h('span', null, '技术详情（端口 · 常驻策略 · 桥接路径）')
+                          ),
+                          h('div', { className: 'asub-host-tech-list' },
+                            ...hostDetails.techItems.map(ti => h('div', { key: ti.key, className: 'asub-host-tech-row' },
+                              h('span', { className: 'asub-host-tech-key' }, ti.label),
+                              h('span', { className: 'asub-host-tech-val' }, ti.value)
+                            ))
+                          )
+                        )
+                      ),
+                      isUnarmedBuiltin && h('div', {
+                        role: 'status',
+                        className: 'asub-mcp-callout',
+                        'data-testid': 'agysub-gemini-host-unarmed'
+                      },
+                        h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
+                        h('span', null, '未连接桥接：内置主机已就绪，但 Gemini 桌面端尚未挂载 stdio 桥接命令；请在扩展设置中填入下方参数并点击「验证连通性」。')
+                      ),
+                      p.useLegacyBridgeDir === true && h('div', {
+                        role: 'status',
+                        className: 'asub-mcp-callout',
+                        'data-testid': 'agysub-gemini-legacy-bridge-warn'
+                      },
+                        h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
+                        h('span', null, '当前正在使用旧版插件桥接目录。卸载或更名旧插件时宿主可能自动清理该目录，建议切至 Tensa 默认路径并更新 Gemini.app 扩展参数。 '),
+                        h('button', {
+                          type: 'button',
+                          className: 'asub-mcp-copy-btn',
+                          'data-testid': 'agysub-switch-default-bridge',
+                          onClick: () => patchDraft(d => {
+                            ensurePlatformPolicy(d, 'gemini-desktop').useLegacyBridgeDir = false;
+                          })
+                        }, '切换至 Tensa 默认路径（需保存）')
+                      ),
+                      p.useLegacyBridgeDir !== true && macHost?.bridgeMigration?.warningCode === 'legacy-bridge-script-present' && h('div', {
+                        role: 'status',
+                        className: 'asub-mcp-callout',
+                        'data-testid': 'agysub-gemini-bridge-migration-hint'
+                      },
+                        h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
+                        h('span', null, macHost.bridgeMigration.fallbackAvailable
+                          ? '检测到旧目录仍残留 bridge.mjs（当前已兼容回退至 Tensa 默认端点）。建议将 Gemini.app 扩展命令更新为下方推荐路径。 '
+                          : '检测到旧目录残留 bridge.mjs，建议将 Gemini.app 扩展命令更新为 Tensa 默认桥接路径。 '),
+                        macHost.bridgeMigration.recommendedCommand && h('button', {
+                          type: 'button',
+                          className: 'asub-mcp-copy-btn',
+                          'data-testid': 'agysub-copy-recommended-bridge-cmd',
+                          onClick: () => copyWithKey('bridge-migration-cmd', macHost.bridgeMigration.recommendedCommand, '推荐桥接命令已复制', '复制失败，请手动复制')
+                        }, copiedKey === 'bridge-migration-cmd' ? '已复制' : '复制推荐命令')
+                      ),
+                      h('div', { className: 'asub-mcp-config-card' },
+                        h('div', { className: 'asub-mcp-config-head' },
+                          h('span', { className: 'asub-mcp-config-title' }, 'Gemini.app 扩展配置参数'),
+                          h('button', {
+                            type: 'button',
+                            className: 'asub-mcp-copy-btn',
+                            'data-testid': 'agysub-copy-bridge-cmd',
+                            disabled: !bridgeCmd,
+                            onClick: () => copyWithKey('bridge-cmd', bridgeCmd, '桥接命令已复制', '复制失败，请手动复制')
+                          }, copiedKey === 'bridge-cmd' ? '已复制' : '复制完整命令')
+                        ),
+                        h('div', {
+                          className: 'asub-mcp-fields',
+                          'data-testid': 'agysub-gemini-mcp-fields'
+                        },
+                          ...mcpFields.map(field => h('div', {
+                            key: field.key,
+                            className: 'asub-mcp-field-row',
+                            'data-testid': `agysub-gemini-mcp-field-${field.key}`
+                          },
+                            h('span', { className: 'asub-mcp-field-label' }, field.label),
+                            h('code', { className: 'asub-mcp-field-value' }, field.value || '（等待探测）'),
+                            h('button', {
+                              type: 'button',
+                              className: 'asub-mcp-copy-btn',
+                              'data-testid': field.testId,
+                              disabled: !field.value,
+                              onClick: () => copyWithKey(`mcp-${field.key}`, field.value, field.ok, '复制失败，请手动复制')
+                            }, copiedKey === `mcp-${field.key}` ? '已复制' : '复制')
+                          ))
+                        )
+                      ),
+                      h('div', { className: 'asub-mcp-footer' },
+                        verifySummary
+                          ? h('div', {
+                              role: 'status',
+                              className: 'asub-mcp-verify-status',
+                              'data-tone': hostVerifyResult?.ok ? 'ok' : 'error',
+                              'data-testid': 'agysub-verify-host-result'
+                            },
+                              h('span', {
+                                className: 'asub-status-dot',
+                                'data-tone': hostVerifyResult?.ok ? 'ok' : 'danger',
+                                'aria-hidden': 'true'
+                              }),
+                              h('span', null, verifySummary)
+                            )
+                          : h('span', { className: 'asub-mcp-footer-hint' }, '在 Gemini.app 自定义 MCP 中填入上方参数后，可点击右侧验证连通性'),
+                        h(UI.Button, {
+                          type: 'button',
+                          variant: 'secondary',
+                          size: 'sm',
+                          'data-testid': 'agysub-verify-host-bridge',
+                          disabled: verifyingHost,
+                          onClick: handleVerifyHostBridge
+                        }, verifyingHost ? '验证中…' : '验证连通性')
+                      )
+                    )
+                  ),
+                  h(Row, {
+                    label: '自动连接图片目录',
+                    description: '同时控制图片目录与中转目录，仅在看图时连接已登记目录。',
+                    rightElement: h(UI.Switch, {
+                      checked: p.visionAutoConnect !== false,
+                      'aria-label': '自动连接图片目录',
+                      'data-testid': 'agysub-gemini-vision-autoconnect',
+                      onCheckedChange: val => patchDraft(d => {
+                        ensurePlatformPolicy(d, 'gemini-desktop').visionAutoConnect = Boolean(val);
+                      })
+                    })
+                  }),
+                  renderFolderListSection({
+                    kind: 'vision',
+                    folders: p.visionFolders,
+                    max: GEMINI_VISION_FOLDERS_MAX,
+                    label: '可选图片目录',
+                    description: '请先在 Gemini Task → Folders 中允许访问，再添加同一图片专用目录。',
+                    emptyText: '日常看图直接随任务附图，无需添加目录。',
+                    manualAriaLabel: '手动输入图片目录绝对路径',
+                    manualPlaceholder: '/Users/.../Pictures/screenshots',
+                    removeAriaPrefix: '移除图片目录',
+                    testIdPrefix: 'agysub-gemini-vision',
+                    input: visionFolderInput,
+                    setInput: setVisionFolderInput,
+                    error: visionFolderError,
+                    setError: setVisionFolderError,
+                    handlers: visionFolderHandlers
+                  }),
+                  renderFolderListSection({
+                    kind: 'relay',
+                    folders: p.relayFolders,
+                    max: GEMINI_RELAY_FOLDERS_MAX,
+                    label: '图片中转目录',
+                    description: '选择项目外已在 Gemini 中授权的专用空目录。每个目录一次只供一个任务使用，完成后清理副本。',
+                    emptyText: '未设置或目录不可用时，回退到原生附件。',
+                    manualAriaLabel: '手动输入图片中转目录绝对路径',
+                    manualPlaceholder: '/Users/.../gemini-relay-1',
+                    removeAriaPrefix: '移除图片中转目录',
+                    testIdPrefix: 'agysub-gemini-relay',
+                    input: relayFolderInput,
+                    setInput: setRelayFolderInput,
+                    error: relayFolderError,
+                    setError: setRelayFolderError,
+                    handlers: relayFolderHandlers
+                  }),
+                  h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-gemini-approval-note' },
+                    '原生连接允许 Gemini 修改目录内容。移除登记只停止自动连接，如需撤销授权，请在 Gemini 中管理。'
+                  ),
+                  h('details', {
+                    className: 'asub-disclosure asub-advanced-details',
+                    'data-testid': 'agysub-gemini-launch-guards'
+                  },
+                    h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+                      h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
+                      h('span', null, '启动与网络护栏（可选）'),
+                      h('span', { className: 'asub-advanced-hint', 'data-testid': 'agysub-gemini-launch-guards-summary' }, guardSummary)
+                    ),
+                    h('div', { className: 'asub-advanced-body' },
+                      h(Row, {
+                        label: '自定义启动器 (.app)',
+                        rightElement: h('input', {
+                          type: 'text',
+                          className: 'asub-field asub-field-lg asub-field-mono',
+                          'aria-label': '自定义启动器 (.app)',
+                          'data-testid': 'agysub-gemini-guard-launcher',
+                          placeholder: '/Applications/Gemini.app（留空直启）',
+                          value: guards.launcherAppPath,
+                          onChange: e => patchDraft(d => {
+                            ensureGeminiLaunchGuards(d).launcherAppPath = e.target.value;
+                          }),
+                          onBlur: e => {
+                            const trimmed = e.target.value.trim();
+                            if (trimmed !== e.target.value) {
+                              patchDraft(d => {
+                                ensureGeminiLaunchGuards(d).launcherAppPath = trimmed;
+                              });
+                            }
+                          }
+                        })
+                      }),
+                      h(Row, {
+                        label: '虚拟网卡 IPv4 前缀',
+                        rightElement: h('input', {
+                          type: 'text',
+                          className: 'asub-field asub-field-lg asub-field-mono',
+                          'aria-label': '虚拟网卡 IPv4 前缀',
+                          'data-testid': 'agysub-gemini-guard-tun',
+                          placeholder: '留空关闭，如 198.18.',
+                          value: guards.requireTunPrefix,
+                          onChange: e => patchDraft(d => {
+                            ensureGeminiLaunchGuards(d).requireTunPrefix = e.target.value;
+                          }),
+                          onBlur: e => {
+                            const trimmed = e.target.value.trim();
+                            if (trimmed !== e.target.value) {
+                              patchDraft(d => {
+                                ensureGeminiLaunchGuards(d).requireTunPrefix = trimmed;
+                              });
+                            }
+                          }
+                        })
+                      }),
+                      h(Row, {
+                        label: '时区文件路径',
+                        rightElement: h('input', {
+                          type: 'text',
+                          className: 'asub-field asub-field-lg asub-field-mono',
+                          'aria-label': '时区文件路径',
+                          'data-testid': 'agysub-gemini-guard-tz',
+                          placeholder: `留空关闭，如 ${liveSettings?.platforms?.[bk]?.launchGuards?.timezoneFile || '~/.config/my-tz'}`,
+                          value: guards.timezoneFile,
+                          onChange: e => patchDraft(d => {
+                            ensureGeminiLaunchGuards(d).timezoneFile = e.target.value;
+                          }),
+                          onBlur: e => {
+                            const trimmed = e.target.value.trim();
+                            if (trimmed !== e.target.value) {
+                              patchDraft(d => {
+                                ensureGeminiLaunchGuards(d).timezoneFile = trimmed;
+                              });
+                            }
+                          }
+                        })
+                      }),
+                      h('div', {
+                        className: 'asub-setting-helper',
+                        'data-testid': 'agysub-gemini-launch-guards-note'
+                      }, '全部留空时直接启动 /Applications/Gemini.app；配置自定义启动器后将严格拒绝裸启原版应用。')
+                    )
+                  ),
+                  h('details', { className: 'asub-disclosure asub-advanced-details', 'data-testid': `agysub-backend-runtime-${bk}` },
+                    h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+                      h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
+                      h('span', null, '超时与环境隔离'),
+                      h('span', { className: 'asub-advanced-hint' }, [
+                        p.hardTimeoutMs ? `硬超时 ${formatTimeoutPresetLabel(p.hardTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard,
+                        p.idleTimeoutMs ? `空闲 ${formatTimeoutPresetLabel(p.idleTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].idle,
+                        p.inheritProxy === false ? '不继承代理' : '',
+                        p.isolateEnv === false ? '未隔离密钥' : ''
+                      ].filter(Boolean).join(' · '))
+                    ),
+                    h('div', { className: 'asub-advanced-body' },
+                      h(Row, {
+                        label: '单轮硬超时 / 空闲超时',
+                        description: '超过硬超时或长时间无活动时自动终止，避免子智能体静默挂死。',
+                        rightElement: h('div', { className: 'asub-row-inline' },
+                          h('select', {
+                            className: 'asub-field',
+                            'aria-label': `${BACKEND_FULL_LABEL[bk]} 单轮硬超时`,
+                            'data-testid': `agysub-hard-timeout-${bk}`,
+                            value: p.hardTimeoutMs ? String(p.hardTimeoutMs) : '',
+                            onChange: e => patchDraft(d => {
+                              ensurePlatformPolicy(d, bk).hardTimeoutMs = e.target.value ? Number(e.target.value) : null;
+                            })
+                          },
+                            h('option', { value: '' }, BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard),
+                            ...HARD_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `硬超时 · ${formatTimeoutPresetLabel(ms)}`)),
+                            p.hardTimeoutMs && !HARD_TIMEOUT_PRESETS_MS.includes(p.hardTimeoutMs)
+                              && h('option', { value: String(p.hardTimeoutMs) }, `硬超时 · ${formatTimeoutPresetLabel(p.hardTimeoutMs)}（自定义）`)
+                          ),
+                          h('select', {
+                            className: 'asub-field',
+                            'aria-label': `${BACKEND_FULL_LABEL[bk]} 空闲超时`,
+                            'data-testid': `agysub-idle-timeout-${bk}`,
+                            value: p.idleTimeoutMs ? String(p.idleTimeoutMs) : '',
+                            onChange: e => patchDraft(d => {
+                              ensurePlatformPolicy(d, bk).idleTimeoutMs = e.target.value ? Number(e.target.value) : null;
+                            })
+                          },
+                            h('option', { value: '' }, BACKEND_TIMEOUT_DEFAULT_LABEL[bk].idle),
+                            ...IDLE_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `空闲 · ${formatTimeoutPresetLabel(ms)}`)),
+                            p.idleTimeoutMs && !IDLE_TIMEOUT_PRESETS_MS.includes(p.idleTimeoutMs)
+                              && h('option', { value: String(p.idleTimeoutMs) }, `空闲 · ${formatTimeoutPresetLabel(p.idleTimeoutMs)}（自定义）`)
+                          )
+                        )
+                      }),
+                      h(Row, {
+                        label: '继承系统代理环境变量',
+                        description: '关闭时剥离 HTTP(S)_PROXY / ALL_PROXY / NO_PROXY，适合直连或 TUN 虚拟网卡分流。',
+                        rightElement: h(UI.Switch, {
+                          checked: p.inheritProxy !== false,
+                          'aria-label': `${BACKEND_FULL_LABEL[bk]} 继承系统代理`,
+                          'data-testid': `agysub-inherit-proxy-${bk}`,
+                          onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).inheritProxy = Boolean(val); })
+                        })
+                      }),
+                      h(Row, {
+                        label: '隔离跨厂商 API 密钥',
+                        description: '默认开启：运行该后端时自动剥离其他厂商的 API Key 环境变量，防止误读串号。',
+                        rightElement: h(UI.Switch, {
+                          checked: p.isolateEnv !== false,
+                          'aria-label': `${BACKEND_FULL_LABEL[bk]} 隔离跨厂商 API 密钥`,
+                          'data-testid': `agysub-isolate-env-${bk}`,
+                          onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).isolateEnv = Boolean(val); })
+                        })
+                      })
+                    )
+                  )
+                )
+              );
+            })(),
+            bk !== 'gemini-desktop' && h('details', { className: 'asub-disclosure asub-advanced-details', 'data-testid': `agysub-backend-runtime-${bk}` },
+              h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+                h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
+                h('span', null, '超时与环境隔离'),
+                h('span', { className: 'asub-advanced-hint' }, [
+                  p.hardTimeoutMs ? `硬超时 ${formatTimeoutPresetLabel(p.hardTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard,
+                  p.idleTimeoutMs ? `空闲 ${formatTimeoutPresetLabel(p.idleTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].idle,
+                  p.inheritProxy === false ? '不继承代理' : '',
+                  p.isolateEnv === false ? '未隔离密钥' : ''
+                ].filter(Boolean).join(' · '))
+              ),
+              h('div', { className: 'asub-advanced-body' },
+                h(Row, {
+                  label: '单轮硬超时 / 空闲超时',
+                  description: '超过硬超时或长时间无活动时自动终止，避免子智能体静默挂死。',
+                  rightElement: h('div', { className: 'asub-row-inline' },
+                    h('select', {
+                      className: 'asub-field',
+                      'aria-label': `${BACKEND_FULL_LABEL[bk]} 单轮硬超时`,
+                      'data-testid': `agysub-hard-timeout-${bk}`,
+                      value: p.hardTimeoutMs ? String(p.hardTimeoutMs) : '',
+                      onChange: e => patchDraft(d => {
+                        ensurePlatformPolicy(d, bk).hardTimeoutMs = e.target.value ? Number(e.target.value) : null;
+                      })
+                    },
+                      h('option', { value: '' }, BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard),
+                      ...HARD_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `硬超时 · ${formatTimeoutPresetLabel(ms)}`)),
+                      p.hardTimeoutMs && !HARD_TIMEOUT_PRESETS_MS.includes(p.hardTimeoutMs)
+                        && h('option', { value: String(p.hardTimeoutMs) }, `硬超时 · ${formatTimeoutPresetLabel(p.hardTimeoutMs)}（自定义）`)
+                    ),
+                    h('select', {
+                      className: 'asub-field',
+                      'aria-label': `${BACKEND_FULL_LABEL[bk]} 空闲超时`,
+                      'data-testid': `agysub-idle-timeout-${bk}`,
+                      value: p.idleTimeoutMs ? String(p.idleTimeoutMs) : '',
+                      onChange: e => patchDraft(d => {
+                        ensurePlatformPolicy(d, bk).idleTimeoutMs = e.target.value ? Number(e.target.value) : null;
+                      })
+                    },
+                      h('option', { value: '' }, BACKEND_TIMEOUT_DEFAULT_LABEL[bk].idle),
+                      ...IDLE_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `空闲 · ${formatTimeoutPresetLabel(ms)}`)),
+                      p.idleTimeoutMs && !IDLE_TIMEOUT_PRESETS_MS.includes(p.idleTimeoutMs)
+                        && h('option', { value: String(p.idleTimeoutMs) }, `空闲 · ${formatTimeoutPresetLabel(p.idleTimeoutMs)}（自定义）`)
+                    )
+                  )
+                }),
+                h(Row, {
+                  label: '继承系统代理环境变量',
+                  description: '关闭时剥离 HTTP(S)_PROXY / ALL_PROXY / NO_PROXY，适合直连或 TUN 虚拟网卡分流。',
+                  rightElement: h(UI.Switch, {
+                    checked: p.inheritProxy !== false,
+                    'aria-label': `${BACKEND_FULL_LABEL[bk]} 继承系统代理`,
+                    'data-testid': `agysub-inherit-proxy-${bk}`,
+                    onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).inheritProxy = Boolean(val); })
+                  })
+                }),
+                h(Row, {
+                  label: '隔离跨厂商 API 密钥',
+                  description: '默认开启：运行该后端时自动剥离其他厂商的 API Key 环境变量，防止误读串号。',
+                  rightElement: h(UI.Switch, {
+                    checked: p.isolateEnv !== false,
+                    'aria-label': `${BACKEND_FULL_LABEL[bk]} 隔离跨厂商 API 密钥`,
+                    'data-testid': `agysub-isolate-env-${bk}`,
+                    onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).isolateEnv = Boolean(val); })
+                  })
+                })
+              )
+            )
+          );
+          };
+          const primaryBackends = BACKEND_KEYS.filter(bk => !isFoldedUndetected(bk));
+          const foldedBackends = BACKEND_KEYS.filter(bk => isFoldedUndetected(bk));
+          return h(Group, { anchor: 'backends', title: '后端配置', desc: '每个后端独立的默认模型、档位与权限' },
+            ...primaryBackends.map(renderBackendCard),
+            foldedBackends.length > 0 && h('details', {
+              className: 'asub-disclosure asub-advanced-details asub-undetected-group',
+              'data-testid': 'agysub-undetected-backends-group'
+            },
+              h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+                h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
+                h('span', null, `未检测到的平台（${foldedBackends.length}）· 安装后点重新探测`)
+              ),
+              h('div', { className: 'asub-undetected-list' },
+                ...foldedBackends.map(renderBackendCard)
+              )
+            )
+          );
+        })(),
+
+        // Default-collapsed Advanced Options
+        showConfig && h('details', { className: 'asub-disclosure asub-advanced-details', id: 'pref-advanced', 'data-testid': 'agysub-settings-advanced' },
+          h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
+            h(UI.Icon, { name: 'chevron_right', size: 14, className: 'asub-disclosure-chev asub-advanced-chev' }),
+            h('span', null, '高级选项'),
+            h('span', { className: 'asub-advanced-hint' }, 'Claude 缓存 / 压缩窗口 / 沙箱，Codex 服务档位')
+          ),
+          h('div', { className: 'asub-advanced-body' },
+            h(InsetCard, null,
+              h(Row, {
+                label: 'Claude 提示词缓存时长',
+                description: '新会话默认请求的提示词缓存存活时长。',
+                rightElement: h('select', {
+                  className: 'asub-field',
+                  'aria-label': 'Claude 提示词缓存时长',
+                  'data-testid': 'agysub-claude-cache-ttl',
+                  value: claudeCfg.cacheTtl || 'native-1h',
+                  onChange: e => patchDraft(d => { d.platforms.claude.cacheTtl = e.target.value; })
+                },
+                  h('option', { value: 'native-1h' }, '1 小时'),
+                  h('option', { value: '5m' }, '5 分钟'),
+                  claudeCfg.cacheTtl && claudeCfg.cacheTtl !== 'native-1h' && claudeCfg.cacheTtl !== '5m'
+                    && h('option', { value: claudeCfg.cacheTtl }, claudeCfg.cacheTtl)
+                )
+              }),
+              h(Row, {
+                label: 'Claude 自动压缩窗口阈值',
+                description: '自动压缩触发阈值（50000–2000000），删空恢复当前保存值。',
+                rightElement: h('input', {
+                  type: 'text',
+                  inputMode: 'numeric',
+                  className: 'asub-field asub-field-md',
+                  'aria-label': 'Claude 自动压缩窗口阈值',
+                  'data-testid': 'agysub-claude-compact-window',
+                  placeholder: '500000',
+                  value: compactWindowStr,
+                  onChange: e => {
+                    setCompactWindowText(e.target.value);
+                    setDirty(true);
+                    setMsg(null);
+                  },
+                  onBlur: () => {
+                    const fallbackWindow = Number(liveSettings?.platforms?.claude?.autoCompactWindow) || 500_000;
+                    const trimmed = String(compactWindowStr).trim();
+                    setCompactWindowText(null);
+                    patchDraft(d => {
+                      d.platforms.claude.autoCompactWindow = trimmed
+                        ? clampIntDraft(trimmed, 50_000, 2_000_000, fallbackWindow)
+                        : fallbackWindow;
+                    });
+                  }
+                })
+              }),
+              h(Row, {
+                label: 'Claude 严格 Seatbelt 沙箱',
+                description: '开启后强化 macOS Seatbelt 隔离，限制工作区外路径访问。',
+                rightElement: h(UI.Switch, {
+                  checked: Boolean(claudeCfg.strictSeatbelt),
+                  onCheckedChange: val => patchDraft(d => { d.platforms.claude.strictSeatbelt = val; })
+                })
+              }),
+              h(Row, {
+                label: 'Codex 服务档位',
+                description: '可选服务层级标识（如 flex / priority），留空使用账号默认。',
+                rightElement: h('input', {
+                  type: 'text',
+                  className: 'asub-field asub-field-md',
+                  'aria-label': 'Codex 服务档位',
+                  'data-testid': 'agysub-codex-service-tier',
+                  placeholder: '默认（留空）',
+                  value: codexCfg.serviceTier || '',
+                  onChange: e => patchDraft(d => { d.platforms.codex.serviceTier = e.target.value; })
+                })
+              })
+            )
+          )
+        ),
+
+        // Floating glass save bar (visible across ALL Settings tabs whenever dirty === true)
+        dirty && h('div', {
+          className: 'asub-sticky-save',
+          role: 'region',
+          'aria-label': '未保存的更改',
+          'data-testid': confirmBack ? 'agysub-settings-unsaved-guard' : 'agysub-settings-sticky-save'
+        },
+          confirmBack
+            ? h(R.Fragment, null,
+                h('span', { className: 'asub-save-msg' },
+                  h('span', { className: 'asub-save-dot', 'aria-hidden': true }),
+                  '有未保存修改'
+                ),
+                h('div', { className: 'asub-save-actions' },
+                  h(UI.Button, {
+                    variant: 'ghost',
+                    size: 'sm',
+                    'data-testid': 'agysub-settings-continue-edit',
+                    onClick: () => {
+                      setConfirmBack(false);
+                      clearPendingLeave();
+                    }
+                  }, '继续编辑'),
+                  h(UI.Button, {
+                    variant: 'secondary',
+                    size: 'sm',
+                    className: 'asub-btn-danger',
+                    'data-testid': 'agysub-settings-discard-back',
+                    onClick: () => {
+                      const nextAction = pendingLeaveRef.current;
+                      pendingLeaveRef.current = null;
+                      resetDraft();
+                      if (typeof nextAction === 'function') {
+                        onCancelLeave?.();
+                        nextAction();
+                      } else {
+                        onBack?.();
+                      }
+                    }
+                  }, '放弃并返回')
+                )
+              )
+            : h(R.Fragment, null,
+                h('span', { className: 'asub-save-msg' },
+                  h('span', { className: 'asub-save-dot', 'aria-hidden': true }),
+                  '你有未保存的配置更改'
+                ),
+                h('div', { className: 'asub-save-actions' },
+                  h(UI.Button, {
+                    variant: 'ghost',
+                    size: 'sm',
+                    disabled: saving,
+                    onClick: resetDraft
+                  }, '还原'),
+                  h(UI.Button, {
+                    variant: 'primary',
+                    size: 'sm',
+                    'data-testid': 'agysub-settings-save',
+                    disabled: saving,
+                    onClick: () => { void handleSave(); }
+                  }, saving ? '保存中…' : '保存更改')
+                )
+              )
+        )
+      )
+    );
+  }
+
+  return { SettingsView };
+}

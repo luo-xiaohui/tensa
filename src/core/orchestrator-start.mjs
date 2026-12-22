@@ -1,0 +1,299 @@
+import { existsSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
+import { pickBackend } from '../shared/backend-fallback.mjs';
+import { BACKENDS } from '../shared/constants.mjs';
+import { isAgyConcreteModel } from '../backends/agy/index.mjs';
+import {
+  assertWebSearchPolicy,
+  minPermission,
+  checkResumePermissionTransition,
+  resolveEffectivePermission,
+  resolveModelAndEffort
+} from '../shared/profiles.mjs';
+import { assertWorktreeCwdBoundary } from './worktree-manager.mjs';
+
+export function assertLiveLaunchPolicy(ctx, settings) {
+  if (!settings?.platforms || typeof settings.platforms !== 'object') return;
+  if (settings.platforms?.[ctx.backend]?.enabled === false) {
+    throw Object.assign(new Error(`Backend "${ctx.backend}" is disabled in settings.`), {
+      code: 'backend-disabled'
+    });
+  }
+  const livePerm = resolveEffectivePermission({
+    backend: ctx.backend,
+    requested: ctx.permission,
+    settings
+  });
+  if (livePerm.effectivePermission !== ctx.permission) {
+    throw Object.assign(
+      new Error(`Permission "${ctx.permission}" now exceeds the current settings ceiling (${livePerm.effectivePermission}) for "${ctx.backend}".`),
+      { code: 'permission-ceiling-changed' }
+    );
+  }
+}
+
+function checkCooldown(orch, backend, params) {
+  const reading = orch.checkBackendAccount?.(backend, { force: true, reason: 'admission' });
+  const guard = orch.quotaGuard;
+  const cooldown = guard.getActive(backend);
+  if (!cooldown || params.bypassCooldown !== true) return { cooldown };
+  if (reading && reading.state !== 'known') return { cooldown };
+  const explicit = params.expectedCooldownHitAt != null || params.expectedCooldownRunId != null;
+  const hitAt = explicit ? Number(params.expectedCooldownHitAt) : cooldown.hitAt;
+  const lastRunId = explicit ? String(params.expectedCooldownRunId || '').trim() : cooldown.lastRunId;
+  const accountFp = reading?.state === 'known' ? reading.fp : guard.currentAccountFp(backend);
+  if ((params.expectedCooldownAccountFp != null && params.expectedCooldownAccountFp !== accountFp)
+      || !guard.canBypass(backend, hitAt, lastRunId, Date.now(), accountFp)) return { cooldown };
+  const accountEpoch = backend === 'codex' ? orch.codexQuotaSync?.accountEpoch : undefined;
+  return { bypass: { hitAt, lastRunId, accountFp, accountEpoch } };
+}
+
+// Keep preparation synchronous between loading a session and reserving its resources.
+export function prepareRun(orch, { params, settings, requestedSessionId, isResume, existingSession }) {
+  if (isResume) {
+    if (!existingSession) {
+      const err = new Error(`Session "${requestedSessionId}" not found.`);
+      err.code = 'session-not-found';
+      throw err;
+    }
+    if (existingSession.status === 'archived') {
+      const err = new Error(`Session "${existingSession.sessionId}" is archived (worktree cleaned) and cannot be resumed.`);
+      err.code = 'session-archived';
+      throw err;
+    }
+    if (orch.activeSessionRuns.has(existingSession.sessionId)) {
+      const err = new Error(`Session "${existingSession.sessionId}" already has an active run (${orch.activeSessionRuns.get(existingSession.sessionId)}).`);
+      err.code = 'session-busy';
+      throw err;
+    }
+    if (params.worktree) {
+      const err = new Error('Cannot pass worktree=true when resuming an existing session.');
+      err.code = 'invalid-resume-worktree';
+      throw err;
+    }
+  } else if (!params.cwd || !String(params.cwd).trim()) {
+    const err = new Error('cwd is required when starting a new subagent session.');
+    err.code = 'cwd-required';
+    throw err;
+  }
+
+  let effectiveAllowWebSearch = params.allowWebSearch === true;
+  if (isResume) {
+    const frozenAllowWebSearch = Boolean(existingSession.startFingerprint?.allowWebSearch);
+    if (typeof params.allowWebSearch === 'boolean' && params.allowWebSearch !== frozenAllowWebSearch) {
+      throw Object.assign(new Error('Changing allowWebSearch on resume alters the toolset fingerprint and breaks prompt caching. Start a new session or use subagent_fork.'), {
+        code: 'resume-web-search-mismatch'
+      });
+    }
+    effectiveAllowWebSearch = frozenAllowWebSearch;
+  }
+
+  let backendFallback;
+  let backend = isResume
+    ? existingSession.backend
+    : (params.backend || settings.global.defaultBackend || 'codex');
+
+  if (!isResume && !params.backend && !params.model) {
+    const cache = orch.probeCache;
+    const failed = Object.values(cache?.value || {}).some(p =>
+      p?.available === false && p.implemented !== false && p.disabled !== true);
+    const age = Date.now() - cache?.ts;
+    const probes = age >= 0 && age < (failed ? 10_000 : 60_000) ? cache.value : null;
+    const cooling = key => Boolean(orch.quotaGuard.getActive(key));
+    const limited = !params.bypassCooldown && cooling(backend);
+    const choice = pickBackend({
+      saved: backend, platforms: settings.platforms, requireKnownEnabled: true,
+      availableBackends: orch.backends, isQuotaLimited: cooling,
+      probes: limited ? { ...probes, [backend]: { available: false } } : probes
+    });
+    if (choice.fallback) {
+      backend = choice.backend;
+      backendFallback = { from: choice.from, to: backend,
+        reason: choice.reason === 'default-backend-unavailable' && limited ? 'default-backend-cooldown' : choice.reason };
+      orch.logger?.warn?.('backend_fallback', backendFallback);
+    }
+  }
+
+  if (backend === 'direct-api') {
+    throw Object.assign(new Error('Direct-API transport is not implemented.'), { code: 'backend-not-enabled' });
+  }
+  if (!BACKENDS.includes(backend) || !orch.backends[backend]) {
+    const err = new Error(`Backend "${backend}" is not available.`);
+    err.code = 'backend-unavailable';
+    throw err;
+  }
+  if (settings.platforms?.[backend]?.enabled === false) {
+    const err = new Error(`Backend "${backend}" is disabled in settings.`);
+    err.code = 'backend-disabled';
+    throw err;
+  }
+  const { cooldown, bypass } = checkCooldown(orch, backend, params);
+  if (cooldown) {
+    orch.desktopNotifier?.notify({ status: 'backend-quota-cooldown', backend,
+      hostKind: existingSession?.ownerKey || params.ownerKey || 'antigravity',
+      sessionId: requestedSessionId || backend, title: existingSession?.title || params.title, role: existingSession?.role || params.role });
+    orch.logger?.warn('quota_dispatch_blocked', { backend, resetLabel: cooldown.resetLabel, remainingMs: cooldown.remainingMs });
+    const err = new Error(
+      `${backend} 当前处于限额冷却中（预计 ${cooldown.resetLabel} 恢复${cooldown.estimated ? '，估算' : ''}）。请切换账号后点击「已切号 · 恢复并重试」，或改派其他后端。`
+    );
+    err.code = 'backend-quota-cooldown';
+    err.retryAfterMs = cooldown.remainingMs;
+    err.resetAtMs = cooldown.resetAtMs;
+    err.resetLabel = cooldown.resetLabel;
+    err.backend = backend;
+    throw err;
+  }
+  if (isResume && orch.worktreeOpsInFlight.has(existingSession.sessionId)) {
+    const err = new Error(`Session "${existingSession.sessionId}" has a worktree apply/cleanup operation in progress.`);
+    err.code = 'worktree-op-in-progress';
+    throw err;
+  }
+  if (isResume && existingSession.worktreePath) {
+    assertWorktreeCwdBoundary(existingSession.worktreePath, existingSession.effectiveCwd);
+  }
+
+  if (isResume && ['claude', 'codex', 'agy'].includes(backend) && !existingSession.backendSessionId) {
+    const err = new Error(`Session "${existingSession.sessionId}" has no recorded backend session ID and cannot be resumed.`);
+    err.code = backend === 'agy' ? 'missing-conversation-id' : 'missing-backend-session-id';
+    throw err;
+  }
+
+  let rawCwd;
+  if (isResume) {
+    rawCwd = existingSession.cwd;
+  } else {
+    const trimmedCwd = String(params.cwd ?? '').trim();
+    if (!trimmedCwd || !isAbsolute(trimmedCwd)) {
+      const err = new Error(`Working directory must be an absolute path: ${trimmedCwd || '(empty)'}`);
+      err.code = 'invalid-cwd';
+      throw err;
+    }
+    rawCwd = resolve(trimmedCwd);
+  }
+  if (!existsSync(rawCwd) || !statSync(rawCwd).isDirectory()) {
+    const err = new Error(`Working directory does not exist or is not a directory: ${rawCwd}`);
+    err.code = 'invalid-cwd';
+    throw err;
+  }
+
+  let requested = params.permission || null;
+  if (backendFallback && !requested) {
+    const original = settings.platforms[backendFallback.from];
+    const defaultLevel = settings.global.defaultPermission || 'workspace-exec';
+    requested = minPermission(original?.defaultPermission || defaultLevel, original?.permissionCeiling,
+      settings.platforms[backend].defaultPermission || defaultLevel);
+    if (backend === 'codex' && requested === 'workspace-write') requested = 'read-only';
+  }
+  const permRes = resolveEffectivePermission({
+    backend,
+    requested,
+    sessionSaved: isResume ? existingSession.permission : null,
+    settings
+  });
+
+  const willUseWorktree = isResume ? Boolean(existingSession.worktreePath) : Boolean(params.worktree);
+
+  if (isResume) {
+    const trans = checkResumePermissionTransition({
+      backend,
+      previousPermission: existingSession.permission,
+      nextPermission: permRes.effectivePermission
+    });
+    if (!trans.allowed) {
+      const err = new Error(trans.message);
+      err.code = trans.code;
+      throw err;
+    }
+    // Security invariant: writable runs never inherit read-only web search unless caller explicitly
+    // asked for allowWebSearch: true (which assertWebSearchPolicy below will strictly reject).
+    if (effectiveAllowWebSearch && permRes.effectivePermission !== 'read-only' && params.allowWebSearch !== true) {
+      effectiveAllowWebSearch = false;
+    }
+  }
+  assertWebSearchPolicy(backend, permRes.effectivePermission, effectiveAllowWebSearch);
+
+  let model;
+  let effort;
+  let overridden = null;
+  if (isResume) {
+    model = existingSession.startFingerprint?.model || existingSession.model;
+    effort = existingSession.startFingerprint?.effort || existingSession.effort || '';
+    if (backend === 'agy' && !isAgyConcreteModel(model) && existingSession.startFingerprint?.model !== 'default') {
+      throw Object.assign(new Error('Antigravity CLI resume requires the observed model from the first turn.'), {
+        code: 'missing-conversation-model'
+      });
+    }
+  } else {
+    const me = resolveModelAndEffort({
+      backend,
+      requestedModel: params.model || null,
+      requestedEffort: params.effort || null,
+      settings
+    });
+    model = me.model;
+    effort = me.effort;
+    overridden = backendFallback ? { ...me.overridden, backendFallback } : me.overridden;
+  }
+
+  return {
+    backend, effectiveAllowWebSearch, bypass, ...(backendFallback && { backendFallback }),
+    rawCwd, permRes, willUseWorktree, model, effort, overridden
+  };
+}
+
+export function prepareFork(orch, params, parentSessionId, parent) {
+  if (!parent) {
+    const err = new Error(`Parent session "${parentSessionId}" not found.`);
+    err.code = 'session-not-found';
+    throw err;
+  }
+  if (parent.status === 'archived') {
+    const err = new Error(`Parent session "${parentSessionId}" is archived and cannot be forked.`);
+    err.code = 'session-archived';
+    throw err;
+  }
+  if (orch.activeSessionRuns.has(parentSessionId)) {
+    const err = new Error(`Parent session "${parentSessionId}" is currently running; wait until it finishes before forking.`);
+    err.code = 'session-busy';
+    throw err;
+  }
+  if (!['claude', 'codex'].includes(parent.backend)) {
+    const err = new Error(`Backend "${parent.backend}" does not support native session forking.`);
+    err.code = parent.backend === 'agy' ? 'fork-unsupported' : 'unsupported-fork-backend';
+    throw err;
+  }
+  const { cooldown, bypass } = checkCooldown(orch, parent.backend, params);
+  if (cooldown) {
+    orch.desktopNotifier?.notify({ status: 'backend-quota-cooldown', backend: parent.backend,
+      hostKind: parent.ownerKey || params.ownerKey || 'antigravity',
+      sessionId: parentSessionId, title: parent.title, role: parent.role });
+    orch.logger?.warn('quota_fork_blocked', { backend: parent.backend, resetLabel: cooldown.resetLabel, remainingMs: cooldown.remainingMs });
+    const err = new Error(
+      `${parent.backend} 当前处于限额冷却中（预计 ${cooldown.resetLabel} 恢复${cooldown.estimated ? '，估算' : ''}）。请切换账号后解除冷却再创建分支。`
+    );
+    err.code = 'backend-quota-cooldown';
+    err.retryAfterMs = cooldown.remainingMs;
+    err.resetAtMs = cooldown.resetAtMs;
+    err.resetLabel = cooldown.resetLabel;
+    err.backend = parent.backend;
+    throw err;
+  }
+  if (!parent.backendSessionId) {
+    const err = new Error(`Parent session "${parentSessionId}" has no persisted backend session ID to fork from.`);
+    err.code = 'missing-backend-session-id';
+    throw err;
+  }
+  if (parent.worktreePath) {
+    const err = new Error('Forking a worktree-isolated session into a new worktree is not enabled in Phase 1 (unsupported-fork-worktree).');
+    err.code = 'unsupported-fork-worktree';
+    throw err;
+  }
+
+  const settings = orch.settingsStore.get();
+  if (settings.platforms?.[parent.backend]?.enabled === false) {
+    const err = new Error(`Backend "${parent.backend}" is disabled in settings.`);
+    err.code = 'backend-disabled';
+    throw err;
+  }
+  return { settings, bypass };
+}

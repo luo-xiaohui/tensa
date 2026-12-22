@@ -1,0 +1,539 @@
+import { execFileSync } from 'node:child_process';
+import { tmpdir, homedir } from 'node:os';
+import { assertPluginUpgradeable, pendingDryRun } from './install-layout.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync, backup } from 'node:sqlite';
+import { DEFAULT_RELEASE_REPO, getDataPaths, getDefaultPluginDataDir, getTensaHomeDir, ensurePrivateDir } from '../shared/constants.mjs';
+import { BUILD_ID, PLUGIN_VERSION, RELEASE_EPOCH } from '../shared/release.mjs';
+import { verifyLayer1CoreJs, verifyLayer2MacNative } from '../../scripts/install-policy.mjs';
+import { acquireIdleOwnerLock } from '../core/migration.mjs';
+import { inspectTarArchive, MAX_ARCHIVE, checksumFor, compareReleaseVersion, releaseVersion, safeFetchBytes, validateReleaseManifest,
+  verifyAndExtractTarball } from './release-verifier.mjs';
+import { advanceTransaction, moveVersion, acquireUpgradeLock, atomicJson, commitTransaction, freezeVersionDir, recoverPendingTransaction,
+  removeStagingDir, rollbackSymlinks, swapVersionSymlinksAtomic, syncDirectory } from './transaction.mjs';
+
+const arch = 'darwin-' + process.arch;
+const manifestName = 'release-manifest.json';
+const checksumName = 'checksums.sha256';
+const metadata = '.tensa-release.json';
+const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
+
+function endpoint({ repo = process.env.TENSA_RELEASE_REPO || DEFAULT_RELEASE_REPO, baseUrl = process.env.TENSA_RELEASE_BASE_URL, version }) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error('Invalid repository');
+  const path = version ? 'download/v' + releaseVersion(version) : 'latest/download';
+  const base = baseUrl || 'https://github.com/' + repo + '/releases/' + path;
+  const url = new URL(base.endsWith('/' + manifestName) ? base : base.replace(/\/$/, '') + '/' + manifestName);
+  const localOrigin = baseUrl && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ? url.origin : undefined;
+  return { url: url.href, localOrigin };
+}
+
+export async function checkForUpdates({
+  repo, baseUrl, cachePath = getDataPaths().cliUpdateCacheJson, force = false, fetchImpl,
+  currentVersion = PLUGIN_VERSION, currentEpoch, currentBuildId = BUILD_ID
+} = {}) {
+  try {
+    const { url, localOrigin } = endpoint({ repo, baseUrl });
+    const now = Date.now();
+    let cached;
+    try {
+      const data = readJson(cachePath);
+      if (data.url === url && validateReleaseManifest(data.manifest, { localOrigin })) cached = data;
+    } catch { /* cache miss */ }
+    const fresh = cached && now >= cached.checkedAt && now - cached.checkedAt < 86400000;
+    let manifest = cached?.manifest;
+    if (force || !fresh) {
+      const response = await safeFetchBytes(url, {
+        fetchImpl, allowLoopback: !!localOrigin, timeoutMs: 30000,
+        headers: cached?.etag ? { 'If-None-Match': cached.etag } : {}
+      });
+      if (response.status === 200) {
+        try { manifest = validateReleaseManifest(JSON.parse(response.bytes), { localOrigin }); }
+        catch { return { ok: false, offline: false, updateAvailable: false, errorCode: 'invalid-manifest' }; }
+      } else if (!cached) throw Error('Unexpected 304');
+      const etag = response.headers.get('etag') ?? (response.status === 304 ? cached.etag : null);
+      try {
+        mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
+        atomicJson(cachePath, { url, checkedAt: now, etag, manifest });
+      } catch { /* read-only installations can still check */ }
+    }
+    const epoch = currentEpoch ?? (currentVersion.startsWith('7.') ? 0 : RELEASE_EPOCH);
+    const order = compareReleaseVersion(manifest, { version: currentVersion, epoch });
+    return { ok: true, offline: false, updateAvailable: order > 0, manifest,
+      latestVersion: manifest.version, currentVersion, currentBuildId,
+      buildChanged: order === 0 && !!currentBuildId && currentBuildId !== manifest.buildId };
+  } catch (error) {
+    if (error.status === 404) return { ok: false, offline: false, updateAvailable: false, errorCode: 'release-not-found' };
+    const rateLimited = [403, 429].includes(error.status);
+    return {
+      ok: false, offline: true, rateLimited, updateAvailable: false,
+      ...(!rateLimited ? { errorCode: 'network-offline' } : {})
+    };
+  }
+}
+
+export function probeNativeAccessibilityPostUpgrade(currentDir) {
+  try {
+    return JSON.parse(execFileSync(join(currentDir, 'dist/gemini-native-driver'), ['probe'], {
+      encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 65536, stdio: ['ignore', 'pipe', 'ignore']
+    }));
+  } catch { return { ok: false }; }
+}
+
+async function applyService({ force, currentDir, dataDir, home, geminiHost, beforeServiceStart }) {
+  const { manage } = await import(pathToFileURL(join(realpathSync(currentDir), 'scripts/universal.mjs')).href);
+  const args = ['--upgrade', ...(force ? ['--force'] : []), ...(geminiHost ? ['--gemini-host'] : [])];
+  return manage(args, {
+    pluginRoot: currentDir, transactional: true,
+    paths: getDataPaths(dataDir, home ? { home } : undefined),
+    ...(home ? { home } : {}),
+    ...(typeof beforeServiceStart === 'function' ? { beforeServiceStart } : {})
+  });
+}
+
+async function runService(options, restoring, { beforeServiceStart } = {}) {
+  const { tensaHome, dataDir, home, geminiHost = false, applyServiceUpgrade = applyService } = options;
+  const currentDir = join(tensaHome, 'current');
+  const result = await applyServiceUpgrade({
+    currentDir,
+    dataDir,
+    home,
+    geminiHost: Boolean(geminiHost),
+    restoring, force: Boolean(options.force),
+    version: basename(readlinkSync(currentDir)),
+    ...(typeof beforeServiceStart === 'function' ? { beforeServiceStart } : {})
+  });
+  if (result?.backupDir) options.backupDir ??= result.backupDir;
+  if (result === false || result?.ok === false || result?.exitCode || result?.health?.ok === false ||
+      (result?.serviceState && result.serviceState.status !== 'healthy') ||
+      (applyServiceUpgrade === applyService && !result?.runtime)) throw Error('Service health verification failed');
+  if (options.verifyServiceHealth && !await options.verifyServiceHealth({ currentDir, restoring, result })) {
+    throw Error('Service health verification failed');
+  }
+}
+
+function dbSchema(path) {
+  // SQLite may create or update -shm even for read-only WAL connections.
+  const header = Buffer.alloc(20);
+  const fd = openSync(path, 'r');
+  try { readSync(fd, header, 0, header.length, 0); } finally { closeSync(fd); }
+  if (header[18] !== 2 && header[19] !== 2 && !existsSync(path + '-wal')) return readSchema(path);
+  const dir = mkdtempSync(join(tmpdir(), 'tensa-schema-'));
+  try {
+    const snapshot = join(dir, 'state.db');
+    copyFileSync(path, snapshot);
+    if (existsSync(path + '-wal')) copyFileSync(path + '-wal', snapshot + '-wal');
+    return readSchema(snapshot);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+function readSchema(path) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { return db.prepare('PRAGMA user_version').get().user_version; }
+  finally { db.close(); }
+}
+
+async function copyDatabase(source, destination) {
+  const temp = destination + '.tmp-' + randomUUID();
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    await backup(db, temp);
+    chmodSync(temp, 0o600);
+    renameSync(temp, destination);
+    syncDirectory(dirname(destination));
+  } finally {
+    try { db.close(); } catch {}
+    rmSync(temp, { force: true });
+  }
+}
+
+async function restoreDatabaseFile(source, destination, expectedSchema) {
+  rmSync(destination + '-wal', { force: true });
+  rmSync(destination + '-shm', { force: true });
+  await copyDatabase(source, destination);
+  if (expectedSchema !== undefined && dbSchema(destination) !== expectedSchema) {
+    throw Error('Database backup changed during restore');
+  }
+}
+
+// For launchd the manager owns the exclusive drain fence. Injected adapters
+// may supply a separate stop operation, or represent an already idle service.
+async function restart(options, restoring, apply) {
+  let applied = false;
+  async function beforeServiceStart() {
+    if (applied) throw Error('Duplicate service transition');
+    await apply();
+    applied = true;
+  }
+  if (options.stopRunningService || options.applyServiceUpgrade) {
+    await options.stopRunningService?.({ restoring });
+    await withIdleLock(options, beforeServiceStart);
+    await runService(options, restoring);
+  } else {
+    await runService(options, restoring, { beforeServiceStart });
+  }
+  if (!applied) throw Error('Service manager did not confirm drain');
+}
+
+async function withIdleLock(options, action) {
+  const paths = getDataPaths(options.dataDir, { home: options.home });
+  const fence = acquireIdleOwnerLock(paths);
+  try { return await action(); }
+  finally { fence.close(); }
+}
+
+async function restoreOld(options, tx) {
+  if (tx.database && resolve(tx.database.path) !== resolve(options.dbPath)) {
+    throw Error('Pending transaction belongs to another database: ' + tx.database.path);
+  }
+  const restore = async () => {
+    if (tx.database && tx.phase === 'db-applied' && !existsSync(tx.database.before)) {
+      throw Error('Missing recovery database: ' + tx.database.before);
+    }
+    if (tx.database && existsSync(tx.database.before)) {
+      await restoreDatabaseFile(tx.database.before, tx.database.path);
+    }
+  };
+  if (tx.oldCurrent) await restart(options, true, restore);
+  else await withIdleLock(options, restore);
+  commitTransaction(options.tensaHome);
+}
+
+async function withLock(options, action) {
+  const { tensaHome } = options;
+  const unlock = acquireUpgradeLock(tensaHome);
+  try {
+    const pending = recoverPendingTransaction(tensaHome, { keepJournal: true });
+    if (pending && pending.phase !== 'committed') await restoreOld(options, pending);
+    ensurePrivateDir(join(tensaHome, 'versions'));
+    return await action();
+  } finally { unlock(); }
+}
+
+async function activate(options, targetVersionDir, version, database, replacement) {
+  const { tensaHome, pluginLinkPath, force } = options;
+  const cliLink = options.cliLink ?? (options.home || tensaHome === getTensaHomeDir()
+    ? join(options.home || homedir(), '.local/bin/tensa') : undefined);
+  const tx = swapVersionSymlinksAtomic({ tensaHome, targetVersionDir, version, pluginLinkPath,
+    database, cliLink, force, replacement });
+  try {
+    await restart(options, false, async () => {
+      if (database) {
+        await copyDatabase(database.path, database.before);
+        if (database.source) await restoreDatabaseFile(database.source, database.path, database.schema);
+      }
+      advanceTransaction(tensaHome, tx, 'db-applied');
+    });
+  } catch (err) {
+    options.backupDir ??= err.backupDir;
+    if (err.rollback?.status === 'blocked') throw err;
+    try {
+      rollbackSymlinks({ tensaHome, tx, keepJournal: true });
+      if (err.code === 'owner-lock-unavailable' && tx.phase === 'links-swapped' &&
+          !options.stopRunningService && (!database || !existsSync(database.before))) {
+        // The idle lock failed before any service or database transition.
+        commitTransaction(tensaHome);
+      } else await restoreOld(options, tx);
+    } catch (restoreError) {
+      throw Object.assign(new AggregateError([err, restoreError], err.message + ' (old service recovery pending)'),
+        { rollback: { status: 'incomplete', restored: false, failures: [restoreError.message] } });
+    }
+    const backups = {
+      ...(options.backupDir && { backupDir: options.backupDir }),
+      ...(database && existsSync(database.before) && { databaseBackup: database.before })
+    };
+    Object.assign(err, backups);
+    err.rollback = { status: 'rolled-back', restored: true, ...backups };
+    throw err;
+  }
+  advanceTransaction(tensaHome, tx, 'service-verified');
+  commitTransaction(tensaHome, tx);
+  return { ok: true, version, currentDir: join(tensaHome, 'current'), targetVersionDir,
+    backupDir: options.backupDir, databaseBackup: database?.before, cliBackup: tx.cliBackup, versionBackup: tx.versionBackup };
+}
+
+function readSmall(path) {
+  if (statSync(path).size > 65536) throw Error('Release metadata exceeds limit');
+  return readFileSync(path, 'utf8');
+}
+
+async function obtain(options, work, stagingDir) {
+  const { fromTarball, version, expectedSha256, fetchImpl } = options;
+  let tarballPath = fromTarball, manifest, checksumsText, bytes;
+  if (fromTarball) {
+    const dir = dirname(fromTarball);
+    if (existsSync(join(dir, manifestName))) {
+      const obj = JSON.parse(readSmall(join(dir, manifestName)));
+      manifest = validateReleaseManifest(obj, Object.keys(obj.assets ?? {}).length === 1 ? { fragmentArch: process.arch } : {});
+    }
+    if (existsSync(join(dir, checksumName))) checksumsText = readSmall(join(dir, checksumName));
+  } else {
+    const { url, localOrigin } = endpoint(options);
+    const request = async (href, maxBytes = 65536, timeoutMs = 30000) => {
+      const response = await safeFetchBytes(href, { maxBytes, timeoutMs, fetchImpl,
+        allowLoopback: !!localOrigin && new URL(href).origin === localOrigin });
+      if (response.status !== 200) throw Error('Unexpected HTTP status');
+      return response.bytes;
+    };
+    manifest = validateReleaseManifest(JSON.parse(await request(url)), { localOrigin });
+    if (version && version !== manifest.version) throw Error('Release version mismatch');
+    const asset = manifest.assets[arch];
+    checksumsText = (await request(new URL(checksumName, asset.url))).toString();
+    bytes = await request(asset.url, asset.size, 180000);
+    if (!options.dryRun) {
+      tarballPath = join(work, asset.file);
+      writeFileSync(tarballPath, bytes, { flag: 'wx', mode: 0o600 });
+    }
+  }
+  const asset = manifest?.assets[arch];
+  const expectedFileName = asset?.file ?? basename(tarballPath);
+  const sha256 = expectedSha256?.toLowerCase() ?? asset?.sha256.toLowerCase() ??
+    (checksumsText && checksumFor(checksumsText, expectedFileName));
+  if (!sha256 || (asset && sha256 !== asset.sha256.toLowerCase())) throw Error('Missing or conflicting SHA256');
+  if (options.dryRun) {
+    if (!bytes) {
+      const stat = statSync(tarballPath);
+      if (!stat.isFile() || stat.size > MAX_ARCHIVE) throw Error('Invalid archive size');
+      bytes = readFileSync(tarballPath);
+    }
+    if (asset && bytes.length !== asset.size) throw Error('Asset size mismatch');
+    if (createHash('sha256').update(bytes).digest('hex') !== sha256 ||
+        (checksumsText != null && checksumFor(checksumsText, expectedFileName) !== sha256)) throw Error('SHA256 mismatch');
+    const { files, readEntry } = inspectTarArchive(bytes);
+    for (const name of ['bin/tensa.mjs', 'scripts/universal.mjs', 'dist/mcp-server.mjs', 'dist/db-worker.mjs',
+      'dist/mac-agent-bridge.mjs', 'sidecars/core/main.mjs', 'dist/build-manifest.json', 'package.json']) {
+      if (!files.get(name)?.size) throw Error('L1 missing or empty archive entry: ' + name);
+    }
+    if (!(files.get('bin/tensa.mjs').mode & 0o100)) {
+      throw Error('L1 bin/tensa.mjs is not executable');
+    }
+    if (process.platform === 'darwin' && (!files.get('dist/peercred.node')?.size ||
+        !files.get('dist/tensa-launcher')?.size || !(files.get('dist/tensa-launcher').mode & 0o100))) {
+      throw Error('L2 invalid native archive entries');
+    }
+    const metadataJson = name => {
+      const data = readEntry(name);
+      if (data.length > 65536) throw Error('Release metadata exceeds limit');
+      return JSON.parse(data);
+    };
+    const build = metadataJson('dist/build-manifest.json');
+    checkIdentity(build, metadataJson('package.json'), version, manifest);
+    return { manifest, build, sha256 };
+  }
+  if (asset && statSync(tarballPath).size !== asset.size) throw Error('Asset size mismatch');
+  verifyAndExtractTarball({ tarballPath, expectedSha256: sha256, checksumsText, expectedFileName, stagingDir });
+  return { stagingDir, sha256, manifest };
+}
+
+function verifyRuntime(manifest) {
+  function requireVersion(actual, minimum, label) {
+    const [major, minor = 0, patch = 0] = actual.split('.').map(Number);
+    const [a, b = 0, c = 0] = minimum.split('.').map(Number);
+    if (major < a || (major === a && (minor < b || (minor === b && patch < c)))) {
+      throw Error('Release requires ' + label + ' ' + minimum);
+    }
+  }
+  requireVersion(process.versions.node, manifest.minNode, 'Node');
+  if (process.platform === 'darwin') {
+    const macOS = execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' }).trim();
+    requireVersion(macOS, manifest.minMacOS, 'macOS');
+  }
+}
+
+function checkIdentity(build, pkg, requested, manifest) {
+  const version = releaseVersion(build.version);
+  if (typeof build.buildId !== 'string' || !build.buildId.trim() || build.hostsysAbi !== 1 ||
+      !Number.isSafeInteger(build.bridgeProtocol) || build.bridgeProtocol < 1 ||
+      (requested && requested !== version) || (manifest && (manifest.version !== version ||
+      manifest.buildId !== build.buildId || manifest.hostsysAbi !== build.hostsysAbi))) throw Error('Release identity mismatch');
+  if (pkg.version !== version) throw Error('Package version mismatch');
+  for (const key of ['buildId', 'hostsysAbi']) {
+    if (Object.hasOwn(pkg, key) && pkg[key] !== build[key]) throw Error('Package identity mismatch');
+  }
+  return version;
+}
+
+function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi } = {}) {
+  if (manifest) verifyRuntime(manifest);
+  const l1 = verifyLayer1CoreJs({ pluginRoot });
+  if (!l1.ok) throw Error('L1 release check failed');
+  const universalPath = join(pluginRoot, 'scripts/universal.mjs');
+  if (!existsSync(universalPath) || !statSync(universalPath).size) throw Error('L1 missing scripts/universal.mjs');
+  const cliMode = statSync(join(pluginRoot, 'bin/tensa.mjs')).mode;
+  if (!(cliMode & 0o100)) throw Error('L1 bin/tensa.mjs is not executable');
+  const build = readJson(join(pluginRoot, 'dist/build-manifest.json'));
+  const version = checkIdentity(build, readJson(join(pluginRoot, 'package.json')), requested, manifest);
+  const l2 = verifyLayer2MacNative({ pluginRoot, ...(dryRun && { skipAbiProbe: true, probeAbi }) });
+  if (!l2.ok) throw Error('L2 release check failed: ' + [...l2.missing, ...l2.problems].join(', '));
+  return { version, minSchemaVersion: Number.isSafeInteger(build.minSchemaVersion) && build.minSchemaVersion > 0 ? build.minSchemaVersion : null };
+}
+
+async function accessibility(result, { dataDir, home, probeNativeAx }) {
+  try {
+    const settingsPath = getDataPaths(dataDir, home ? { home } : undefined).settingsJson;
+    const cfg = existsSync(settingsPath) && readJson(settingsPath).platforms?.['gemini-desktop'];
+    if (probeNativeAx === false) return;
+    if (!probeNativeAx && cfg?.desktopDriver !== 'native' &&
+        (cfg?.hostMode !== 'builtin' || cfg?.desktopDriver === 'cua')) return;
+    const probe = typeof probeNativeAx === 'function' ? probeNativeAx : probeNativeAccessibilityPostUpgrade;
+    const status = await probe(result.currentDir);
+    if (status?.ok && status.axTrusted === false) {
+      result.accessibilityWarning = '在「系统设置 → 隐私与安全性 → 辅助功能」中，将 gemini-native-driver 的开关关闭再打开一次。';
+    }
+  } catch { /* A diagnostic failure must not turn a committed upgrade into a failure. */ }
+}
+
+function treeDigest(root) {
+  const hash = createHash('sha256');
+  function visit(dir) {
+    for (const name of readdirSync(dir).sort()) {
+      if (dir === root && name === metadata) continue;
+      const path = join(dir, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) visit(path);
+      else if (stat.isFile() && stat.nlink === 1) {
+        hash.update(JSON.stringify([path.slice(root.length), stat.mode & 0o111, stat.size]));
+        hash.update(readFileSync(path));
+      } else throw Error('Unsafe version entry');
+    }
+  }
+  visit(root);
+  return hash.digest('hex');
+}
+
+function schemaLimit(value) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw Object.assign(Error('Missing minSchemaVersion metadata'), { code: 'missing-min-schema-version' });
+  }
+  return value;
+}
+
+function databasePlan({ dbPath, restoreDbBackup, tensaHome }, limit) {
+  if (!existsSync(dbPath)) return;
+  const current = dbSchema(dbPath);
+  if (current <= 0 || current === limit) return;
+  if (current < limit) return { path: resolve(dbPath), upgradeBackup: true,
+    before: join(tensaHome, 'pre-upgrade-' + randomUUID() + '.db') };
+  const schema = restoreDbBackup && existsSync(restoreDbBackup) ? dbSchema(restoreDbBackup) : 0;
+  if (schema < 1 || schema > limit) {
+    throw Object.assign(Error('A compatible database backup is required'), { code: 'schema-downgrade-blocked' });
+  }
+  return { schema, source: resolve(restoreDbBackup), path: resolve(dbPath),
+    before: join(tensaHome, 'pre-rollback-' + randomUUID() + '.db') };
+}
+
+function releaseOptions(options) {
+  const tensaHome = resolve(options.tensaHome ?? getTensaHomeDir(options.home));
+  const defaultDir = options.home && options.home !== homedir() ? getDefaultPluginDataDir(options.home) : undefined;
+  const dbPath = options.dbPath ?? getDataPaths(options.dataDir ?? defaultDir, { home: options.home }).stateDb;
+  const parent = dirname(resolve(dbPath));
+  const dataDir = options.dataDir ?? (basename(parent) === 'state' ? dirname(parent) : parent);
+  return { ...options, tensaHome, dbPath, dataDir };
+}
+
+function inspectInstalled(target, version, options) {
+  if (!lstatSync(target).isDirectory()) throw Error('Invalid version directory');
+  const record = readJson(join(target, metadata));
+  if (!/^[a-f0-9]{64}$/.test(record.sha256) || (record.treeSha256 && treeDigest(target) !== record.treeSha256)) {
+    throw Object.assign(Error('Installed version digest mismatch'), { code: 'integrity-check-failed' });
+  }
+  const build = inspectPayload(target, version, undefined, options);
+  if (build.minSchemaVersion && build.minSchemaVersion !== record.minSchemaVersion) throw Error('Schema metadata mismatch');
+  return record;
+}
+
+export async function upgradeRelease(options = {}) {
+  options = releaseOptions(options);
+  const { tensaHome, dryRun, force } = options;
+  const pending = dryRun && pendingDryRun(tensaHome, 'upgrade');
+  if (pending) return pending;
+  if (options.pluginLinkPath || options.home || tensaHome === getTensaHomeDir()) {
+    assertPluginUpgradeable(options.home, options.pluginLinkPath);
+  }
+  const version = options.version && options.version !== 'latest' ? releaseVersion(options.version.replace(/^v/, '')) : undefined;
+  options.version = version;
+  if (dryRun) {
+    const { build, manifest, sha256 } = await obtain(options);
+    if (manifest) verifyRuntime(manifest);
+    const target = join(tensaHome, 'versions', releaseVersion(build.version));
+    if (!force && lstatSync(target, { throwIfNoEntry: false }) &&
+        inspectInstalled(target, build.version, options).sha256 !== sha256) throw Error('Version already exists with a different digest');
+    const limit = schemaLimit(manifest?.minSchemaVersion ?? build.minSchemaVersion);
+    if (build.minSchemaVersion && build.minSchemaVersion !== limit) throw Error('Schema metadata mismatch');
+    databasePlan(options, limit);
+    return { ok: true, action: 'upgrade', dryRun: true, version: releaseVersion(build.version) };
+  }
+  return withLock(options, async () => {
+    const stagingDir = mkdtempSync(join(tensaHome, 'versions', '.payload-'));
+    const work = mkdtempSync(join(tensaHome, '.upgrade-'));
+    try {
+      const { manifest, sha256 } = await obtain(options, work, stagingDir);
+      const build = inspectPayload(stagingDir, version, manifest);
+      const limit = schemaLimit(manifest?.minSchemaVersion ?? build.minSchemaVersion);
+      if (build.minSchemaVersion && build.minSchemaVersion !== limit) throw Error('Schema metadata mismatch');
+      const database = databasePlan(options, limit);
+      const target = join(tensaHome, 'versions', build.version);
+      const existing = lstatSync(target, { throwIfNoEntry: false });
+      const treeSha256 = treeDigest(stagingDir);
+      if (existing && !force) {
+        if (!existing.isDirectory() || inspectInstalled(target, build.version, options).sha256 !== sha256 ||
+            treeDigest(target) !== treeSha256) throw Error('Version already exists with a different digest');
+      } else {
+        atomicJson(join(stagingDir, metadata), { sha256, treeSha256, minSchemaVersion: limit });
+        freezeVersionDir(stagingDir);
+        if (!existing) moveVersion(stagingDir, target);
+      }
+      const result = await activate(options, target, build.version, database, existing && force ? stagingDir : undefined);
+      await accessibility(result, options);
+      return result;
+    } finally {
+      if (existsSync(stagingDir)) removeStagingDir(stagingDir);
+      removeStagingDir(work);
+    }
+  });
+}
+
+export async function rollbackRelease(options = {}) {
+  options = releaseOptions(options);
+  const { tensaHome, toVersion, dryRun } = options;
+  const versions = join(tensaHome, 'versions');
+  const pending = dryRun && pendingDryRun(tensaHome, 'rollback');
+  if (pending) return pending;
+  function failure(code, message) {
+    const installedVersions = existsSync(versions) ? readdirSync(versions, { withFileTypes: true })
+      .filter(entry => {
+        try { return entry.isDirectory() && releaseVersion(entry.name); } catch { return false; }
+      }).map(entry => entry.name).sort() : [];
+    return { ok: false, action: 'rollback', dryRun: !!dryRun, code, message, installedVersions };
+  }
+  async function rollback() {
+    const previous = join(tensaHome, 'previous');
+    if (!toVersion && !lstatSync(previous, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return failure('no-previous-version', '没有上一版本，可用 --to 指定已安装版本。');
+    }
+    const target = toVersion ? join(versions, releaseVersion(toVersion.replace(/^v/, '')))
+      : resolve(tensaHome, readlinkSync(previous));
+    if (dirname(target) !== versions || !lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) {
+      return failure('version-not-installed', '目标版本未安装。');
+    }
+    const version = releaseVersion(basename(target));
+    const current = join(tensaHome, 'current');
+    if (existsSync(current) && realpathSync(current) === realpathSync(target)) {
+      return failure('already-current', '当前已在使用该版本。');
+    }
+    const record = existsSync(join(target, metadata)) ? readJson(join(target, metadata)) : null;
+    const limit = schemaLimit(record?.minSchemaVersion);
+    inspectInstalled(target, version, options);
+    const database = databasePlan(options, limit);
+    if (dryRun) return { ok: true, action: 'rollback', dryRun: true, version };
+    const result = await activate(options, target, version, database);
+    await accessibility(result, options);
+    return result;
+  }
+  return dryRun ? rollback() : withLock(options, rollback);
+}

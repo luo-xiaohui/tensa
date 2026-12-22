@@ -1,0 +1,404 @@
+import {setHostTabTitle} from '../shared/api.mjs';
+import {describeRecoverableError} from '../shared/diagnostics-model.mjs';
+import {createSelection,subscribeInboxTitle} from './selection.mjs';
+import {icon,PanelSettings,SettingsIndex,CopyableCommand,backendLabel} from './navigation.mjs';
+import {createSubmission} from './dispatch.mjs';
+import {createNewRunDialog} from '../shared/new-run-dialog.mjs';
+import {UiPushHub} from '../shared/push-hub.mjs';
+import React, {createElement as h} from 'react';
+import {createRoot} from 'react-dom/client';
+import {createUiKit} from '../native/bindings.mjs';
+import {ensureNativeStyles} from '../native/styles.mjs';
+import {createRpcStore,useStoreSlices} from '../native/rpc-store.mjs';
+import {createSharedWidgets} from '../native/shared.mjs';
+import {createWorkspaceView} from '../native/components/workspace.mjs';
+import {createSettingsView} from '../native/components/settings-view.mjs';
+import {pickDirectory,connect,subscribe,send,currentId,expand,embedded,openSettings,canOpenSettings,subscribeHostBinding,getHostBinding,applyHostBindingHint} from './browser.mjs';
+
+const EMBEDDED_SCOPE_STORAGE_KEY='agysub:embedded-scope-v1';
+const embeddedScopeMemory=new Map();
+function embeddedScopeKey(hostKind,hostConversationId){
+  return `${hostKind||''}:${hostConversationId||''}`;
+}
+function readEmbeddedScope(hostKind,hostConversationId){
+  if(!hostConversationId)return 'all';
+  const key=embeddedScopeKey(hostKind,hostConversationId);
+  if(embeddedScopeMemory.has(key))return embeddedScopeMemory.get(key);
+  try{
+    const raw=globalThis.localStorage?.getItem(EMBEDDED_SCOPE_STORAGE_KEY);
+    if(raw){
+      const parsed=JSON.parse(raw);
+      if(parsed && (parsed[key]==='session' || parsed[key]==='all')){
+        embeddedScopeMemory.set(key,parsed[key]);
+        return parsed[key];
+      }
+    }
+  }catch{}
+  return 'session';
+}
+function writeEmbeddedScope(hostKind,hostConversationId,scope){
+  if(!hostConversationId || (scope!=='session' && scope!=='all'))return;
+  const key=embeddedScopeKey(hostKind,hostConversationId);
+  embeddedScopeMemory.set(key,scope);
+  try{
+    const raw=globalThis.localStorage?.getItem(EMBEDDED_SCOPE_STORAGE_KEY);
+    const parsed=raw?JSON.parse(raw):{};
+    const next=parsed && typeof parsed==='object'?{...parsed,[key]:scope}:{[key]:scope};
+    globalThis.localStorage?.setItem(EMBEDDED_SCOPE_STORAGE_KEY,JSON.stringify(next));
+  }catch{}
+}
+
+let activeEmbeddedBinding=embedded?getHostBinding():{hostKind:'',hostConversationId:'',bound:false,ready:true};
+let activeEmbeddedScope=embedded && activeEmbeddedBinding.bound
+  ? readEmbeddedScope(activeEmbeddedBinding.hostKind,activeEmbeddedBinding.hostConversationId)
+  : 'session';
+if(embedded){
+  subscribeHostBinding(next=>{
+    const prevId=activeEmbeddedBinding.hostConversationId;
+    activeEmbeddedBinding=next;
+    if(next.bound && next.hostConversationId && next.hostConversationId!==prevId){
+      activeEmbeddedScope=readEmbeddedScope(next.hostKind,next.hostConversationId);
+    }else if(!next.bound){
+      activeEmbeddedScope='all';
+    }
+  });
+}
+
+const root=createRoot(document.getElementById('app'));
+const qs=new URLSearchParams(location.search);
+if(!embedded && location.pathname!=='/embed'){
+  document.documentElement?.setAttribute?.('data-surface','console');
+}
+const adapter={
+  web:true,
+  embedded,
+  currentConversationId:()=>{
+    if(!embedded)return qs.get('conversationId')||currentId()||'';
+    const b=activeEmbeddedBinding;
+    if(b.bound && b.hostConversationId && activeEmbeddedScope==='session')return b.hostConversationId;
+    return '';
+  }
+};
+const base=createUiKit({React});
+const UI={...base,Icon:props=>icon(props.name,props.size,{className:props.className,style:props.style})||h(base.Icon,props)};
+const Widgets=createSharedWidgets(UI);
+const call=(method,params)=>method==='clipboard.copy'
+  ? navigator.clipboard.writeText(params.text).then(()=>({ok:true}))
+  : send(method,params);
+const toRpcErrorReply=e=>({
+  error:e?.message||String(e||'RPC 请求失败'),
+  code:e?.code,
+  retryAfterMs:e?.retryAfterMs,
+  overlappingDirtyFiles:e?.overlappingDirtyFiles,
+  ignoredFiles:e?.ignoredFiles,
+  ignoredFileCount:e?.ignoredFileCount,
+  ignoredFilesTruncated:e?.ignoredFilesTruncated,
+  targetDirtyCount:e?.targetDirtyCount
+});
+const store=createRpcStore({getConversationId:adapter.currentConversationId,transport:wire=>{
+  const {id,method,params}=JSON.parse(wire);
+  void call(method,params).then(res=>store.receive(id,res),e=>store.receive(id,toRpcErrorReply(e)));
+}});
+store.hostScoped=embedded;
+const {SubagentWorkspaceView}=createWorkspaceView({UI,Widgets,store,adapter});
+const {SettingsView}=createSettingsView({UI,store,adapter,pickDirectory:embedded?undefined:pickDirectory});
+const NewRunDialog=createNewRunDialog({React});
+ensureNativeStyles();
+
+// Legacy alias note: 打开方式：⌘ 空格搜索「Subagents」 -> 搜索「Tensa」
+const SPOTLIGHT_OPEN_HINT='打开方式：⌘ 空格搜索「Tensa」';
+function resolveOpenCommand(_installDir=store.state.status?.installDir,flag='--open'){
+  return flag==='--settings'?'tensa settings':'tensa open';
+}
+function Workbench(){
+  useStoreSlices(React, store, ['status']);
+  const activeRuns = store.state.activeRuns || store.state.status?.activeRuns || 0;
+  const [probing,setProbing]=React.useState(false);
+  const [display,setDisplay]=React.useState({});
+  const [canList,setCanList]=React.useState(!embedded);
+  const [help,showHelp]=React.useState(false);
+  const [settings,show]=React.useState(!embedded && qs.get('tab')==='settings');
+  const [status,setStatus]=React.useState('正在连接');
+  const [authError,setAuthError]=React.useState(0);
+  const [streamDisconnected,setStreamDisconnected]=React.useState(false);
+  const [authCopied,setAuthCopied]=React.useState(false);
+  const [authCopyFailed,setAuthCopyFailed]=React.useState(false);
+  const opener=React.useRef(null);
+  const createButton=React.useRef(null);
+  const formGeneration=React.useRef(0);
+  const [loadingConfig,loading]=React.useState(false);
+  const [newRun,compose]=React.useState(false);
+  const [error,setError]=React.useState('');
+  const [selection]=React.useState(()=>createSelection({embedded:embedded||location.pathname==='/embed'}));
+  const [seed,select]=React.useState(selection.initialId);
+  const [submission]=React.useState(()=>createSubmission(store));
+  const [hostBinding,setHostBinding]=React.useState(()=>embedded?getHostBinding():{hostKind:'',hostConversationId:'',bound:false,ready:true});
+  const [embeddedScope,setEmbeddedScope]=React.useState(()=>embedded && activeEmbeddedBinding.bound
+    ? readEmbeddedScope(activeEmbeddedBinding.hostKind,activeEmbeddedBinding.hostConversationId)
+    : 'session');
+  const prevHostConvRef=React.useRef(hostBinding.bound?hostBinding.hostConversationId:'');
+  const guard=React.useRef();
+  function handleEmbeddedScopeChange(nextScope){
+    if(!embedded || (nextScope!=='session' && nextScope!=='all'))return;
+    activeEmbeddedScope=nextScope;
+    setEmbeddedScope(nextScope);
+    if(hostBinding.bound && hostBinding.hostConversationId){
+      writeEmbeddedScope(hostBinding.hostKind,hostBinding.hostConversationId,nextScope);
+    }
+  }
+  React.useEffect(()=>{
+    if(!embedded)return undefined;
+    const sync=next=>{
+      setHostBinding(next);
+      const nextId=next.bound?next.hostConversationId:'';
+      if(nextId && nextId!==prevHostConvRef.current){
+        prevHostConvRef.current=nextId;
+        const nextScope=readEmbeddedScope(next.hostKind,nextId);
+        activeEmbeddedScope=nextScope;
+        setEmbeddedScope(nextScope);
+        select('');
+        selection.remember('');
+      }else if(!nextId && prevHostConvRef.current){
+        prevHostConvRef.current='';
+        activeEmbeddedScope='all';
+        setEmbeddedScope('all');
+      }
+    };
+    sync(getHostBinding());
+    return subscribeHostBinding(sync);
+  },[]);
+  function changeTab(next){
+    show(next);
+    if(!embedded){
+      const url=new URL(location.href);
+      if(next)url.searchParams.set('tab','settings');else url.searchParams.delete('tab');
+      history.replaceState(null,'',url.pathname+url.search);
+    }
+  }
+  function returnToSessions(){
+    if(!settings)return;
+    if(guard.current)guard.current();
+    else changeTab(false);
+  }
+  async function reprobe(){
+    setProbing(true);
+    try{await store.loadProbes(true);}catch{}finally{setProbing(false);}
+  }
+  function openForm(draft={}){
+    opener.current=document.activeElement;
+    const generation=++formGeneration.current;
+    loading(true);
+    setError('');
+    compose(draft);
+    void store.loadSettings().catch(()=>{}).finally(()=>{if(formGeneration.current===generation)loading(false);});
+  }
+  function closeForm(){
+    formGeneration.current++;
+    compose(false);setError('');
+    const back=opener.current;
+    setTimeout(()=>{(back?.isConnected?back:createButton.current)?.focus?.();});
+  }
+  React.useEffect(()=>{
+    const stopTitle = !embedded && location.pathname !== '/embed' ? subscribeInboxTitle(store, setHostTabTitle) : null;
+    const hub=new UiPushHub(store);
+    let generation=0;
+    const stop=subscribe({
+      onDisplay:setDisplay,
+      onListAccess:setCanList,
+      onReady(){
+        hub.ready({refresh:!embedded});
+        const token=++generation;
+        setAuthError(0);
+        setStreamDisconnected(false);
+        setAuthCopyFailed(false);
+        setStatus('已连接');
+        void store.loadStatus().then(s=>{
+          if(generation===token)setStatus(embedded?'当前宿主':s?.standalone?'独立后台':'内置连接');
+        }).catch(()=>{});
+        if (!embedded) {
+          void store.loadSettings().catch(()=>{});
+        } else {
+          void call('panel.preferences', {}).then(pref=>{
+            if (generation!==token || !pref || typeof pref!=='object') return;
+            if ('hostConversationId' in pref || 'bound' in pref || 'hostKind' in pref) {
+              applyHostBindingHint({
+                hostKind: pref.hostKind,
+                hostConversationId: pref.hostConversationId,
+                bound: pref.bound
+              });
+            }
+            if (pref.global && typeof pref.global==='object') {
+              store.state.settings = {
+                ...(store.state.settings || {}),
+                global: { ...(store.state.settings?.global || {}), ...pref.global }
+              };
+              store.emit();
+            }
+          }).catch(()=>{});
+        }
+      },
+      onBatch(items){
+        hub.accept(items);
+      },
+      onAuthError(httpStatus){
+        generation++;
+        const code = httpStatus === 403 ? 403 : 401;
+        setAuthError(code);
+        setStreamDisconnected(false);
+        setStatus(code === 403 ? '无访问权限' : '请重新打开工作台');
+        hub.disconnected();
+      },
+      onStateChange(s){
+        if(s==='denied'||s==='read_error'){
+          generation++;
+          setAuthError(s==='denied'?403:0);
+          setStreamDisconnected(false);
+          setStatus(s==='denied'?'无访问权限':'读取失败');
+          store.handlePush({kind:'connection',ready:true});
+        }else if(s==='unauthorized'){
+          generation++;
+          setAuthError(401);
+          setStreamDisconnected(false);
+          setStatus('请重新打开工作台');
+          hub.disconnected();
+        }else if(s==='reconnecting'||s==='auth_error'){
+          generation++;
+          if(s==='auth_error'){
+            setAuthError(prev=>prev||401);
+            setStreamDisconnected(false);
+          }else{
+            setAuthError(0);
+            setStreamDisconnected(true);
+          }
+          setStatus(s==='auth_error'?'请重新打开工作台':'正在重连');
+          hub.disconnected();
+        }
+      }
+    },store);
+    return ()=>{generation++;hub.dispose();stop?.();stopTitle?.();};
+  },[]);
+  const drafts=submission.unconfirmed();
+  const openCmd=resolveOpenCommand();
+  const chooseFolder=embedded?null:async()=>{
+    const {path}=await pickDirectory();
+    if(path && (!path.startsWith('/') || /[\r\n]/.test(path))) throw Error('无法使用该路径，请另选文件夹。');
+    return path||'';
+  };
+  return h(React.Fragment,null,
+    h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':embedded},
+      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa')),
+      h('div',{className:'tabs',role:'tablist','aria-label':'主视图切换'},
+        h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?'返回会话':'会话',onClick:returnToSessions},icon('chat',14),'会话'),
+        h('button',{type:'button',role:'tab','aria-selected':settings,onClick:()=>changeTab(true)},icon('settings',14),'设置')),
+      !embedded && activeRuns > 0 && h('button',{
+        type:'button',
+        className:'active-runs',
+        'data-testid':'agysub-web-active-badge',
+        title:`${activeRuns} 个子智能体运行中`,
+        'aria-label':`${activeRuns} 个子智能体运行中`,
+        onClick:returnToSessions
+      },h('span',{className:'asub-nav-dot','aria-hidden':true}),String(activeRuns)),
+      embedded && hostBinding.bound && !['无访问权限','读取失败','请重新打开工作台','正在重连'].includes(status)
+        ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':'会话范围','data-testid':'agysub-embedded-scope'},
+            h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},'本对话'),
+            h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'本宿主全部'))
+        : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','当前宿主'].includes(status)},status),
+      embedded && display.fullscreen && h('button',{type:'button',className:'compact',title:display.expanded?'收起':'展开','aria-label':display.expanded?'收起':'展开',onClick:()=>expand().catch(()=>showHelp(true))},icon(display.expanded?'close_fullscreen':'open_in_full',15)),
+      embedded&&h('button',{type:'button',className:'compact',title:'网页版','aria-label':'网页版','aria-expanded':help,onClick:()=>showHelp(!help)},icon('external',15)),
+      !embedded&&settings&&h('button',{type:'button',disabled:probing,onClick:reprobe},icon('refresh',14),probing?'探测中…':'重新探测'),
+      !embedded&&canList&&!settings&&!adapter.readOnly&&h('button',{type:'button',className:'primary',ref:createButton,onClick:()=>openForm()},icon('add',14),'新建')),
+    !embedded&&(authError>0||streamDisconnected)&&(()=>{
+      const errCard=describeRecoverableError(
+        authError===403
+          ? {kind:'auth-403',status:403}
+          : authError===401
+            ? {kind:'auth-401',status:401}
+            : {kind:'disconnect'}
+      );
+      return h('div',{className:'asub-auth-banner',role:'alert','data-testid':'agysub-auth-banner'},
+        h('div',{className:'asub-auth-banner-copy'},
+          h('strong',{className:'asub-auth-banner-title'},errCard.title),
+          h('span',{className:'asub-auth-banner-text'},`${errCard.cause} ${errCard.nextStep}`)),
+        openCmd
+          ? h('div',{className:'asub-auth-banner-actions'},
+              h('code',{className:'asub-auth-banner-cmd',style:{userSelect:'all'}},openCmd),
+              h('button',{type:'button',className:'compact',onClick:()=>{
+                setAuthCopyFailed(false);
+                void call('clipboard.copy',{text:openCmd}).then(()=>{
+                  setAuthCopied(true);
+                  setTimeout(()=>setAuthCopied(false),1500);
+                }).catch(()=>{
+                  setAuthCopied(false);
+                  setAuthCopyFailed(true);
+                });
+              }},authCopied?'已复制':'复制打开命令'),
+              authCopyFailed&&h('small',{className:'asub-auth-copy-error',role:'status'},'浏览器不允许复制，请手动选中上方命令'))
+          : h('span',{className:'asub-auth-banner-fallback'},SPOTLIGHT_OPEN_HINT));
+    })(),
+    help&&h('div',{className:'web-help','data-testid':'agysub-web-help'},
+      h('div',{className:'web-help-head'},
+        h('span',null,openCmd?'按 ⌘ 空格搜索「Tensa」，或在终端执行':SPOTLIGHT_OPEN_HINT),
+        h('button',{type:'button',className:'web-help-close','aria-label':'关闭提示',title:'关闭',onClick:()=>showHelp(false)},icon('close',14))),
+      openCmd&&h(CopyableCommand,{text:openCmd,onCopy:t=>call('clipboard.copy',{text:t}),label:'复制命令'})),
+    !settings&&!canList&&status!=='正在连接'&&h('div',{className:'web-help',role:'status'},'暂时无法读取会话。面板会自动重试，也可打开网页版。'),
+    canList&&error&&!newRun&&h('div',{className:'alert-banner',role:'alert','data-testid':'agysub-web-error-banner'},
+      h('span',{className:'alert-banner-text'},error),
+      h('div',{className:'alert-banner-actions'},
+        h('button',{type:'button',className:'alert-banner-btn',onClick:()=>{
+          setError('');
+          void store.refreshSessions?.().catch(e=>setError(e?.message||String(e)));
+        }},'重试'),
+        h('button',{type:'button',className:'alert-banner-btn',onClick:()=>setError('')},'关闭'))),
+    canList&&!newRun&&!settings&&drafts.length>0&&h('div',{className:'receipts'},
+      h('span',null,'派发未确认，请先检查会话。'),
+      ...drafts.map((draft,i)=>h('button',{type:'button',key:i,onClick:()=>openForm(draft)},
+        '恢复填写 · '+backendLabel(draft.backend)+' · '+String(draft.prompt||'').slice(0,28)))),
+    h('section',{className:'view',hidden:settings||!canList},h(SubagentWorkspaceView,{
+      visible:!settings&&canList,initialSessionId:seed,
+      onOpenNewRunDraft:!embedded&&canList&&!adapter.readOnly?openForm:undefined,
+      onSelectionChange:id=>{selection.remember(id);if(id)select(id);},
+      conversationId:embedded?(embeddedScope==='session'&&hostBinding.bound?hostBinding.hostConversationId:''):adapter.currentConversationId(),
+      embeddedScope:embedded?embeddedScope:undefined,
+      embeddedBound:embedded?hostBinding.bound:false,
+      embeddedHostKind:embedded?hostBinding.hostKind:'',
+      onEmbeddedScopeChange:embedded?handleEmbeddedScopeChange:undefined,
+      dialogOpen:Boolean(!embedded&&newRun&&canList)
+    })),
+    settings&&(embedded?h(PanelSettings,{mark:h(UI.Icon,{name:'subagents',size:19}),send,openSettings:canOpenSettings()?openSettings:null}):
+      h('section',{className:'view asub-page settings-page'},h(SettingsIndex),h(SettingsView,{onBack:()=>changeTab(false),onNavigateSession:sid=>{if(sid){select(sid);selection.remember(sid);}changeTab(false);},registerBackGuard:f=>{guard.current=f;}}))),
+    !embedded&&newRun&&canList&&h(NewRunDialog,{
+      store,
+      surface:'web',
+      embedded,
+      draft:newRun,
+      submission,
+      pickDirectory:chooseFolder,
+      loadingConfig,
+      canSubmit:canList,
+      onClose:closeForm,
+      onSubmitted:result=>{if(result?.sessionId)select(result.sessionId);},
+      onRefreshError:setError
+    }));
+}
+connect().catch(()=>({ok:false,error:'请从本机打开工作台。'})).then(auth=>{
+  adapter.readOnly=!!auth.readOnly;
+  const landing=!embedded&&location.pathname==='/console'&&qs.get('tab')==='settings';
+  const settingsCmd=resolveOpenCommand(auth?.installDir,'--settings');
+  const openConsoleCmd=resolveOpenCommand(auth?.installDir,'--open');
+  root.render(auth.ok?h(Workbench):landing?h('div',{className:'locked settings-gate'},
+    h('section',null,
+      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa 设置')),
+      h('h1',null,'在这台 Mac 上打开设置'),
+      h('p',null,'本机应用将在新标签页打开完整工作台，你可以在那里修改四个后端的配置。'),
+      h('a',{href:'tensa://settings',className:'utility'},icon('external',15),'启动 Tensa 设置'),
+      h('p',null,'没有响应时，按 ⌘ 空格搜索「Tensa」后点「设置」。'),
+      settingsCmd&&h('details',{className:'web-details'},
+        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'终端打开方式'),
+        h(CopyableCommand,{text:settingsCmd,label:'复制命令'}))
+    )):h('div',{className:'locked'},
+    h('section',null,
+      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa 工作台')),
+      h('p',null,auth.error),
+      h('p',{className:'locked-hint'},openConsoleCmd?'按 ⌘ 空格搜索「Tensa」，或在终端执行':SPOTLIGHT_OPEN_HINT),
+      openConsoleCmd&&h(CopyableCommand,{text:openConsoleCmd,label:'复制命令'}))));
+});

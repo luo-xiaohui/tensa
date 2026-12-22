@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "core": {
+      "command": "/bin/sh",
+      "args": ["${PLUGIN_ROOT}/scripts/run-node.sh", "${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

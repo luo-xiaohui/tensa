@@ -1,0 +1,66 @@
+{
+  "build": {
+    "exe_sha256": "ceaf265ca2dfbea9cb2b548b5fde182ca96ad46e6d146b13323ef91b4f96812b",
+    "git_sha": "ea6ca39d49e3337f21ac71e08587926f2393f55d",
+    "version": "0.77.0"
+  },
+  "checks": [
+    {
+      "message": "cua-driver 0.77.0",
+      "name": "binary_version",
+      "status": "pass"
+    },
+    {
+      "message": "Skipped by include/skip filter.",
+      "name": "platform_supported",
+      "status": "skip"
+    },
+    {
+      "message": "MCP session is active.",
+      "name": "session_active",
+      "status": "pass"
+    },
+    {
+      "data": {
+        "bundle_identifier": "com.trycua.driver",
+        "executable_path": "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+        "identity_source": "current_process"
+      },
+      "message": "Bundle is com.trycua.driver.",
+      "name": "bundle_identity",
+      "status": "pass"
+    },
+    {
+      "data": {
+        "bundle_identifier": "com.trycua.driver"
+      },
+      "message": "Accessibility is granted.",
+      "name": "tcc_accessibility",
+      "status": "pass"
+    },
+    {
+      "message": "Skipped by include/skip filter.",
+      "name": "tcc_screen_recording",
+      "status": "skip"
+    },
+    {
+      "message": "AX is trusted and reachable.",
+      "name": "ax_capability",
+      "status": "pass"
+    },
+    {
+      "message": "Skipped by include/skip filter.",
+      "name": "screen_capture_capability",
+      "status": "skip"
+    },
+    {
+      "message": "No invalid WindowServer connection observed.",
+      "name": "windowserver_connection",
+      "status": "pass"
+    }
+  ],
+  "driver_version": "0.77.0",
+  "overall": "ok",
+  "platform": "darwin",
+  "schema_version": "1"
+}

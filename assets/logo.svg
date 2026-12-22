@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="Tensa">
+  <path d="M12 5 4.5 18h15Z" stroke="#9297a3" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="12" cy="5" r="3.75" fill="#d97757"/>
+  <circle cx="4.5" cy="18" r="3.75" fill="#2563eb"/>
+  <circle cx="19.5" cy="18" r="3.75" fill="#10a37f"/>
+</svg>

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+sidecars/core/main.mjs
+release/
+coverage/
+.DS_Store
+*.log
+*.tar.gz
+*.tgz
+*.tmp.*
+.env
+.env.*
+.vscode/
+.idea/

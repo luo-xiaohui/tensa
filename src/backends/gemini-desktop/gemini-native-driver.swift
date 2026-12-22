@@ -1,0 +1,3478 @@
+// Gemini Desktop native AX driver (prototype).
+//
+// Usage: gemini-native-driver <command>   (JSON arguments on stdin, JSON result on stdout)
+//   self-test                       pure logic checks + a synthetic tree (never touches AX)
+//   snapshot {pid, windowId, maxElements}
+//   discover                        read-only window enumeration (raw AX facts, no sorting)
+//   send     {pid, windowId, mode:"new"|"reply", convId, text, modelLabel, expectedTitle, shortTag, taskRoot, expectAttachments, switchModel?, allowFocus?, skipPrep?, expectFolder?}
+//   prepare       {pid, windowId, mode, model?, priorFolder?, connectFolder?, requireFolder?, ...}
+//   paste-image   {pid, windowId, mode, baselineAttachments, baselineAttachmentKeys?, expectFolder?, ...}
+//   detach-folder {pid, windowId, convId, folder, ...}
+//   stop     {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?}
+//   inspect  {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?, onlyWhenBackground?}
+//   probe                           read-only, no prompt or launch
+//   observe  {pid, parentPid, windowId, intervalMs, durationMs, maxElements, debounceMs, maxWaitMs}
+//            One JSON line on stdin, then keep stdin open for the lifetime of the NDJSON stream.
+//
+// Safety contract (mirrors CuaGeminiDriver):
+//   * Only write into a verified empty composer. After any attempted mutation, never allow
+//     fallback, even when AX reports a timeout. Never clear a possibly user-edited draft.
+//   * Once AXPress on Send is attempted, any non-confirmed outcome is sendState "unknown"; the
+//     helper never presses Send twice and never re-types the prompt.
+//   * Approval controls are only reported, never pressed.
+//
+// The tree is rendered in the same "- [i] AXRole (label) [id=... selected disabled]" line format the
+// cua-driver produces, so Node reuses parseSidebar / parseConversationState / countAttachmentMarkers.
+
+import ApplicationServices
+import Cocoa
+import Darwin
+
+// MARK: - Pure model
+
+struct NodeInfo {
+    var role = ""
+    var label = ""
+    var ident = ""
+    var value = ""
+    var help = ""
+    var enabled = true
+    var enabledExplicit = true
+    var selected = false
+    var inSidebar = false
+    var title = ""
+    var desc = ""
+    var actions: [String] = []
+    var inHistory = false
+    var inMenu = false
+    var nestedMenu = false
+    var parent = -1
+}
+
+func oneLine(_ s: String, limit: Int = 300) -> String {
+    let flat = s.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespaces)
+    return flat.count > limit ? String(flat.prefix(limit)) + "…" : flat
+}
+
+func renderLine(_ index: Int, _ n: NodeInfo) -> String {
+    var line = "- [\(index)] \(n.role)"
+    if !n.label.isEmpty { line += " (\(oneLine(n.label)))" }
+    var attrs: [String] = []
+    if !n.ident.isEmpty { attrs.append("id=\(n.ident)") }
+    if n.selected { attrs.append("selected") }
+    if !n.enabled { attrs.append("disabled") }
+    // Same help="..." attribute the cua tree carries, so Node's folderControls() sees folder chips.
+    if !n.help.isEmpty && n.role == "AXButton" && !n.ident.hasPrefix("sidebar.") {
+        attrs.append("help=\"" + oneLine(n.help, limit: 120).replacingOccurrences(of: "\"", with: "'") + "\"")
+    }
+    if !attrs.isEmpty { line += " [" + attrs.joined(separator: " ") + "]" }
+    return line
+}
+
+func norm(_ s: String) -> String {
+    s.trimmingCharacters(in: CharacterSet(charactersIn: " …."))
+        .lowercased()
+}
+
+let sendLabels: Set<String> = ["send", "send message", "发送", "发送消息"]
+let stopLabelSet: Set<String> = ["stop", "stop response", "stop generating", "停止", "停止回应", "停止回复", "停止回答", "停止生成", "停止响应"]
+let newChatLabels: Set<String> = ["new chat", "new task", "发起新对话", "新对话", "新任务"]
+let taskPlaceholders = ["assign a task", "describe a task", "分配任务", "描述任务", "输入任务", "描述一项任务"]
+let replyPlaceholders = ["what's next?", "what’s next?", "ask gemini", "reply", "接下来做什么", "接下来要做什么",
+                         "问问 gemini", "询问 gemini", "向 gemini 提问", "回复", "输入回复", "输入消息", "发送消息"]
+
+func isSendButton(_ n: NodeInfo) -> Bool {
+    n.role == "AXButton" && !n.ident.hasPrefix("sidebar.") && (n.ident == "send_button" || sendLabels.contains(norm(n.label)))
+}
+func isStopButton(_ n: NodeInfo) -> Bool {
+    n.role == "AXButton" && !n.ident.hasPrefix("sidebar.") && (n.ident == "stop_button" || stopLabelSet.contains(norm(n.label)))
+}
+func isNewChatButton(_ n: NodeInfo) -> Bool {
+    guard n.role == "AXButton", !n.ident.hasPrefix("sidebar.conversation.") else { return false }
+    return n.ident == "new_chat_button" || n.ident == "sidebar.new_chat"
+        || (!n.ident.hasPrefix("sidebar.") && newChatLabels.contains(norm(n.label)))
+}
+func isComposer(_ n: NodeInfo, mode: String) -> Bool {
+    guard n.role == "AXTextArea" else { return false }
+    let l = norm(n.label)
+    let list = mode == "new" ? taskPlaceholders : taskPlaceholders + replyPlaceholders
+    return list.contains { l.hasPrefix(norm($0)) }
+}
+// Compile once even in -Onone builds. Dynamic marker values are compared literally.
+let folderPattern = try! NSRegularExpression(pattern: #"Remove this selection|移除此选择|移除此选项|移除所选"#)
+let attachmentIDPattern = try! NSRegularExpression(pattern: #"attach(ment)?[_-]?(chip|item|preview|thumbnail|remove)|thumbnail|file[_-]?chip|image[_-]?preview|media[_-]?preview"#)
+let attachmentLabelPattern = try! NSRegularExpression(pattern: #"\.(png|jpe?g|webp|gif|pdf|heic|heif|tiff?|bmp|avif)\b|preview attachment|预览附件|pasted image|粘贴的图|粘贴图像|^(remove|delete|删除|移除)\s*(file|image|photo|attachment|文件|图片|图像|照片|附件)"#)
+let uploadPattern = try! NSRegularExpression(pattern: #"(?i)\b(uploading|processing (image|file))\b|正在上传|上传中|正在处理(图片|文件)"#)
+let attachmentErrorPattern = try! NSRegularExpression(pattern: #"(?i)(upload|paste|attachment) failed|(failed to|couldn[’']t|could not|unable to|cannot) (upload|attach|paste)|file (type )?(is )?not supported|unsupported file|(file|image) (is )?too large|(上传|粘贴|附加)失败|无法(附加|上传|粘贴)|不支持(此|该|这种)?(文件|图片|图像|格式)|(文件|图片)过大"#)
+let conversationPattern = try! NSRegularExpression(pattern: #"\Asidebar\.conversation\.[A-Za-z0-9_-]+\z"#)
+let turnPattern = try! NSRegularExpression(pattern: #"/turn-[0-9]+-[a-fA-F0-9]+/TASK\.md(?![\p{L}\p{N}_./-])"#)
+let tagPattern = try! NSRegularExpression(pattern: #"\[GD:([A-Za-z0-9_:-]+)\]"#)
+
+extension NSRegularExpression {
+    func matchesAny(_ text: String) -> Bool {
+        firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+}
+
+let conversationPrefix = "sidebar.conversation."
+func conversationID(_ ident: String) -> String? {
+    guard ident.hasPrefix(conversationPrefix), conversationPattern.matchesAny(ident) else { return nil }
+    return String(ident.dropFirst(conversationPrefix.count))
+}
+func isConversationButton(_ n: NodeInfo) -> Bool {
+    n.role == "AXButton" && n.ident.hasPrefix(conversationPrefix)
+}
+
+enum SelectionSource: String { case outline, button, both }
+enum SelectionState: Equatable {
+    case selected(id: String, source: SelectionSource)
+    case none
+    case conflict(reason: String)
+    case unknown(reason: String)
+
+    var id: String? {
+        if case .selected(let id, _) = self { return id }
+        return nil
+    }
+    var name: String {
+        switch self {
+        case .selected: return "selected"
+        case .none: return "none"
+        case .conflict: return "conflict"
+        case .unknown: return "unknown"
+        }
+    }
+    var reliable: Bool { self == .none || id != nil }
+}
+
+struct OutlineSelection {
+    var rows = 0
+    var ids = Set<String>()
+    var incomplete = false
+}
+
+func resolveSelection(_ nodes: [NodeInfo], outline: OutlineSelection = OutlineSelection(),
+                      complete: Bool = true) -> SelectionState {
+    guard complete else { return .unknown(reason: "tree-incomplete") }
+    if outline.rows > 1 || outline.ids.count > 1 { return .conflict(reason: "multiple-outline-selections") }
+    let buttons = nodes.filter { isConversationButton($0) && $0.selected }
+    if buttons.count > 1 { return .conflict(reason: "multiple-selected-buttons") }
+    let button = buttons.first.flatMap { conversationID($0.ident) }
+    if !buttons.isEmpty && button == nil { return .unknown(reason: "invalid-conversation-id") }
+    if outline.rows > 0 {
+        guard !outline.incomplete, let id = outline.ids.first else { return .unknown(reason: "unresolved-outline-row") }
+        if let button, button != id { return .conflict(reason: "outline-button-disagreement") }
+        return .selected(id: id, source: button == nil ? .outline : .both)
+    }
+    if let button { return .selected(id: button, source: .button) }
+    return .none
+}
+
+func projectSelection(_ state: SelectionState, onto nodes: inout [NodeInfo]) {
+    let target = state.id.map { conversationPrefix + $0 }
+    let rows = nodes.indices.filter { isConversationButton(nodes[$0]) }
+    let matches = rows.filter { nodes[$0].ident == target }
+    for i in rows { nodes[i].selected = matches.count == 1 && matches.first == i }
+}
+
+/// Composer value as typed by the user. A value equal to the placeholder counts as empty.
+func draftText(_ n: NodeInfo) -> String {
+    let v = n.value.trimmingCharacters(in: .whitespacesAndNewlines)
+    return norm(v) == norm(n.label) ? "" : v
+}
+func folderBaseName(_ s: String) -> String {
+    let path = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return path.split(separator: "/").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+}
+func normalizedFolderPath(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return "" }
+    if s == "~" {
+        s = NSHomeDirectory()
+    } else if s.hasPrefix("~/") {
+        s = NSHomeDirectory() + String(s.dropFirst())
+    }
+    while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+    if s.hasPrefix("/") {
+        let resolved = URL(fileURLWithPath: s).resolvingSymlinksInPath().path
+        if !resolved.isEmpty { return resolved }
+    }
+    return s
+}
+
+struct FolderState {
+    var count = 0
+    var hasDisabledRemove = false
+    var removeIndex: Int?
+    var pickerIndex: Int?
+    var chipIndex: Int?
+    var chipLabel = ""
+    var state: String {
+        if hasDisabledRemove { return "disabled-remove" }
+        if count == 0 { return "absent" }
+        return count == 1 && !folderBaseName(chipLabel).isEmpty && pickerIndex == nil ? "connected" : "ambiguous"
+    }
+    func refusal(expecting folder: String) -> String? {
+        if hasDisabledRemove { return "folder-remove-disabled" }
+        if folder.isEmpty { return count == 0 ? nil : "folder-present" }
+        guard state == "connected" else { return "folder-mismatch" }
+        if chipLabel.hasPrefix("/") || chipLabel.hasPrefix("~/") {
+            return normalizedFolderPath(chipLabel) == normalizedFolderPath(folder) ? nil : "folder-mismatch"
+        }
+        return folderBaseName(chipLabel) == folderBaseName(folder) ? nil : "folder-mismatch"
+    }
+}
+
+func isFolderChip(_ n: NodeInfo) -> Bool {
+    guard n.role == "AXButton", !n.inSidebar, !n.ident.hasPrefix("sidebar.") else { return false }
+    return ["remove", "移除", "删除"].contains(norm(n.label))
+        && (folderPattern.matchesAny(n.help) || folderPattern.matchesAny(n.desc))
+}
+
+let pickerLabels: Set<String> = ["folders", "文件夹", "已连接的文件夹"]
+func folderState(in nodes: [NodeInfo]) -> FolderState {
+    var result = FolderState()
+    for (i, n) in nodes.enumerated() where n.role == "AXButton" && !n.inSidebar && !n.ident.hasPrefix("sidebar.") && !n.inMenu {
+        if isFolderChip(n) {
+            if !n.enabled { result.hasDisabledRemove = true; continue }
+            result.count += 1
+            result.removeIndex = i
+            result.chipIndex = nil
+            result.chipLabel = ""
+        } else if n.enabled {
+            if result.count == 1 && result.chipIndex == nil && !n.label.isEmpty {
+                result.chipIndex = i
+                result.chipLabel = n.label
+            }
+            if result.pickerIndex == nil && [n.label, n.desc, n.help].contains(where: { pickerLabels.contains(norm($0)) }) {
+                result.pickerIndex = i
+            }
+        }
+    }
+    return result
+}
+
+func isAttachmentChip(_ n: NodeInfo) -> Bool {
+    guard !n.inSidebar, !n.inMenu, !n.ident.hasPrefix("sidebar.") else { return false }
+    if attachmentIDPattern.matchesAny(n.ident.lowercased()) { return true }
+    return n.role == "AXButton" && [n.label, n.desc, n.help].contains {
+        !$0.isEmpty && attachmentLabelPattern.matchesAny($0.lowercased())
+    }
+}
+func attachmentChipIndices(in nodes: [NodeInfo], folder: FolderState? = nil) -> [Int] {
+    let chip = (folder ?? folderState(in: nodes)).chipIndex
+    return nodes.indices.filter { $0 != chip && isAttachmentChip(nodes[$0]) }
+}
+func attachmentIdentityKeys(in nodes: [NodeInfo], folder: FolderState? = nil) -> [String] {
+    attachmentChipIndices(in: nodes, folder: folder).map { i in
+        let n = nodes[i]
+        let help = n.help.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !help.isEmpty { return help }
+        for raw in [n.title, n.desc, n.label, n.ident] {
+            let key = normalizedLabel(raw)
+            if !key.isEmpty { return key }
+        }
+        return ""
+    }
+}
+func containsAllAttachmentKeys(baseline: [String], current: [String]) -> Bool {
+    guard baseline.count <= current.count else { return false }
+    var counts: [String: Int] = [:]
+    for key in current { counts[key, default: 0] += 1 }
+    for key in baseline {
+        guard let count = counts[key], count > 0 else { return false }
+        counts[key] = count - 1
+    }
+    return true
+}
+func sameAttachmentKeys(_ expected: [String], _ current: [String]) -> Bool {
+    expected.count == current.count && containsAllAttachmentKeys(baseline: expected, current: current)
+}
+
+// Never scan typed text or conversation headings. A status may precede the textarea
+// in its own control group, or follow the composer in the flattened AX traversal.
+func attachmentStatus(in nodes: [NodeInfo]) -> (busy: Bool, error: String?) {
+    let composer = nodes.firstIndex { isComposer($0, mode: "reply") && !$0.inSidebar }
+    let parent = composer.map { nodes[$0].parent } ?? -1
+    var busy = false
+    var error: String?
+    var inInput = false
+    for (i, n) in nodes.enumerated() {
+        if n.role == "AXHeading" { inInput = false }
+        guard !n.inSidebar, !n.inHistory, !n.inMenu, !n.ident.hasPrefix("sidebar.") else { continue }
+        if i == composer { inInput = true }
+        let indicator = n.role == "AXProgressIndicator" || n.role == "AXBusyIndicator"
+        guard i == composer || indicator || ["AXStaticText", "AXButton", "AXGroup", "AXImage", "AXAlert"].contains(n.role) else { continue }
+        let id = n.ident.lowercased()
+        let marked = id.contains("upload") || id.contains("attachment") || id.contains("composer") || id.contains("chat-input")
+        if !inInput && (marked || (n.role == "AXButton" && isAttachmentChip(n))) { inInput = true }
+        guard inInput || (parent >= 0 && parent == n.parent) || n.role == "AXAlert" else { continue }
+        if indicator { busy = true }
+        let texts = i == composer ? [n.help] : [n.label, n.desc, n.help, n.value]
+        for text in texts where !text.isEmpty {
+            if error == nil, let match = attachmentErrorPattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let range = Range(match.range, in: text) { error = String(text[range]) }
+            if uploadPattern.matchesAny(text) { busy = true }
+        }
+    }
+    return (busy, error)
+}
+func detectUploadBusy(in nodes: [NodeInfo]) -> Bool { attachmentStatus(in: nodes).busy }
+func detectAttachmentError(in nodes: [NodeInfo]) -> String? { attachmentStatus(in: nodes).error }
+func mediaGuard(_ nodes: [NodeInfo], expectAttachments: Int, expectFolder: String, countError: String) -> String? {
+    let folder = folderState(in: nodes)
+    if let code = folder.refusal(expecting: expectFolder) { return code }
+    let status = attachmentStatus(in: nodes)
+    if status.error != nil { return "attachment-error" }
+    if status.busy { return "attachment-uploading" }
+    return attachmentChipIndices(in: nodes, folder: folder).count == expectAttachments ? nil : countError
+}
+
+// A match indexes the exact LiveTree whose AX handles are used for the action.
+enum MenuMatch: Equatable { case found(Int), disabled(Int), ambiguous, notFound }
+typealias FolderMenuMatch = MenuMatch
+typealias ContextPasteMatch = MenuMatch
+func menuMatch(_ nodes: [NodeInfo], requireExplicitEnabled: Bool = false, matches: (NodeInfo) -> Bool) -> MenuMatch {
+    let indices = nodes.indices.filter {
+        let n = nodes[$0]
+        return n.role == "AXMenuItem" && (n.parent < 0 || n.inMenu) && matches(n)
+    }
+    guard let i = indices.first else { return .notFound }
+    guard indices.count == 1 else { return .ambiguous }
+    let n = nodes[i]
+    let ok = n.enabled && (!requireExplicitEnabled || n.enabledExplicit) && n.actions.contains("AXPress")
+    return ok ? .found(i) : .disabled(i)
+}
+func findFolderMenuItem(in menuNodes: [NodeInfo], folderName: String) -> FolderMenuMatch {
+    let name = folderBaseName(folderName)
+    let wantPath = normalizedFolderPath(folderName)
+    let requireFullPath = wantPath.hasPrefix("/")
+    return menuMatch(menuNodes, requireExplicitEnabled: false) { n in
+        let title = n.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, n.ident != "performAction",
+              !["add new folder", "添加新文件夹"].contains(norm(title.isEmpty ? n.label : title)) else { return false }
+        if requireFullPath {
+            let itemPath = normalizedFolderPath(n.value)
+            guard itemPath.hasPrefix("/"), itemPath == wantPath else { return false }
+            return title.isEmpty || title == name
+        }
+        return title == name || folderBaseName(n.value) == name
+    }
+}
+func isPasteTitle(_ n: NodeInfo) -> Bool {
+    n.role == "AXMenuItem" && ["paste", "粘贴"].contains(n.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
+func findContextPasteItem(in menuNodes: [NodeInfo]) -> ContextPasteMatch {
+    menuMatch(menuNodes, requireExplicitEnabled: true, matches: isPasteTitle)
+}
+
+func clampedMaxElements(_ value: Int) -> Int { min(4000, max(1, value)) }
+
+func treeComplete(timedOut: Bool, truncated: Bool, ioError: Bool = false) -> Bool {
+    !timedOut && !truncated && !ioError
+}
+
+// New-task (Gemini "Task" mode) identity. Mirrors cua-driver NEW_TASK_PREP: window title "New chat",
+// then the Task mode button (id=chat-input-mode-assign) turns the "Ask Gemini" chat composer into
+// "Assign a task". We never type into a plain chat composer in "new" mode.
+let newChatTitles: Set<String> = ["new chat", "新建对话", "新对话"]
+func windowTitle(_ nodes: [NodeInfo]) -> String {
+    guard let w = nodes.first(where: { $0.role == "AXWindow" }) else { return "" }
+    if let r = w.label.range(of: " — ") { return String(w.label[r.upperBound...]).trimmingCharacters(in: .whitespaces) }
+    return w.label.trimmingCharacters(in: .whitespaces)
+}
+func isNewChatWindow(_ nodes: [NodeInfo]) -> Bool { newChatTitles.contains(norm(windowTitle(nodes))) }
+func isTaskModeButton(_ n: NodeInfo) -> Bool {
+    n.role == "AXButton" && n.enabled && n.ident == "chat-input-mode-assign" && ["task", "任务"].contains(norm(n.label))
+}
+/// "Neon High, Choose model" -> "Neon High"
+func modelName(_ label: String) -> String {
+    String(label.split(whereSeparator: { $0 == "," || $0 == "，" }).first ?? "").trimmingCharacters(in: .whitespaces)
+}
+func normalizedLabel(_ label: String) -> String {
+    label.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
+}
+func isModelSelectorButton(_ n: NodeInfo) -> Bool {
+    guard ["AXButton", "AXPopUpButton", "AXMenuButton"].contains(n.role),
+          !n.ident.hasPrefix("sidebar."), !n.inSidebar else { return false }
+    if n.ident == "tab_stop_model_selector" { return true }
+    let label = normalizedLabel(n.label)
+    return [", choose model", "，选择模型", "，切换模型"].contains { label.hasSuffix($0) }
+}
+func modelSelectors(_ nodes: [NodeInfo]) -> [Int] {
+    let matches = nodes.indices.filter { isModelSelectorButton(nodes[$0]) }
+    let preferred = matches.filter { nodes[$0].ident == "tab_stop_model_selector" }
+    return preferred.isEmpty ? matches : preferred
+}
+func currentModel(_ nodes: [NodeInfo]) -> String? {
+    let indices = modelSelectors(nodes)
+    guard indices.count == 1 else { return nil }
+    return modelName(nodes[indices[0]].label)
+}
+func modelMatches(_ current: String?, _ want: String) -> Bool {
+    want.isEmpty || current.map { normalizedLabel($0) == normalizedLabel(want) } == true
+}
+
+enum ModelOption: Equatable {
+    case found(index: Int, selected: Bool)
+    case quotaLimited(detail: String)
+    case failure(String)
+}
+private func modelTierHints(for desired: String) -> [String] {
+    if desired.contains("neon") || desired.contains("pro") {
+        return ["deeper analysis", "深入分析", "深度分析"]
+    }
+    if desired.contains("helium") || desired.contains("flash") || desired.contains("fast") {
+        return ["everyday help", "日常帮助", "日常助手"]
+    }
+    if desired.contains("carbon") || desired.contains("code") {
+        return ["code & complex work", "代码与复杂工作"]
+    }
+    return []
+}
+private func isQuotaLimitMenuLabel(_ label: String) -> Bool {
+    label.contains("limit resets") || label.contains("usage limit") || label.contains("quota")
+        || label.contains("额度重置") || label.contains("用量上限") || label.contains("限制将于")
+        || label.contains("使用上限") || label.contains("额度已用完") || label.contains("配额")
+}
+func findModelMenuOption(_ nodes: [NodeInfo], want: String) -> ModelOption {
+    let desired = normalizedLabel(want)
+    let matches = nodes.indices.filter { i in
+        let n = nodes[i]
+        guard !desired.isEmpty, ["AXButton", "AXMenuItem", "AXRadioButton"].contains(n.role) else { return false }
+        let label = normalizedLabel(n.label)
+        if label == desired { return true }
+        guard let comma = label.lastIndex(where: { $0 == "," || $0 == "，" }) else { return false }
+        return normalizedLabel(String(label[label.index(after: comma)...])) == desired
+    }
+    guard let i = matches.first else {
+        let hints = modelTierHints(for: desired)
+        let quotaCandidates = nodes.filter { n in
+            ["AXButton", "AXMenuItem", "AXRadioButton"].contains(n.role)
+                && !n.enabled
+                && isQuotaLimitMenuLabel(normalizedLabel(n.label))
+        }
+        if let tierHit = quotaCandidates.first(where: { n in
+            let l = normalizedLabel(n.label)
+            return hints.contains(where: { l.contains($0) })
+        }) {
+            return .quotaLimited(detail: tierHit.label)
+        }
+        if quotaCandidates.count == 1, let single = quotaCandidates.first {
+            return .quotaLimited(detail: single.label)
+        }
+        return .failure("model-not-found")
+    }
+    guard matches.count == 1 else { return .failure("model-option-ambiguous") }
+    guard nodes[i].enabled else {
+        if isQuotaLimitMenuLabel(normalizedLabel(nodes[i].label)) {
+            return .quotaLimited(detail: nodes[i].label)
+        }
+        return .failure("model-option-disabled")
+    }
+    return .found(index: i, selected: nodes[i].selected)
+}
+
+/// Is it safe to press the Task mode button? nil = yes. Protection reasons are not fallback-safe.
+func taskSwitchGate(_ nodes: [NodeInfo], complete: Bool, selection: SelectionState) -> String? {
+    guard complete else { return "tree-incomplete" }
+    guard isNewChatWindow(nodes) else { return "title-changed" }
+    guard selection == .none else { return "conversation-changed" }
+    guard !nodes.contains(where: isStopButton) else { return "conversation-busy" }
+    let inputs = nodes.filter { isComposer($0, mode: "reply") }
+    guard inputs.count == 1 else { return "composer-unverified" }
+    guard inputs[0].value.isEmpty else { return "draft-present" }
+    if let g = composerGuard(nodes, expectAttachments: 0) { return g }
+    return nodes.contains(where: isTaskModeButton) ? nil : "task-mode-missing"
+}
+/// New-task identity checked before writing and again right before pressing Send.
+func newTaskGate(_ nodes: [NodeInfo], wantModel: String, selection: SelectionState) -> String? {
+    guard isNewChatWindow(nodes) else { return "title-changed" }
+    guard selection == .none else { return "conversation-changed" }
+    guard nodes.contains(where: { isComposer($0, mode: "new") }) else { return "task-mode-lost" }
+    return modelMatches(currentModel(nodes), wantModel) ? nil : "model-mismatch"
+}
+let protectionCodes: Set<String> = ["composer-ambiguous", "composer-draft-or-unknown", "composer-unverified", "draft-present", "attachment-present", "folder-present",
+                                    "folder-mismatch", "folder-remove-disabled", "attachment-uploading", "attachment-error"]
+
+func promptMarker(_ text: String) -> String? {
+    guard let match = tagPattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+          let range = Range(match.range, in: text) else { return nil }
+    return String(text[range])
+}
+
+func ownsDraft(original: String?, written: String, current: String?, verified: Bool, sendAttempted: Bool) -> Bool {
+    original == "" && verified && !sendAttempted && promptMarker(written) != nil
+        && current?.utf8.elementsEqual(written.utf8) == true
+}
+
+func newTaskEvidence(_ nodes: [NodeInfo], marker: String?, beforeIds: Set<String>,
+                     selectedId: String?) -> (tagged: Bool, newSelected: Bool) {
+    let rows = nodes.filter { row in
+        guard isConversationButton(row), let id = conversationID(row.ident) else { return false }
+        return !beforeIds.contains(id)
+    }
+    let title = windowTitle(nodes)
+    let tagged = marker.map { tag in title.contains(tag) || rows.contains { $0.label.contains(tag) } } ?? false
+    let newSelected = !title.isEmpty && !isNewChatWindow(nodes) && rows.count == 1
+        && conversationID(rows[0].ident) == selectedId
+        && promptMarker(rows[0].label) == nil && promptMarker(title) == nil
+    return (tagged, newSelected)
+}
+
+func sendConfirmed(pressed: Bool, started: Bool, emptied: Bool, elapsed: TimeInterval,
+                   newTask: Bool = false, tagged: Bool = false, newConversationSelected: Bool = false) -> Bool {
+    let settled = pressed && emptied && elapsed > 0.3
+    return newTask ? tagged || (settled && newConversationSelected) : started || settled
+}
+
+func interactiveWindow(_ width: Int, _ height: Int, _ minimized: Bool?) -> Bool {
+    // Keep the standalone helper safe even with an older caller (window-state.mjs).
+    width > 240 && height > 240 && minimized == false
+}
+
+/// Pre-press gate after our text is written. nil = ready; otherwise the reason. Pure for self-test.
+func sendGate(_ nodes: [NodeInfo], complete: Bool, selection: SelectionState, mode: String, convId: String, text: String,
+              expectAttachments: Int, expectFolder: String = "", composerIndex: Int?, sameComposer: Bool,
+              controlsComplete: Bool = false) -> String? {
+    guard complete else { return controlsComplete ? "conversation-too-long" : "tree-incomplete" }
+    guard let ci = composerIndex, sameComposer else { return "composer-changed" }
+    guard nodes[ci].value.utf8.elementsEqual(text.utf8) else { return "text-changed" }
+    if let code = mediaGuard(nodes, expectAttachments: expectAttachments, expectFolder: expectFolder,
+                             countError: "attachments-changed") { return code }
+    guard mode == "new" ? selection == .none : selection.id == convId else { return "conversation-changed" }
+    guard nodes.first(where: isStopButton) == nil else { return "conversation-busy" }
+    guard let si = nodes.firstIndex(where: isSendButton) else { return "send-missing" }
+    return nodes[si].enabled ? nil : "send-disabled"
+}
+
+/// Draft/attachment guard on the composer currently on screen (any mode). nil = clean.
+func composerGuard(_ nodes: [NodeInfo], expectAttachments: Int, expectFolder: String = "") -> String? {
+    if let c = nodes.firstIndex(where: { isComposer($0, mode: "reply") }), !draftText(nodes[c]).isEmpty { return "draft-present" }
+    return mediaGuard(nodes, expectAttachments: expectAttachments, expectFolder: expectFolder, countError: "attachment-present")
+}
+
+/// Post-press evidence; incomplete trees never count as evidence.
+func sendEvidence(_ nodes: [NodeInfo], complete: Bool) -> (started: Bool, emptied: Bool) {
+    guard complete else { return (false, false) }
+    let c = nodes.firstIndex { isComposer($0, mode: "reply") }
+    return (nodes.contains(where: isStopButton), c.map { draftText(nodes[$0]).isEmpty } ?? false)
+}
+
+let approvalIdPattern = try! NSRegularExpression(
+    pattern: #"^(?:(?:tool[_-]?(?:approval|permission)|approval|permission|consent)[._-])?(?:always[_-]allow|allow[_-]always|allow|approve)(?:[_-](?:once|button))?$"#,
+    options: [.caseInsensitive]
+)
+let approvalLabelPrefixes = [
+    "allow once", "allow this time", "always allow", "allow",
+    "允许一次", "允许本次", "仅允许一次", "始终允许", "允许", "approve", "批准", "同意"
+]
+func isPendingApprovalControl(_ n: NodeInfo) -> Bool {
+    guard n.role == "AXButton", n.enabled, !n.inSidebar, !n.ident.hasPrefix("sidebar.") else { return false }
+    if !n.ident.isEmpty && approvalIdPattern.matchesAny(n.ident) { return true }
+    let l = norm(n.label)
+    return approvalLabelPrefixes.contains { prefix in
+        l == prefix || l.hasPrefix(prefix + ",") || l.hasPrefix(prefix + "，")
+    }
+}
+func hasPendingApproval(_ nodes: [NodeInfo]) -> Bool {
+    nodes.contains(where: isPendingApprovalControl)
+}
+
+/// Stop decision from one tree: "incomplete" | "not-selected" | "press" | "already-stopped" | "idle-unverified".
+func stopDecision(_ nodes: [NodeInfo], complete: Bool, selection: SelectionState, convId: String,
+                  controlsComplete: Bool = false) -> String {
+    guard complete || controlsComplete else { return "incomplete" }
+    guard !convId.isEmpty, selection.id == convId else { return "not-selected" }
+    if nodes.contains(where: isStopButton) { return "press" }
+    if !complete && hasPendingApproval(nodes) { return "idle-unverified" }
+    return nodes.contains(where: { isComposer($0, mode: "reply") }) ? "already-stopped" : "idle-unverified"
+}
+
+func stopIdleConfirmed<E>(first: ScannedTree<E>, second: ScannedTree<E>?, elapsedMs: Int, convId: String) -> Bool {
+    if first.complete {
+        return stopDecision(first.nodes, complete: true, selection: first.selection, convId: convId) == "already-stopped"
+    }
+    guard first.controlsComplete,
+          !hasPendingApproval(first.nodes),
+          stopDecision(first.nodes, complete: false, selection: first.selection, convId: convId, controlsComplete: true) == "already-stopped",
+          elapsedMs >= 800,
+          let second,
+          second.complete || second.controlsComplete,
+          !hasPendingApproval(second.nodes),
+          stopDecision(second.nodes, complete: second.complete, selection: second.selection, convId: convId, controlsComplete: second.controlsComplete) == "already-stopped"
+    else { return false }
+    return true
+}
+
+let sidebarStatuses: Set<String> = [
+    "needs attention", "需要注意", "需要处理", "需要关注", "in progress", "进行中", "运行中", "ready", "就绪", "已完成"
+]
+func stripSidebarStatus(_ label: String) -> String {
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let comma = trimmed.lastIndex(where: { $0 == "," || $0 == "，" }),
+          sidebarStatuses.contains(normalizedLabel(String(trimmed[trimmed.index(after: comma)...]))) else { return trimmed }
+    return String(trimmed[..<comma]).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+func matchesShortTag(_ raw: String, _ shortTag: String) -> Bool {
+    guard !shortTag.isEmpty else { return false }
+    return tagPattern.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)).contains { match in
+        guard let range = Range(match.range(at: 1), in: raw) else { return false }
+        let tag = raw[range]
+        return tag == shortTag || tag.hasPrefix(shortTag + "-") || tag.hasPrefix(shortTag + ":")
+    }
+}
+func matchesTaskRoot(_ raw: String, _ taskRoot: String) -> Bool {
+    let root = taskRoot.hasSuffix("/") ? String(taskRoot.dropLast()) : taskRoot
+    guard !root.isEmpty else { return false }
+    return turnPattern.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)).contains { match in
+        guard let range = Range(match.range, in: raw) else { return false }
+        let prefix = raw[..<range.lowerBound]
+        guard prefix.hasSuffix(root) else { return false }
+        guard let prev = prefix.dropLast(root.count).last else { return true }
+        return prev.isWhitespace || "\"'([{<“‘「【：:=\u{60}".contains(prev)
+    }
+}
+func headingRawText(_ n: NodeInfo) -> String {
+    if n.label.isEmpty { return n.value }
+    if n.value.isEmpty || n.value == n.label { return n.label }
+    return "\(n.label)\n\(n.value)"
+}
+struct FocusTarget {
+    let convId: String
+    let expectedTitle: String
+    let shortTag: String
+    let taskRoot: String
+
+    init(_ args: [String: Any]) {
+        func field(_ key: String) -> String {
+            (args[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        convId = field("convId")
+        expectedTitle = field("expectedTitle").isEmpty ? field("titleHint") : field("expectedTitle")
+        shortTag = field("shortTag")
+        taskRoot = field("taskRoot")
+    }
+    func rows(_ nodes: [NodeInfo]) -> [Int] {
+        let ident = conversationPrefix + convId
+        return nodes.indices.filter { isConversationButton(nodes[$0]) && nodes[$0].ident == ident }
+    }
+}
+
+/// All three checks use the same snapshot, including raw headings before Markdown truncation.
+func confirmFocusGate(_ nodes: [NodeInfo], selection: SelectionState, target: FocusTarget) -> Bool {
+    guard !target.convId.isEmpty, selection.id == target.convId else { return false }
+    let rows = target.rows(nodes)
+    guard rows.count == 1 else { return false }
+    let title = stripSidebarStatus(nodes[rows[0]].label)
+    guard !title.isEmpty, windowTitle(nodes) == title,
+          target.expectedTitle.isEmpty || target.expectedTitle == title else { return false }
+    let duplicate = nodes.contains {
+        isConversationButton($0) && $0.ident != nodes[rows[0]].ident && stripSidebarStatus($0.label) == title
+    }
+    if !duplicate && target.shortTag.isEmpty && target.taskRoot.isEmpty { return true }
+    guard !target.shortTag.isEmpty, !target.taskRoot.isEmpty else { return false }
+    return nodes.contains { n in
+        guard n.role == "AXHeading", !n.inSidebar, !n.ident.hasPrefix("sidebar.") else { return false }
+        let raw = headingRawText(n)
+        return matchesShortTag(raw, target.shortTag) && matchesTaskRoot(raw, target.taskRoot)
+    }
+}
+
+// Discovery raw AX classifiers (sorting/selection stays in JS).
+let authButtonLabels: Set<String> = ["sign in", "sign in with google", "登录", "使用 google 账号登录", "使用 google 账户登录"]
+let authHeadingLabels: Set<String> = [
+    "sign in with google", "choose an account", "使用 google 账号登录", "使用 google 账户登录",
+    "登录你的 google 账号", "登录您的 google 账号", "登录你的 google 账户", "登录您的 google 账户",
+    "选择账号", "选择账户"
+]
+func isMainInputControl(_ n: NodeInfo) -> Bool {
+    isComposer(n, mode: "reply") || n.ident == "chat-input-mode-assign" || isModelSelectorButton(n)
+}
+func hasSidebarNode(_ nodes: [NodeInfo]) -> Bool {
+    nodes.contains { $0.ident == "sidebar_toggle" || $0.ident.hasPrefix("sidebar.conversation.") || isNewChatButton($0) }
+}
+func isAuthScreen(_ nodes: [NodeInfo], hasComposer: Bool) -> Bool {
+    guard !hasComposer else { return false }
+    return nodes.contains { n in
+        if n.role == "AXButton" && !n.ident.hasPrefix("sidebar.") && authButtonLabels.contains(norm(n.label)) { return true }
+        if (n.role == "AXHeading" || n.role == "AXStaticText" || n.role == "AXWindow") && authHeadingLabels.contains(norm(n.label)) { return true }
+        return false
+    }
+}
+func isConnectorDetailsPage(_ nodes: [NodeInfo], hasComposer: Bool) -> Bool {
+    guard !hasComposer else { return false }
+    return nodes.contains { $0.ident.hasPrefix("CustomizeAppDetails.") || $0.ident == "tab_stop_back_header_Connectors" }
+}
+
+// MARK: - Live AX
+
+typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+let getWindowFn: AXUIElementGetWindowFn? = {
+    guard let h = dlopen(nil, RTLD_LAZY), let s = dlsym(h, "_AXUIElementGetWindow") else { return nil }
+    return unsafeBitCast(s, to: AXUIElementGetWindowFn.self)
+}()
+
+func attr(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
+}
+func windowSize(_ value: AnyObject?) -> (Int, Int) {
+    guard let raw = value, CFGetTypeID(raw) == AXValueGetTypeID() else { return (0, 0) }
+    var sz = CGSize.zero
+    guard AXValueGetValue(raw as! AXValue, .cgSize, &sz) else { return (0, 0) }
+    return (Int(sz.width.rounded()), Int(sz.height.rounded()))
+}
+
+func makeInfo(role: String, ident: String, title: String, desc: String, placeholder: String, value: String,
+              help: String, enabled: Bool, selected: Bool) -> NodeInfo {
+    var n = NodeInfo(role: role, label: "", ident: ident, value: value, help: help, enabled: enabled, selected: selected)
+    n.title = title
+    n.desc = desc
+    if role == "AXTextArea" || role == "AXTextField" {
+        n.label = !placeholder.isEmpty ? placeholder : (!desc.isEmpty ? desc : title)
+    } else {
+        n.label = !title.isEmpty ? title : (!desc.isEmpty ? desc : (role == "AXStaticText" ? value : ""))
+    }
+    return n
+}
+
+// AX timeouts are local to the exact element reference. Never start another IPC after expiry.
+@discardableResult
+func prepareAX(_ el: AXUIElement, until deadline: Date) -> Bool {
+    let remaining = deadline.timeIntervalSinceNow
+    guard remaining > 0 else { return false }
+    if remaining >= 1.5 { return AXUIElementSetMessagingTimeout(el, 1.5) == .success }
+    return AXUIElementSetMessagingTimeout(el, Float(remaining)) == .success
+}
+
+enum ReadFailure: Error { case ipc, expired, staleElement }
+
+func missingAttribute(_ error: AXError) -> Bool {
+    // SDK AXError.h: -25212 is noValue (common for unselected buttons), -25211 is apiDisabled.
+    error == .attributeUnsupported || error == .noValue
+}
+
+func structuralAttributeError(_ error: AXError, isChildren: Bool = false) -> Bool {
+    if missingAttribute(error) { return false }
+    if isChildren { return true }
+    switch error {
+    case .cannotComplete, .apiDisabled, .invalidUIElement:
+        return true
+    default:
+        // AppKit / SwiftUI controls (e.g. AXTextArea, AXGroup) legitimately return
+        // kAXErrorFailure (-25200) or kAXErrorNotImplemented (-25208) for optional
+        // attributes like AXIdentifier while the batch IPC and children succeed.
+        return false
+    }
+}
+
+func prepareRead(_ el: AXUIElement, deadline: Date) throws {
+    guard prepareAX(el, until: deadline) else {
+        throw Date() >= deadline ? ReadFailure.expired : ReadFailure.ipc
+    }
+}
+
+func checkedAttribute(_ el: AXUIElement, _ key: String, deadline: Date) throws -> AnyObject? {
+    try prepareRead(el, deadline: deadline)
+    var value: CFTypeRef?
+    let error = AXUIElementCopyAttributeValue(el, key as CFString, &value)
+    if error == .success { return value }
+    if error == .invalidUIElement { throw ReadFailure.staleElement }
+    if structuralAttributeError(error, isChildren: key == kAXChildrenAttribute) { throw ReadFailure.ipc }
+    return nil
+}
+
+func checkedValue(_ raw: AnyObject, isChildren: Bool = false) throws -> AnyObject? {
+    if raw is NSNull { return nil }
+    guard CFGetTypeID(raw) == AXValueGetTypeID() else { return raw }
+    let value = raw as! AXValue
+    guard AXValueGetType(value) == .axError else { return raw }
+    var error = AXError.success
+    guard AXValueGetValue(value, .axError, &error) else { throw ReadFailure.ipc }
+    if error == .invalidUIElement { throw ReadFailure.staleElement }
+    if structuralAttributeError(error, isChildren: isChildren) { throw ReadFailure.ipc }
+    return nil
+}
+
+func elementList(_ value: AnyObject?) throws -> [AXUIElement] {
+    guard let value else { return [] }
+    guard let elements = value as? [AXUIElement] else { throw ReadFailure.ipc }
+    return elements
+}
+
+let attributeNames = [kAXRoleAttribute, "AXIdentifier", kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue",
+                      kAXValueAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXChildrenAttribute, kAXHelpAttribute]
+let batchedAttrs = attributeNames as CFArray
+let childrenAttrIndex = 8
+
+func infoAndChildren(_ e: AXUIElement, deadline: Date) throws -> (NodeInfo, [AXUIElement]) {
+    try prepareRead(e, deadline: deadline)
+    var raw: CFArray?
+    let error = AXUIElementCopyMultipleAttributeValues(e, batchedAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
+    let vals: [AnyObject?]
+    if error == .success {
+        guard let values = raw as? [AnyObject], values.count == attributeNames.count else { throw ReadFailure.ipc }
+        vals = try values.enumerated().map { idx, val in
+            try checkedValue(val, isChildren: idx == childrenAttrIndex)
+        }
+    } else if error == .invalidUIElement {
+        throw ReadFailure.staleElement
+    } else {
+        // Only a benign batch miss permits individual reads. A failed Children read must propagate.
+        guard missingAttribute(error) else { throw ReadFailure.ipc }
+        vals = try attributeNames.map { try checkedAttribute(e, $0, deadline: deadline) }
+    }
+    func s(_ i: Int) -> String { (vals[i] as? String) ?? "" }
+    let enabled = vals[6] as? Bool
+    var n = makeInfo(role: s(0), ident: s(1), title: s(2), desc: s(3), placeholder: s(4), value: s(5), help: s(9),
+                     enabled: enabled ?? true, selected: (vals[7] as? Bool) ?? false)
+    applyEnabled(&n, enabled)
+    return (n, try elementList(vals[8]))
+}
+
+// SwiftUI may omit AXEnabled (-25205). Paste also requires explicit evidence in menuMatch.
+func applyEnabled(_ n: inout NodeInfo, _ enabled: Bool?) {
+    n.enabledExplicit = enabled != nil
+    n.enabled = enabled ?? !isFolderChip(n)
+}
+
+func markMenuScope(_ node: inout NodeInfo, insideMenu: Bool) -> Bool {
+    node.nestedMenu = insideMenu && node.role == "AXMenu"
+    node.inMenu = insideMenu || node.role == "AXMenu"
+    return !node.nestedMenu
+}
+
+struct ScannedTree<Element> {
+    var elements: [Element] = []
+    var nodes: [NodeInfo] = []
+    var timedOut = false
+    var truncated = false
+    var historyTruncated = false
+    var controlsComplete = false
+    var sidebarBounded = false
+    var ioError = false
+    var selection: SelectionState = .none
+    var historyScanned = 0
+    var historySkippedUnselected = false
+    var complete: Bool { treeComplete(timedOut: timedOut, truncated: truncated, ioError: ioError) }
+    var folder: FolderState { folderState(in: nodes) }
+    var menus: [Int] { nodes.indices.filter { nodes[$0].role == "AXMenu" && !nodes[$0].nestedMenu } }
+    var markdown: String { nodes.enumerated().map { renderLine($0.offset, $0.element) }.joined(separator: "\n") }
+    func first(_ pred: (NodeInfo) -> Bool) -> Int? { nodes.firstIndex(where: pred) }
+}
+typealias LiveTree = ScannedTree<AXUIElement>
+
+enum DriverError: Error { case code(String, String) }
+
+func parseExpectedStartUs(_ a: [String: Any]) -> UInt64? {
+    guard let num = a["expectedStartUs"] as? NSNumber else { return nil }
+    let v = num.uint64Value
+    return v > 0 ? v : nil
+}
+
+/// Kernel process start time in microseconds (matches peercred.c `pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`).
+func processStartUs(_ pid: pid_t) -> UInt64? {
+    guard pid > 0 else { return nil }
+    var bsd = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+    let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size)
+    guard ret == size, bsd.pbi_pid == UInt32(pid) else { return nil }
+    return UInt64(bsd.pbi_start_tvsec) * 1_000_000 + UInt64(bsd.pbi_start_tvusec)
+}
+
+func matchesExpectedStartUs(_ actual: UInt64?, _ expected: UInt64?, exact: Bool = false) -> Bool {
+    guard let expected, expected > 0 else { return true }
+    guard let actual, actual > 0 else { return false }
+    if exact || expected % 1_000_000 != 0 { return actual == expected }
+    // Legacy second-level timestamps (multiples of 1_000_000) remain compatible within 1 second.
+    let diff = actual >= expected ? actual - expected : expected - actual
+    return diff <= 1_000_000
+}
+
+func findWindow(pid: pid_t, windowId: UInt32, expectedStartUs: UInt64?, exact: Bool = false, deadline: Date) throws -> AXUIElement {
+    if let expectedStartUs, expectedStartUs > 0 {
+        guard matchesExpectedStartUs(processStartUs(pid), expectedStartUs, exact: exact) else {
+            if exact { throw DriverError.code("window-identity-mismatch", "Process start time changed") }
+            throw DriverError.code("gemini-window-not-found", "Process start time mismatch (PID reused)")
+        }
+    }
+    guard AXIsProcessTrusted() else { throw DriverError.code("ax-not-trusted", "Accessibility permission is not granted to this helper") }
+    guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.google.GeminiMacOS" else {
+        throw DriverError.code("gemini-window-not-found", "Application identity changed")
+    }
+    let app = AXUIElementCreateApplication(pid)
+    guard let windows = try? checkedAttribute(app, kAXWindowsAttribute, deadline: deadline) as? [AXUIElement] else {
+        throw DriverError.code("gemini-window-not-found", "No AX windows for pid")
+    }
+    for w in windows {
+        guard prepareAX(w, until: deadline) else { continue }
+        var wid: CGWindowID = 0
+        if let fn = getWindowFn, fn(w, &wid) == .success, wid == windowId { return w }
+    }
+    throw DriverError.code("gemini-window-not-found", "Window id not found in pid")
+}
+
+func collectSelectedRows(_ outline: AXUIElement, deadline: Date, evidence: inout OutlineSelection,
+                         budget: inout Int) throws {
+    let rows = try elementList(checkedAttribute(outline, kAXSelectedRowsAttribute, deadline: deadline))
+    evidence.rows += rows.count
+    // A second row is conclusive even if both rows would resolve to the same id.
+    guard evidence.rows == 1, let row = rows.first else { return }
+    var stack = [(row, 0)]
+    var visited = 0
+    while let (el, depth) = stack.popLast() {
+        guard visited < 32, budget > 0 else { evidence.incomplete = true; break }
+        visited += 1
+        budget -= 1
+        let (node, children) = try infoAndChildren(el, deadline: deadline)
+        if let id = conversationID(node.ident) { evidence.ids.insert(id) }
+        if evidence.ids.count > 1 { return }
+        if depth == 6 {
+            if !children.isEmpty { evidence.incomplete = true }
+            continue
+        }
+        for child in children.reversed() { stack.append((child, depth + 1)) }
+    }
+}
+
+/// Bound NSOutlineView sidebar traversal to top recent rows + visible rows + selected rows so large
+/// conversation histories (100+ virtualized off-screen rows) neither exhaust maxElements nor fail
+/// with -25202 when concurrent tasks relayout the sidebar.
+func boundedOutlineChildren(_ outline: AXUIElement, allChildren: [AXUIElement], deadline: Date) -> ([AXUIElement], Bool) {
+    guard allChildren.count > 40 else { return (allChildren, false) }
+    var picked: [AXUIElement] = []
+    func addUnique(_ list: [AXUIElement]) {
+        for item in list where !picked.contains(where: { CFEqual($0, item) }) {
+            picked.append(item)
+        }
+    }
+    if let sel = (try? checkedAttribute(outline, kAXSelectedRowsAttribute, deadline: deadline)) as? [AXUIElement] {
+        addUnique(sel)
+    }
+    if let vis = (try? checkedAttribute(outline, kAXVisibleRowsAttribute, deadline: deadline)) as? [AXUIElement] {
+        addUnique(vis)
+    }
+    addUnique(Array(allChildren.prefix(28)))
+    return (picked, true)
+}
+
+enum TreeScope { case window, channelB, menu }
+
+func hasPrimaryControl(_ nodes: [NodeInfo]) -> Bool {
+    nodes.contains { n in
+        isSendButton(n) || isStopButton(n) || isModelSelectorButton(n)
+            || isTaskModeButton(n) || n.ident.hasPrefix("chat-input-mode-")
+    }
+}
+
+func computeControlsComplete(_ nodes: [NodeInfo], selection: SelectionState, cDrained: Bool,
+                             cClean: Bool, historyTruncated: Bool, historyScanned: Int,
+                             historySkippedUnselected: Bool) -> Bool {
+    guard cDrained && cClean && selection.reliable else { return false }
+    let composers = nodes.filter { $0.role == "AXTextArea" && !$0.inHistory && !$0.inSidebar }
+    guard composers.count == 1 else { return false }
+    guard hasPrimaryControl(nodes) else { return false }
+    if historySkippedUnselected || !historyTruncated { return true }
+    return historyScanned >= 200
+}
+
+struct ScanSlot<E> {
+    var element: E?
+    var node: NodeInfo?
+    var cChildren: [Int] = []
+    var hChildrenRev: [Int] = []
+}
+
+struct ScanFrame<E> {
+    let el: E
+    let inSidebar: Bool
+    let history: Bool
+    let inScrollArea: Bool
+    let menu: Bool
+    let parentSlot: Int
+    let existingSlot: Int?
+}
+
+func scanTree<E>(
+    _ root: E,
+    maxElements: Int,
+    deadline: Date,
+    scope: TreeScope = .window,
+    targetConvId: String = "",
+    now: () -> Date = { Date() },
+    readNode: (E, Date) throws -> (NodeInfo, [E]),
+    readMenuActions: (E, Date) throws -> [String] = { _, _ in [] },
+    readOutline: (E, [E], Date, inout OutlineSelection, inout Int) throws -> ([E], Bool) = { _, children, _, _, _ in (children, false) }
+) -> ScannedTree<E> {
+    let maxElements = clampedMaxElements(maxElements)
+    let maxVisited = maxElements * 2
+    let cSoftCap = min(900, maxElements)
+    let scanStart = now()
+    let totalBudget = max(0, deadline.timeIntervalSince(scanStart))
+    let hDeadline = min(deadline, scanStart.addingTimeInterval(totalBudget * 0.7))
+
+    var slots: [ScanSlot<E>] = [ScanSlot<E>()]
+    var tree = ScannedTree<E>()
+    var outline = OutlineSelection()
+    var rowBudget = 128
+    var visited = 0
+    var emitted = 0
+    var cDrained = true
+    var cClean = true
+
+    func shouldEmit(_ node: NodeInfo) -> Bool {
+        (!node.role.isEmpty && node.role != "AXGroup") || !node.ident.isEmpty || !node.label.isEmpty
+    }
+
+    func emitPreorder() -> ([E], [NodeInfo]) {
+        var outElements: [E] = []
+        var outNodes: [NodeInfo] = []
+        outElements.reserveCapacity(emitted)
+        outNodes.reserveCapacity(emitted)
+        var stack: [Int] = [0]
+        while let idx = stack.popLast() {
+            let slot = slots[idx]
+            if let el = slot.element, let node = slot.node {
+                outElements.append(el)
+                outNodes.append(node)
+            }
+            for child in slot.hChildrenRev {
+                stack.append(child)
+            }
+            for child in slot.cChildren.reversed() {
+                stack.append(child)
+            }
+        }
+        return (outElements, outNodes)
+    }
+
+    var cStack: [ScanFrame<E>] = [ScanFrame(el: root, inSidebar: false, history: false, inScrollArea: false, menu: false, parentSlot: -1, existingSlot: 0)]
+    var hStack: [ScanFrame<E>] = []
+
+    // Lane C: preorder traversal of chrome/sidebar/composer, deferring heavy history containers.
+    do {
+        while let frame = cStack.popLast() {
+            if scope == .window && emitted >= cSoftCap {
+                cDrained = false
+                // Merge remaining C stack into H preserving tail priority (bottom of cStack pops first in H).
+                hStack.append(frame)
+                for rem in cStack.reversed() { hStack.append(rem) }
+                cStack.removeAll(keepingCapacity: false)
+                break
+            }
+            if emitted >= maxElements || visited >= maxVisited {
+                cDrained = false
+                tree.truncated = true
+                break
+            }
+            if now() >= deadline {
+                tree.timedOut = true
+                cClean = false
+                cDrained = false
+                break
+            }
+            visited += 1
+            var node: NodeInfo
+            var children: [E]
+            do {
+                (node, children) = try readNode(frame.el, deadline)
+            } catch ReadFailure.staleElement where (frame.inSidebar || frame.history || frame.inScrollArea) && visited > 1 {
+                continue
+            }
+            node.inSidebar = frame.inSidebar || node.ident.hasPrefix("sidebar.") || node.role == "AXOutline"
+            node.parent = frame.parentSlot
+            guard markMenuScope(&node, insideMenu: frame.menu) else { continue }
+            let childInScrollArea = frame.inScrollArea || node.role == "AXScrollArea"
+            node.inHistory = frame.history || node.role == "AXHeading" || node.role == "AXWebArea"
+                || (!node.inSidebar && (node.role == "AXRow" || node.role == "AXCell"))
+                || node.ident.hasPrefix("message.") || node.ident.hasPrefix("transcript.")
+            if scope == .menu && node.role == "AXMenuItem" {
+                node.actions = try readMenuActions(frame.el, deadline)
+            }
+            if scope == .channelB && !node.inMenu && (node.inSidebar || node.role == "AXTextArea"
+                || node.role == "AXTextField" || node.role == "AXMenuBar" || node.role == "AXWebArea") { continue }
+            if scope == .menu && !node.inMenu && (node.inSidebar || node.role == "AXMenuBar" || node.role == "AXWebArea") { continue }
+            if scope == .window && node.role == "AXOutline" {
+                let (bounded, didBound) = try readOutline(frame.el, children, deadline, &outline, &rowBudget)
+                children = bounded
+                if didBound { tree.sidebarBounded = true }
+            }
+            let slotIdx: Int
+            if let existing = frame.existingSlot {
+                slotIdx = existing
+            } else {
+                slotIdx = slots.count
+                slots.append(ScanSlot<E>())
+                if frame.parentSlot >= 0 { slots[frame.parentSlot].cChildren.append(slotIdx) }
+            }
+            if shouldEmit(node) {
+                slots[slotIdx].element = frame.el
+                slots[slotIdx].node = node
+                emitted += 1
+            }
+            let isDeferredHistory = scope == .window && !node.inSidebar && !node.inMenu
+                && node.role != "AXWindow" && visited > 1 && !children.isEmpty
+                && (node.role == "AXWebArea" || children.count >= 24
+                    || (node.role == "AXScrollArea" && children.count >= 12))
+            if isDeferredHistory {
+                for child in children {
+                    hStack.append(ScanFrame(el: child, inSidebar: node.inSidebar, history: node.inHistory,
+                                            inScrollArea: childInScrollArea, menu: node.inMenu, parentSlot: slotIdx, existingSlot: nil))
+                }
+            } else {
+                var childFrames: [ScanFrame<E>] = []
+                childFrames.reserveCapacity(children.count)
+                for child in children {
+                    let childSlot = slots.count
+                    slots.append(ScanSlot<E>())
+                    slots[slotIdx].cChildren.append(childSlot)
+                    childFrames.append(ScanFrame(el: child, inSidebar: node.inSidebar, history: node.inHistory,
+                                                 inScrollArea: childInScrollArea, menu: node.inMenu, parentSlot: slotIdx, existingSlot: childSlot))
+                }
+                for childFrame in childFrames.reversed() {
+                    cStack.append(childFrame)
+                }
+            }
+        }
+    } catch ReadFailure.expired {
+        tree.timedOut = true
+        cClean = false
+        cDrained = false
+    } catch {
+        tree.ioError = true
+        cClean = false
+        cDrained = false
+    }
+
+    // Unselected early-exit: if C confirms another conversation is selected, skip H completely.
+    if scope == .window && !targetConvId.isEmpty && cDrained && cClean && !hStack.isEmpty {
+        let (_, cNodes) = emitPreorder()
+        let cSel = resolveSelection(cNodes, outline: outline, complete: true)
+        if case .selected(let selectedId, _) = cSel, selectedId != targetConvId {
+            tree.historySkippedUnselected = true
+            tree.historyTruncated = true
+            tree.truncated = true
+            hStack.removeAll(keepingCapacity: false)
+        }
+    }
+
+    // Lane H: strict right-to-left DFS over deferred history containers (and C overflow tail).
+    if scope == .window && cClean && !hStack.isEmpty {
+        do {
+            while let frame = hStack.popLast() {
+                if emitted >= maxElements || visited >= maxVisited {
+                    tree.historyTruncated = true
+                    tree.truncated = true
+                    break
+                }
+                let currentNow = now()
+                if currentNow >= deadline {
+                    tree.timedOut = true
+                    break
+                }
+                if currentNow >= hDeadline {
+                    tree.historyTruncated = true
+                    tree.truncated = true
+                    break
+                }
+                visited += 1
+                tree.historyScanned += 1
+                var node: NodeInfo
+                var children: [E]
+                do {
+                    (node, children) = try readNode(frame.el, hDeadline)
+                } catch ReadFailure.staleElement where visited > 1 {
+                    continue
+                } catch ReadFailure.expired {
+                    if now() >= deadline {
+                        tree.timedOut = true
+                    } else {
+                        tree.historyTruncated = true
+                        tree.truncated = true
+                    }
+                    break
+                }
+                node.inSidebar = frame.inSidebar || node.ident.hasPrefix("sidebar.") || node.role == "AXOutline"
+                node.parent = frame.parentSlot
+                guard markMenuScope(&node, insideMenu: frame.menu) else { continue }
+                node.inHistory = frame.history || node.role == "AXHeading" || node.role == "AXWebArea"
+                    || (!node.inSidebar && (node.role == "AXRow" || node.role == "AXCell"))
+                    || node.ident.hasPrefix("message.") || node.ident.hasPrefix("transcript.")
+                if scope == .window && node.role == "AXOutline" {
+                    let (bounded, didBound) = try readOutline(frame.el, children, hDeadline, &outline, &rowBudget)
+                    children = bounded
+                    if didBound { tree.sidebarBounded = true }
+                }
+                let slotIdx: Int
+                if let existing = frame.existingSlot {
+                    slotIdx = existing
+                } else {
+                    slotIdx = slots.count
+                    slots.append(ScanSlot<E>())
+                    if frame.parentSlot >= 0 { slots[frame.parentSlot].hChildrenRev.append(slotIdx) }
+                }
+                if shouldEmit(node) {
+                    slots[slotIdx].element = frame.el
+                    slots[slotIdx].node = node
+                    emitted += 1
+                }
+                let hInScrollArea = frame.inScrollArea || node.role == "AXScrollArea"
+                for child in children {
+                    hStack.append(ScanFrame(el: child, inSidebar: node.inSidebar, history: node.inHistory,
+                                            inScrollArea: hInScrollArea, menu: node.inMenu, parentSlot: slotIdx, existingSlot: nil))
+                }
+            }
+        } catch ReadFailure.expired {
+            if now() >= deadline {
+                tree.timedOut = true
+            } else {
+                tree.historyTruncated = true
+                tree.truncated = true
+            }
+        } catch {
+            tree.ioError = true
+        }
+    }
+
+    if now() >= deadline { tree.timedOut = true }
+    let (finalElements, finalNodes) = emitPreorder()
+    tree.elements = finalElements
+    tree.nodes = finalNodes
+    if scope == .window {
+        let selectionReliableBase = tree.complete || (cDrained && cClean && !tree.timedOut && !tree.ioError)
+        tree.selection = resolveSelection(tree.nodes, outline: outline, complete: selectionReliableBase)
+        projectSelection(tree.selection, onto: &tree.nodes)
+        tree.controlsComplete = computeControlsComplete(
+            tree.nodes,
+            selection: tree.selection,
+            cDrained: cDrained,
+            cClean: cClean && !tree.timedOut && !tree.ioError,
+            historyTruncated: tree.historyTruncated,
+            historyScanned: tree.historyScanned,
+            historySkippedUnselected: tree.historySkippedUnselected
+        )
+    }
+    return tree
+}
+
+func readTree(_ root: AXUIElement, maxElements: Int, deadline: Date, scope: TreeScope = .window,
+              targetConvId: String = "") -> LiveTree {
+    scanTree(
+        root,
+        maxElements: maxElements,
+        deadline: deadline,
+        scope: scope,
+        targetConvId: targetConvId,
+        readNode: { el, dl in try infoAndChildren(el, deadline: dl) },
+        readMenuActions: { el, dl in
+            try prepareRead(el, deadline: dl)
+            var raw: CFArray?
+            if AXUIElementCopyActionNames(el, &raw) == .success { return raw as? [String] ?? [] }
+            return []
+        },
+        readOutline: { el, children, dl, outline, budget in
+            try collectSelectedRows(el, deadline: dl, evidence: &outline, budget: &budget)
+            return boundedOutlineChildren(el, allChildren: children, deadline: dl)
+        }
+    )
+}
+
+func press(_ e: AXUIElement) -> Bool { AXUIElementPerformAction(e, kAXPressAction as CFString) == .success }
+
+// MARK: - Commands
+
+func out(_ obj: [String: Any]) {
+    let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+    // A stream consumer can stop before our final "end" event.
+    try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
+}
+
+// One instance per invocation, shared by navigation, model changes, writes and the entry-point catch.
+final class OperationContext {
+    var uiMutated = false
+    var navigationAttempted = false
+    var modelSwitchAttempted = false
+    var popoverDismissed: Bool?
+    var modelSwitched = false
+    var folderConnected = false
+    var connectedFolder = ""
+    var folderState = "unknown"
+    var menuClosed: Bool?
+    var contextStable: Bool?
+    var folderSelectionAttempted = false
+    var folderMutationAttempted = false
+    var pasteAttempted = false
+    var pasteState: String?
+    var baselineAttachments: Int?
+    var baselineAttachmentKeys: [String]?
+    var attachmentCount: Int?
+    var attachmentKeys: [String]?
+    var sidebarBefore: [String]?
+    var observedModel: String?
+    let media: Bool
+    let forceNoFallback: Bool
+    let deadline: Date
+
+    init(command: String, durationMs: Int = 30_000, skipPrep: Bool = false) {
+        media = command == "prepare" || command == "paste-image" || command == "detach-folder"
+            || (command == "send" && skipPrep)
+        forceNoFallback = command == "paste-image" || (command == "send" && skipPrep)
+        if command == "paste-image" { pasteState = "not-pasted" }
+        // Leave time for JSON output before the caller's 40s send / 35s prepare / 15s stop watchdogs.
+        let seconds: TimeInterval
+        switch command {
+        case "send": seconds = 45
+        case "prepare": seconds = 28
+        case "paste-image": seconds = 32.0
+        case "discover": seconds = 9
+        case "observe": seconds = Double(min(max(durationMs, 0), 600_000)) / 1000
+        default: seconds = 14
+        }
+        deadline = Date().addingTimeInterval(seconds)
+    }
+
+    func addEvidence(to fields: inout [String: Any]) {
+        guard media else { return }
+        if forceNoFallback { fields["fallbackSafe"] = false }
+        fields["navigationAttempted"] = navigationAttempted
+        fields["modelSwitchAttempted"] = modelSwitchAttempted
+        fields["folderConnected"] = folderConnected
+        fields["connectedFolder"] = connectedFolder
+        fields["folderState"] = folderState
+        fields["menuClosed"] = menuClosed
+        fields["contextStable"] = contextStable
+        fields["folderSelectionAttempted"] = folderSelectionAttempted
+        fields["folderMutationAttempted"] = folderMutationAttempted
+        fields["pasteAttempted"] = pasteAttempted
+        fields["pasteState"] = pasteState
+        fields["baselineAttachments"] = baselineAttachments
+        fields["baselineAttachmentKeys"] = baselineAttachmentKeys
+        fields["attachmentCount"] = attachmentCount
+        fields["attachmentKeys"] = attachmentKeys
+        fields["sidebarBefore"] = sidebarBefore
+        if let observedModel {
+            fields["currentModel"] = observedModel
+            fields["actualModelLabel"] = observedModel
+        }
+        if pasteAttempted && pasteState != "confirmed" { fields["phase"] = "after-paste" }
+    }
+
+    func success(_ fields: [String: Any]) -> [String: Any] {
+        var result = fields
+        result["ok"] = true
+        result["navigated"] = navigationAttempted
+        result["uiMutated"] = uiMutated
+        addEvidence(to: &result)
+        if uiMutated { result["fallbackSafe"] = false }
+        if navigationAttempted { result["navigationAttempted"] = true }
+        if modelSwitchAttempted { result["modelSwitchAttempted"] = true }
+        if let popoverDismissed { result["popoverDismissed"] = popoverDismissed }
+        return result
+    }
+
+    func failure(_ code: String, _ msg: String, phase: String = "before-send", fallbackAllowed: Bool = false,
+                 extra: [String: Any] = [:]) -> [String: Any] {
+        var fields = extra
+        fields["fallbackSafe"] = fallbackAllowed
+        return fail(code, msg, phase: phase, ctx: self, extra: fields)
+    }
+
+    func poll(_ timeout: TimeInterval, every: TimeInterval = 0.15, _ f: (Date) -> Bool) -> Bool {
+        let end = min(deadline, Date().addingTimeInterval(timeout))
+        while Date() < end {
+            if f(end) { return Date() <= end }
+            let remaining = end.timeIntervalSinceNow
+            if remaining > 0 { Thread.sleep(forTimeInterval: min(every, remaining)) }
+        }
+        return false
+    }
+}
+
+func fail(_ code: String, _ msg: String, phase: String = "before-send", ctx: OperationContext? = nil,
+          extra: [String: Any] = [:]) -> [String: Any] {
+    var r = extra
+    r["ok"] = false
+    r["code"] = code
+    r["error"] = msg
+    r["phase"] = phase
+    if let ctx {
+        ctx.addEvidence(to: &r)
+        r["navigationAttempted"] = ctx.navigationAttempted
+        r["modelSwitchAttempted"] = ctx.modelSwitchAttempted
+        if let dismissed = ctx.popoverDismissed { r["popoverDismissed"] = dismissed }
+    }
+    let mutated = ctx?.uiMutated == true || r["uiMutated"] as? Bool == true
+        || r["navigationAttempted"] as? Bool == true || r["modelSwitchAttempted"] as? Bool == true
+    r["uiMutated"] = mutated
+    // A receipt can never be both "safe to retry elsewhere" and "something may have been mutated/written/sent".
+    if phase != "before-send" || mutated || (r["textWritten"] as? Bool) == true || (r["submitted"] as? Bool) == true
+        || (r["submissionUnconfirmed"] as? Bool) == true || (r["sendState"] as? String).map({ $0 != "not-sent" }) == true
+        || r["pressReported"] != nil || (r["clickedStop"] as? Bool) == true {
+        r["fallbackSafe"] = false
+    }
+    return r
+}
+
+func discover(_ ctx: OperationContext) -> [String: Any] {
+    guard AXIsProcessTrusted() else {
+        return fail("ax-not-trusted", "Accessibility permission is not granted to this helper",
+                    ctx: ctx, extra: ["fallbackSafe": true])
+    }
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+        .filter { !$0.isTerminated }
+    guard !apps.isEmpty else {
+        return ctx.failure("gemini-not-running", "Gemini is not running", fallbackAllowed: true,
+                           extra: ["candidates": [], "windowCount": 0, "appCount": 0, "apps": [],
+                                   "discoveryComplete": true, "timedOut": false])
+    }
+    func read(_ element: AXUIElement, _ key: String) -> AnyObject? {
+        try? checkedAttribute(element, key, deadline: ctx.deadline)
+    }
+    var candidates: [[String: Any]] = []
+    var appInfos: [[String: Any]] = []
+    var discoveryComplete = true
+    var timedOut = false
+    for app in apps {
+        let pid = app.processIdentifier
+        let startUs = processStartUs(pid)
+        let axApp = AXUIElementCreateApplication(pid)
+        let mainWin = read(axApp, kAXMainWindowAttribute)
+        let focusedWin = read(axApp, kAXFocusedWindowAttribute)
+        var windows: [AXUIElement] = []
+        var windowsReadOk = false
+        do {
+            windows = try elementList(checkedAttribute(axApp, kAXWindowsAttribute, deadline: ctx.deadline))
+            windowsReadOk = true
+        } catch ReadFailure.expired {
+            timedOut = true
+            discoveryComplete = false
+        } catch {
+            discoveryComplete = false
+        }
+        var appInfo: [String: Any] = [
+            "pid": Int(pid),
+            "windowCount": windows.count,
+            "windowsReadOk": windowsReadOk
+        ]
+        if let startUs { appInfo["startUs"] = Int64(startUs) }
+        appInfos.append(appInfo)
+        guard windowsReadOk else { continue }
+        for w in windows {
+            guard prepareAX(w, until: ctx.deadline) else {
+                if Date() >= ctx.deadline { timedOut = true; discoveryComplete = false }
+                continue
+            }
+            var wid: CGWindowID = 0
+            guard let fn = getWindowFn, fn(w, &wid) == .success, wid > 0 else { continue }
+            let (width, height) = windowSize(read(w, kAXSizeAttribute))
+            let title = read(w, kAXTitleAttribute) as? String ?? ""
+            let subrole = read(w, kAXSubroleAttribute) as? String ?? ""
+            let minimized = read(w, kAXMinimizedAttribute) as? Bool ?? false
+            let isMain = read(w, kAXMainAttribute) as? Bool == true || (mainWin.map { CFEqual(w, $0) } ?? false)
+            let isFocused = read(w, kAXFocusedAttribute) as? Bool == true || (focusedWin.map { CFEqual(w, $0) } ?? false)
+            let tree = readTree(w, maxElements: 300, deadline: min(ctx.deadline, Date().addingTimeInterval(1.5)))
+            let hasComposer = tree.nodes.contains(where: isMainInputControl)
+            let hasSidebar = hasSidebarNode(tree.nodes)
+            let authSeen = isAuthScreen(tree.nodes, hasComposer: hasComposer)
+            let connectorPageSeen = isConnectorDetailsPage(tree.nodes, hasComposer: hasComposer)
+            var candidate: [String: Any] = [
+                "pid": Int(pid),
+                "windowId": Int(wid),
+                "title": title,
+                "width": width,
+                "height": height,
+                "subrole": subrole,
+                "minimized": minimized,
+                "main": isMain,
+                "focused": isFocused,
+                "hasComposer": hasComposer,
+                "authSeen": authSeen,
+                "connectorPageSeen": connectorPageSeen,
+                "hasSidebar": hasSidebar
+            ]
+            if let startUs { candidate["startUs"] = Int64(startUs) }
+            candidates.append(candidate)
+        }
+    }
+    if Date() >= ctx.deadline {
+        timedOut = true
+        discoveryComplete = false
+    }
+    return [
+        "ok": true,
+        "candidates": candidates,
+        "windowCount": candidates.count,
+        "appCount": apps.count,
+        "apps": appInfos,
+        "discoveryComplete": discoveryComplete,
+        "timedOut": timedOut
+    ]
+}
+
+struct DriverWindow {
+    let pid: pid_t
+    let root: AXUIElement
+    let windowId: UInt32
+    let startUs: UInt64?
+    let maxElements: Int
+    let deadline: Date
+
+    init(_ args: [String: Any], ctx: OperationContext, defaultMaxElements: Int = 2400) throws {
+        guard let pid = pid_t(exactly: args["pid"] as? Int ?? 0), pid > 0,
+              let wid = UInt32(exactly: args["windowId"] as? Int ?? 0), wid > 0 else {
+            throw DriverError.code("gemini-window-not-found", "Invalid target")
+        }
+        self.pid = pid
+        windowId = wid
+        startUs = processStartUs(pid)
+        root = try findWindow(pid: pid, windowId: wid, expectedStartUs: parseExpectedStartUs(args), exact: ctx.media, deadline: ctx.deadline)
+        maxElements = clampedMaxElements(args["maxElements"] as? Int ?? defaultMaxElements)
+        deadline = ctx.deadline
+    }
+
+    func sameWindow() -> Bool {
+        var id: CGWindowID = 0
+        var currentPid: pid_t = 0
+        return AXUIElementGetPid(root, &currentPid) == .success && currentPid == pid
+            && startUs != nil && processStartUs(pid) == startUs && prepareAX(root, until: deadline)
+            && getWindowFn?(root, &id) == .success && id == windowId
+    }
+
+    func requireInteractive() throws {
+        guard sameWindow() else { throw DriverError.code("window-identity-mismatch", "Window identity changed") }
+        let (width, height) = windowSize(attr(root, kAXSizeAttribute))
+        let minimized = attr(root, kAXMinimizedAttribute) as? Bool
+        // Stage Manager scales visible CGWindow bounds to a ~95×134 strip thumbnail while preserving
+        // the full logical AX window size and full background AX interactivity. Gate on logical AX
+        // dimensions + minimized state so genuine minimized/collapsed windows stay blocked without
+        // breaking background AX dispatch when Stage Manager is enabled.
+        guard interactiveWindow(width, height, minimized) else {
+            throw DriverError.code("window-thumbnail", "请手动还原 Gemini 主窗口后重试。")
+        }
+    }
+
+    func read(until end: Date = .distantFuture, beforeSend: Bool = true, targetConvId: String = "",
+              allowControlsComplete: Bool = false) -> LiveTree {
+        let cap = min(deadline, end)
+        func scan() -> LiveTree {
+            readTree(root, maxElements: maxElements, deadline: min(cap, Date().addingTimeInterval(4)),
+                     targetConvId: targetConvId)
+        }
+        var tree = scan()
+        if beforeSend {
+            for delay in [0.08, 0.18] {
+                let acceptableTruncated = allowControlsComplete && tree.truncated && tree.controlsComplete
+                    && !tree.timedOut && !tree.ioError
+                guard tree.ioError || tree.timedOut || (tree.truncated && !acceptableTruncated),
+                      cap.timeIntervalSinceNow > delay + 0.25 else { break }
+                Thread.sleep(forTimeInterval: delay)
+                guard Date() < cap else { break }
+                tree = scan()
+            }
+        }
+        return tree
+    }
+}
+
+func snapshotFields(_ t: LiveTree) -> [String: Any] {
+    let composer = t.first { isComposer($0, mode: "reply") }
+    var fields: [String: Any] = [
+        "ok": true, "md": t.markdown, "timedOut": t.timedOut, "truncated": t.truncated,
+        "historyTruncated": t.historyTruncated, "controlsComplete": t.controlsComplete,
+        "sidebarBounded": t.sidebarBounded,
+        "ioError": t.ioError, "complete": t.complete, "selectedConvId": t.selection.id ?? "",
+        "selectionState": t.selection.name, "hasStop": t.first(isStopButton) != nil,
+        "draftLength": composer.map { draftText(t.nodes[$0]).count } ?? -1,
+        "attachments": attachmentChipIndices(in: t.nodes).count, "folders": t.nodes.filter(isFolderChip).count
+    ]
+    switch t.selection {
+    case .selected(_, let source): fields["selectionSource"] = source.rawValue
+    case .conflict(let reason), .unknown(let reason): fields["selectionReason"] = reason
+    case .none: break
+    }
+    return fields
+}
+
+func resolveComposer(_ tree: LiveTree, mode: String, allowControlsComplete: Bool = false) -> String? {
+    guard tree.complete || (allowControlsComplete && tree.controlsComplete) else { return "tree-incomplete" }
+    let areas = tree.nodes.filter { $0.role == "AXTextArea" && !$0.inHistory && !$0.inSidebar }
+    guard let area = areas.first else { return "composer-not-mounted" }
+    guard areas.count == 1 else { return "composer-ambiguous" }
+    guard isComposer(area, mode: "reply"), draftText(area).isEmpty else { return "composer-draft-or-unknown" }
+    return isComposer(area, mode: mode) ? nil : "composer-wrong-mode"
+}
+
+func canNavigate(_ t: LiveTree, deadline: Date, allowControlsComplete: Bool = false) -> Bool {
+    let inputs = t.nodes.indices.filter { isComposer(t.nodes[$0], mode: "reply") }
+    guard resolveComposer(t, mode: "reply", allowControlsComplete: allowControlsComplete) == nil, inputs.count == 1 else { return false }
+    let composer = t.elements[inputs[0]]
+    return prepareAX(composer, until: deadline) && (attr(composer, kAXValueAttribute) as? String) == ""
+}
+
+func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTarget, allowFocus: Bool,
+                       onlyWhenBackground: Bool = false, allowControlsComplete: Bool = false,
+                       ctx: OperationContext) -> [String: Any]? {
+    guard t.complete || (allowControlsComplete && t.controlsComplete) else {
+        return ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+    }
+    guard conversationID(conversationPrefix + target.convId) != nil else {
+        return ctx.failure("conversation-not-selected", "Missing or invalid conversation ID")
+    }
+    if confirmFocusGate(t.nodes, selection: t.selection, target: target) { return nil }
+    if t.selection.id == target.convId {
+        let code = target.rows(t.nodes).count > 1 ? "conversation-ambiguous" : "selection-unconfirmed"
+        return ctx.failure(code, "Selected conversation identity could not be confirmed")
+    }
+    guard allowFocus else {
+        return ctx.failure("conversation-not-selected", "Target conversation is not selected", fallbackAllowed: true)
+    }
+    func active() -> Bool {
+        onlyWhenBackground && NSRunningApplication(processIdentifier: w.pid)?.isActive == true
+    }
+    if active() { return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true) }
+    let rows = target.rows(t.nodes)
+    guard rows.count <= 1 else { return ctx.failure("conversation-ambiguous", "Duplicate target rows") }
+    guard let i = rows.first, t.nodes[i].enabled else {
+        return ctx.failure("conversation-not-visible", "No enabled visible target row", fallbackAllowed: true)
+    }
+    guard t.selection.reliable else { return ctx.failure("selection-unconfirmed", "Source selection is uncertain") }
+    if let code = composerGuard(t.nodes, expectAttachments: 0) {
+        return ctx.failure(code, "Source composer contains user content")
+    }
+    guard canNavigate(t, deadline: ctx.deadline, allowControlsComplete: allowControlsComplete) else {
+        return ctx.failure("composer-unverified", "Cannot verify empty source composer")
+    }
+    let row = t.elements[i]
+    guard prepareAX(row, until: ctx.deadline) else { return ctx.failure("selection-unconfirmed", "Row unavailable") }
+    if active() { return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true) }
+    ctx.uiMutated = true
+    ctx.navigationAttempted = true
+    _ = press(row)
+    guard ctx.poll(3, { end in
+        t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
+        return (t.complete || (allowControlsComplete && t.controlsComplete))
+            && confirmFocusGate(t.nodes, selection: t.selection, target: target)
+    }) else { return ctx.failure("selection-unconfirmed", "Could not verify target after navigation") }
+    return nil
+}
+
+func inspect(_ a: [String: Any], ctx: OperationContext) throws -> [String: Any] {
+    let w = try DriverWindow(a, ctx: ctx)
+    let target = FocusTarget(a)
+    var t = w.read(targetConvId: target.convId, allowControlsComplete: true)
+    if let error = focusConversation(w, tree: &t, target: target, allowFocus: a["allowFocus"] as? Bool ?? false,
+                                     onlyWhenBackground: a["onlyWhenBackground"] as? Bool ?? false,
+                                     allowControlsComplete: true, ctx: ctx) { return error }
+    return ctx.success(snapshotFields(t))
+}
+
+// Channel B only. An incomplete scan cannot establish absence or uniqueness.
+func scanPopovers(_ w: DriverWindow, until end: Date) -> [AXUIElement]? {
+    let scan = readTree(w.root, maxElements: 240, deadline: min(w.deadline, end), scope: .channelB)
+    guard scan.complete else { return nil }
+    return scan.nodes.indices.filter { scan.nodes[$0].role == "AXPopover" }.map { scan.elements[$0] }
+}
+
+func dismissPopover(_ w: DriverWindow, selector: AXUIElement, ctx: OperationContext) -> Bool {
+    ctx.popoverDismissed = false
+    guard let before = scanPopovers(w, until: ctx.deadline) else { return false }
+    if let popover = before.last {
+        guard prepareAX(popover, until: ctx.deadline) else { return false }
+        let cancelled = AXUIElementPerformAction(popover, kAXCancelAction as CFString) == .success
+        let closedByCancel = cancelled && ctx.poll(0.6, every: 0.1) { end in
+            scanPopovers(w, until: end)?.isEmpty == true
+        }
+        if !closedByCancel {
+            guard let afterCancel = scanPopovers(w, until: ctx.deadline) else { return false }
+            if !afterCancel.isEmpty {
+                // A failed or empty re-read must never toggle a closed menu open.
+                guard prepareAX(selector, until: ctx.deadline) else { return false }
+                _ = press(selector)
+                guard ctx.poll(1.0, every: 0.1, { end in
+                    scanPopovers(w, until: end)?.isEmpty == true
+                }) else { return false }
+            }
+        }
+    }
+    ctx.popoverDismissed = true
+    return true
+}
+
+func selectModelIfNeeded(_ w: DriverWindow, tree t: inout LiveTree, wantModel: String,
+                         mode: String, target: FocusTarget, ctx: OperationContext) -> [String: Any]? {
+    if wantModel.isEmpty || modelMatches(currentModel(t.nodes), wantModel) { return nil }
+    guard t.complete, !t.nodes.contains(where: { $0.role == "AXPopover" }) else {
+        return ctx.failure("model-popover-present", "Cannot open selector over an existing popover")
+    }
+    let selectors = modelSelectors(t.nodes)
+    guard let i = selectors.first else { return ctx.failure("model-selector-missing", "Model selector unavailable", fallbackAllowed: true) }
+    guard selectors.count == 1 else { return ctx.failure("model-selector-ambiguous", "Multiple model selectors") }
+    let selector = t.elements[i]
+    guard t.nodes[i].enabled, prepareAX(selector, until: ctx.deadline) else {
+        return ctx.failure("model-selector-disabled", "Model selector is unavailable")
+    }
+    func menuFailure(_ code: String, alreadyTriedDismissal: Bool = false, extra: [String: Any] = [:]) -> [String: Any] {
+        if !alreadyTriedDismissal { _ = dismissPopover(w, selector: selector, ctx: ctx) }
+        guard ctx.popoverDismissed == true else {
+            return ctx.failure("popover-not-dismissed", "Could not verify popover dismissal", extra: ["causeCode": code])
+        }
+        return ctx.failure(code, extra["quotaDetail"] as? String ?? "Could not verify the requested model", extra: extra)
+    }
+
+    ctx.uiMutated = true
+    ctx.modelSwitchAttempted = true
+    _ = press(selector)
+    var popovers: [AXUIElement] = []
+    guard ctx.poll(2.5, { end in
+        guard let found = scanPopovers(w, until: end) else { return false }
+        popovers = found
+        return !found.isEmpty
+    }) else { return menuFailure("model-popover-missing") }
+    guard popovers.count == 1 else { return menuFailure("model-popover-ambiguous") }
+    let menu = readTree(popovers[0], maxElements: 96, deadline: min(ctx.deadline, Date().addingTimeInterval(2)),
+                        scope: .menu)
+    guard menu.complete else { return menuFailure("tree-incomplete") }
+    var clicked = false
+    switch findModelMenuOption(menu.nodes, want: wantModel) {
+    case .failure(let code): return menuFailure(code)
+    case .quotaLimited(let detail): return menuFailure("model-quota-exceeded", extra: ["quotaDetail": detail])
+    case .found(let index, let selected):
+        if selected {
+            guard dismissPopover(w, selector: selector, ctx: ctx) else {
+                return menuFailure("model-not-selected", alreadyTriedDismissal: true)
+            }
+        } else {
+            let option = menu.elements[index]
+            guard prepareAX(option, until: ctx.deadline) else { return menuFailure("model-option-disabled") }
+            clicked = true
+            _ = press(option)
+        }
+    }
+    guard ctx.poll(3, { end in
+        t = w.read(until: end)
+        guard t.complete, !t.nodes.contains(where: { $0.role == "AXPopover" }),
+              modelMatches(currentModel(t.nodes), wantModel) else { return false }
+        if mode == "new" { return newTaskGate(t.nodes, wantModel: wantModel, selection: t.selection) == nil }
+        return confirmFocusGate(t.nodes, selection: t.selection, target: target)
+    }) else { return menuFailure("model-not-selected") }
+    ctx.popoverDismissed = true
+    ctx.modelSwitched = clicked
+    return nil
+}
+
+// MARK: - Media commands
+
+struct MediaTarget {
+    let mode: String
+    let focus: FocusTarget
+    let model: String
+
+    init(_ args: [String: Any], tree: LiveTree, mode: String, model: String = "") throws {
+        guard mode == "new" || mode == "reply" else { throw DriverError.code("usage", "Invalid mode") }
+        self.mode = mode
+        self.model = model
+        var fields = args
+        let target = FocusTarget(args)
+        if mode == "reply", target.convId.isEmpty, !target.shortTag.isEmpty, !target.taskRoot.isEmpty {
+            fields["convId"] = tree.selection.id
+        }
+        focus = FocusTarget(fields)
+    }
+
+    func check(_ t: LiveTree, until end: Date, menuOpen: Bool = false) throws {
+        guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+        if mode == "new" {
+            if let code = newTaskGate(t.nodes, wantModel: model, selection: t.selection) {
+                throw DriverError.code(code, "New task identity changed")
+            }
+        } else if !confirmFocusGate(t.nodes, selection: t.selection, target: focus) {
+            throw DriverError.code("selection-unconfirmed", "Reply identity changed")
+        }
+        if t.first(isStopButton) != nil { throw DriverError.code("conversation-busy", "Target is busy") }
+        guard t.menus.count == (menuOpen ? 1 : 0) else { throw DriverError.code("menu-unexpected", "Unexpected menu state") }
+        if let code = resolveComposer(t, mode: mode) { throw DriverError.code(code, "无法确认唯一的空输入框") }
+        guard canNavigate(t, deadline: end) else { throw DriverError.code("composer-unverified", "Cannot verify empty composer") }
+    }
+}
+
+extension DriverWindow {
+    func menuTree(until end: Date) -> LiveTree {
+        readTree(root, maxElements: max(3200, maxElements), deadline: min(deadline, end), scope: .menu)
+    }
+}
+
+extension OperationContext {
+    func recordMedia(_ t: LiveTree) {
+        guard t.complete else { return }
+        let f = t.folder
+        folderState = f.state
+        folderConnected = f.state == "connected"
+        if !folderConnected || folderBaseName(connectedFolder) != folderBaseName(f.chipLabel) {
+            connectedFolder = ""
+        }
+        menuClosed = t.menus.isEmpty
+        let keys = attachmentIdentityKeys(in: t.nodes, folder: f)
+        attachmentCount = keys.count
+        attachmentKeys = keys
+    }
+
+    func checkEmpty(_ t: LiveTree, target: MediaTarget, until end: Date, menuOpen: Bool = false) throws {
+        recordMedia(t)
+        try target.check(t, until: end, menuOpen: menuOpen)
+        let status = attachmentStatus(in: t.nodes)
+        if status.error != nil { throw DriverError.code("attachment-error", "Attachment rejected") }
+        if status.busy { throw DriverError.code("attachment-uploading", "Upload in progress") }
+        if t.folder.hasDisabledRemove { throw DriverError.code("folder-remove-disabled", "Folder removal disabled") }
+        if attachmentCount != 0 { throw DriverError.code("attachment-present", "Unexpected attachment") }
+    }
+
+    // Only cancel an unambiguous menu on this window. Absence requires a complete re-read.
+    @discardableResult
+    func closeMenu(_ w: DriverWindow, known: LiveTree? = nil) -> Bool {
+        menuClosed = false
+        let end = min(deadline, Date().addingTimeInterval(0.8))
+        var cancelled = false
+        var scan = known
+        while Date() < end {
+            let tree = scan ?? w.menuTree(until: end)
+            scan = nil
+            if tree.complete {
+                let menus = tree.menus
+                if menus.isEmpty { menuClosed = true; return true }
+                if !cancelled, menus.count == 1, let i = menus.first, prepareAX(tree.elements[i], until: end) {
+                    cancelled = true
+                    _ = AXUIElementPerformAction(tree.elements[i], kAXCancelAction as CFString)
+                    continue
+                }
+            }
+            Thread.sleep(forTimeInterval: max(0, min(0.06, end.timeIntervalSinceNow)))
+        }
+        return false
+    }
+
+    func openMenu(_ w: DriverWindow, control: AXUIElement, folder: Bool) throws -> LiveTree {
+        let kind = folder ? "folder" : "paste"
+        guard prepareAX(control, until: min(deadline, Date().addingTimeInterval(0.35))) else {
+            throw DriverError.code(kind + "-menu-missing", "Menu control unavailable")
+        }
+        uiMutated = true
+        menuClosed = false
+        contextStable = false
+        let action = folder ? kAXPressAction : kAXShowMenuAction
+        let result = AXUIElementPerformAction(control, action as CFString)
+        // Tracking an NSMenu can block the caller until the per-element AX timeout.
+        var menu: LiveTree?
+        if result == .success || result == .cannotComplete {
+            _ = poll(1.2, every: 0.06) { end in
+                let scan = w.menuTree(until: end)
+                guard scan.complete, !scan.menus.isEmpty else { return false }
+                menu = scan
+                return true
+            }
+        }
+        guard let menu else {
+            closeMenu(w)
+            throw DriverError.code(kind + "-menu-missing", "Menu did not appear")
+        }
+        guard menu.menus.count == 1 else {
+            closeMenu(w, known: menu)
+            throw DriverError.code(kind + "-menu-ambiguous", "Multiple menus")
+        }
+        return menu
+    }
+
+    func removeFolder(_ w: DriverWindow, tree t: inout LiveTree, target: MediaTarget, folder: String) throws {
+        let f = t.folder
+        if f.hasDisabledRemove { throw DriverError.code("folder-remove-disabled", "Folder removal disabled") }
+        guard !folder.isEmpty, f.refusal(expecting: folder) == nil, let i = f.removeIndex else {
+            throw DriverError.code("folder-mismatch", "Refusing to remove another folder")
+        }
+        guard prepareAX(t.elements[i], until: deadline) else {
+            throw DriverError.code("folder-detach-unconfirmed", "Remove unavailable")
+        }
+        folderMutationAttempted = true
+        uiMutated = true
+        contextStable = false
+        folderState = "unknown"
+        folderConnected = false
+        connectedFolder = ""
+        _ = press(t.elements[i])
+        guard poll(4.0, { end in
+            t = w.read(until: end)
+            guard t.complete else { return false }
+            recordMedia(t)
+            return t.folder.state == "absent" && (try? target.check(t, until: end)) != nil
+        }) else { throw DriverError.code("folder-detach-unconfirmed", "Folder removal not confirmed") }
+        contextStable = true
+    }
+
+    func detachFolder(_ a: [String: Any]) throws -> [String: Any] {
+        let w = try DriverWindow(a, ctx: self)
+        var t = w.read()
+        let target = try MediaTarget(a, tree: t, mode: "reply")
+        if let error = focusConversation(w, tree: &t, target: target.focus, allowFocus: a["allowFocus"] as? Bool ?? true,
+                                         ctx: self) { return error }
+        try target.check(t, until: deadline)
+        recordMedia(t)
+        let absent = t.folder.state == "absent"
+        if !absent { try removeFolder(w, tree: &t, target: target, folder: a["folder"] as? String ?? "") }
+        contextStable = true
+        return success(["detached": true, "alreadyAbsent": absent])
+    }
+
+    func connect(_ w: DriverWindow, tree t: inout LiveTree, target: MediaTarget, folder: String) throws {
+        guard let picker = t.folder.pickerIndex else { throw DriverError.code("folder-picker-missing", "Folders unavailable") }
+        var menu = try openMenu(w, control: t.elements[picker], folder: true)
+        var match = findFolderMenuItem(in: menu.nodes, folderName: folder)
+        // SwiftUI initially exposes unpressable or still-populating menu rows during NSMenu opening transition.
+        if case .found = match {
+            // already pressable
+        } else {
+            let settleWindow: TimeInterval
+            if case .disabled = match { settleWindow = 2.0 } else { settleWindow = 1.5 }
+            let settleEnd = min(deadline, Date().addingTimeInterval(settleWindow))
+            while Date() < settleEnd {
+                let scan = w.menuTree(until: settleEnd)
+                if scan.complete && scan.menus.count == 1 {
+                    menu = scan
+                    match = findFolderMenuItem(in: menu.nodes, folderName: folder)
+                    if case .found = match { break }
+                    if case .ambiguous = match { break }
+                }
+                let rem = settleEnd.timeIntervalSinceNow
+                if rem > 0 { Thread.sleep(forTimeInterval: min(0.12, rem)) }
+            }
+        }
+        switch match {
+        case .notFound:
+            guard closeMenu(w, known: menu) else {
+                throw DriverError.code("folder-menu-not-dismissed", "Cannot verify folder menu dismissal")
+            }
+            t = w.read()
+            try checkEmpty(t, target: target, until: deadline)
+            guard t.folder.state == "absent", menuClosed == true else {
+                throw DriverError.code("folder-mismatch", "Folder state changed")
+            }
+            contextStable = true
+            throw DriverError.code("folder-not-authorized", "Folder missing from authorized folders")
+        case .disabled, .ambiguous:
+            guard closeMenu(w, known: menu) else {
+                throw DriverError.code("folder-menu-not-dismissed", "Cannot verify folder menu dismissal")
+            }
+            throw DriverError.code(match == .ambiguous ? "folder-item-ambiguous" : "folder-item-disabled",
+                                   "Folder menu item unavailable")
+        case .found(let i):
+            do {
+                // SwiftUI NSMenu rows expose AXPress slightly before the menu action handler settles.
+                Thread.sleep(forTimeInterval: min(0.45, max(0, deadline.timeIntervalSinceNow)))
+                t = w.read()
+                try checkEmpty(t, target: target, until: deadline, menuOpen: true)
+                guard t.folder.state == "absent" else { throw DriverError.code("folder-present", "Folder changed") }
+                let fresh = w.menuTree(until: min(deadline, Date().addingTimeInterval(1.2)))
+                guard fresh.complete, fresh.menus.count == 1,
+                      case .found(let j) = findFolderMenuItem(in: fresh.nodes, folderName: folder),
+                      CFEqual(menu.elements[i], fresh.elements[j]), menu.nodes[i].value == fresh.nodes[j].value,
+                      menu.nodes[i].title == fresh.nodes[j].title, prepareAX(fresh.elements[j], until: deadline) else {
+                    throw DriverError.code("folder-menu-ambiguous", "Folder menu changed")
+                }
+                folderSelectionAttempted = true
+                folderMutationAttempted = true
+                uiMutated = true
+                folderState = "unknown"
+                _ = press(fresh.elements[j])
+            } catch {
+                closeMenu(w)
+                throw error
+            }
+        }
+        guard poll(4.0, { end in
+            t = w.read(until: end)
+            guard t.complete else { return false }
+            recordMedia(t)
+            return t.folder.refusal(expecting: folder) == nil && (try? target.check(t, until: end)) != nil
+        }) else {
+            closeMenu(w)
+            throw DriverError.code("folder-connect-unconfirmed", "Could not confirm connected folder")
+        }
+    }
+
+    func prepare(_ a: [String: Any]) throws -> [String: Any] {
+        let w = try DriverWindow(a, ctx: self)
+        try w.requireInteractive()
+        var t = w.read()
+        guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+        sidebarBefore = t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) }
+        let mode = a["mode"] as? String ?? ""
+        let model = (a["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let want = mode == "new" && norm(model) != "active" ? model : ""
+        let initial = try MediaTarget(a, tree: t, mode: mode)
+        let prior = normalizedFolderPath(a["priorFolder"] as? String ?? "")
+        let folder = normalizedFolderPath(a["connectFolder"] as? String ?? "")
+        guard (!folder.isEmpty || a["requireFolder"] as? Bool != true),
+              folder.isEmpty || (folder.hasPrefix("/") && !folderBaseName(folder).isEmpty) else {
+            throw DriverError.code("folder-mismatch", "Missing requested folder")
+        }
+        if mode == "new" {
+            guard t.selection.reliable else { throw DriverError.code("selection-unconfirmed", "Uncertain selection") }
+            if let error = prepareNewTask(w, tree: &t) { return error }
+            if !want.isEmpty && currentModel(t.nodes) == nil {
+                _ = poll(2.5) { end in
+                    let candidate = w.read(until: end)
+                    guard candidate.complete else { return false }
+                    t = candidate
+                    return currentModel(t.nodes) != nil
+                }
+            }
+        } else if let error = focusConversation(w, tree: &t, target: initial.focus,
+                                                 allowFocus: a["allowFocus"] as? Bool ?? true, ctx: self) { return error }
+        try checkEmpty(t, target: initial, until: deadline)
+        if mode == "new" && !modelMatches(currentModel(t.nodes), want) {
+            guard a["allowModelSwitch"] as? Bool ?? true else {
+                throw DriverError.code("model-mismatch", "Model switching disabled")
+            }
+            if let error = selectModelIfNeeded(w, tree: &t, wantModel: want, mode: mode, target: initial.focus, ctx: self) {
+                return error
+            }
+        }
+        let target = try MediaTarget(a, tree: t, mode: mode, model: want.isEmpty ? currentModel(t.nodes) ?? "" : want)
+        if modelSwitchAttempted { try checkEmpty(t, target: target, until: deadline) }
+        observedModel = currentModel(t.nodes) ?? ""
+        baselineAttachments = attachmentCount
+        baselineAttachmentKeys = attachmentKeys
+        if t.folder.count > 0 || t.folder.hasDisabledRemove {
+            // A chip only exposes a label. Its path must come from this verified conversation.
+            guard mode == "reply", prior.hasPrefix("/"), t.folder.refusal(expecting: prior) == nil else {
+                throw DriverError.code("folder-mismatch", "Existing folder has no verified binding")
+            }
+            if prior != folder {
+                try removeFolder(w, tree: &t, target: target, folder: prior)
+                try checkEmpty(t, target: target, until: deadline)
+            }
+        }
+        if !folder.isEmpty && t.folder.count == 0 {
+            try connect(w, tree: &t, target: target, folder: folder)
+            try checkEmpty(t, target: target, until: deadline)
+        }
+        if let code = t.folder.refusal(expecting: folder) { throw DriverError.code(code, "Folder mismatch") }
+        observedModel = currentModel(t.nodes) ?? ""
+        contextStable = true
+        connectedFolder = folder
+        return success(["phase": "prepared"])
+    }
+
+    func pasteImage(_ a: [String: Any]) throws -> [String: Any] {
+        let w = try DriverWindow(a, ctx: self)
+        try w.requireInteractive()
+        let t = w.read()
+        let target = try MediaTarget(a, tree: t, mode: a["mode"] as? String ?? "")
+        let folder = a["expectFolder"] as? String ?? ""
+        guard let baseline = a["baselineAttachments"] as? Int, baseline >= 0 else {
+            throw DriverError.code("usage", "Missing attachment baseline")
+        }
+        baselineAttachments = baseline
+        baselineAttachmentKeys = a["baselineAttachmentKeys"] as? [String]
+        func checkBaseline(_ tree: LiveTree, menuOpen: Bool) throws {
+            recordMedia(tree)
+            try target.check(tree, until: deadline, menuOpen: menuOpen)
+            if let code = composerGuard(tree.nodes, expectAttachments: baseline, expectFolder: folder) {
+                throw DriverError.code(code, "Unexpected composer content")
+            }
+            guard let keys = attachmentKeys, keys.count == baseline,
+                  containsAllAttachmentKeys(baseline: baselineAttachmentKeys ?? [], current: keys) else {
+                throw DriverError.code("attachments-changed", "Attachment baseline changed")
+            }
+        }
+        try checkBaseline(t, menuOpen: false)
+        let originalKeys = attachmentKeys ?? []
+        baselineAttachmentKeys = originalKeys
+        guard let ci = t.first({ isComposer($0, mode: target.mode) }) else {
+            throw DriverError.code("no-textarea", "Input unavailable")
+        }
+        let expected = a["expectedPasteboardChangeCount"] as? Int
+        let name = a["pasteboardName"] as? String ?? ""
+        func verifyClipboard() throws {
+            guard let expected else { return }
+            let board = name.isEmpty ? NSPasteboard.general : NSPasteboard(name: NSPasteboard.Name(rawValue: name))
+            guard board.changeCount == expected else {
+                throw DriverError.code("clipboard-changed", "Pasteboard changed before Paste")
+            }
+        }
+        try verifyClipboard()
+        let menu = try openMenu(w, control: t.elements[ci], folder: false)
+        do {
+            let item: AXUIElement
+            switch findContextPasteItem(in: menu.nodes) {
+            case .notFound: throw DriverError.code("paste-item-missing", "Paste unavailable")
+            case .ambiguous: throw DriverError.code("paste-item-ambiguous", "Multiple Paste items")
+            case .disabled: throw DriverError.code("paste-item-disabled", "Paste disabled")
+            case .found(let i): item = menu.elements[i]
+            }
+            let fresh = w.read()
+            try checkBaseline(fresh, menuOpen: true)
+            guard let input = fresh.first({ isComposer($0, mode: target.mode) }),
+                  CFEqual(t.elements[ci], fresh.elements[input]),
+                  let originalMenu = menu.menus.first, let currentMenu = fresh.menus.first,
+                  CFEqual(menu.elements[originalMenu], fresh.elements[currentMenu]),
+                  let currentItem = fresh.elements.firstIndex(where: { CFEqual($0, item) }),
+                  fresh.nodes[currentItem].inMenu, fresh.nodes[currentItem].enabled,
+                  isPasteTitle(fresh.nodes[currentItem]), prepareAX(item, until: deadline) else {
+                throw DriverError.code("paste-context-drifted", "Paste target changed")
+            }
+            // Window scans omit actions. Recheck the same item with explicit AXEnabled and AXPress.
+            let finalMenu = w.menuTree(until: min(deadline, Date().addingTimeInterval(1.5)))
+            guard finalMenu.complete, finalMenu.menus.count == 1, let menuIndex = finalMenu.menus.first,
+                  CFEqual(menu.elements[originalMenu], finalMenu.elements[menuIndex]),
+                  case .found(let j) = findContextPasteItem(in: finalMenu.nodes),
+                  CFEqual(item, finalMenu.elements[j]), prepareAX(finalMenu.elements[j], until: deadline) else {
+                throw DriverError.code("paste-context-drifted", "Paste action changed or disabled")
+            }
+            try verifyClipboard()
+            try w.requireInteractive()
+            pasteAttempted = true
+            pasteState = "unknown"
+            uiMutated = true
+            _ = press(finalMenu.elements[j])
+        } catch {
+            closeMenu(w, known: menu)
+            throw error
+        }
+
+        // An AX timeout is still an attempt. Only observe from here, even on an unchanged count.
+        let start = Date()
+        let cap = deadline.addingTimeInterval(-0.85) // leave one cancellation window
+        var end = min(cap, start.addingTimeInterval(8.0))
+        var code = "paste-unconfirmed"
+        while Date() < end {
+            let now = w.read(until: end)
+            if now.complete {
+                recordMedia(now)
+                if !now.menus.isEmpty {
+                    guard closeMenu(w, known: now) else { break }
+                    continue // require fresh identity, counts and no menus in the same snapshot
+                }
+                let status = attachmentStatus(in: now.nodes)
+                if status.error != nil { code = "attachment-error"; break }
+                if status.busy { end = min(cap, start.addingTimeInterval(25.0)) }
+                guard now.folder.refusal(expecting: folder) == nil, (try? target.check(now, until: end)) != nil else {
+                    code = "paste-context-drifted"
+                    break
+                }
+                let keys = attachmentKeys ?? []
+                guard keys.count <= baseline + 1, containsAllAttachmentKeys(baseline: originalKeys, current: keys) else {
+                    code = "paste-count-unexpected"
+                    break
+                }
+                if !status.busy && keys.count == baseline + 1 && Date() <= end {
+                    pasteState = "confirmed"
+                    contextStable = true
+                    return success(["phase": "pasted"])
+                }
+            }
+            Thread.sleep(forTimeInterval: max(0, min(0.15, end.timeIntervalSinceNow)))
+        }
+        closeMenu(w)
+        return failure(code, "Paste attempted, attachment not confirmed", phase: "after-paste")
+    }
+
+    func send(_ a: [String: Any]) throws -> [String: Any] {
+        let mode = (a["mode"] as? String) == "new" ? "new" : "reply"
+        let rawModelLabel = ((a["modelLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantModel = norm(rawModelLabel) == "active" ? "" : rawModelLabel
+        let skipPrep = a["skipPrep"] as? Bool ?? false
+        let expectFolder = skipPrep ? (a["expectFolder"] as? String ?? "") : ""
+        let switchModel = !skipPrep && (a["switchModel"] as? Bool ?? false)
+        let text = a["text"] as? String ?? ""
+        let expectAttachments = a["expectAttachments"] as? Int ?? 0
+        let expectAttachmentKeys = skipPrep ? (a["expectAttachmentKeys"] as? [String]) : nil
+        if text.isEmpty {
+            if skipPrep { _ = try DriverWindow(a, ctx: self) }
+            return failure("empty-text", "Prompt text is empty")
+        }
+        let w = try DriverWindow(a, ctx: self, defaultMaxElements: 4000)
+        try w.requireInteractive()
+        var t = w.read()
+        guard t.complete else {
+            if t.controlsComplete {
+                return failure("conversation-too-long", "Conversation exceeds AX element limit for send", fallbackAllowed: false)
+            }
+            return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+        }
+        let target = skipPrep ? try MediaTarget(a, tree: t, mode: a["mode"] as? String ?? "").focus : FocusTarget(a)
+        if skipPrep {
+            recordMedia(t)
+            guard menuClosed == true else { return failure("menu-unexpected", "Menu still visible") }
+            if let expectedKeys = expectAttachmentKeys, !sameAttachmentKeys(expectedKeys, attachmentKeys ?? []) {
+                return failure("attachments-changed", "Attachments changed before write")
+            }
+        } else if mode == "reply" {
+            if let error = focusConversation(w, tree: &t, target: target, allowFocus: a["allowFocus"] as? Bool ?? false,
+                                             ctx: self) { return error }
+        } else {
+            guard t.selection.reliable else { return failure("selection-unconfirmed", "Uncertain source selection") }
+            if isNewChatWindow(t.nodes) && t.first(isStopButton) != nil {
+                return failure("conversation-busy", "Conversation is still running", fallbackAllowed: true)
+            }
+            if !switchModel, let cur = currentModel(t.nodes), !modelMatches(cur, wantModel) {
+                return failure("model-mismatch", "Model differs before New chat", fallbackAllowed: true,
+                               extra: ["currentModel": cur])
+            }
+            if let error = prepareNewTask(w, tree: &t) { return error }
+            if !wantModel.isEmpty && currentModel(t.nodes) == nil {
+                _ = poll(2.5) { end in
+                    let candidate = w.read(until: end)
+                    guard candidate.complete else { return false }
+                    t = candidate
+                    return currentModel(t.nodes) != nil
+                }
+            }
+        }
+
+        // Run the same checks on the newly read tree after a model change.
+        func checkComposer(_ tree: LiveTree) -> [String: Any]? {
+            guard tree.complete else {
+                if tree.controlsComplete {
+                    return failure("conversation-too-long", "Conversation exceeds AX element limit for send", fallbackAllowed: false)
+                }
+                return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+            }
+            if tree.first(isStopButton) != nil {
+                return failure("conversation-busy", "Target conversation is running", fallbackAllowed: mode == "new")
+            }
+            if let code = resolveComposer(tree, mode: mode) {
+                return failure(code, "无法确认唯一的空输入框", fallbackAllowed: !protectionCodes.contains(code))
+            }
+            if mode == "new", let reason = newTaskGate(tree.nodes, wantModel: "", selection: tree.selection) {
+                return failure("not-new-task", "Unconfirmed new task", fallbackAllowed: tree.selection.reliable,
+                               extra: ["reason": reason])
+            }
+            if mode == "reply", !confirmFocusGate(tree.nodes, selection: tree.selection, target: target) {
+                return failure("selection-unconfirmed", "Target changed before write")
+            }
+            if let code = composerGuard(tree.nodes, expectAttachments: expectAttachments, expectFolder: expectFolder) {
+                return failure(code, "Composer contains unexpected user content")
+            }
+            guard canNavigate(tree, deadline: deadline) else {
+                return failure("composer-unverified", "Cannot verify a unique empty composer")
+            }
+            return nil
+        }
+        if let error = checkComposer(t) { return error }
+        if switchModel {
+            if let error = selectModelIfNeeded(w, tree: &t, wantModel: wantModel, mode: mode,
+                                               target: target, ctx: self) { return error }
+            if modelSwitchAttempted, let error = checkComposer(t) { return error }
+        }
+        let actualModel = currentModel(t.nodes)
+        guard modelMatches(actualModel, wantModel) else {
+            return failure(actualModel == nil && mode == "new" ? "model-selector-missing" : "model-mismatch",
+                           "Model selector differs", fallbackAllowed: true, extra: ["currentModel": actualModel ?? ""])
+        }
+        guard let ci = t.first({ isComposer($0, mode: mode) }) else { return failure("no-textarea", "Composer unavailable") }
+        var composer = t.elements[ci]
+        guard prepareAX(composer, until: deadline) else { return failure("composer-unverified", "Composer unavailable") }
+        try w.requireInteractive()
+        let originalSelection = t.selection.id
+        let original = attr(composer, kAXValueAttribute) as? String
+        guard original == "" else { return failure("composer-unverified", "Composer no longer empty") }
+        // Even a timed-out write may have changed the user's composer.
+        uiMutated = true
+        let wrote = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, text as CFTypeRef) == .success
+        let verified = wrote && prepareAX(composer, until: deadline)
+            && (attr(composer, kAXValueAttribute) as? String)?.utf8.elementsEqual(text.utf8) == true
+        guard verified else {
+            return failure("composer-write-failed", "Composer did not match after write, left as is",
+                           extra: wrote ? ["textWritten": true] : [:])
+        }
+        var gate: String? = "not-checked"
+        let ready = poll(4.5) { end in
+            t = w.read(until: end)
+            let matches = t.complete ? t.nodes.indices.filter({ isComposer(t.nodes[$0], mode: mode) }) : []
+            let fresh = matches.count == 1 ? matches[0] : (t.complete ? t.first({ isComposer($0, mode: mode) }) : nil)
+            var same = fresh.map { CFEqual(t.elements[$0], composer) } ?? false
+            // SwiftUI can recreate the underlying AXTextArea when transitioning from empty placeholder
+            // to populated text. Accept a re-bound unique composer in the same window/selection only when
+            // its live AXValue is byte-for-byte identical to our tagged write.
+            if !same, let idx = fresh, matches.count == 1, promptMarker(text) != nil, w.sameWindow(),
+               t.selection.id == originalSelection, t.selection.reliable {
+                let candidate = t.elements[idx]
+                if prepareAX(candidate, until: end),
+                   (attr(candidate, kAXValueAttribute) as? String)?.utf8.elementsEqual(text.utf8) == true {
+                    composer = candidate
+                    same = true
+                }
+            }
+            gate = sendGate(t.nodes, complete: t.complete, selection: t.selection, mode: mode, convId: target.convId,
+                            text: text, expectAttachments: expectAttachments, expectFolder: expectFolder,
+                            composerIndex: fresh, sameComposer: same, controlsComplete: t.controlsComplete)
+            if skipPrep && gate == nil {
+                let keys = attachmentIdentityKeys(in: t.nodes)
+                let expectedKeys = expectAttachmentKeys ?? attachmentKeys ?? []
+                if !t.menus.isEmpty { gate = "menu-unexpected" }
+                else if !sameAttachmentKeys(expectedKeys, keys) { gate = "attachments-changed" }
+            }
+            if gate == nil, mode == "new" { gate = newTaskGate(t.nodes, wantModel: wantModel, selection: t.selection) }
+            if gate == nil, mode == "reply" {
+                if !confirmFocusGate(t.nodes, selection: t.selection, target: target) { gate = "selection-unconfirmed" }
+                else if !modelMatches(currentModel(t.nodes), wantModel) { gate = "model-mismatch" }
+            }
+            if gate == nil, !prepareAX(composer, until: end) || (attr(composer, kAXValueAttribute) as? String)?.utf8.elementsEqual(text.utf8) != true {
+                gate = "text-changed"
+            }
+            return gate == nil
+        }
+        var sendAttempted = false
+        func rollbackDraft() -> (attempted: Bool, verified: Bool) {
+            guard promptMarker(text) != nil, w.sameWindow() else { return (false, false) }
+            let fresh = w.read(beforeSend: false)
+            let inputs = fresh.nodes.indices.filter { isComposer(fresh.nodes[$0], mode: "reply") }
+            guard fresh.complete, inputs.count == 1,
+                  fresh.selection.id == originalSelection, fresh.selection.reliable,
+                  (try? w.requireInteractive()) != nil else { return (false, false) }
+            let targetComposer = fresh.elements[inputs[0]]
+            guard prepareAX(targetComposer, until: deadline),
+                  ownsDraft(original: original, written: text, current: attr(targetComposer, kAXValueAttribute) as? String,
+                            verified: verified, sendAttempted: sendAttempted) else { return (false, false) }
+            _ = AXUIElementSetAttributeValue(targetComposer, kAXValueAttribute as CFString, "" as CFTypeRef)
+            let cleared = w.sameWindow() && prepareAX(targetComposer, until: deadline)
+                && (attr(targetComposer, kAXValueAttribute) as? String) == ""
+            return (true, cleared)
+        }
+        try w.requireInteractive()
+        guard ready, let si = t.first(isSendButton), prepareAX(t.elements[si], until: deadline),
+              prepareAX(composer, until: deadline),
+              (attr(composer, kAXValueAttribute) as? String)?.utf8.elementsEqual(text.utf8) == true else {
+            let rollback = rollbackDraft()
+            return failure("send-not-ready", "Send not safely ready",
+                           extra: ["reason": gate ?? "unknown", "textWritten": true, "submitted": false,
+                                   "rollbackAttempted": rollback.attempted, "rollbackVerified": rollback.verified])
+        }
+        let sentModel = currentModel(t.nodes) ?? ""
+        let beforeIds = Set(t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) })
+        let marker = promptMarker(text)
+        sendAttempted = true
+        let pressed = press(t.elements[si])
+        let sentAt = Date()
+        var started = false
+        let confirmed = poll(8) { end in
+            let now = w.read(until: end, beforeSend: false)
+            if mode == "reply" && !confirmFocusGate(now.nodes, selection: now.selection, target: target) { return false }
+            let ev = sendEvidence(now.nodes, complete: now.complete)
+            guard now.complete, w.sameWindow() else { return false }
+            let (tagged, newSelected) = newTaskEvidence(now.nodes, marker: marker, beforeIds: beforeIds,
+                                                        selectedId: now.selection.id)
+            let emptied = ev.emptied && now.first { isComposer($0, mode: "reply") }.map {
+                (attr(now.elements[$0], kAXValueAttribute) as? String) == ""
+            } == true
+            started = started || (ev.started && (mode == "reply" || tagged || (pressed && emptied && newSelected)))
+            return sendConfirmed(pressed: pressed, started: started, emptied: emptied,
+                                 elapsed: Date().timeIntervalSince(sentAt), newTask: mode == "new",
+                                 tagged: tagged, newConversationSelected: newSelected)
+        }
+        if confirmed {
+            return success(["submitted": true, "sendState": "confirmed", "started": started, "pressReported": pressed,
+                            "actualModelLabel": sentModel, "currentModel": sentModel, "modelSwitched": modelSwitched])
+        }
+        return failure("send-unknown", "Send attempted but submission not confirmed, never retried", phase: "after-send",
+                       extra: ["sendState": "unknown", "submissionUnconfirmed": true, "pressReported": pressed])
+    }
+
+    func prepareNewTask(_ w: DriverWindow, tree t: inout LiveTree) -> [String: Any]? {
+        if !isNewChatWindow(t.nodes) {
+            if let code = resolveComposer(t, mode: "reply") ?? composerGuard(t.nodes, expectAttachments: 0) {
+                return failure(code, "Current composer holds user content")
+            }
+            guard canNavigate(t, deadline: deadline) else { return failure("composer-unverified", "Cannot verify empty composer") }
+            func findNewChatIndex(_ tree: LiveTree) -> Int? {
+                tree.first { isNewChatButton($0) && !$0.ident.hasPrefix("sidebar.") } ?? tree.first(isNewChatButton)
+            }
+            guard let nc = findNewChatIndex(t), t.nodes[nc].enabled, prepareAX(t.elements[nc], until: deadline) else {
+                return failure("no-new-chat", "New chat control unavailable", fallbackAllowed: true)
+            }
+            uiMutated = true
+            if media { navigationAttempted = true }
+            guard press(t.elements[nc]) else { return failure("no-new-chat", "New chat press failed") }
+            let isReadyNewChat: (LiveTree) -> Bool = { tree in
+                tree.complete && tree.selection == .none && isNewChatWindow(tree.nodes)
+            }
+            var opened = poll(5.5) { end in
+                t = w.read(until: end)
+                return isReadyNewChat(t)
+            }
+            // During concurrent sidebar insertion right after a peer send, the first New chat press
+            // can be swallowed by SwiftUI relayout. Retry once only if still clean and not on New chat.
+            if !opened && t.complete && !isNewChatWindow(t.nodes) && composerGuard(t.nodes, expectAttachments: 0) == nil
+                && canNavigate(t, deadline: deadline),
+               let nc2 = findNewChatIndex(t), t.nodes[nc2].enabled, prepareAX(t.elements[nc2], until: deadline) {
+                _ = press(t.elements[nc2])
+                opened = poll(4.5) { end in
+                    t = w.read(until: end)
+                    return isReadyNewChat(t)
+                }
+            }
+            guard opened else { return failure("new-chat-failed", "New chat window did not appear") }
+        }
+        func hasTask(_ tree: LiveTree) -> Bool {
+            tree.complete && tree.first { isComposer($0, mode: "new") } != nil
+        }
+        if !hasTask(t) && t.first(isTaskModeButton) == nil {
+            _ = poll(2.5) { end in
+                t = w.read(until: end)
+                return hasTask(t) || (t.complete && t.first(isTaskModeButton) != nil)
+            }
+        }
+        if let code = resolveComposer(t, mode: "reply") { return failure(code, "无法确认唯一的空输入框") }
+        if hasTask(t) { return nil }
+        if let code = taskSwitchGate(t.nodes, complete: t.complete, selection: t.selection) {
+            return failure(code, "Task mode not safely available", fallbackAllowed: !protectionCodes.contains(code))
+        }
+        guard canNavigate(t, deadline: deadline) else { return failure("composer-unverified", "Cannot verify empty composer") }
+        guard let tb = t.first(isTaskModeButton), prepareAX(t.elements[tb], until: deadline) else {
+            return failure("task-mode-missing", "Task mode button unavailable", fallbackAllowed: true)
+        }
+        uiMutated = true
+        guard press(t.elements[tb]) else { return failure("task-mode-missing", "Task button press failed") }
+        guard poll(5.0, { end in
+            t = w.read(until: end)
+            return hasTask(t) && isNewChatWindow(t.nodes) && t.selection == .none
+        }) else { return failure(resolveComposer(t, mode: "new") ?? "selection-unconfirmed", "任务输入框尚未就绪") }
+        return nil
+    }
+
+    func stop(_ a: [String: Any]) throws -> [String: Any] {
+        let w = try DriverWindow(a, ctx: self)
+        let target = FocusTarget(a)
+        var t = w.read(targetConvId: target.convId, allowControlsComplete: true)
+        if let error = focusConversation(w, tree: &t, target: target, allowFocus: a["allowFocus"] as? Bool ?? false,
+                                         allowControlsComplete: true, ctx: self) { return error }
+        switch stopDecision(t.nodes, complete: t.complete, selection: t.selection,
+                            convId: target.convId, controlsComplete: t.controlsComplete) {
+        case "already-stopped":
+            if t.complete {
+                return success(["stopped": true, "alreadyStopped": true])
+            }
+            // Truncated tree with controlsComplete: require >= 800ms dual sampling and no pending approval controls.
+            guard !hasPendingApproval(t.nodes) else {
+                return failure("idle-unverified", "Pending approval control visible on truncated tree")
+            }
+            let firstSampleAt = Date()
+            let waitRem = min(0.85, max(0, deadline.timeIntervalSinceNow - 0.5))
+            if waitRem > 0 { Thread.sleep(forTimeInterval: waitRem) }
+            let t2 = w.read(targetConvId: target.convId, allowControlsComplete: true)
+            let elapsedMs = Int(Date().timeIntervalSince(firstSampleAt) * 1000)
+            if stopIdleConfirmed(first: t, second: t2, elapsedMs: elapsedMs, convId: target.convId) {
+                return success(["stopped": true, "alreadyStopped": true])
+            }
+            return failure("idle-unverified", "Could not verify idle conversation on truncated tree")
+        case "press": break
+        default: return failure("idle-unverified", "Could not verify idle conversation")
+        }
+        guard let si = t.first(isStopButton), t.nodes[si].enabled, prepareAX(t.elements[si], until: deadline) else {
+            return failure("idle-unverified", "Stop unavailable")
+        }
+        uiMutated = true
+        _ = press(t.elements[si])
+        var firstIdleSample: (LiveTree, Date)?
+        let ok = poll(4) { end in
+            t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: true)
+            let usable = t.complete || t.controlsComplete
+            guard usable && confirmFocusGate(t.nodes, selection: t.selection, target: target) else {
+                firstIdleSample = nil
+                return false
+            }
+            let dec = stopDecision(t.nodes, complete: t.complete, selection: t.selection,
+                                   convId: target.convId, controlsComplete: t.controlsComplete)
+            guard dec == "already-stopped" else {
+                firstIdleSample = nil
+                return false
+            }
+            if t.complete { return true }
+            guard !hasPendingApproval(t.nodes) else {
+                firstIdleSample = nil
+                return false
+            }
+            if let (first, at) = firstIdleSample {
+                let elapsedMs = Int(Date().timeIntervalSince(at) * 1000)
+                return stopIdleConfirmed(first: first, second: t, elapsedMs: elapsedMs, convId: target.convId)
+            }
+            firstIdleSample = (t, Date())
+            return false
+        }
+        if ok {
+            return success(["stopped": true, "clickedStop": true])
+        }
+        return failure("stop-unconfirmed", "Stop attempted but target idle state unconfirmed",
+                       phase: "after-stop", extra: ["clickedStop": true])
+    }
+}
+
+func probe() -> [String: Any] {
+    let start = DispatchTime.now()
+    let trusted = AXIsProcessTrusted()
+    let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+        .first(where: { !$0.isTerminated })?.processIdentifier ?? 0
+    var count = 0
+    var capable = false
+    var timedOut = false
+    if trusted && pid > 0 {
+        final class Box: @unchecked Sendable { var count = 0 }
+        let box = Box()
+        let readWindows = DispatchWorkItem {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.25)
+            box.count = (attr(app, kAXWindowsAttribute) as? [AXUIElement])?.count ?? 0
+        }
+        let waitStart = DispatchTime.now()
+        DispatchQueue.global(qos: .userInitiated).async(execute: readWindows)
+        var observer: AXObserver?
+        capable = AXObserverCreate(pid, { _, _, _, _ in }, &observer) == .success && observer != nil
+        if readWindows.wait(timeout: waitStart + .milliseconds(250)) == .success {
+            count = box.count
+        } else {
+            timedOut = true
+        }
+    }
+    return ["ok": true, "axTrusted": trusted, "appRunning": pid > 0, "pid": pid,
+            "windowCount": count, "windowReachable": count > 0, "windowTimedOut": timedOut,
+            "observerCapable": capable,
+            "elapsedMs": Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000]
+}
+
+struct RefreshBatch {
+    let debounceMs: Int
+    let maxWaitMs: Int
+    private var first: Int?
+    private(set) var due: Int?
+    var dirty: Bool { first != nil }
+
+    init(_ args: [String: Any]) {
+        debounceMs = min(3000, max(1, args["debounceMs"] as? Int ?? 200))
+        maxWaitMs = min(3000, max(debounceMs, args["maxWaitMs"] as? Int ?? 800))
+    }
+    mutating func mark(at now: Int) -> Int {
+        if first == nil { first = now }
+        let deadline = min(now + debounceMs, (first ?? now) + maxWaitMs)
+        due = deadline
+        return deadline
+    }
+    mutating func clear() { first = nil; due = nil }
+}
+
+func unregisterNotifications<E>(
+    entries: [(E, String)],
+    budgetSec: TimeInterval = 0.2,
+    now: () -> Date = { Date() },
+    remove: (E, String) -> Void
+) -> Int {
+    let deadline = now().addingTimeInterval(max(0, budgetSec))
+    var removed = 0
+    for (el, name) in entries {
+        if now() >= deadline { break }
+        remove(el, name)
+        removed += 1
+    }
+    return removed
+}
+
+// AX callbacks and all dispatch handlers run on the main thread; AX tree scans run off-main-thread
+// on a serial utility queue so main-thread lifetime guards and AX notifications stay responsive.
+final class ConversationObserver {
+    let ctx: OperationContext
+    let parentPid: pid_t
+    let pid: pid_t
+    let options: [String: Any]
+    let scanQueue = DispatchQueue(label: "tensa.native.ax.scan", qos: .utility)
+    var driverWindow: DriverWindow?
+    var window: AXUIElement?
+    var observer: AXObserver?
+    var registeredNotifications: [(AXUIElement, String)] = []
+    var sources: [DispatchSourceProtocol] = []
+    var debounce: DispatchSourceTimer?
+    var batch: RefreshBatch
+    var deadline: CFRunLoopTimer?
+    var filtered = false
+    var last: (String, Bool, Bool, String, String)?
+    var ticks = 0
+    var stopping = false
+    var scanInFlight = false
+    var dirtyAgain = false
+    var generation: UInt64 = 0
+    var lastScanMs = 0
+    var consecutiveRootFailures = 0
+
+    init(_ args: [String: Any], ctx: OperationContext) {
+        self.ctx = ctx
+        options = args
+        parentPid = (args["parentPid"] as? Int).flatMap { pid_t(exactly: $0) } ?? getppid()
+        pid = (args["pid"] as? Int).flatMap { pid_t(exactly: $0) } ?? 0
+        batch = RefreshBatch(args)
+    }
+
+    func shutdown() -> Never {
+        stopping = true
+        generation &+= 1
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            let entries = registeredNotifications
+            registeredNotifications.removeAll(keepingCapacity: false)
+            _ = unregisterNotifications(entries: entries, budgetSec: 0.2) { el, name in
+                _ = AXObserverRemoveNotification(observer, el, name as CFString)
+            }
+            self.observer = nil
+        }
+        if let deadline { CFRunLoopTimerInvalidate(deadline) }
+        for source in sources { source.cancel() }
+        out(["type": "end"])
+        exit(0)
+    }
+
+    func watchExit(_ process: pid_t) {
+        let source = DispatchSource.makeProcessSource(identifier: process, eventMask: .exit, queue: .main)
+        source.setEventHandler { self.shutdown() }
+        sources.append(source)
+        source.resume()
+    }
+
+    func installLifetimeGuards() {
+        signal(SIGPIPE, SIG_IGN)
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { self.shutdown() }
+            sources.append(source)
+            source.resume()
+        }
+        guard parentPid > 1 && getppid() == parentPid else { shutdown() }
+        watchExit(parentPid)
+        guard getppid() == parentPid else { shutdown() }
+
+        let flags = fcntl(STDIN_FILENO, F_GETFL)
+        guard flags >= 0, fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0 else { shutdown() }
+        let input = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
+        input.setEventHandler {
+            var byte: UInt8 = 0
+            let n = Darwin.read(STDIN_FILENO, &byte, 1)
+            if n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) { self.shutdown() }
+        }
+        sources.append(input)
+        input.resume()
+        let seconds = max(0, ctx.deadline.timeIntervalSinceNow)
+        deadline = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent() + seconds, 0, 0, 0) { _ in
+            self.shutdown()
+        }
+        CFRunLoopAddTimer(CFRunLoopGetMain(), deadline, .defaultMode)
+    }
+
+    func effectiveDebounceMs() -> Int {
+        min(3000, max(batch.debounceMs, lastScanMs * 2))
+    }
+
+    func markDirty() {
+        guard !stopping, let debounce else { return }
+        if scanInFlight {
+            dirtyAgain = true
+            return
+        }
+        let now = Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+        let previous = batch.due
+        let minDelay = effectiveDebounceMs()
+        let due = max(batch.mark(at: now), now + minDelay)
+        // A continuous burst must not cancel a delivery already queued at maxWait.
+        guard due != previous else { return }
+        debounce.schedule(deadline: DispatchTime(uptimeNanoseconds: UInt64(due) * 1_000_000))
+    }
+
+    func register() -> (Int, AXError) {
+        guard let window else { return (0, .notificationUnsupported) }
+        var ax: AXObserver?
+        var error = AXObserverCreate(pid, { _, _, _, context in
+            guard let context else { return }
+            Unmanaged<ConversationObserver>.fromOpaque(context).takeUnretainedValue().markDirty()
+        }, &ax)
+        guard error == .success, let ax else { return (0, error) }
+        let app = AXUIElementCreateApplication(pid)
+        let groups: [(AXUIElement, [String])] = [
+            (app, [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                   kAXTitleChangedNotification, kAXUIElementDestroyedNotification, kAXCreatedNotification]),
+            (window, [kAXValueChangedNotification, "AXLayoutChanged", kAXCreatedNotification,
+                      kAXUIElementDestroyedNotification])
+        ]
+        var count = 0
+        registeredNotifications.removeAll(keepingCapacity: false)
+        for (element, names) in groups {
+            for name in names {
+                let code = AXObserverAddNotification(ax, element, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+                if code == .success {
+                    count += 1
+                    registeredNotifications.append((element, name))
+                } else {
+                    error = code
+                }
+            }
+        }
+        if count > 0 {
+            observer = ax
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(ax), .defaultMode)
+        }
+        return (count, error)
+    }
+
+    func handleScanResult(_ tree: LiveTree, elapsedMs: Int, sameWin: Bool, gen: UInt64) {
+        guard !stopping, gen == generation else { return }
+        guard getppid() == parentPid else { shutdown() }
+        scanInFlight = false
+        lastScanMs = elapsedMs
+
+        if window != nil {
+            let rootFailed = tree.ioError || (tree.timedOut && tree.nodes.isEmpty)
+            if rootFailed {
+                consecutiveRootFailures += 1
+                if consecutiveRootFailures >= 2 && !sameWin {
+                    out(["type": "window-lost", "reason": "window-identity-mismatch",
+                         "at": Int(Date().timeIntervalSince1970 * 1000)])
+                    shutdown()
+                }
+            } else {
+                consecutiveRootFailures = 0
+            }
+        }
+
+        let usable = window == nil || tree.complete || (tree.truncated && tree.controlsComplete)
+        let selected = tree.selection.id ?? ""
+        let targetConvId = options["targetConvId"] as? String ?? ""
+        if usable {
+            if !targetConvId.isEmpty && selected != targetConvId {
+                if !filtered {
+                    filtered = true
+                    last = nil
+                    out(["type": "state", "selectedConvId": selected, "selectionState": tree.selection.name,
+                         "md": "", "hasStop": false, "complete": tree.complete,
+                         "truncated": tree.truncated, "controlsComplete": tree.controlsComplete,
+                         "sidebarBounded": tree.sidebarBounded, "filtered": true,
+                         "at": Int(Date().timeIntervalSince1970 * 1000)])
+                }
+            } else {
+                filtered = false
+                let md = tree.markdown
+                let key = (md, tree.complete, tree.controlsComplete, selected, tree.selection.name)
+                if last == nil || last! != key {
+                    last = key
+                    out(["type": "state", "md": md, "selectedConvId": selected, "selectionState": tree.selection.name,
+                         "hasStop": tree.first(isStopButton) != nil, "complete": tree.complete,
+                         "truncated": tree.truncated, "controlsComplete": tree.controlsComplete,
+                         "sidebarBounded": tree.sidebarBounded,
+                         "at": Int(Date().timeIntervalSince1970 * 1000)])
+                }
+            }
+        }
+
+        if dirtyAgain, let debounce {
+            dirtyAgain = false
+            let delayMs = effectiveDebounceMs()
+            let now = Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+            _ = batch.mark(at: now)
+            debounce.schedule(deadline: .now() + .milliseconds(delayMs))
+        }
+    }
+
+    func refresh() {
+        guard !stopping else { return }
+        guard getppid() == parentPid else { shutdown() }
+        if scanInFlight {
+            dirtyAgain = true
+            return
+        }
+        batch.clear()
+        guard let window else {
+            // Offline lifecycle fixture: no app discovery, AX access or user content.
+            ticks += 1
+            var tree = LiveTree()
+            tree.nodes = [NodeInfo(role: "AXStaticText", label: "tick \(ticks)")]
+            handleScanResult(tree, elapsedMs: 0, sameWin: true, gen: generation)
+            return
+        }
+        scanInFlight = true
+        generation &+= 1
+        let gen = generation
+        let maxElements = options["maxElements"] as? Int ?? 2400
+        let targetConvId = options["targetConvId"] as? String ?? ""
+        let scanDeadline = min(ctx.deadline, Date().addingTimeInterval(3))
+        let dw = driverWindow
+        scanQueue.async { [weak self] in
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            let tree = readTree(window, maxElements: maxElements, deadline: scanDeadline, targetConvId: targetConvId)
+            let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+            let rootFailed = tree.ioError || (tree.timedOut && tree.nodes.isEmpty)
+            let sameWin = rootFailed ? (dw?.sameWindow() ?? false) : true
+            DispatchQueue.main.async {
+                self?.handleScanResult(tree, elapsedMs: elapsedMs, sameWin: sameWin, gen: gen)
+            }
+        }
+    }
+
+    func run(synthetic: Bool) throws {
+        if !synthetic {
+            let dw = try DriverWindow(options, ctx: ctx)
+            driverWindow = dw
+            window = dw.root
+        }
+        installLifetimeGuards()
+        if pid > 1 {
+            watchExit(pid)
+            if kill(pid, 0) != 0 && errno == ESRCH { shutdown() }
+        }
+        let debounceTimer = DispatchSource.makeTimerSource(queue: .main)
+        debounceTimer.setEventHandler { if self.batch.dirty { self.refresh() } }
+        debounce = debounceTimer
+        sources.append(debounceTimer)
+        debounceTimer.resume()
+        let (count, error) = register()
+        let interval: Int
+        if count == 0 {
+            out(["type": "meta", "observerMode": "poll_fallback", "observerError": error.rawValue])
+            interval = min(600_000, max(100, options["intervalMs"] as? Int ?? 500))
+        } else {
+            out(["type": "meta", "observerMode": "ax_observer", "registeredNotifications": count])
+            interval = 3000
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(interval))
+        timer.setEventHandler { self.refresh() }
+        sources.append(timer)
+        timer.resume()
+        CFRunLoopRun()
+        shutdown()
+    }
+}
+
+func selfTest() -> [String: Any] {
+    var failures: [String] = []
+    func check(_ c: Bool, _ name: String) { if !c { failures.append(name) } }
+    var batch = RefreshBatch([:])
+    check(!batch.dirty && batch.mark(at: 100) == 300 && batch.dirty, "debounce")
+    check(batch.mark(at: 250) == 450 && batch.mark(at: 810) == 900 && batch.mark(at: 901) == 900, "max-wait")
+    batch.clear()
+    check(!batch.dirty && batch.mark(at: 1200) == 1400, "debounce-reset")
+    let normalized = RefreshBatch(["debounceMs": -5, "maxWaitMs": -10])
+    check(normalized.debounceMs == 1 && normalized.maxWaitMs == 1, "debounce-config")
+    let nodes: [NodeInfo] = [
+        NodeInfo(role: "AXButton", label: "Fix build [GD:t1], In progress", ident: "sidebar.conversation.c1", selected: true),
+        NodeInfo(role: "AXButton", label: "Other", ident: "sidebar.conversation.c2"),
+        NodeInfo(role: "AXTextArea", label: "What’s next?", ident: "", value: "What’s next?"),
+        NodeInfo(role: "AXButton", label: "Stop response", ident: "stop_button"),
+        NodeInfo(role: "AXStaticText", label: "Allow Gemini to run ls -la on your machine?"),
+        NodeInfo(role: "AXButton", label: "Allow once", ident: "allow_button"),
+        NodeInfo(role: "AXButton", label: "Send", ident: "send_button", enabled: false),
+        NodeInfo(role: "AXButton", label: "Remove image", ident: "")
+    ]
+    let outline = OutlineSelection(rows: 1, ids: ["c1"])
+    let both = resolveSelection(nodes, outline: outline)
+    check(both == .selected(id: "c1", source: .both), "selection-both")
+    check(resolveSelection(nodes) == .selected(id: "c1", source: .button), "selection-empty-outline")
+    var unselected = nodes
+    unselected[0].selected = false
+    check(resolveSelection(unselected) == .none, "selection-none")
+    let fromOutline = resolveSelection(unselected, outline: outline)
+    check(fromOutline == .selected(id: "c1", source: .outline), "selection-outline")
+    projectSelection(fromOutline, onto: &unselected)
+    check(unselected[0].selected && !unselected[1].selected, "selection-project")
+    var multiple = nodes
+    multiple[1].selected = true
+    let conflict = resolveSelection(multiple)
+    check(conflict.name == "conflict", "selection-multiple-buttons")
+    check(resolveSelection(nodes + [nodes[0]]).name == "conflict", "selection-duplicate-button")
+    check(resolveSelection(nodes, outline: OutlineSelection(rows: 2)).name == "conflict", "selection-multiple-rows")
+    check(resolveSelection(nodes, outline: OutlineSelection(rows: 1, ids: ["c1", "c2"])).name == "conflict", "selection-multiple-ids")
+    check(resolveSelection(nodes, outline: OutlineSelection(rows: 1, ids: ["c2"])).name == "conflict", "selection-disagreement")
+    check(resolveSelection(nodes, outline: OutlineSelection(rows: 1)).name == "unknown", "selection-unresolved")
+    check(resolveSelection(nodes, complete: false).name == "unknown", "selection-incomplete")
+    projectSelection(conflict, onto: &multiple)
+    check(!multiple.contains(where: { $0.selected }), "selection-clear-conflict")
+    projectSelection(.unknown(reason: "ipc"), onto: &unselected)
+    check(!unselected.contains(where: { $0.selected }), "selection-clear-unknown")
+    let synthetic = snapshotFields(LiveTree(nodes: unselected, selection: conflict))
+    check(synthetic["selectedConvId"] as? String == "" && synthetic["selectionState"] as? String == "conflict",
+          "snapshot-conflict")
+    check(!LiveTree(ioError: true).complete, "tree-io-error")
+    check(missingAttribute(.noValue) && missingAttribute(.attributeUnsupported) &&
+          !missingAttribute(.apiDisabled) && !missingAttribute(.cannotComplete) &&
+          !missingAttribute(.failure) && !missingAttribute(.invalidUIElement), "ax-error-classification")
+    check(!structuralAttributeError(.noValue) && !structuralAttributeError(.attributeUnsupported) &&
+          !structuralAttributeError(.failure) && !structuralAttributeError(.notImplemented) &&
+          structuralAttributeError(.failure, isChildren: true) &&
+          structuralAttributeError(.cannotComplete) && structuralAttributeError(.apiDisabled) &&
+          structuralAttributeError(.invalidUIElement), "ax-structural-error-classification")
+    check(conversationID("sidebar.conversation.") == nil && conversationID("sidebar.conversation.bad id") == nil,
+          "selection-invalid-id")
+    check(draftText(nodes[2]).isEmpty, "placeholder-is-empty")
+    var drafted = nodes[2]; drafted.value = "half typed"
+    check(draftText(drafted) == "half typed", "draft")
+    var composerTree = LiveTree()
+    composerTree.nodes = [nodes[2]]
+    check(resolveComposer(composerTree, mode: "new") == "composer-wrong-mode", "wrong-mode")
+    composerTree.nodes.append(nodes[2])
+    check(resolveComposer(composerTree, mode: "reply") == "composer-ambiguous", "duplicate-input")
+    composerTree.nodes = [NodeInfo(role: "AXTextArea", label: "Reply", value: "draft")]
+    check(resolveComposer(composerTree, mode: "reply") == "composer-draft-or-unknown", "input-draft")
+    var historyArea = NodeInfo(role: "AXTextArea", label: "code block", value: "print(1)")
+    historyArea.inHistory = true
+    var sidebarArea = NodeInfo(role: "AXTextArea", label: "sidebar", value: "x")
+    sidebarArea.inSidebar = true
+    composerTree.nodes = [historyArea, sidebarArea, nodes[2]]
+    check(resolveComposer(composerTree, mode: "reply") == nil, "composer-ignores-history-and-sidebar")
+    check(isComposer(nodes[2], mode: "reply") && !isComposer(nodes[2], mode: "new"), "composer-mode")
+    check(isStopButton(nodes[3]) && !isStopButton(nodes[0]), "stop")
+    check(isSendButton(nodes[6]), "send")
+    check(nodes.filter(isAttachmentChip).count == 1, "attachments")
+    check(renderLine(1, NodeInfo(role: "AXButton", label: "a\nb")) == "- [1] AXButton (a b)", "oneline")
+    // Completeness gates
+    check(treeComplete(timedOut: false, truncated: false) && !treeComplete(timedOut: true, truncated: false)
+          && !treeComplete(timedOut: false, truncated: true), "tree-complete")
+    // Send gate (after our text is written)
+    var ready: [NodeInfo] = [
+        NodeInfo(role: "AXButton", label: "Fix", ident: "sidebar.conversation.c1", selected: true),
+        NodeInfo(role: "AXTextArea", label: "What’s next?", value: "hello"),
+        NodeInfo(role: "AXButton", label: "Send", ident: "send_button", enabled: true)
+    ]
+    func gate(_ n: [NodeInfo], complete: Bool = true, mode: String = "reply", conv: String = "c1",
+              att: Int = 0, same: Bool = true, folder: String = "") -> String? {
+        sendGate(n, complete: complete, selection: resolveSelection(n), mode: mode, convId: conv, text: "hello", expectAttachments: att,
+                 expectFolder: folder, composerIndex: n.firstIndex { isComposer($0, mode: mode) }, sameComposer: same)
+    }
+    check(gate(ready) == nil, "gate-ready")
+    check(gate(ready, complete: false) == "tree-incomplete", "gate-incomplete")
+    check(gate(ready, same: false) == "composer-changed", "gate-same-composer")
+    check(gate(ready, conv: "c2") == "conversation-changed", "gate-conv")
+    check(gate(ready, att: 1) == "attachments-changed", "gate-att-expected")
+    var withChip = ready; withChip.append(NodeInfo(role: "AXButton", label: "Remove image"))
+    check(gate(withChip) == "attachments-changed" && gate(withChip, att: 1) == nil, "gate-att")
+    var typed = ready; typed[1].value = "hello world"
+    check(gate(typed) == "text-changed", "gate-text")
+    var disabled = ready; disabled[2].enabled = false
+    check(gate(disabled) == "send-disabled", "gate-disabled")
+    var busy = ready; busy.append(NodeInfo(role: "AXButton", label: "Stop", ident: "stop_button"))
+    check(gate(busy) == "conversation-busy", "gate-busy")
+    ready[0].selected = false; ready[1].label = "Assign a task"
+    check(gate(ready, mode: "new") == nil, "gate-new")
+    ready[0].selected = true
+    check(gate(ready, mode: "new") == "conversation-changed", "gate-new-selected")
+    // Composer guard before New chat / revert policy
+    check(composerGuard([NodeInfo(role: "AXTextArea", label: "What’s next?", value: "draft")], expectAttachments: 0) == "draft-present", "guard-draft")
+    check(composerGuard([NodeInfo(role: "AXTextArea", label: "What’s next?", value: "What’s next?")], expectAttachments: 0) == nil, "guard-clean")
+    check(composerGuard([NodeInfo(role: "AXButton", label: "Remove image")], expectAttachments: 0) == "attachment-present", "guard-chip")
+    let folderChip = NodeInfo(role: "AXButton", label: "Remove", help: "Remove this selection")
+    check(isFolderChip(folderChip) && !isFolderChip(NodeInfo(role: "AXButton", label: "Remove")), "folder-chip")
+    check(composerGuard([folderChip], expectAttachments: 0) == "folder-present", "guard-folder")
+    var readyFolder = ready; readyFolder.append(folderChip)
+    check(gate(readyFolder) == "folder-present", "gate-folder")
+    check(renderLine(3, folderChip) == "- [3] AXButton (Remove) [help=\"Remove this selection\"]", "render-help")
+    let preview = makeInfo(role: "AXButton", ident: "", title: "File", desc: "PREVIEW attachment",
+                           placeholder: "", value: "", help: "", enabled: true, selected: false)
+    let photo = NodeInfo(role: "AXButton", label: "预览附件", help: " Pic.HEIC ")
+    check(isAttachmentChip(preview) && isAttachmentChip(NodeInfo(role: "AXButton", desc: "预览附件")), "attachment-desc")
+    check(["png", "JPG", "jpeg", "webp", "gif", "pdf", "HEIC", "tiff"].allSatisfy {
+        isAttachmentChip(NodeInfo(role: "AXButton", help: "photo." + $0))
+    }, "attachment-help")
+    let folderNodes = [folderChip, NodeInfo(role: "AXButton", label: " album.png ")]
+    let chips = folderNodes + [preview, photo, photo]
+    check(folderState(in: chips).chipIndex == 1 && attachmentChipIndices(in: chips) == [2, 3, 4], "attachment-exclude-folder")
+    let keys = attachmentIdentityKeys(in: chips)
+    check(keys == ["file", "Pic.HEIC", "Pic.HEIC"], "attachment-key-order")
+    check(containsAllAttachmentKeys(baseline: keys, current: ["Pic.HEIC", "file", "x", "Pic.HEIC"])
+          && !containsAllAttachmentKeys(baseline: keys, current: ["file", "Pic.HEIC", "x"]), "attachment-multiset")
+    let disabledRemove = NodeInfo(role: "AXButton", label: "移除", help: "移除此选择", enabled: false)
+    check(folderState(in: [disabledRemove]).state == "disabled-remove"
+          && composerGuard([disabledRemove], expectAttachments: 0) == "folder-remove-disabled"
+          && gate(ready + [disabledRemove]) == "folder-remove-disabled", "disabled-folder-remove")
+    check(folderBaseName("  /tmp/album.png/ ") == "album.png" &&
+          composerGuard(folderNodes, expectAttachments: 0, expectFolder: "/tmp/album.png") == nil
+          && gate(ready + folderNodes, folder: "album.png") == nil
+          && gate(ready + folderNodes, folder: "other") == "folder-mismatch"
+          && gate(ready, folder: "album.png") == "folder-mismatch", "expected-folder")
+    check(gate(ready + folderNodes + [NodeInfo(role: "AXButton", help: "Folders")], folder: "album.png") == "folder-mismatch"
+          && gate(ready + folderNodes + [disabledRemove], folder: "album.png") == "folder-remove-disabled"
+          && gate(ready + folderNodes + folderNodes, folder: "album.png") == "folder-mismatch", "folder-conflicts")
+    let nested = [NodeInfo(role: "AXMenu"), NodeInfo(role: "AXMenuItem"), NodeInfo(role: "AXScrollArea")]
+    func item(_ title: String, _ value: String = "", id: String = "", enabled: Bool = true,
+              actions: [String] = ["AXPress"]) -> NodeInfo {
+        NodeInfo(role: "AXMenuItem", label: title, ident: id, value: value, enabled: enabled, title: title, actions: actions)
+    }
+    let homeAlbum = NSHomeDirectory() + "/album"
+    let fullChip = FolderState(count: 1, chipLabel: "~/album")
+    check(fullChip.refusal(expecting: homeAlbum) == nil && fullChip.refusal(expecting: "/other/album") == "folder-mismatch",
+          "full-path-chip")
+    func matchFolder(_ rows: [NodeInfo], target: String = "/tmp/album") -> FolderMenuMatch {
+        findFolderMenuItem(in: nested + rows, folderName: target)
+    }
+    check(matchFolder([item("album", "/tmp/album")]) == .found(3)
+          && matchFolder([item("album", "~/album/")], target: homeAlbum) == .found(3)
+          && matchFolder([item("album", "/private/album")], target: "/tmp/album") == .notFound
+          && matchFolder([item("album")], target: "/tmp/album") == .notFound
+          && matchFolder([item("album")], target: "album") == .found(3), "folder-nested-menu")
+    check(matchFolder([item("Add new folder…", "/tmp/album"), item("添加新文件夹", "/tmp/album"),
+                       item("album", "/tmp/album", id: "performAction")]) == .notFound, "folder-exclude-add")
+    check(matchFolder([item("album", "/tmp/album", enabled: false)]) == .disabled(3)
+          && matchFolder([item("album", "/tmp/album", actions: [])]) == .disabled(3)
+          && matchFolder([item("album", "/tmp/album"), item("album", "/tmp/album")]) == .ambiguous, "folder-unpressable")
+    check(sameAttachmentKeys(["a.png", "a.png"], ["a.png", "a.png"])
+          && !sameAttachmentKeys(["a.png"], ["b.png"])
+          && !sameAttachmentKeys(["a.png"], ["a.png", "b.png"]), "attachment-keys-exact")
+    var submenu = NodeInfo(role: "AXMenu")
+    check(!markMenuScope(&submenu, insideMenu: true) && submenu.nestedMenu, "nested-menu-pruned")
+    var outside = item("Paste")
+    outside.parent = 0
+    check(markMenuScope(&outside, insideMenu: false) && !outside.inMenu
+          && findContextPasteItem(in: [outside]) == .notFound, "non-menu-item-filtered")
+    var implicitFolder = item("album", "/tmp/album")
+    var implicitPaste = item("Paste")
+    var implicitChip = folderChip
+    applyEnabled(&implicitFolder, nil)
+    applyEnabled(&implicitPaste, nil)
+    applyEnabled(&implicitChip, nil)
+    check(!implicitFolder.enabledExplicit && matchFolder([implicitFolder]) == .found(3)
+          && !implicitPaste.enabledExplicit && findContextPasteItem(in: [implicitPaste]) == .disabled(0)
+          && isFolderChip(implicitChip) && !implicitChip.enabled, "swiftui-missing-enabled")
+    check(clampedMaxElements(Int.min) == 1 && clampedMaxElements(800) == 800
+          && clampedMaxElements(Int.max) == 4000, "max-elements-clamp")
+    let variants = [item("Paste and Match Style"), item("粘贴并匹配样式"), item("Paste…"), item("Copy")]
+    check(findContextPasteItem(in: variants) == .notFound
+          && findContextPasteItem(in: variants + [item("  pASTe\n")]) == .found(4)
+          && findContextPasteItem(in: [item("粘贴")]) == .found(0), "paste-exact")
+    check(findContextPasteItem(in: [item("Paste", enabled: false)]) == .disabled(0)
+          && findContextPasteItem(in: [item("Paste", actions: [])]) == .disabled(0)
+          && findContextPasteItem(in: [item("Paste"), item("粘贴")]) == .ambiguous, "paste-unpressable")
+    let uploading = NodeInfo(role: "AXStaticText", label: "正在上传")
+    let failed = NodeInfo(role: "AXStaticText", value: "Upload failed")
+    let progress = NodeInfo(role: "AXProgressIndicator")
+    check(detectUploadBusy(in: ready + [progress]) && detectUploadBusy(in: ready + [uploading])
+          && gate(ready + [uploading]) == "attachment-uploading", "upload-status")
+    check(["Failed to attach", "Upload failed", "Unsupported file", "无法附加", "上传失败", "Paste failed"].allSatisfy {
+        detectAttachmentError(in: ready + [NodeInfo(role: "AXStaticText", label: $0)]) == $0
+    } && gate(ready + [failed]) == "attachment-error", "upload-error")
+    let history = [uploading, failed, progress] + ready + [
+        NodeInfo(role: "AXStaticText", label: "Uploading", inSidebar: true),
+        NodeInfo(role: "AXHeading", label: "Uploading / Upload failed"), uploading, failed]
+    check(!detectUploadBusy(in: history) && detectAttachmentError(in: history) == nil, "ignore-history")
+    check(detectUploadBusy(in: [preview, uploading] + ready)
+          && detectAttachmentError(in: [preview, failed] + ready) != nil, "attachment-before-composer")
+    check(detectUploadBusy(in: [NodeInfo(role: "AXTextArea", label: "Assign a task", help: "Uploading")]), "composer-help")
+    check(!detectUploadBusy(in: [NodeInfo(role: "AXTextArea", label: "Assign a task", value: "Uploading")])
+          && detectAttachmentError(in: ready + [NodeInfo(role: "AXStaticText", label: "Upload failed", inHistory: true)]) == nil,
+          "ignore-prompt-and-transcript")
+    check(!isNewChatButton(NodeInfo(role: "AXButton", label: "New chat", ident: "sidebar.conversation.c2"))
+          && isNewChatButton(NodeInfo(role: "AXButton", ident: "sidebar.new_chat")), "new-chat-not-sidebar-row")
+    // New-task identity (real tree shape after New chat)
+    var nc: [NodeInfo] = [
+        NodeInfo(role: "AXWindow", label: "Gemini — New chat"),
+        NodeInfo(role: "AXTextArea", label: "Ask Gemini", value: ""),
+        NodeInfo(role: "AXButton", label: "Neon High, Choose model", ident: "tab_stop_model_selector"),
+        NodeInfo(role: "AXButton", label: "Task", ident: "chat-input-mode-assign")
+    ]
+    check(windowTitle(nc) == "New chat" && isNewChatWindow(nc), "title")
+    check(!isNewChatWindow([NodeInfo(role: "AXWindow", label: "Gemini — Fix build")]), "title-other")
+    check(!isComposer(nc[1], mode: "new"), "chat-composer-not-task")
+    check(currentModel(nc) == "Neon High" && modelMatches("Neon High", "neon high") && modelMatches(nil, ""), "model")
+    check(!modelMatches("Neon High", "High") && !modelMatches("3.1 Pro", "Pro") && !modelMatches(nil, "Pro"), "model-substring")
+    let fallbackSelector = NodeInfo(role: "AXPopUpButton", label: "Pro，选择模型")
+    check(isModelSelectorButton(nc[2]) && isModelSelectorButton(fallbackSelector)
+          && isModelSelectorButton(NodeInfo(role: "AXMenuButton", label: "Neon，切换模型"))
+          && isModelSelectorButton(NodeInfo(role: "AXButton", label: "Neon, Choose model")), "selector-roles")
+    check(!isModelSelectorButton(NodeInfo(role: "AXStaticText", ident: "tab_stop_model_selector"))
+          && !isModelSelectorButton(NodeInfo(role: "AXButton", label: "Neon, Choose model", ident: "sidebar.x")), "selector-exclusions")
+    check(currentModel([fallbackSelector, nc[2]]) == "Neon High" && currentModel([nc[2], nc[2]]) == nil, "selector-priority")
+    let neon = NodeInfo(role: "AXButton", label: "Deeper analysis, Neon")
+    let pro = NodeInfo(role: "AXMenuItem", label: "Deeper analysis, 3.1 Pro")
+    let high = NodeInfo(role: "AXRadioButton", label: "高性能， Neon  High ", selected: true)
+    check(findModelMenuOption([neon, pro], want: " neon ") == .found(index: 0, selected: false), "option-tail")
+    check(findModelMenuOption([neon], want: "Deeper analysis, Neon") == .found(index: 0, selected: false), "option-full")
+    check(findModelMenuOption([pro], want: "Pro") == .failure("model-not-found"), "option-version")
+    check(findModelMenuOption([neon, neon], want: "Neon") == .failure("model-option-ambiguous"), "option-duplicate")
+    check(findModelMenuOption([high], want: "neon high") == .found(index: 0, selected: true), "option-selected")
+    check(findModelMenuOption([NodeInfo(role: "AXButton", label: "Neon", enabled: false)], want: "Neon")
+          == .failure("model-option-disabled"), "option-disabled")
+    check(findModelMenuOption([NodeInfo(role: "AXHeading", label: "Neon")], want: "Neon")
+          == .failure("model-not-found"), "option-wrong-role")
+    let neonQuota = NodeInfo(role: "AXButton", label: "Deeper analysis, Limit resets December 21 at 4:38 AM", enabled: false)
+    let heliumOpt = NodeInfo(role: "AXButton", label: "Everyday help, Helium", selected: true)
+    check(findModelMenuOption([heliumOpt, neonQuota], want: "Neon")
+          == .quotaLimited(detail: "Deeper analysis, Limit resets December 21 at 4:38 AM"), "option-quota-limited")
+    check(newTaskGate(nc, wantModel: "", selection: conflict) == "conversation-changed", "new-conflict")
+    check(taskSwitchGate(nc, complete: true, selection: .none) == nil, "task-switch-ok")
+    check(taskSwitchGate(nc, complete: false, selection: .unknown(reason: "partial")) == "tree-incomplete", "task-switch-incomplete")
+    check(taskSwitchGate(nc.filter { $0.role != "AXTextArea" }, complete: true, selection: .none) == "composer-unverified", "task-switch-missing")
+    check(taskSwitchGate(nc + [nc[1]], complete: true, selection: .none) == "composer-unverified", "task-switch-duplicate")
+    var ncDraft = nc; ncDraft[1].value = "my words"
+    check(taskSwitchGate(ncDraft, complete: true, selection: .none) == "draft-present", "task-switch-draft")
+    check(taskSwitchGate(nc + [folderChip], complete: true, selection: .none) == "folder-present", "task-switch-folder")
+    check(taskSwitchGate(nc + [NodeInfo(role: "AXButton", label: "Remove image")], complete: true, selection: .none) == "attachment-present", "task-switch-att")
+    var ncTitle = nc; ncTitle[0].label = "Gemini — Old task"
+    check(taskSwitchGate(ncTitle, complete: true, selection: .none) == "title-changed", "task-switch-title")
+    var ncId = nc; ncId[3].ident = "chat-input-mode-chat"
+    check(taskSwitchGate(ncId, complete: true, selection: .none) == "task-mode-missing", "task-switch-id")
+    check(taskSwitchGate(nc + [NodeInfo(role: "AXButton", label: "X", ident: "sidebar.conversation.c9", selected: true)], complete: true, selection: .selected(id: "c9", source: .button))
+          == "conversation-changed", "task-switch-conv")
+    check(newTaskGate(nc, wantModel: "", selection: .none) == "task-mode-lost", "new-gate-chat-mode")
+    nc[1].label = "Assign a task"
+    check(newTaskGate(nc, wantModel: "Neon High", selection: .none) == nil, "new-gate-ok")
+    check(newTaskGate(nc, wantModel: "Pro", selection: .none) == "model-mismatch", "new-gate-model")
+    check(newTaskGate(ncTitle.enumerated().map { $0.offset == 1 ? nc[1] : $0.element }, wantModel: "", selection: .none) == "title-changed", "new-gate-title")
+    // Send confirmation
+    check(!sendConfirmed(pressed: false, started: false, emptied: true, elapsed: 2), "confirm-press-false-emptied")
+    check(!sendConfirmed(pressed: false, started: true, emptied: true, elapsed: 2, newTask: true, newConversationSelected: true)
+          && !sendConfirmed(pressed: true, started: true, emptied: true, elapsed: 2, newTask: true)
+          && sendConfirmed(pressed: false, started: false, emptied: false, elapsed: 0, newTask: true, tagged: true)
+          && sendConfirmed(pressed: true, started: false, emptied: true, elapsed: 1, newTask: true, newConversationSelected: true),
+          "confirm-new-task-evidence")
+    func turnEvidence(_ title: String, _ label: String, _ selected: String = "c2") -> (Bool, Bool) {
+        newTaskEvidence([NodeInfo(role: "AXWindow", label: title),
+                         NodeInfo(role: "AXButton", label: "[GD:own]", ident: "sidebar.conversation.c1"),
+                         NodeInfo(role: "AXButton", label: label, ident: "sidebar.conversation.c2"),
+                         NodeInfo(role: "AXButton", label: "Stop")],
+                        marker: "[GD:own]", beforeIds: ["c1"], selectedId: selected)
+    }
+    check(turnEvidence("Other", "[GD:own:T2]") == (false, false)
+          && turnEvidence("Other", "Other", "c1") == (false, false)
+          && turnEvidence("Other", "Other") == (false, true)
+          && turnEvidence("New chat", "[GD:own]") == (true, false)
+          && turnEvidence("[GD:own]", "[GD:peer]") == (true, false), "new-task-tag-or-selection")
+    let owned = "[GD:a-1:T2] é"
+    func mayClear(_ original: String?, _ current: String?, _ verified: Bool = true, _ attempted: Bool = false) -> Bool {
+        ownsDraft(original: original, written: owned, current: current, verified: verified, sendAttempted: attempted)
+    }
+    check(mayClear("", owned) && !mayClear(nil, owned) && !mayClear(" ", owned) && !mayClear("", owned + "x")
+          && !mayClear("", owned.decomposedStringWithCanonicalMapping) && !mayClear("", owned, false)
+          && !mayClear("", owned, true, true) && !mayClear("", nil)
+          && !ownsDraft(original: "", written: "[GD:]", current: "[GD:]", verified: true, sendAttempted: false),
+          "rollback-ownership")
+    check(interactiveWindow(241, 241, false) && !interactiveWindow(240, 600, false)
+          && !interactiveWindow(800, 240, false) && !interactiveWindow(800, 500, true)
+          && !interactiveWindow(800, 500, nil), "thumbnail-guard")
+    check(sendConfirmed(pressed: false, started: true, emptied: false, elapsed: 0), "confirm-press-false-started")
+    check(sendConfirmed(pressed: true, started: false, emptied: true, elapsed: 0.5) && !sendConfirmed(pressed: true, started: false, emptied: true, elapsed: 0.1), "confirm-pressed")
+    // Receipt consistency: anything possibly mutated/written/sent is never fallbackSafe.
+    for extra: [String: Any] in [["uiMutated": true], ["textWritten": true], ["submitted": true], ["sendState": "unknown"], ["pressReported": false],
+                                 ["submissionUnconfirmed": true], ["clickedStop": true]] {
+        var e = extra; e["fallbackSafe"] = true
+        check((fail("x", "y", extra: e)["fallbackSafe"] as? Bool) == false, "receipt-\(extra.keys.first!)")
+    }
+    check((fail("x", "y", phase: "after-send", extra: ["fallbackSafe": true])["fallbackSafe"] as? Bool) == false, "receipt-phase")
+    let cleanFail = fail("x", "y", extra: ["fallbackSafe": true])
+    check((cleanFail["fallbackSafe"] as? Bool) == true && (cleanFail["uiMutated"] as? Bool) == false, "receipt-clean")
+    let operation = OperationContext(command: "send")
+    operation.uiMutated = true
+    let writeFailure = fail("native-error", "test", ctx: operation, extra: ["fallbackSafe": true, "uiMutated": false])
+    check(writeFailure["uiMutated"] as? Bool == true && writeFailure["fallbackSafe"] as? Bool == false, "receipt-write-sealed")
+    operation.navigationAttempted = true
+    operation.modelSwitchAttempted = true
+    operation.popoverDismissed = false
+    let caught = operation.failure("native-error", "test", fallbackAllowed: true)
+    check(caught["uiMutated"] as? Bool == true && caught["fallbackSafe"] as? Bool == false
+          && caught["navigationAttempted"] as? Bool == true && caught["modelSwitchAttempted"] as? Bool == true
+          && caught["popoverDismissed"] as? Bool == false, "receipt-catch-sealed")
+    operation.popoverDismissed = true
+    let completed = operation.success(["submitted": true])
+    check(completed["fallbackSafe"] as? Bool == false && completed["modelSwitchAttempted"] as? Bool == true
+          && completed["uiMutated"] as? Bool == true && completed["navigated"] as? Bool == true, "receipt-success")
+    // Reply identity gate (raw untruncated AXHeading > 300 chars, shortTag boundary, taskRoot, title, model)
+    let longPrefix = String(repeating: "a", count: 350)
+    let replyNodes: [NodeInfo] = [
+        NodeInfo(role: "AXWindow", label: "Gemini — Fix build [GD:cf0e0d]"),
+        NodeInfo(role: "AXButton", label: "Fix build [GD:cf0e0d], Ready", ident: "sidebar.conversation.c1", selected: true),
+        NodeInfo(role: "AXButton", label: "Other [GD:other1], Ready", ident: "sidebar.conversation.c2", selected: false),
+        NodeInfo(role: "AXButton", label: "3.1 Pro, Choose model", ident: "tab_stop_model_selector"),
+        NodeInfo(role: "AXHeading", label: "\(longPrefix) [GD:cf0e0d-10d0dd] /tmp/tasks/gd_123/turn-1-10d0dd/TASK.md"),
+        NodeInfo(role: "AXHeading", label: "[GD:510d84:T2] /tmp/tasks/gd_510/turn-2-0a7d96/TASK.md")
+    ]
+    func focus(_ n: [NodeInfo], id: String = "c1", title: String = "", tag: String = "cf0e0d", root: String = "/tmp/tasks/gd_123") -> Bool {
+        let target = FocusTarget(["convId": id, "expectedTitle": title, "shortTag": tag, "taskRoot": root])
+        return confirmFocusGate(n, selection: resolveSelection(n), target: target)
+    }
+    check(focus(replyNodes, title: "Fix build [GD:cf0e0d]", tag: "cf0e0d-10d0dd")
+          && modelMatches(currentModel(replyNodes), "3.1 Pro"), "reply-gate-ok")
+    check(focus(replyNodes) && focus(replyNodes, tag: "510d84", root: "/tmp/tasks/gd_510"), "reply-tag-hyphen-colon")
+    check(!focus(replyNodes, id: "c2") && !focus(replyNodes, title: "Wrong title"), "reply-target-title")
+    check(!focus(replyNodes, tag: "other1") && !focus(replyNodes, tag: "cf0e0d-10d0"), "reply-tag-boundary")
+    check(!focus(replyNodes, root: "/tmp/tasks/gd_999") && !focus(replyNodes, root: "/tasks/gd_123"), "reply-root")
+    check(!focus(replyNodes, tag: "") && !focus(replyNodes, root: ""), "reply-missing-marker")
+    check(!modelMatches(currentModel(replyNodes), "Neon High"), "reply-model")
+    check(stripSidebarStatus("Fix, update， 已完成") == "Fix, update", "focus-status-suffix")
+    var stale = replyNodes
+    stale[0].label = "Gemini — Other"
+    check(!focus(stale), "focus-title-not-synced")
+    check(!focus(replyNodes + [unselected[0]]), "focus-row-unique")
+    let sameTitle = replyNodes + [NodeInfo(role: "AXButton", label: "Fix build [GD:cf0e0d], In progress", ident: "sidebar.conversation.c3")]
+    check(focus(replyNodes, tag: "", root: "") && !focus(sameTitle, tag: "", root: "") && focus(sameTitle), "focus-title-disambiguation")
+    let replyBase = Array(replyNodes.prefix(2))
+    let splitHeadings = replyBase + [
+        NodeInfo(role: "AXHeading", label: "[GD:cf0e0d-10d0dd]"),
+        NodeInfo(role: "AXHeading", label: "/tmp/tasks/gd_123/turn-1-10d0dd/TASK.md")
+    ]
+    check(!focus(splitHeadings), "focus-split-headings")
+    for role in ["AXTextArea", "AXTextField", "AXStaticText"] {
+        check(!focus(replyBase + [NodeInfo(role: role, value: replyNodes[4].label)]), "focus-reject-\(role)")
+    }
+    check(!focus(replyBase + [NodeInfo(role: "AXHeading", value: replyNodes[4].label, inSidebar: true)]), "focus-sidebar")
+    check(!focus(replyBase + [NodeInfo(role: "AXHeading", label: "cf0e0d /tmp/tasks/gd_123/turn-1-ab/TASK.md")]), "focus-bare-tag")
+    for suffix in ["", "/turn-1-xyz/TASK.md", "/turn-1-ab/TASK.md.bak", "/turn-1-ab/TASK.md/other"] {
+        check(!focus(replyBase + [NodeInfo(role: "AXHeading", label: "[GD:cf0e0d] /tmp/tasks/gd_123" + suffix)]), "focus-invalid-path-\(suffix)")
+    }
+    // Microsecond PID start-time check
+    let selfStartUs = processStartUs(getpid())
+    check(selfStartUs != nil && (selfStartUs ?? 0) > 0, "proc-start-us-self")
+    check(matchesExpectedStartUs(selfStartUs, selfStartUs), "proc-start-us-exact")
+    let legacySecUs = ((selfStartUs ?? 0) / 1_000_000) * 1_000_000
+    check(matchesExpectedStartUs(selfStartUs, legacySecUs), "proc-start-us-legacy-sec")
+    check(!matchesExpectedStartUs(1_700_000_123_456, 1_700_000_123_457), "proc-start-us-micro-strict")
+    check(!matchesExpectedStartUs(selfStartUs, (selfStartUs ?? 0) + 5_000_000), "proc-start-us-mismatch")
+    check(matchesExpectedStartUs(nil, nil), "proc-start-us-optional")
+    check(matchesExpectedStartUs(123456, 123456, exact: true)
+          && !matchesExpectedStartUs(123456, 123457, exact: true)
+          && !matchesExpectedStartUs(nil, 123456, exact: true), "media-pid-microseconds")
+    let paste = OperationContext(command: "paste-image")
+    let refused = paste.failure("clipboard-changed", "test", fallbackAllowed: true)
+    check(refused["pasteAttempted"] as? Bool == false && refused["pasteState"] as? String == "not-pasted"
+          && refused["fallbackSafe"] as? Bool == false && refused["uiMutated"] as? Bool == false, "paste-refused")
+    paste.uiMutated = true
+    paste.pasteAttempted = true
+    paste.pasteState = "unknown"
+    paste.recordMedia(LiveTree(nodes: chips))
+    let afterPaste = paste.failure("native-error", "test")
+    check(afterPaste["phase"] as? String == "after-paste" && afterPaste["attachmentKeys"] as? [String] == keys
+          && afterPaste["attachmentCount"] as? Int == 3 && afterPaste["menuClosed"] as? Bool == true
+          && afterPaste["pasteAttempted"] as? Bool == true && afterPaste["uiMutated"] as? Bool == true
+          && afterPaste["fallbackSafe"] as? Bool == false && JSONSerialization.isValidJSONObject(afterPaste), "paste-catch")
+    let prep = OperationContext(command: "prepare")
+    check(prep.deadline.timeIntervalSinceNow <= 28.5, "prepare-deadline")
+    let prepOffscreen = prep.failure("conversation-not-visible", "offscreen", fallbackAllowed: true)
+    check(prepOffscreen["fallbackSafe"] as? Bool == true, "prepare-zero-mutation-fallback")
+    prep.recordMedia(LiveTree(nodes: []))
+    prep.baselineAttachments = 0
+    prep.baselineAttachmentKeys = []
+    prep.sidebarBefore = ["c1"]
+    prep.uiMutated = true
+    prep.contextStable = true
+    let absent = prep.failure("folder-not-authorized", "test")
+    check(absent["folderState"] as? String == "absent" && absent["folderSelectionAttempted"] as? Bool == false
+          && absent["contextStable"] as? Bool == true && absent["baselineAttachments"] as? Int == 0
+          && absent["baselineAttachmentKeys"] as? [String] == [] && absent["sidebarBefore"] as? [String] == ["c1"]
+          && absent["menuClosed"] as? Bool == true && absent["fallbackSafe"] as? Bool == false
+          && JSONSerialization.isValidJSONObject(absent), "folder-absent-receipt")
+    prep.observedModel = "Neon"
+    let prepared = prep.success(["phase": "prepared"])
+    check(prepared["folderConnected"] as? Bool == false && prepared["connectedFolder"] as? String == ""
+          && prepared["actualModelLabel"] as? String == "Neon" && prepared["currentModel"] as? String == "Neon"
+          && prepared["navigationAttempted"] as? Bool == false && prepared["modelSwitchAttempted"] as? Bool == false
+          && prepared["folderMutationAttempted"] as? Bool == false && prepared["fallbackSafe"] as? Bool == false,
+          "prepared-receipt")
+    paste.pasteState = "confirmed"
+    let pasted = paste.success(["phase": "pasted"])
+    check(pasted["phase"] as? String == "pasted" && pasted["pasteState"] as? String == "confirmed"
+          && pasted["pasteAttempted"] as? Bool == true && pasted["attachmentKeys"] as? [String] == keys
+          && pasted["menuClosed"] as? Bool == true && pasted["fallbackSafe"] as? Bool == false, "pasted-receipt")
+    let detach = OperationContext(command: "detach-folder")
+    let detachOffscreen = detach.failure("conversation-not-visible", "offscreen", fallbackAllowed: true)
+    check(detachOffscreen["fallbackSafe"] as? Bool == true, "detach-zero-mutation-fallback")
+    detach.recordMedia(LiveTree())
+    let detached = detach.success(["detached": true, "alreadyAbsent": true])
+    check(detached["folderState"] as? String == "absent" && detached["uiMutated"] as? Bool == false, "detached-receipt")
+    // Discover classifiers
+    check(isAuthScreen([NodeInfo(role: "AXButton", label: "Sign in with Google")], hasComposer: false), "discover-auth")
+    check(!isAuthScreen([NodeInfo(role: "AXButton", label: "Sign in with Google")], hasComposer: true), "discover-auth-composer")
+    check(isConnectorDetailsPage([NodeInfo(role: "AXButton", label: "Back", ident: "tab_stop_back_header_Connectors")], hasComposer: false), "discover-connector")
+    check(hasSidebarNode([NodeInfo(role: "AXButton", label: "Toggle", ident: "sidebar_toggle")]), "discover-sidebar")
+    // Post-send evidence ignores incomplete trees
+    check(sendEvidence(nodes, complete: false) == (false, false), "evidence-incomplete")
+    check(sendEvidence(nodes, complete: true).started, "evidence-started")
+    // Stop decision
+    check(stopDecision(nodes, complete: false, selection: resolveSelection(nodes), convId: "c1") == "incomplete", "stop-incomplete")
+    check(stopDecision(nodes, complete: true, selection: resolveSelection(nodes), convId: "c2") == "not-selected", "stop-not-selected")
+    check(stopDecision(nodes, complete: true, selection: resolveSelection(nodes), convId: "c1") == "press", "stop-press")
+    let idle = nodes.filter { !isStopButton($0) }
+    check(stopDecision(idle, complete: true, selection: resolveSelection(idle), convId: "c1") == "already-stopped", "stop-idle")
+    check(stopDecision(idle, complete: false, selection: resolveSelection(idle), convId: "c1") == "incomplete", "stop-idle-incomplete")
+
+    // Wave 3B1: Dual-lane C+H scanTree, completeness gates, stale-attribute, observer-unregister
+    final class MockElem {
+        let info: NodeInfo
+        let children: [MockElem]
+        let failStale: Bool
+        init(_ info: NodeInfo, _ children: [MockElem] = [], failStale: Bool = false) {
+            self.info = info; self.children = children; self.failStale = failStale
+        }
+    }
+    func runMockScan(_ root: MockElem, maxElements: Int = 2400, targetConvId: String = "") -> ScannedTree<MockElem> {
+        scanTree(root, maxElements: maxElements, deadline: Date().addingTimeInterval(5),
+                 scope: .window, targetConvId: targetConvId,
+                 readNode: { el, _ in
+                     if el.failStale { throw ReadFailure.staleElement }
+                     return (el.info, el.children)
+                 })
+    }
+    // 1. lane-long-history: 5000 history nodes preserving composer/Stop/trailing approval/error banner/selected row
+    var longHistoryChildren: [MockElem] = (0..<4998).map { i in
+        MockElem(NodeInfo(role: "AXStaticText", label: "msg-\(i)"))
+    }
+    longHistoryChildren.append(MockElem(NodeInfo(role: "AXStaticText", label: "Something went wrong")))
+    longHistoryChildren.append(MockElem(NodeInfo(role: "AXButton", label: "Allow once", ident: "allow_button")))
+    let longWindow = MockElem(NodeInfo(role: "AXWindow", label: "Gemini — Long Chat"), [
+        MockElem(NodeInfo(role: "AXSplitGroup"), [
+            MockElem(NodeInfo(role: "AXScrollArea"), [
+                MockElem(NodeInfo(role: "AXOutline"), [
+                    MockElem(NodeInfo(role: "AXButton", label: "Long Chat, In progress", ident: "sidebar.conversation.c1", selected: true)),
+                    MockElem(NodeInfo(role: "AXButton", label: "Other", ident: "sidebar.conversation.c2"))
+                ]),
+                MockElem(NodeInfo(role: "AXScrollBar"))
+            ]),
+            MockElem(NodeInfo(role: "AXScrollArea"), longHistoryChildren)
+        ]),
+        MockElem(NodeInfo(role: "AXGroup"), [
+            MockElem(NodeInfo(role: "AXScrollArea"), [
+                MockElem(NodeInfo(role: "AXTextArea", label: "What’s next?", value: "What’s next?"))
+            ]),
+            MockElem(NodeInfo(role: "AXButton", label: "Stop response", ident: "stop_button"))
+        ])
+    ])
+    let longTree = runMockScan(longWindow, maxElements: 2400)
+    check(longTree.truncated && longTree.historyTruncated && longTree.controlsComplete
+          && longTree.selection == .selected(id: "c1", source: .button)
+          && longTree.nodes.contains(where: { isComposer($0, mode: "reply") })
+          && longTree.nodes.contains(where: isStopButton)
+          && longTree.nodes.contains(where: isPendingApprovalControl)
+          && longTree.nodes.contains(where: { $0.label == "Something went wrong" }), "lane-long-history")
+
+    // 2. lane-order: preorder output preserves document order (sidebar -> scrollArea -> history suffix -> composer)
+    let scrollIdx = longTree.nodes.firstIndex(where: { $0.role == "AXScrollArea" }) ?? -1
+    let msg4997Idx = longTree.nodes.firstIndex(where: { $0.label == "msg-4997" }) ?? -1
+    let errIdx = longTree.nodes.firstIndex(where: { $0.label == "Something went wrong" }) ?? -1
+    let allowIdx = longTree.nodes.firstIndex(where: { $0.label == "Allow once" }) ?? -1
+    let compIdx = longTree.nodes.firstIndex(where: { isComposer($0, mode: "reply") }) ?? -1
+    check(scrollIdx >= 0 && scrollIdx < msg4997Idx && msg4997Idx < errIdx && errIdx < allowIdx && allowIdx < compIdx, "lane-order")
+
+    // 3. lane-suffix: right-to-left H DFS keeps trailing suffix and drops oldest head
+    check(!longTree.nodes.contains(where: { $0.label == "msg-0" })
+          && longTree.nodes.contains(where: { $0.label == "msg-4997" }), "lane-suffix")
+
+    // 4. lane-overflow-fallback: C soft cap 900 overflow merges remaining C stack into H preserving tail
+    var overflowBranches: [MockElem] = (0..<950).map { i in
+        MockElem(NodeInfo(role: "AXStaticText", label: "chrome-\(i)"))
+    }
+    overflowBranches.append(MockElem(NodeInfo(role: "AXTextArea", label: "What’s next?", value: "What’s next?")))
+    overflowBranches.append(MockElem(NodeInfo(role: "AXButton", label: "Send", ident: "send_button")))
+    let overflowWindow = MockElem(NodeInfo(role: "AXWindow", label: "Gemini"), overflowBranches)
+    let overflowTree = runMockScan(overflowWindow, maxElements: 1000)
+    check(overflowTree.nodes.contains(where: { $0.role == "AXTextArea" })
+          && overflowTree.nodes.contains(where: isSendButton)
+          && !overflowTree.controlsComplete, "lane-overflow-fallback")
+
+    // 5. lane-skip-unselected: targetConvId skips H completely when C confirms another conversation is selected
+    let skipTree = runMockScan(longWindow, maxElements: 2400, targetConvId: "c2")
+    check(skipTree.historySkippedUnselected && skipTree.historyScanned == 0
+          && skipTree.selection == .selected(id: "c1", source: .button)
+          && skipTree.controlsComplete
+          && !skipTree.nodes.contains(where: { $0.label == "msg-4997" }), "lane-skip-unselected")
+
+    // 6. controls-complete-gate: missing composer or low H scan yields controlsComplete == false
+    let noComposerWindow = MockElem(NodeInfo(role: "AXWindow", label: "Gemini"), [
+        MockElem(NodeInfo(role: "AXScrollArea"), longHistoryChildren)
+    ])
+    let noComposerTree = runMockScan(noComposerWindow, maxElements: 2400)
+    let tinyBudgetTree = runMockScan(longWindow, maxElements: 100)
+    check(!noComposerTree.controlsComplete && !tinyBudgetTree.controlsComplete && longTree.controlsComplete, "controls-complete-gate")
+
+    // 7. send-still-strict: sendGate refuses truncated trees (conversation-too-long when controlsComplete, tree-incomplete otherwise)
+    let sendTooLong = sendGate(ready, complete: false, selection: resolveSelection(ready),
+                               mode: "reply", convId: "c1", text: "hello", expectAttachments: 0,
+                               expectFolder: "", composerIndex: 1, sameComposer: true, controlsComplete: true)
+    let sendInc = sendGate(ready, complete: false, selection: resolveSelection(ready),
+                           mode: "reply", convId: "c1", text: "hello", expectAttachments: 0,
+                           expectFolder: "", composerIndex: 1, sameComposer: true, controlsComplete: false)
+    check(sendTooLong == "conversation-too-long" && sendInc == "tree-incomplete", "send-still-strict")
+
+    // 8. stop-truncated: stopDecision accepts controlsComplete; stopIdleConfirmed enforces >= 800ms + no pending approval
+    let idleNoApproval = idle.filter { !isPendingApprovalControl($0) }
+    check(stopDecision(nodes, complete: false, selection: resolveSelection(nodes), convId: "c1", controlsComplete: true) == "press"
+          && stopDecision(idle, complete: false, selection: resolveSelection(idle), convId: "c1", controlsComplete: true) == "idle-unverified"
+          && stopDecision(idleNoApproval, complete: false, selection: resolveSelection(idleNoApproval), convId: "c1", controlsComplete: true) == "already-stopped",
+          "stop-truncated")
+    var idleApprovalTree = ScannedTree<Int>(nodes: idle, truncated: true, controlsComplete: true, selection: resolveSelection(idle))
+    idleApprovalTree.historyTruncated = true
+    var idleCleanTree = ScannedTree<Int>(nodes: idleNoApproval, truncated: true, controlsComplete: true, selection: resolveSelection(idleNoApproval))
+    idleCleanTree.historyTruncated = true
+    check(!stopIdleConfirmed(first: idleApprovalTree, second: idleApprovalTree, elapsedMs: 900, convId: "c1")
+          && !stopIdleConfirmed(first: idleCleanTree, second: idleCleanTree, elapsedMs: 500, convId: "c1")
+          && stopIdleConfirmed(first: idleCleanTree, second: idleCleanTree, elapsedMs: 850, convId: "c1"),
+          "stop-truncated-dual-sample")
+
+    // 9. stale-attribute: checkedValue classifies .invalidUIElement as .staleElement; scanTree skips stale in history without ioError
+    var staleErr = AXError.invalidUIElement
+    let axStaleVal = AXValueCreate(.axError, &staleErr)!
+    var caughtStale = false
+    do { _ = try checkedValue(axStaleVal) } catch ReadFailure.staleElement { caughtStale = true } catch {}
+    let staleWindow = MockElem(NodeInfo(role: "AXWindow", label: "Gemini"), [
+        MockElem(NodeInfo(role: "AXScrollArea"), [
+            MockElem(NodeInfo(role: "AXStaticText", label: "stale"), failStale: true),
+            MockElem(NodeInfo(role: "AXStaticText", label: "ok"))
+        ])
+    ])
+    let staleTree = runMockScan(staleWindow, maxElements: 200)
+    check(caughtStale && !staleTree.ioError && staleTree.nodes.contains(where: { $0.label == "ok" }), "stale-attribute")
+
+    // 10. observer-unregister: removes all registered pairs and honors budget
+    var removedNames: [String] = []
+    let remCount = unregisterNotifications(entries: [("app", "n1"), ("win", "n2"), ("win", "n3")], budgetSec: 0.2) { _, name in
+        removedNames.append(name)
+    }
+    var fakeTime = Date()
+    let boundedRem = unregisterNotifications(entries: [("app", "n1"), ("win", "n2"), ("win", "n3")], budgetSec: 0.2,
+                                             now: { let cur = fakeTime; fakeTime = fakeTime.addingTimeInterval(0.15); return cur }) { _, _ in }
+    check(remCount == 3 && removedNames == ["n1", "n2", "n3"] && boundedRem < 3, "observer-unregister")
+
+    // Quota Chinese labels
+    check(isQuotaLimitMenuLabel("已达到使用上限") && isQuotaLimitMenuLabel("额度已用完") && isQuotaLimitMenuLabel("配额已满"), "quota-zh-labels")
+
+    let md = nodes.enumerated().map { renderLine($0.offset, $0.element) }.joined(separator: "\n")
+    return ["ok": failures.isEmpty, "failures": failures, "md": md]
+}
+
+// MARK: - Entry
+
+let args = CommandLine.arguments
+let command = args.count > 1 ? args[1] : ""
+if command == "self-test" || command == "--self-test" {
+    let result = selfTest()
+    out(result)
+    exit((result["ok"] as? Bool) == true ? 0 : 1)
+}
+if command == "probe" { out(probe()); exit(0) }
+if command == "discover" { out(discover(OperationContext(command: command))); exit(0) }
+let input = command == "observe" ? Data((readLine() ?? "").utf8) : FileHandle.standardInput.readDataToEndOfFile()
+let a = ((try? JSONSerialization.jsonObject(with: input.isEmpty ? Data("{}".utf8) : input)) as? [String: Any]) ?? [:]
+let ctx = OperationContext(command: command, durationMs: a["durationMs"] as? Int ?? 30_000, skipPrep: a["skipPrep"] as? Bool ?? false)
+let preUiFallbackCodes: Set<String> = [
+    "ax-not-trusted", "gemini-window-not-found", "tree-incomplete",
+    "no-textarea", "conversation-not-visible", "gemini-active-no-focus"
+]
+do {
+    switch command {
+    case "snapshot":
+        let window = try DriverWindow(a, ctx: ctx)
+        let forWrite = a["forWrite"] as? Bool == true
+        if forWrite { try window.requireInteractive() }
+        let targetConvId = a["targetConvId"] as? String ?? (a["convId"] as? String ?? "")
+        out(snapshotFields(window.read(targetConvId: targetConvId, allowControlsComplete: !forWrite)))
+    case "inspect": out(try inspect(a, ctx: ctx))
+    case "prepare": out(try ctx.prepare(a))
+    case "paste-image": out(try ctx.pasteImage(a))
+    case "detach-folder": out(try ctx.detachFolder(a))
+    case "send": out(try ctx.send(a))
+    case "stop": out(try ctx.stop(a))
+    case "observe": try ConversationObserver(a, ctx: ctx).run(synthetic: args.dropFirst(2).first == "--synthetic")
+    default: out(ctx.failure("usage", "unknown command")); exit(2)
+    }
+} catch DriverError.code(let code, let msg) {
+    out(ctx.failure(code, msg, fallbackAllowed: !ctx.uiMutated && preUiFallbackCodes.contains(code),
+                    extra: code == "window-thumbnail" ? ["submitted": false] : [:]))
+} catch {
+    out(ctx.failure("native-error", String(describing: error), fallbackAllowed: false))
+}

@@ -1,0 +1,25 @@
+{
+  "command": "/bin/sh",
+  "args": ["../../scripts/run-node.sh", "main.mjs"],
+  "env": {
+    "TENSA_VERSION": "1.0.0",
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Tensa",
+  "description": "Multi-backend subagent workbench (Claude Code, OpenAI Codex, Antigravity CLI, Gemini Desktop) with live telemetry and profile controls.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Tensa",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Tensa"
+      }
+    ]
+  }
+}

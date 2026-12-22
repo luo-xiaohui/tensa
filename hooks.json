@@ -1,0 +1,17 @@
+{
+  "tensa/ownership-wakeup": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "mcp_tool|call_mcp_tool|.*subagent_list.*|.*subagent_run.*|.*subagent_wait.*|.*subagent_fork.*|.*subagent_read.*|.*subagent_abort.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-pre-tool-hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

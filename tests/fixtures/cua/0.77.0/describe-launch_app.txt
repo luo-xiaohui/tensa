@@ -1,0 +1,60 @@
+name: launch_app
+
+description:
+Launch a macOS app in the background — the target does NOT come to the foreground.
+
+Provide either `bundle_id` (preferred — unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. "Calculator", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, bundle_id wins.
+
+Optional `urls` are handed to the app as open targets — for Finder, pass a folder path to open a backgrounded Finder window there.
+
+Browser DevTools setup belongs to `browser_prepare`, which can prove that a separate isolated profile is driver-owned before enabling CDP.
+
+Optional `webkit_inspector_port`: opens a WebKit inspector server on the specified port (sets WEBKIT_INSPECTOR_SERVER=127.0.0.1:N + TAURI_WEBVIEW_AUTOMATION=1). Use this for Tauri/WebKit-based apps.
+
+Optional `creates_new_application_instance`: when true, forces a new app instance even if one is already running (passes -n to open). Reach for this when another agent or session may drive the SAME app concurrently — it returns a fresh pid + window so each session acts on its own isolated window instead of clobbering one shared instance. Without it, single-instance apps (Calculator, many utilities) hand every caller the same window, so two sessions fight over it.
+
+Optional `additional_arguments`: extra argv strings appended after --args.
+
+Returns the launched app's pid, bundle_id, name, and a `windows` array (same shape as `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, and a window is ready. When the focus-steal belt-and-braces demotion check ran (target pid ≠ prior frontmost), the response also includes `self_activation_suppressed: bool` — true if focus stayed with the prior frontmost, false if the launched app held focus despite the re-demote attempt.
+
+input_schema:
+{
+  "additionalProperties": false,
+  "properties": {
+    "additional_arguments": {
+      "description": "Extra arguments appended after --args when launching.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "bundle_id": {
+      "description": "App bundle identifier, e.g. com.apple.calculator. Preferred over name.",
+      "type": "string"
+    },
+    "creates_new_application_instance": {
+      "description": "When true, force a new app instance even if already running (open -n). Use for concurrent multi-agent/multi-session work so each session gets an isolated instance + window instead of sharing one — on single-instance apps (e.g. Calculator) every caller otherwise gets the same window and the sessions clobber each other.",
+      "type": "boolean"
+    },
+    "name": {
+      "description": "App display name, or absolute path to a .app bundle (e.g. launch_path from list_apps). Used only when bundle_id is absent.",
+      "type": "string"
+    },
+    "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+    },
+    "urls": {
+      "description": "Optional file paths or URLs to open with the app (e.g. a folder path for Finder).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "webkit_inspector_port": {
+      "description": "Open a WebKit inspector server on this port (sets WEBKIT_INSPECTOR_SERVER env var).",
+      "type": "integer"
+    }
+  },
+  "type": "object"
+}

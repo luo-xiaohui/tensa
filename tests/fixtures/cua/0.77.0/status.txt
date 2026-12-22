@@ -1,0 +1,9 @@
+Cua Driver daemon is running
+  socket: /Users/example/Library/Caches/cua-driver/cua-driver.sock
+  pid: 34378
+  tool calls: open
+  permission mode: standard (built_in_default)
+  user policy: configured=false, active=false, valid=true
+  managed policy: configured=false, active=false, valid=true
+  authorization host: unavailable (unavailable)
+  capability manifest: configured=false, approved_at_startup=false, valid=true

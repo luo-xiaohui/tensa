@@ -1,0 +1,47 @@
+name: Tensa CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    timeout-minutes: 25
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node scripts/sync-skills.mjs --check
+      - run: npm run build -- --require-gemini-native
+      - run: ./dist/gemini-native-driver --self-test
+      - run: ./dist/gemini-ax-reader --self-test
+      - run: node --test --test-concurrency=4 tests/*.test.mjs
+      - name: Package and smoke-test release archive
+        run: |
+          node scripts/package-release.mjs --arch arm64 --out release --repo "$GITHUB_REPOSITORY"
+          node scripts/smoke-release.mjs --tarball release/tensa-*-darwin-arm64.tar.gz
+
+  ubuntu-portable:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node scripts/sync-skills.mjs --check
+      - run: npm run build:js
+      - run: npm run test:portable

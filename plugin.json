@@ -1,0 +1,12 @@
+{
+  "name": "tensa",
+  "displayName": "Tensa",
+  "version": "1.0.0",
+  "description": "Tensa：调度 Claude Code、Codex、Antigravity CLI 与 Gemini Desktop 子任务，实时查看进度与缓存，可用 worktree 隔离改动。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run a Claude or Codex subagent with live process visibility",
+    "Compare two approaches in parallel using isolated git worktrees",
+    "Inspect subagent cache hit rate and dual-track context telemetry"
+  ]
+}

@@ -1,0 +1,59 @@
+/*
+ * History drawer + toggle + session rows (web console). Owner: history sidebar.
+ * Loaded after styles.css by bundle.css.
+ * Everything is prefixed with #app so it outranks the native stylesheet that main.mjs injects later.
+ * Colours only use the shared tokens (--rail, --tint, --primary, --border, --muted-foreground, --asub-brand-*),
+ * so the global palette stays with styles.css.
+ */
+
+/* ---------- Fixed top-left toggle inside the full-width header (identical to Antigravity) ---------- */
+#app .asub-hist-toggle{left:12px;top:calc((var(--asub-ws-head-h) - 28px) / 2);width:28px;height:28px;border-radius:7px;color:var(--muted-foreground)}
+#app .asub-hist-toggle:hover{background:var(--hover);color:var(--foreground)}
+#app .asub-hist-toggle[data-open=true]{color:var(--foreground)}
+/* Header always clears the fixed top-left toggle; the drawer starts cleanly below the header so scrolled rows never collide with the toggle */
+#app .asub-ws[data-history] .asub-ws-header{padding-left:48px}
+
+/* ---------- Drawer ---------- */
+#app .asub-ws-side.asub-hist-side{border-left:0;border-right:1px solid var(--border)}
+#app .asub-hist-side[data-overlay=true]{left:0;right:auto;width:min(320px,86vw);padding-top:14px;background:var(--rail);box-shadow:8px 0 28px rgb(0 0 0 / .14);border-right:1px solid var(--border)}
+#app .asub-hist-scrim{background:rgb(15 18 24 / .22)}
+
+/* ---------- Header: wide = title · 来源 · 状态 on one line; narrow (≤600px of header) = title / 来源 + 状态 ----------
+ * The two-line block fits inside the fixed header height (18 + 2 + 16 px), so scroll padding stays unchanged.
+ * Actions on the right never shrink; the title gets its own full row; on the second row the source stays whole
+ * ("Codex → Claude" never breaks) and only the host name may ellipsize as a last resort. */
+#app .asub-ws-header{container:asub-head/inline-size}
+#app .asub-ws-head-left{min-width:0;overflow:hidden;padding-block:3px}
+#app .asub-ws-head-right{flex:none}
+#app .asub-ws-head-left .asub-ws-title{flex:0 1 auto;min-width:3.5em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#app .asub-ws-header .origin{display:inline-flex;align-items:center;gap:4px;flex:none;min-width:0;white-space:nowrap;font-size:12.5px;line-height:1;color:var(--muted-foreground)}
+#app .asub-ws-header .origin .asub-hist-exec{opacity:1;color:inherit;flex:none}
+#app .asub-ws-header .origin .asub-hist-arrow{flex:none;opacity:.7}
+#app .asub-ws-header .origin .asub-hist-host{min-width:0;overflow:hidden;text-overflow:ellipsis}
+#app .asub-ws-header .asub-status-pill{flex:none;white-space:nowrap}
+#app .asub-fork-label .is-short{display:none}
+@container asub-head (max-width:600px){
+  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left{display:grid;grid-template-columns:auto minmax(0,max-content) max-content minmax(0,1fr);grid-template-rows:18px 16px;column-gap:6px;row-gap:2px;align-items:center;align-content:center;flex:1 1 auto}
+  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left .asub-ws-title{grid-row:1;grid-column:2/-1;min-width:0;font-size:13.5px;line-height:18px}
+  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-header .origin{grid-row:2;grid-column:2;font-size:11.5px;line-height:16px;max-width:100%}
+  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left .asub-status-pill{grid-row:2;grid-column:3;font-size:11.5px;line-height:16px;min-height:0;height:16px;padding-block:0}
+  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left > :not(.asub-ws-title,.origin,.asub-status-pill):last-child:not(:first-child){grid-row:2;grid-column:4;justify-self:start;min-width:0;max-width:100%;overflow:hidden}
+  /* Fork confirmation stays short via semantic .is-full / .is-short spans */
+  #app .asub-fork-label:has(.is-short) .is-full{display:none}
+  #app .asub-fork-label:has(.is-short) .is-short{display:inline}
+}
+#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"]{flex-wrap:wrap;align-content:center;row-gap:3px;column-gap:6px;padding:6px 10px}
+#app .asub-ws[data-narrow="true"][data-history] .asub-ws-header[data-has-origin="true"]{padding-left:46px}
+#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-left{display:flex;order:1;flex:1 1 auto;min-width:0;gap:6px}
+#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-right{order:2;flex:none}
+#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-origin{order:3;flex:1 0 100%;display:flex;align-items:center;font-size:11.5px;line-height:16px}
+#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .origin .asub-hist-host{flex:none;overflow:visible;text-overflow:clip}
+/* Very narrow header: fork is icon-only (aria-label/title keep the name); confirmation still shows 确认分支 */
+@container asub-head (max-width:380px){
+  #app .asub-fork-label:not(:has(.is-short)){display:none}
+  #app .asub-ws-header .asub-confirm-action:has(.asub-fork-label:not(:has(.is-short))){min-width:32px;width:32px;padding:0;justify-content:center}
+}
+
+/* ---------- Narrow degradations (drawer width, not viewport) ---------- */
+@container asub-hist (max-width:240px){#app .asub-hist-row .asub-ov-row{padding:7px 9px 7px 11px}#app .asub-hist-meta{font-size:11.5px}}
+@container asub-hist (max-width:190px){#app .asub-hist-row .asub-ov-row-title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}}

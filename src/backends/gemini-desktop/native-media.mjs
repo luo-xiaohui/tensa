@@ -1,0 +1,603 @@
+// Three-phase native media & folder transaction for Gemini Desktop:
+//   1. `prepare` (timeout 30s) inside `runtime.withGuiLock`
+//   2. per-image `pasteboard.withImageOnPasteboard(img, lease => paste-image)` (timeout 35s)
+//   3. `send` with `skipPrep: true` and `expectFolder`
+//
+// Maintains monotonic transaction state `tx` so a later Swift receipt can never clear
+// an earlier `uiMutated: true` latch. Enforces strict positive-proof gates for Branch A
+// (optional folder downgrade in same lock), Branch B (mandatory relay -> relay-not-connected),
+// and Branch C (zero-mutation pre-UI fallback whitelist).
+
+import { basename, isAbsolute, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { realpathSync } from 'node:fs';
+import { parseSidebar, pickNewConversation } from './cua-ax-parsers.mjs';
+import { dispatchContext } from './desktop-runtime.mjs';
+import { abortError } from './native-helper.mjs';
+
+export const PREPARE_TIMEOUT_MS = 35_000;
+export const PASTE_IMAGE_TIMEOUT_MS = 35_000;
+export const VISION_FOLDER_PROMPT_SUFFIX = ' 图片目录已连接。请直接用 Gemini 原生已连接文件夹看任务指定的图片，其他操作遵循任务书。';
+
+function folderPath(raw) {
+  const path = typeof raw === 'string' ? raw.trim().replace(/^~(?=\/|$)/, homedir()) : '';
+  return isAbsolute(path) ? resolve(path) : '';
+}
+
+function sameFolder(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try { return realpathSync(a) === realpathSync(b); } catch { return false; }
+}
+
+export function createMediaTxState() {
+  return {
+    uiMutated: false,
+    pastedCount: 0,
+    pasteAttempted: false,
+    folderMutationAttempted: false,
+    folderSelectionAttempted: false,
+    modelSwitchAttempted: false,
+    navigationAttempted: false,
+    submitted: false,
+    submissionUnconfirmed: false
+  };
+}
+
+export function absorbTxState(tx, res) {
+  if (!res || typeof res !== 'object') return;
+  if (res.uiMutated === true) tx.uiMutated = true;
+  if (res.pasteAttempted === true || res.pasteState === 'confirmed' || res.pasteState === 'unknown') {
+    tx.pasteAttempted = true;
+    tx.uiMutated = true;
+  }
+  if (res.folderMutationAttempted === true) {
+    tx.folderMutationAttempted = true;
+    tx.uiMutated = true;
+  }
+  if (res.folderSelectionAttempted === true) {
+    tx.folderSelectionAttempted = true;
+    tx.uiMutated = true;
+  }
+  if (res.modelSwitchAttempted === true) {
+    tx.modelSwitchAttempted = true;
+    tx.uiMutated = true;
+  }
+  if (res.navigationAttempted === true) {
+    tx.navigationAttempted = true;
+    tx.uiMutated = true;
+  }
+  if (res.submitted === true) {
+    tx.submitted = true;
+    tx.uiMutated = true;
+  }
+  if (res.submissionUnconfirmed === true) {
+    tx.submissionUnconfirmed = true;
+    tx.uiMutated = true;
+  }
+}
+
+export function isZeroMutationTx(tx) {
+  return tx.uiMutated === false
+    && tx.pastedCount === 0
+    && !tx.pasteAttempted
+    && !tx.folderMutationAttempted
+    && !tx.folderSelectionAttempted
+    && !tx.modelSwitchAttempted
+    && !tx.navigationAttempted
+    && !tx.submitted
+    && !tx.submissionUnconfirmed;
+}
+
+export function hasCleanNoFolderProof(res) {
+  return Boolean(
+    res
+    && res.folderState === 'absent'
+    && res.menuClosed === true
+    && res.contextStable === true
+    && res.folderSelectionAttempted === false
+  );
+}
+
+function extractSidebarIds(sidebarBefore) {
+  if (Array.isArray(sidebarBefore)) {
+    return sidebarBefore
+      .map(item => (typeof item === 'string' ? item : item?.convId))
+      .filter(id => typeof id === 'string' && id.length > 0);
+  }
+  if (typeof sidebarBefore === 'string' && sidebarBefore.trim()) {
+    return parseSidebar(sidebarBefore).map(r => r.convId);
+  }
+  return [];
+}
+
+function decorateAbort(err, tx) {
+  const target = err && typeof err === 'object' ? err : abortError(String(err || 'Cancelled'));
+  try {
+    target.uiMutated = tx.uiMutated;
+    target.fallbackSafe = false;
+    target.pastedCount = tx.pastedCount;
+    target.pasteAttempted = tx.pasteAttempted;
+  } catch {}
+  return target;
+}
+
+function resolveActualModel(sent, prep, fallbackLabel = '') {
+  for (const candidate of [sent?.actualModelLabel, sent?.currentModel, prep?.actualModelLabel, prep?.currentModel, fallbackLabel]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
+}
+
+export async function runNativeMediaTransaction({
+  mode,
+  args,
+  runtime,
+  run,
+  locked,
+  resolveWindow,
+  windowTargetPayload,
+  clearCachedWindowIfLost,
+  snapshotUnlocked,
+  nativeSend,
+  isFallbackSafe,
+  formatNativeNeverError,
+  fallbackPolicy,
+  stats,
+  identityTimeoutMs,
+  identityIntervalMs,
+  sleep
+}) {
+  const {
+    convId = '',
+    text,
+    expectedTitle = '',
+    shortTag = '',
+    taskRoot = '',
+    modelLabel = '',
+    images = [],
+    visionFolder = '',
+    priorFolder = '',
+    keepFolder = '',
+    requireVisionFolder = false,
+    autoLaunch = runtime.autoLaunch,
+    signal = null,
+    queueSignal = null,
+    onStatus = null
+  } = args;
+
+  const lockSignal = mode === 'reply' ? (queueSignal ?? signal) : signal;
+  const connectFolder = folderPath(visionFolder || keepFolder);
+  const previous = mode === 'reply' ? folderPath(priorFolder || keepFolder) : '';
+  const requireFolder = Boolean(requireVisionFolder || keepFolder);
+  const tx = createMediaTxState();
+
+  if ((priorFolder && !previous) || (keepFolder && !sameFolder(previous, connectFolder))) {
+    return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '目录与会话绑定路径不符。' } };
+  }
+
+  const outcome = await locked(lockSignal, async st => {
+    if (mode === 'reply') args.checkBeforeFollowup?.();
+    await runtime.ensureIpPreflight();
+    if (signal?.aborted) throw decorateAbort(abortError(`Cancelled before Gemini native ${mode}`), tx);
+
+    const win = await resolveWindow({ launchIfMissing: true, autoLaunch, signal, onStatus });
+    if (!win) {
+      return isZeroMutationTx(tx) ? { fallback: true } : {
+        res: {
+          ok: false,
+          code: 'gemini-window-not-found',
+          phase: 'before-send',
+          uiMutated: tx.uiMutated,
+          fallbackSafe: false,
+          error: 'Gemini.app main window not found',
+          backend: 'native'
+        }
+      };
+    }
+
+    const windowVersion = runtime.cachedWindowVersion;
+    if ((visionFolder || keepFolder) && !connectFolder) {
+      return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '需要完整的目录路径。' } };
+    }
+    // Phase 1: prepare
+    const context = dispatchContext.getStore();
+    let prep;
+    try {
+      prep = await run('prepare', {
+        ...windowTargetPayload(win),
+        mode,
+        model: mode === 'new' ? (modelLabel || '') : '',
+        allowFocus: true,
+        allowModelSwitch: mode === 'new',
+        convId: mode === 'reply' ? (convId || '') : '',
+        titleHint: expectedTitle || '',
+        shortTag: shortTag || '',
+        taskRoot: taskRoot || '',
+        priorFolder: previous,
+        connectFolder,
+        requireFolder
+      }, { timeoutMs: PREPARE_TIMEOUT_MS, signal });
+    } catch (err) {
+      // If a relay prepare lost its receipt (abort / timeout / exit), conservatively assume
+      // the folder may have been attached so relaySession never prematurely releases the slot.
+      if (requireFolder && context?.relay) context.relay.markAttached();
+      if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+        throw decorateAbort(err, tx);
+      }
+      absorbTxState(tx, err);
+      const explicitZeroMutation = err?.uiMutated === false
+        && err?.fallbackSafe === true
+        && isZeroMutationTx(tx)
+        && isFallbackSafe(err);
+      if (explicitZeroMutation && fallbackPolicy !== 'never') {
+        return { fallback: true, res: err };
+      }
+      if (err?.uiMutated !== false) tx.uiMutated = true;
+      return {
+        res: {
+          ok: false,
+          code: err?.code || 'prepare-failed',
+          phase: err?.phase || 'before-send',
+          uiMutated: tx.uiMutated,
+          fallbackSafe: false,
+          error: err?.message || String(err),
+          backend: 'native'
+        }
+      };
+    }
+
+    absorbTxState(tx, prep);
+    if (!prep?.ok) clearCachedWindowIfLost(prep);
+
+    if (context?.relay && (prep?.folderConnected || prep?.folderMutationAttempted || prep?.folderSelectionAttempted)) {
+      context.relay.markAttached();
+    }
+
+    let expectFolder = '';
+    let visionConnected = false;
+    let connectedFolder = '';
+
+    if (prep?.ok === true) {
+      visionConnected = Boolean(prep.folderConnected);
+      const reported = prep.connectedFolder || '';
+      const selected = prep.folderSelectionAttempted === true;
+      // Only a fresh exact-path selection or the verified prior binding can establish the path.
+      const matches = !reported || (isAbsolute(reported)
+        ? sameFolder(folderPath(reported), connectFolder)
+        : reported === basename(connectFolder));
+      if (visionConnected !== Boolean(connectFolder) || (visionConnected &&
+          (!matches || (!selected && !sameFolder(previous, connectFolder))))) {
+        return { res: { ok: false, code: 'folder-mismatch', uiMutated: tx.uiMutated, fallbackSafe: false,
+          error: '无法确认当前会话连接的完整目录路径，已停止发送。' } };
+      }
+      connectedFolder = visionConnected ? connectFolder : '';
+      expectFolder = connectedFolder;
+    } else if (prep?.code === 'folder-not-authorized') {
+      const cleanProof = hasCleanNoFolderProof(prep);
+      if (requireVisionFolder) {
+        // Branch B: mandatory relay folder not authorized -> hard refuse with relay-not-connected,
+        // preserving exact positive proof fields for upper-layer relay-session.mjs. Never fall back to CUA.
+        return {
+          res: {
+            ok: false,
+            code: 'relay-not-connected',
+            phase: prep.phase || 'before-send',
+            uiMutated: tx.uiMutated,
+            fallbackSafe: false,
+            folderState: prep.folderState,
+            menuClosed: prep.menuClosed,
+            contextStable: prep.contextStable,
+            folderSelectionAttempted: prep.folderSelectionAttempted,
+            folderMutationAttempted: Boolean(tx.folderMutationAttempted),
+            pasteAttempted: false,
+            submitted: false,
+            submissionUnconfirmed: false,
+            attachedInUi: false,
+            visionConnected: false,
+            error: prep.message || prep.error || '未找到已授权的中转目录，未发送。',
+            backend: 'native'
+          }
+        };
+      }
+      if (!keepFolder && cleanProof) {
+        // Branch A: optional folder not authorized + strict positive proof -> continue smoothly
+        // in the same GUI lock with expectFolder: ''.
+        expectFolder = '';
+        visionConnected = false;
+        connectedFolder = '';
+      } else {
+        // Proof missing or failed -> hard refuse, never fall back to CUA.
+        tx.uiMutated = true;
+        return {
+          res: {
+            ...prep,
+            ok: false,
+            code: prep.code || 'folder-not-authorized',
+            phase: prep.phase || 'before-send',
+            uiMutated: tx.uiMutated,
+            fallbackSafe: false,
+            error: prep.message || prep.error || '目录授权校验未通过，未发送任务。',
+            backend: 'native'
+          }
+        };
+      }
+    } else {
+      // Branch C: check strict zero-mutation pre-UI fallback whitelist.
+      const safeToFallback = fallbackPolicy !== 'never'
+        && isZeroMutationTx(tx)
+        && isFallbackSafe(prep);
+      if (safeToFallback) return { fallback: true, res: prep };
+      const normalizedErr = prep?.message || prep?.error || formatNativeNeverError(prep);
+      return {
+        res: {
+          ...(prep && typeof prep === 'object' ? prep : {}),
+          ok: false,
+          code: prep?.code || 'prepare-failed',
+          phase: prep?.phase || 'before-send',
+          uiMutated: tx.uiMutated,
+          fallbackSafe: isZeroMutationTx(tx) && isFallbackSafe(prep),
+          error: fallbackPolicy === 'never' ? formatNativeNeverError(prep) : normalizedErr,
+          backend: 'native'
+        }
+      };
+    }
+
+    // Phase 2: per-image paste-image under PasteboardGuard lease
+    let baselineAttachments = Number.isFinite(prep?.baselineAttachments) ? prep.baselineAttachments : 0;
+    let baselineAttachmentKeys = Array.isArray(prep?.baselineAttachmentKeys) ? [...prep.baselineAttachmentKeys] : [];
+    const imageList = Array.isArray(images) ? images : [];
+
+    if (imageList.length > 0) {
+      if (!runtime.pasteboard || typeof runtime.pasteboard.withImageOnPasteboard !== 'function') {
+        return {
+          res: {
+            ok: false,
+            code: 'pasteboard-unavailable',
+            phase: 'before-send',
+            uiMutated: tx.uiMutated,
+            fallbackSafe: false,
+            pastedCount: tx.pastedCount,
+            pasteAttempted: tx.pasteAttempted,
+            error: 'PasteboardGuard is unavailable for native image attachment',
+            backend: 'native'
+          }
+        };
+      }
+
+      for (const img of imageList) {
+        if (signal?.aborted) {
+          throw decorateAbort(abortError('Cancelled before native image paste'), tx);
+        }
+        let pasteRes;
+        let lastPasteState = null;
+        try {
+          pasteRes = await runtime.pasteboard.withImageOnPasteboard(img, async lease => {
+            if (signal?.aborted) {
+              throw decorateAbort(abortError('Cancelled before native image paste'), tx);
+            }
+            const expectedChangeCount = lease && Number.isFinite(lease.changeCount) ? lease.changeCount : null;
+            const pasteboardName = typeof lease?.pasteboardName === 'string' ? lease.pasteboardName : '';
+            let res;
+            try {
+              res = await run('paste-image', {
+                ...windowTargetPayload(win),
+                mode,
+                convId: mode === 'reply' ? (convId || '') : '',
+                titleHint: expectedTitle || '',
+                shortTag: shortTag || '',
+                taskRoot: taskRoot || '',
+                expectFolder,
+                baselineAttachments,
+                baselineAttachmentKeys,
+                expectedPasteboardChangeCount: expectedChangeCount,
+                pasteboardName
+              }, { timeoutMs: PASTE_IMAGE_TIMEOUT_MS, signal: null });
+            } catch (runErr) {
+              // Helper crashed/timed out after paste-image started without a receipt: conservatively mark unknown.
+              tx.pasteAttempted = true;
+              tx.uiMutated = true;
+              lastPasteState = 'unknown';
+              throw runErr;
+            }
+            // Absorb receipt immediately inside the lease callback so a subsequent clipboard
+            // restore failure can never wipe out confirmed paste/uiMutated state.
+            absorbTxState(tx, res);
+            if (res?.pasteState === 'unknown') return { ...res, ok: false };
+            if (res?.ok === true) {
+              tx.pastedCount += 1;
+              tx.pasteAttempted = true;
+              tx.uiMutated = true;
+              lastPasteState = 'confirmed';
+              baselineAttachments = Number.isFinite(res.attachmentCount)
+                ? res.attachmentCount
+                : baselineAttachments + 1;
+              if (Array.isArray(res.attachmentKeys)) {
+                baselineAttachmentKeys = [...res.attachmentKeys];
+              }
+            } else if (res?.pasteState) {
+              lastPasteState = res.pasteState;
+            }
+            return res;
+          });
+        } catch (err) {
+          if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+            throw decorateAbort(err, tx);
+          }
+          absorbTxState(tx, err);
+          return {
+            res: {
+              ok: false,
+              code: err?.code || 'paste-failed',
+              phase: err?.phase || (tx.pasteAttempted ? 'after-paste' : 'before-send'),
+              pasteState: err?.pasteState || lastPasteState || (tx.pasteAttempted ? 'unknown' : 'not-pasted'),
+              uiMutated: tx.uiMutated,
+              fallbackSafe: false,
+              pastedCount: tx.pastedCount,
+              pasteAttempted: tx.pasteAttempted,
+              ...(err?.clipboardRestoreStatus ? { clipboardRestoreStatus: err.clipboardRestoreStatus } : {}),
+              error: err?.message || String(err),
+              backend: 'native'
+            }
+          };
+        }
+
+        if (!pasteRes?.ok) {
+          clearCachedWindowIfLost(pasteRes);
+          return {
+            res: {
+              ...(pasteRes && typeof pasteRes === 'object' ? pasteRes : {}),
+              ok: false,
+              code: pasteRes?.code || 'paste-failed',
+              phase: pasteRes?.phase || 'after-paste',
+              pasteState: pasteRes?.pasteState || lastPasteState || 'unknown',
+              uiMutated: tx.uiMutated,
+              fallbackSafe: false,
+              pastedCount: tx.pastedCount,
+              pasteAttempted: tx.pasteAttempted,
+              error: pasteRes?.message || pasteRes?.error || 'Native image paste failed',
+              backend: 'native'
+            }
+          };
+        }
+
+        if (signal?.aborted) {
+          throw decorateAbort(abortError('Cancelled after native image paste'), tx);
+        }
+      }
+      onStatus?.(`已附上 ${tx.pastedCount} 张图片，正在发送任务…`);
+    }
+
+    // Phase 3: send with skipPrep: true
+    if (signal?.aborted) {
+      throw decorateAbort(abortError('Cancelled before Gemini native Send'), tx);
+    }
+
+    const sendText = visionConnected && expectFolder && !String(text || '').includes('图片目录已连接')
+      ? `${text}${VISION_FOLDER_PROMPT_SUFFIX}`
+      : text;
+
+    const sendPayload = {
+      mode,
+      text: sendText,
+      ...(mode === 'reply' ? { convId, expectedTitle, shortTag, taskRoot } : {}),
+      modelLabel: mode === 'new' ? (modelLabel || '') : '',
+      switchModel: false,
+      allowFocus: true,
+      skipPrep: true,
+      expectFolder,
+      expectAttachments: baselineAttachments,
+      expectAttachmentKeys: baselineAttachmentKeys
+    };
+
+    const sent = await nativeSend(win, sendPayload, st, signal);
+    absorbTxState(tx, sent);
+
+    if (!sent?.ok) {
+      const safeToFallback = fallbackPolicy !== 'never'
+        && isZeroMutationTx(tx)
+        && isFallbackSafe(sent);
+      if (safeToFallback) return { fallback: true, res: sent };
+      return {
+        res: {
+          ...sent,
+          ok: false,
+          uiMutated: tx.uiMutated,
+          fallbackSafe: false,
+          pastedCount: tx.pastedCount,
+          pasteAttempted: tx.pasteAttempted,
+          error: fallbackPolicy === 'never' ? formatNativeNeverError(sent) : (sent?.message || sent?.error || 'Gemini native send failed'),
+          backend: 'native'
+        }
+      };
+    }
+
+    stats.native++;
+    tx.submitted = true;
+    tx.uiMutated = true;
+    const actualModelLabel = resolveActualModel(sent, prep, modelLabel);
+    runtime.notifySubmitted?.(args.onSubmitted, win);
+
+    if (mode === 'reply') {
+      st.confirmed = {
+        ...sent,
+        ok: true,
+        submitted: true,
+        sendState: 'confirmed',
+        backend: 'native',
+        model: actualModelLabel,
+        actualModelLabel,
+        visionConnected,
+        connectedFolder,
+        attachedInUi: visionConnected || tx.pastedCount > 0,
+        attachedImages: tx.pastedCount
+      };
+      return { res: st.confirmed };
+    }
+
+    // New task identity resolution via pickNewConversation(sidebarBefore, sidebarAfter)
+    const beforeIds = extractSidebarIds(prep?.sidebarBefore);
+    const beforeSet = new Set(beforeIds);
+    const observed = new Set();
+    const foreignIds = new Set();
+    let started = sent.started === true;
+    let picked = null;
+    const buildResult = () => ({
+      ok: true,
+      submitted: true,
+      sendState: 'confirmed',
+      backend: 'native',
+      started: started || !!picked,
+      convId: picked?.convId || '',
+      title: picked?.title || '',
+      beforeIds,
+      observedNewIds: [...observed],
+      foreignIds: [...foreignIds],
+      model: actualModelLabel,
+      actualModelLabel,
+      visionConnected,
+      connectedFolder,
+      attachedInUi: visionConnected || tx.pastedCount > 0,
+      attachedImages: tx.pastedCount,
+      identityPending: !picked
+    });
+
+    st.confirmed = buildResult();
+    const deadline = Date.now() + identityTimeoutMs;
+    try {
+      while (!picked && Date.now() < deadline && !signal?.aborted) {
+        const snap = await snapshotUnlocked(win, signal, { retry: false }).catch(() => null);
+        if (snap?.ok) {
+          started ||= snap.hasStop === true;
+          const rows = parseSidebar(snap.md);
+          for (const r of rows) if (!beforeSet.has(r.convId)) observed.add(r.convId);
+          picked = pickNewConversation(rows, beforeSet, shortTag, started && observed.size === 1, foreignIds);
+          for (const id of foreignIds) observed.delete(id);
+        }
+        st.confirmed = buildResult();
+        if (!picked) await sleep(identityIntervalMs);
+      }
+    } catch {
+      // Never turn a confirmed submission into an error.
+    }
+
+    if (windowVersion != null && runtime.cachedWindowVersion === windowVersion && !runtime.cachedWindow) {
+      runtime.cachedWindow = { ...win };
+    }
+    return { res: buildResult() };
+  }).catch(err => {
+    if (!tx.pasteAttempted || err?.submissionUnconfirmed) throw err;
+    return { res: {
+      ok: false, name: err.code === 'ABORT_ERR' ? 'AbortError' : err.name,
+      code: err.code, pasteState: err.pasteState ?? 'unknown'
+    } };
+  });
+  const receipt = outcome.res;
+  if (!receipt?.ok && !receipt?.submissionUnconfirmed &&
+      (tx.pastedCount > 0 || receipt?.pasteState === 'unknown')) {
+    return { res: { ...receipt, ok: false, causeCode: receipt?.code, code: 'composer-cleanup-required',
+      pastedCount: tx.pastedCount, pasteAttempted: true, uiMutated: true, fallbackSafe: false,
+      error: '输入框可能残留图片，请手动检查并清理附件后重试。' } };
+  }
+  return outcome;
+}

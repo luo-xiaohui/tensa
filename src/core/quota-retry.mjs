@@ -1,0 +1,282 @@
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
+import { sessionOwnerKey } from './orchestrator-helpers.mjs';
+import { MCP_SCOPED_SYM } from './host-scope.mjs';
+
+export const VERIFIED_QUOTA_HANDOFF_SYM = Symbol.for('tensa.verifiedQuotaHandoff');
+
+const QUOTA_ERROR_CODES = new Set([
+  'quota-exceeded',
+  'backend-quota-cooldown',
+  'rate-limit'
+]);
+
+const ACCOUNT_RECOVERY_FAILURE_CODES = new Set([
+  ...QUOTA_ERROR_CODES,
+  'auth-required',
+  'auth_required',
+  'codex-auth-required',
+  'codex-turn-failed',
+  'session-not-found',
+  'thread-not-found',
+  'missing-thread-id',
+  'account-switch-failed',
+  'account-recovery-failed'
+]);
+
+const ACCOUNT_RECOVERY_FAILURE_RE = /session-not-found|thread-not-found|missing-thread-id|no conversation found|auth[-_]required|codex-turn-failed/i;
+
+function isQuotaInterruptedRun(run) {
+  if (!run) return false;
+  return run.status === 'paused_quota' || QUOTA_ERROR_CODES.has(run.errorCode);
+}
+
+export function isAccountRecoveryFailure(run) {
+  if (!run) return false;
+  if (run.status === 'paused_quota' || run.status === 'auth_required') return true;
+  if (run.status === 'failed' && ACCOUNT_RECOVERY_FAILURE_CODES.has(run.errorCode)) return true;
+  if (run.status === 'failed' && ACCOUNT_RECOVERY_FAILURE_RE.test([run.errorCode, run.errorMessage].join(' '))) return true;
+  return false;
+}
+
+function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sourceSession, params, retryMode }) {
+  const cwdRaw = params?.cwd || sourceSession?.cwd || '';
+  const normalizedCwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? resolve(cwdRaw.trim()) : '';
+  return createHash('sha256').update(JSON.stringify({
+    operation: operation === 'fork' ? 'fork' : 'run',
+    sourceRunId,
+    sourceSessionId,
+    backend: String(params?.backend || sourceSession?.backend || ''),
+    model: String(params?.model || ''),
+    effort: String(params?.effort || ''),
+    permission: String(params?.permission || ''),
+    cwd: normalizedCwd,
+    prompt: String(params?.prompt || '').trim(),
+    retryMode: retryMode || 'retry',
+    worktree: Boolean(params?.worktree)
+  })).digest('hex');
+}
+
+function inheritOwnerParams(params, sourceSession) {
+  const ownerKey = sessionOwnerKey(sourceSession);
+  const conversationId = String(sourceSession.conversationId || '');
+  const { hostKind: _ignoredHostKind, ...rest } = params || {};
+  const isExternalHost = ownerKey === 'codex' || ownerKey === 'claude';
+  return {
+    ...rest,
+    ownerKey,
+    conversationId,
+    ...(isExternalHost ? { noNativeWake: true, notifyOnComplete: false, trustedUiWake: false } : {}),
+    _inheritedOwner: {
+      ownerKey,
+      conversationId,
+      sourceSessionId: sourceSession.sessionId
+    }
+  };
+}
+
+/**
+ * Resolve quota-retry vs normal context handoff policy BEFORE `prepareRun()`,
+ * worktree creation, CWD write lock, and cooldown checks.
+ *
+ * @param {object} orch
+ * @param {'run'|'fork'} operation
+ * @param {object} params
+ * @returns {Promise<{
+ *   isQuotaRetry: boolean,
+ *   deduplicated: boolean,
+ *   runId?: string,
+ *   sessionId?: string,
+ *   status?: string,
+ *   response?: object,
+ *   quotaRetry: { sourceRunId: string, sourceSessionId: string, requestDigest: string } | null,
+ *   sourceSession: object | null,
+ *   sourceRun: object | null,
+ *   params: object
+ * }>}
+ */
+export async function resolveQuotaRetry(orch, operation, params = {}) {
+  const retryOfRunId = String(params?.retryOfRunId || '').trim();
+  const retryOfSessionId = String(params?.retryOfSessionId || '').trim();
+  const retryMode = String(params?.retryMode || '').trim();
+  const quotaOriginRunId = String(params?.quotaOriginRunId || '').trim();
+
+  if (!retryOfRunId && !retryOfSessionId && !quotaOriginRunId) {
+    return {
+      isQuotaRetry: false,
+      deduplicated: false,
+      quotaRetry: null,
+      sourceSession: null,
+      sourceRun: null,
+      params
+    };
+  }
+  if (params?.[MCP_SCOPED_SYM] === true) {
+    throw Object.assign(new Error('External host requests cannot use internal quota-retry inheritance.'), {
+      code: 'host-scope-denied'
+    });
+  }
+
+  let sourceRun = null;
+  let sourceSession = null;
+  let isQuotaRetry = false;
+  let lockSourceRunId = '';
+  let lockSourceSessionId = '';
+
+  if (retryMode === 'handoff' && quotaOriginRunId) {
+    const chain = await orch.db.call('getQuotaRetryChain', { originRunId: quotaOriginRunId });
+    if (!Array.isArray(chain) || chain.length === 0) {
+      throw Object.assign(new Error(`Quota retry origin run "${quotaOriginRunId}" not found.`), {
+        code: 'quota-retry-invalid'
+      });
+    }
+    const origin = chain[0];
+    const latest = chain[chain.length - 1];
+    if (!isQuotaInterruptedRun(origin)) {
+      throw Object.assign(new Error('Origin run is not a quota-interrupted run.'), {
+        code: 'quota-retry-invalid'
+      });
+    }
+    if (chain.length >= 2 && !isAccountRecoveryFailure(latest)) {
+      throw Object.assign(new Error('Latest run in quota retry chain is not an account recovery failure.'), {
+        code: 'quota-retry-invalid'
+      });
+    }
+    sourceRun = latest;
+    sourceSession = await orch.db.call('getSession', { sessionId: latest.sessionId, includeOwnerKey: true });
+    if (!sourceSession) {
+      throw Object.assign(new Error(`Session "${latest.sessionId}" not found.`), { code: 'session-not-found' });
+    }
+    isQuotaRetry = true;
+    lockSourceRunId = latest.runId;
+    lockSourceSessionId = latest.sessionId;
+  } else {
+    if (retryOfRunId) {
+      sourceRun = await orch.db.call('getRun', { runId: retryOfRunId });
+      if (!sourceRun) {
+        throw Object.assign(new Error(`Run "${retryOfRunId}" not found.`), { code: 'run-not-found' });
+      }
+      sourceSession = await orch.db.call('getSession', { sessionId: sourceRun.sessionId, includeOwnerKey: true });
+      if (!sourceSession) {
+        throw Object.assign(new Error(`Session "${sourceRun.sessionId}" not found.`), { code: 'session-not-found' });
+      }
+    } else if (retryOfSessionId) {
+      sourceSession = await orch.db.call('getSession', { sessionId: retryOfSessionId, includeOwnerKey: true });
+      if (!sourceSession) {
+        throw Object.assign(new Error(`Session "${retryOfSessionId}" not found.`), { code: 'session-not-found' });
+      }
+      sourceRun = sourceSession.latestRun ||
+        (sourceSession.latestRunId ? await orch.db.call('getRun', { runId: sourceSession.latestRunId }) : null);
+    }
+
+    if (isQuotaInterruptedRun(sourceRun)) {
+      isQuotaRetry = true;
+      lockSourceRunId = sourceRun.runId;
+      lockSourceSessionId = sourceSession.sessionId;
+    }
+  }
+
+  const inheritedParams = inheritOwnerParams(params, sourceSession);
+  if (retryMode === 'handoff' && quotaOriginRunId && sourceRun && sourceSession) {
+    inheritedParams.retryOfRunId = sourceRun.runId;
+    inheritedParams.retryOfSessionId = sourceSession.sessionId;
+    inheritedParams[VERIFIED_QUOTA_HANDOFF_SYM] = true;
+  }
+
+  // Normal context handoff (source is not quota-interrupted): preserve inherited ownership,
+  // but do NOT acquire the quota_retry_receipts unique lock.
+  if (!isQuotaRetry) {
+    return {
+      isQuotaRetry: false,
+      deduplicated: false,
+      quotaRetry: null,
+      sourceSession,
+      sourceRun,
+      params: inheritedParams
+    };
+  }
+
+  // Non-summary handoff auto-replaying the original prompt must verify prompt completeness server-side.
+  const isSummaryHandoff = retryMode === 'handoff' || Boolean(params?.handoffSummary);
+  const callerPrompt = typeof inheritedParams.prompt === 'string' ? inheritedParams.prompt.trim() : '';
+  const autoReplayOriginal = !isSummaryHandoff && (params?.replayOriginalPrompt === true || !callerPrompt);
+  if (autoReplayOriginal) {
+    const promptInfo = await orch.db.call('getRunPrompt', { runId: sourceRun.runId });
+    if (!promptInfo || promptInfo.requiresOriginal || promptInfo.truncated || promptInfo.legacy || !promptInfo.prompt) {
+      throw Object.assign(
+        new Error('源任务原始提示词已脱敏、截断或为旧版记录，无法自动重放，请手动编辑后重试。'),
+        { code: 'prompt-unavailable' }
+      );
+    }
+    if (!callerPrompt) {
+      inheritedParams.prompt = promptInfo.prompt;
+    }
+  }
+
+  const requestDigest = computeQuotaRetryDigest({
+    operation,
+    sourceRunId: lockSourceRunId,
+    sourceSessionId: lockSourceSessionId,
+    sourceSession,
+    params: inheritedParams,
+    retryMode
+  });
+
+  const existing = await orch.db.call('getQuotaRetryReceipt', { sourceRunId: lockSourceRunId });
+  if (existing) {
+    if (existing.requestDigest === requestDigest) {
+      return {
+        isQuotaRetry: true,
+        deduplicated: true,
+        runId: existing.targetRunId,
+        sessionId: existing.targetSessionId,
+        status: existing.status,
+        response: {
+          runId: existing.targetRunId,
+          sessionId: existing.targetSessionId,
+          backend: existing.backend || inheritedParams.backend || sourceSession.backend,
+          turn: existing.turn ?? 1,
+          status: existing.status,
+          effectivePermission: existing.permission || inheritedParams.permission || sourceSession.permission,
+          ...(existing.worktreePath ? { worktreePath: existing.worktreePath } : {}),
+          ...(existing.clampedFrom ? { clampedFrom: existing.clampedFrom } : {}),
+          ...(existing.overridden ? { overridden: existing.overridden } : {}),
+          deduplicated: true
+        },
+        quotaRetry: {
+          sourceRunId: lockSourceRunId,
+          sourceSessionId: lockSourceSessionId,
+          requestDigest
+        },
+        sourceSession,
+        sourceRun,
+        params: inheritedParams
+      };
+    }
+    const err = new Error('A quota retry already exists for this source run with different parameters.');
+    err.code = 'quota-retry-conflict';
+    err.conflict = {
+      runId: existing.targetRunId,
+      sessionId: existing.targetSessionId,
+      status: existing.status
+    };
+    throw err;
+  }
+
+  const quotaRetry = {
+    sourceRunId: lockSourceRunId,
+    sourceSessionId: lockSourceSessionId,
+    requestDigest
+  };
+  return {
+    isQuotaRetry: true,
+    deduplicated: false,
+    quotaRetry,
+    sourceSession,
+    sourceRun,
+    params: {
+      ...inheritedParams,
+      _quotaRetry: quotaRetry
+    }
+  };
+}
