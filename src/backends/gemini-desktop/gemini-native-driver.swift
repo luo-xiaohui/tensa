@@ -3343,7 +3343,7 @@ func selfTest() -> [String: Any] {
         var n = item(title); n.title = title; n.value = path; return n
     }
     let home = NSHomeDirectory()
-    let folderRows = [folderRow("micro", home), folderRow("Developer", home + "/Developer"), folderRow("app", "/other/app")]
+    let folderRows = [folderRow(folderBaseName(home), home), folderRow("Developer", home + "/Developer"), folderRow("app", "/other/app")]
     let wanted = [home + "/Developer/app", home + "/Developer", home]
     check(pickFolder(in: folderRows, candidates: wanted).path == home + "/Developer"
           && pickFolder(in: [folderRows[2]], candidates: wanted).match == .notFound
