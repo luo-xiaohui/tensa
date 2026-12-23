@@ -1,6 +1,7 @@
 import { isPlainEscape } from '../../web/dispatch-form.mjs';
+import { lineIcon } from '../../shared/line-icon.mjs';
 import { createLiveIdleBadge } from './live-idle-badge.mjs';
-import { STATUS_META, formatModelLabel, isClearableSession, isWaitingApproval } from '../shared.mjs';
+import { STATUS_META, fmtRelTime, formatModelLabel, isClearableSession, isWaitingApproval } from '../shared.mjs';
 import {
   HISTORY_HOST_NAMES, HISTORY_OVERLAY_MAX, describeSessionOrigin, describeHistoryStatus
 } from './workspace-helpers.mjs';
@@ -120,7 +121,19 @@ function countClearable(rows, sessionScoped) {
   return rows.filter(s => (!sessionScoped || s.conversationId) && isClearableSession(s)).length;
 }
 
-export function groupHistory(filteredSessions, sessionScoped, _inbox) {
+// Older requests stay in history, so an abandoned one never sits on top of the list for good.
+const NEEDS_USER_WINDOW_MS = 24 * 60 * 60_000;
+const NEEDS_USER_STATUSES = new Set(['input_required', 'auth_required', 'paused_quota']);
+const needsUser = (s, dismissed) => NEEDS_USER_STATUSES.has(s.status) && Date.now() - Number(s.updatedAt || 0) < NEEDS_USER_WINDOW_MS
+  // A dismissal covers one run. If the session runs again and stops again, it needs attention again.
+  && !(s.latestRunId && [s.attentionDismissedRunId, dismissed?.[s.sessionId]].includes(s.latestRunId));
+
+/** A run waiting for approval is still live, so it cannot be cleared away. */
+export const dismissibleAttention = sessions => sessions
+  .filter(s => s.latestRunId && !isWaitingApproval(s))
+  .map(s => ({ sessionId: s.sessionId, runId: s.latestRunId }));
+
+export function groupHistory(filteredSessions, sessionScoped, _inbox, dismissed) {
   const groups = { attentionSessions: [], activeSessions: [], unattributedSessions: [], finishedSessions: [], archivedSessions: [], clearableCount: countClearable(filteredSessions, sessionScoped) };
   const sorted = [...filteredSessions].sort((a, b) => Number(b?.updatedAt || 0) - Number(a?.updatedAt || 0));
   for (const s of sorted) {
@@ -128,22 +141,36 @@ export function groupHistory(filteredSessions, sessionScoped, _inbox) {
     if (s.status === 'archived' || s.archived === true) groups.archivedSessions.push(s);
     else if (isWaitingApproval(s)) groups.attentionSessions.push(s);
     else if (isInboxRunning(s) || s.status === 'cancel_unconfirmed' || s.latestRunStatus === 'cancel_unconfirmed') groups.activeSessions.push(s);
+    else if (needsUser(s, dismissed)) groups.attentionSessions.push(s);
     else if (unattributed) groups.unattributedSessions.push(s);
     else groups.finishedSessions.push(s);
   }
   return groups;
 }
 
-export function useHistoryGroups(R, { filteredSessions, sessionScoped, inbox }) {
+/** Split finished sessions by the day they ended, newest first. */
+export function splitByDay(sessions, now = Date.now()) {
+  const midnight = new Date(now).setHours(0, 0, 0, 0);
+  const day = 86_400_000;
+  const buckets = [['今天', []], ['昨天', []], ['近 7 天', []], ['更早', []]];
+  for (const s of sessions) {
+    const at = Number(s.updatedAt || 0);
+    buckets[at >= midnight ? 0 : at >= midnight - day ? 1 : at >= midnight - 6 * day ? 2 : 3][1].push(s);
+  }
+  return buckets.filter(([, list]) => list.length);
+}
+
+export function useHistoryGroups(R, { filteredSessions, sessionScoped, inbox, dismissed, byDay = false }) {
   return R.useMemo(() => {
-    const status = groupHistory(filteredSessions, sessionScoped, inbox);
+    const status = groupHistory(filteredSessions, sessionScoped, inbox, dismissed);
     const sections = [
       ['需处理', status.attentionSessions], ['进行中', status.activeSessions],
-      ['未归属', status.unattributedSessions], ['已完成', status.finishedSessions],
+      ['未归属', status.unattributedSessions],
+      ...(byDay ? splitByDay(status.finishedSessions) : [['已结束', status.finishedSessions]]),
       ['已归档', status.archivedSessions]
     ].filter(([, list]) => list.length).map(([title, list]) => ({ key: title, title, list }));
-    return { sections, clearableCount: status.clearableCount };
-  }, [filteredSessions, sessionScoped, inbox]);
+    return { sections, clearableCount: status.clearableCount, dismissible: dismissibleAttention(status.attentionSessions) };
+  }, [filteredSessions, sessionScoped, inbox, dismissed, byDay]);
 }
 
 // Keep the visible order and the keyboard order identical, including archived search results.
@@ -175,7 +202,12 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
     }
   };
 
-  function renderHistoryToggle({ isDocked, drawer, toggleHistory }) {
+  function renderHistoryToggle({ isDocked, drawer, toggleHistory, onBack }) {
+    // The host panel is too narrow for list and session side by side, so a session leads back to the list.
+    if (onBack) return h('button', {
+      type: 'button', className: 'asub-hist-toggle', 'data-testid': 'agysub-ws-back',
+      title: '返回会话列表', 'aria-label': '返回会话列表', onClick: onBack
+    }, lineIcon(h, 'back', 18));
     const { histToggleRef, sidebarOpen, histPanelIdRef } = drawer;
     const histPanelId = histPanelIdRef.current;
     // Fixed top-left history toggle (macOS-style): same spot whether the drawer is open or closed,
@@ -233,11 +265,12 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
   }
 
   function renderSidebar({
-    drawer, closeHistory, selectedId, selectSession, setWtView, scroll, keyboard, focusBody,
+    listHome = false, shell = null, filtersOpen = false, setFiltersOpen, drawer, closeHistory, selectedId, selectSession, setWtView, scroll, keyboard, focusBody,
     filters: { backendFilter, setBackendFilter,
       hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, showArchived, setShowArchived },
     pages: { filteredSessions, needPage, recent, archive },
-    groups: { clearableCount },
+    groups: { clearableCount, dismissible = [] },
+    onDismissAttention,
     archiveAction: { batch, clearing, sessionScoped, handleClearFinished, renderArchiveError },
     embeddedSweep
   }) {
@@ -294,11 +327,46 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       return page.pending && !page.rows && h('div',{role:'status',className:'asub-scope'},'正在查找…');
     }
 
+    // Broom and swept-history toggle sit on the finished group they act on. With that group empty
+    // (all swept) they keep a line of their own so the history stays reachable.
+    const allSwept = !search && filteredSessions.length === 0 && embeddedSweep?.sweptCount > 0 && !embeddedSweep.showAllHistory;
+    const hasFinished = sections.some(g => g.title === '已结束');
+    const renderSweepTools = () => adapter?.embedded && embeddedSweep && h('div', {
+      className: 'asub-embedded-side-tools',
+      'data-testid': 'agysub-embedded-side-tools'
+    },
+      (embeddedSweep.sweptCount > 0 || embeddedSweep.showAllHistory) && h('button', {
+        type: 'button',
+        className: 'asub-ov-swept',
+        'data-testid': 'agysub-embedded-history-toggle',
+        'aria-pressed': embeddedSweep.showAllHistory,
+        title: embeddedSweep.showAllHistory ? '收起已清扫的历史子智能体' : `查看已清扫的 ${embeddedSweep.sweptCount} 条历史子智能体`,
+        onClick: embeddedSweep.onToggleHistory
+      }, embeddedSweep.showAllHistory ? '收起已清扫' : '显示已清扫'),
+      hasFinished && h('button', {
+        type: 'button',
+        className: 'asub-ov-icon-act asub-ov-clear',
+        'data-testid': 'agysub-embedded-sweep',
+        disabled: !embeddedSweep.canSweep,
+        title: '清扫所有已结束的子智能体对话',
+        'aria-label': '清扫所有已结束的子智能体对话',
+        onClick: embeddedSweep.onSweep
+      }, h(UI.Icon, { name: 'cleaning_services', size: 14 }))
+    );
+
     const renderGroup = ({ key, title, list }) => h('div', {
       key, className: 'asub-ws-side-group', role: 'group', 'aria-label': title
     },
-      h('div', { className: 'asub-ws-side-head', 'aria-hidden': true },
-        h('span', { className: 'asub-ov-group-head' }, `${title} (${list.length})`)
+      h('div', { className: 'asub-ws-side-head' },
+        h('span', { className: 'asub-ov-group-head', 'aria-hidden': true }, shell ? title : `${title} (${list.length})`),
+        title === '需处理' && onDismissAttention && dismissible.length > 0 && h('button', {
+          type: 'button',
+          className: 'asub-ws-side-clear',
+          'data-testid': 'agysub-ws-dismiss-attention',
+          title: `把这 ${dismissible.length} 个会话移到「已结束」。不会删除，之后有新的运行才会再提醒`,
+          onClick: () => { void onDismissAttention(dismissible); }
+        }, '全部清除'),
+        title === '已结束' && renderSweepTools()
       ),
       list.map(renderSidebarRow)
     );
@@ -307,7 +375,8 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       const isActive = s.sessionId === selectedId;
       const isHostNative = s.origin === 'host-native';
       const title = s.title || s.role || s.sessionId;
-      const origin = describeSessionOrigin(s, { hideHost: Boolean(hostFilter) });
+      // The embedded panel only ever lists one host's sessions, so naming it on every row says nothing.
+      const origin = describeSessionOrigin(s, { hideHost: Boolean(hostFilter) || Boolean(adapter?.embedded || shell) });
       const status = describeHistoryStatus(s);
       const modelLabel = formatModelLabel(s.backend, s.model);
       // Model only adds what the executor name does not already say ("Claude Opus 5.5" → "Opus 5.5").
@@ -383,80 +452,22 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
               isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-hist-native-badge' }, '内置'),
               modelText && h('span', { className: 'asub-hist-model' }, modelText),
               running && h(LiveIdleBadge, { session: s }),
-              status.label && h('span', { className: 'asub-hist-status', 'data-tone': status.tone || undefined }, status.label)
+              status.label && h('span', { className: 'asub-hist-status', 'data-tone': status.tone || undefined }, status.label),
+              (adapter?.embedded || listHome || (shell && !status.label)) && !running && h('span', { className: 'asub-hist-time' }, fmtRelTime(s.updatedAt))
             )
           )
         )
       );
     };
 
-    return h('aside', {
-      ref: histSideRef,
-      id: histPanelId,
-      className: 'asub-ws-side asub-hist-side',
-      'data-testid': 'agysub-ws-side',
-      'data-overlay': histOverlay ? 'true' : undefined,
-      'data-kbd-nav': kbdNav ? 'true' : undefined,
-      'aria-label': '会话记录'
-    },
-      store.state.reconnecting && h('div', { role: 'status', className:'asub-scope' }, '正在重新连接后台…'),
-      !adapter?.embedded && h('div', { className: 'asub-scope asub-hist-hosts', role: 'group', 'aria-label': '来源宿主' },
+    const hostFilterBar = () => !adapter?.embedded && h('div', { className: 'asub-scope asub-hist-hosts', role: 'group', 'aria-label': '来源宿主' },
         ...Object.entries({ '': '全部', ...hostNames }).map(([id, name]) =>
           h('button', { type: 'button', key: id, className: 'asub-scope-btn',
-            'aria-pressed': hostFilter === id, onClick: () => { setHostFilter(id); setScopeMode('all'); } }, name))),
-      h('div', { className: 'asub-search' },
-        h(UI.Icon, { name: 'search', size: 14, className: 'asub-search-ico' }),
-        h('input', {
-          ref: searchInputRef,
-          type: 'search',
-          className: 'asub-search-input',
-          role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': ids.length > 0,
-          'aria-controls': listId, 'aria-activedescendant': activeId ? optionId(activeId) : undefined,
-          onKeyDown: onSearchKeyDown,
-          onPointerDown: () => setKbdNav(false),
-          onBlur: () => setKbdNav(false),
-          onFocus: () => { if (kbdNav) activeRef.current?.scrollIntoView?.({ block: 'nearest' }); },
-          value: search,
-          placeholder: '搜索会话、摘要或模型…', maxLength:256,
-          'aria-label': '筛选会话',
-          onChange: e => setSearch(e.target.value)
-        })
-      ),
-      !adapter?.embedded && h(HistoryFilters, {
+            'aria-pressed': hostFilter === id, onClick: () => { setHostFilter(id); setScopeMode('all'); } }, name)));
+    const backendFilterBar = () => !adapter?.embedded && h(HistoryFilters, {
         listId, backendFilter, setBackendFilter, count: filteredSessions.length
-      }),
-      adapter?.embedded && embeddedSweep && h('div', {
-        className: 'asub-embedded-side-tools',
-        'data-testid': 'agysub-embedded-side-tools'
-      },
-        h('button', {
-          type: 'button',
-          className: 'asub-ov-icon-act asub-ov-clear',
-          'data-testid': 'agysub-embedded-sweep',
-          disabled: !embeddedSweep.canSweep,
-          title: '清扫所有已结束的子智能体对话',
-          'aria-label': '清扫所有已结束的子智能体对话',
-          onClick: embeddedSweep.onSweep
-        }, h(UI.Icon, { name: 'cleaning_services', size: 14 })),
-        (embeddedSweep.sweptCount > 0 || embeddedSweep.showAllHistory) && h('button', {
-          type: 'button',
-          className: 'asub-ov-swept',
-          'data-testid': 'agysub-embedded-history-toggle',
-          'aria-pressed': embeddedSweep.showAllHistory,
-          title: embeddedSweep.showAllHistory ? '收起已清扫的历史子智能体' : `查看已清扫的 ${embeddedSweep.sweptCount} 条历史子智能体`,
-          onClick: embeddedSweep.onToggleHistory
-        }, embeddedSweep.showAllHistory ? '收起历史' : '全部历史')
-      ),
-      h('div', { className: 'asub-hist-scroll' },
-        h('div', { id: listId, role: 'listbox', 'aria-label': '会话搜索结果', className: 'asub-hist-results' },
-          ...sections.map(renderGroup)
-        ),
-        renderArchiveError(),
-        needPage && renderMore(recent, '会话'),
-        showArchived && renderMore(archive, '归档'),
-        !recent.pending && !archive.pending && !(needPage && recent.error) && !(showArchived && archive.error) && filteredSessions.length === 0 && h('div', { style: { padding: '16px 8px', fontSize: 12, color: 'var(--muted-foreground)', textAlign: 'center' } }, '无匹配会话')
-      ),
-      h('div', { className: 'asub-hist-footer', 'data-testid': 'agysub-hist-footer' },
+      });
+    const historyFooter = () => h('div', { className: 'asub-hist-footer', 'data-testid': 'agysub-hist-footer' },
         h('button', {
           type: 'button',
           className: 'asub-ov-more',
@@ -478,7 +489,72 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
             : '归档'+archiveScope+'已结束的会话，保留运行、排队及未清理工作树的会话',
           onClick: () => { void handleClearFinished(); }
         }, clearing ? '核对中…' : clearArmed ? (hostFilter ? `确认归档 ${hostNames[hostFilter] || hostFilter} ${batch.count} 条` : `确认归档全部 ${batch.count} 条`) : '归档已结束')
-      )
+      );
+    const filtering = Boolean(hostFilter || backendFilter || showArchived);
+    const renderShellTop = () => h(UI.R.Fragment, null,
+      h('div', { className: 'asub-side-brand' },
+        h('button', { type: 'button', title: '回到主页', onClick: shell.onHome },
+          h(UI.Icon, { name: 'subagents', size: 18 }), 'Tensa')),
+      shell.onNew && h('button', {
+        type: 'button', className: 'asub-side-item asub-side-new', 'data-testid': 'agysub-new-run-btn',
+        'aria-current': selectedId ? undefined : 'page', onClick: shell.onNew
+      }, lineIcon(h, 'plus', 17), '新建任务'));
+    // Stays in the tree while folded so the filters keep their place in the accessibility order.
+    const renderFilterPanel = () => h('div', { className: 'asub-side-filters', hidden: !filtersOpen },
+      h('span', { className: 'asub-side-label' }, '归属平台'), hostFilterBar(),
+      h('span', { className: 'asub-side-label' }, '执行后端'), backendFilterBar(),
+      historyFooter());
+    const renderShellFoot = () => (shell.onSettings || shell.status) && h('div', { className: 'asub-side-foot' },
+      shell.onSettings && h('button', { type: 'button', className: 'asub-side-item', onClick: shell.onSettings }, lineIcon(h, 'gear', 17), '设置'),
+      shell.status && h('span', { className: 'asub-side-status', role: 'status', title: shell.status.text, 'data-online': shell.status.ok ? 'true' : 'false' },
+        shell.status.ok ? '' : shell.status.text));
+
+    return h('aside', {
+      ref: histSideRef,
+      id: histPanelId,
+      className: 'asub-ws-side asub-hist-side',
+      'data-testid': 'agysub-ws-side',
+      'data-overlay': histOverlay && !listHome ? 'true' : undefined,
+      'data-kbd-nav': kbdNav ? 'true' : undefined,
+      'aria-label': '会话记录'
+    },
+      store.state.reconnecting && h('div', { role: 'status', className:'asub-scope' }, '正在重新连接后台…'),
+      shell ? renderShellTop() : hostFilterBar(),
+      h('div', { className: 'asub-search' },
+        h(UI.Icon, { name: 'search', size: 14, className: 'asub-search-ico' }),
+        h('input', {
+          ref: searchInputRef,
+          type: 'search',
+          className: 'asub-search-input',
+          role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': ids.length > 0,
+          'aria-controls': listId, 'aria-activedescendant': activeId ? optionId(activeId) : undefined,
+          onKeyDown: onSearchKeyDown,
+          onPointerDown: () => setKbdNav(false),
+          onBlur: () => setKbdNav(false),
+          onFocus: () => { if (kbdNav) activeRef.current?.scrollIntoView?.({ block: 'nearest' }); },
+          value: search,
+          placeholder: shell ? '搜索会话' : '搜索会话、摘要或模型…', maxLength:256,
+          'aria-label': '筛选会话',
+          onChange: e => setSearch(e.target.value)
+        }),
+        shell && h('button', {
+          type: 'button', className: 'asub-side-filter', 'data-testid': 'agysub-side-filter', title: '筛选与归档', 'aria-label': '筛选与归档',
+          'aria-expanded': filtersOpen, 'data-active': filtering ? 'true' : undefined, onClick: () => setFiltersOpen(v => !v)
+        }, lineIcon(h, 'filter', 16))
+      ),
+      shell ? renderFilterPanel() : backendFilterBar(),
+      h('div', { className: 'asub-hist-scroll' },
+        h('div', { id: listId, role: 'listbox', 'aria-label': '会话搜索结果', className: 'asub-hist-results' },
+          ...sections.map(renderGroup)
+        ),
+        !hasFinished && renderSweepTools(),
+        renderArchiveError(),
+        needPage && !allSwept && renderMore(recent, '会话'),
+        showArchived && renderMore(archive, '归档'),
+        !recent.pending && !archive.pending && !(needPage && recent.error) && !(showArchived && archive.error) && filteredSessions.length === 0 && h('div', { style: { padding: '16px 8px', fontSize: 12, color: 'var(--muted-foreground)', textAlign: 'center' } },
+          search ? '没有匹配的会话' : allSwept ? '已结束的会话都清扫了' : '还没有会话')
+      ),
+      shell ? renderShellFoot() : historyFooter()
     );
   }
 

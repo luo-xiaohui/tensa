@@ -4,8 +4,9 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` | Yes |
-| `< 1.0.0` (pre-OSS beta) | No — please upgrade to `1.0.0` |
+| `1.1.x` | Yes |
+| `1.0.x` | No — please upgrade to `1.1.x` |
+| `< 1.0.0` (pre-OSS beta) | No — please upgrade to `1.1.x` |
 
 ## Security Model & Boundaries
 

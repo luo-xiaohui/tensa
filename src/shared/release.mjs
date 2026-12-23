@@ -1,8 +1,86 @@
-export const PLUGIN_VERSION = '1.0.0';
+export const PLUGIN_VERSION = '1.1.0';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.1.0",
+    "date": "2026-12-23",
+    "summary": "新的主页、设置和用量页，Gemini 桌面端可以直接读写已授权的文件夹，失败原因说得清楚。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "工作台有了主页：直接在这里写任务，选归属平台、后端、模型、推理强度、文件夹和权限。左侧会话栏常驻，会话按日期分组，点左上角 logo 随时回主页。"
+      },
+      {
+        "type": "feat",
+        "text": "Gemini 桌面端可以用自带的文件工具直接打开已授权的文件夹，图片就地查看；在设置里点一次就能请它授权，允许与否由你在 Gemini 的窗口里决定。"
+      },
+      {
+        "type": "feat",
+        "text": "任务失败时说明出了什么事、消息有没有发到 Gemini、下一步怎么办。检测到新版 Gemini 时会先只读检查一次窗口，认不出关键按钮就提醒。"
+      },
+      {
+        "type": "feat",
+        "text": "用量页把 Token 和费用放在最前面，列出缓存命中、新增输入、缓存写入和输出。后端没有上报费用时按公开单价折算，单价来自 models.dev，可以关闭自动更新。"
+      },
+      {
+        "type": "feat",
+        "text": "设置改为一次只看一栏，说明改成白话；后端颜色全站统一，成功提示几秒后自动消失，应用图标换成白底。"
+      },
+      {
+        "type": "feat",
+        "text": "Claude 桌面应用里的面板可以按「本对话」和「全部」筛选，打开先看会话列表，会话里有返回按钮。"
+      },
+      {
+        "type": "fix",
+        "text": "修复 Gemini 桌面端贴多张图时随机失败、上一轮没答完就放弃续聊、旧会话找不到，以及取消任务后输入框残留内容挡住后续任务。"
+      },
+      {
+        "type": "fix",
+        "text": "停止 Gemini 任务时只清除 Tensa 自己填入的文字，你改过的内容会保留；它等你确认时不再被自动回复。"
+      },
+      {
+        "type": "fix",
+        "text": "Gemini 桌面端下架了 Hydrogen，对应选项已移除。"
+      }
+    ]
+  },
+  {
+    "version": "1.0.1",
+    "date": "2026-12-22",
+    "summary": "修复列表显示、脱敏、Git LFS 与安装问题，停止运行时暂停排队追问，并统一界面用词与可读性。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "停止运行会同时暂停排队追问：内容保留并标为「已暂停」，点一次「继续」恢复整个队列；「立即切入」保持原行为。"
+      },
+      {
+        "type": "feat",
+        "text": "会话列表把最近 24 小时内需要登录、待补充输入和限额暂停的会话归入「需处理」，其余归入「已结束」，并可一键「全部清除」；登录失效时给出登录方法和重试按钮。"
+      },
+      {
+        "type": "feat",
+        "text": "新安装的默认权限上限改为「编辑与命令」，需要完全访问时可在设置里打开；已有设置不变。模型目录加入 Claude Haiku 5.5。"
+      },
+      {
+        "type": "fix",
+        "text": "修复网页工作台的编号列表全部显示为 1、嵌套列表被压平，以及按 Esc 关闭更新记录时连设置页一起退出。"
+      },
+      {
+        "type": "fix",
+        "text": "修复使用 Git LFS 的仓库无法创建 Worktree。LFS 文件本身的改动会被明确拒绝，避免写入未经 LFS 处理的内容。"
+      },
+      {
+        "type": "fix",
+        "text": "脱敏规则覆盖 DB_PASSWORD、clientSecret、Cookie 等带前缀或驼峰写法；Gemini 命令守卫检查反引号、双引号内的命令替换和针对主目录的 find 删除。"
+      },
+      {
+        "type": "fix",
+        "text": "命令行：upgrade 显示正确的 Tensa 版本并清理过期旧版本，doctor 列出需要更新的文件和修复命令，客户端配置为软链时可正常安装，并能找到通过 nvm、bun、volta、pnpm 安装的 Claude Code。"
+      }
+    ]
+  },
   {
     "version": "1.0.0",
     "date": "2026-12-21",

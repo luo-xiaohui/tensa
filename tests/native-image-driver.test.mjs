@@ -808,6 +808,10 @@ test('only a real chip counts, and text-only tasks cannot inherit a pending imag
   const chip = '- [7] AXButton (Preview attachment photo.png, Remove attachment)';
   assert.equal(countAttachmentMarkers('- [4] AXImage (Status)\n- [6] AXButton (Upload files)'), 0);
   assert.equal(countAttachmentMarkers(chip),1);
+  // The pointer rests on the first of two pictures, so Gemini also shows the button that removes it.
+  const hovered = '- [1] AXButton (Preview attachment) [help="a.png"]\n- [2] AXButton (Remove attachment) [help="a.png"]\n- [3] AXButton (Preview attachment) [help="b.png"]';
+  assert.equal(countAttachmentMarkers(hovered), 2);
+  assert.equal(countAttachmentMarkers('- [2] AXButton (Remove attachment) [help="a.png"]'), 1, 'still a picture when nothing else shows it');
   const app = {
     async getState() { return {tree_markdown: makeNewChatTop() + '\n' + chip}; },
     async setValue() { throw new Error('unexpected prompt insertion'); }

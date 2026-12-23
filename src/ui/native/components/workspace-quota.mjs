@@ -247,13 +247,15 @@ export function useQuotaRecovery(R, {
 
       // Bind receipt digest to stable task params + retryOfRunId; attach transient cooldown bypass snapshot
       // only at transport time so a lost-receipt retry after cooldown clears reuses the exact idempotencyKey.
+      // A cooldown without a known account cannot be bypassed by its account, only lifted.
+      if (sessionBackendHealth?.temporary && supportsClearCooldown) await store.clearBackendCooldown(session.backend);
       const accepted = await sendWithReceipt(
         receipts,
         rpcMethod,
         startParams,
         ({ idempotencyKey }) => store.request(rpcMethod, {
           ...startParams,
-          ...(submit ? activeDraft.bypassSnapshotFields : bypassSnapshotFields),
+          ...(sessionBackendHealth?.temporary ? {} : submit ? activeDraft.bypassSnapshotFields : bypassSnapshotFields),
           idempotencyKey
         }),
         isReceipt

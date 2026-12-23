@@ -415,9 +415,9 @@ test('P1-28: AGY context windows, scoped findCatalogEntry, and CUA MODEL_LABELS 
   assert.equal(formatModelLabel('agy', 'default'), 'CLI default');
 
   // CUA MODEL_LABELS aligns with MODEL_CATALOG['gemini-desktop']
-  assert.equal(MODEL_LABELS['gemini-hydrogen-high'], 'Hydrogen High');
-  assert.equal(MODEL_LABELS['gemini-4-hydrogen-high'], 'Hydrogen High');
-  assert.equal(resolveModelUiLabel('gemini-4-hydrogen-high'), 'Hydrogen High');
+  assert.equal(MODEL_LABELS['gemini-helium'], 'Helium');
+  assert.equal(MODEL_LABELS['gemini-4-helium'], 'Helium');
+  assert.equal(resolveModelUiLabel('gemini-4-helium'), 'Helium');
   for (const entry of MODEL_CATALOG['gemini-desktop']) {
     if (entry.id === 'active') assert.equal(MODEL_LABELS.active, '');
     else {

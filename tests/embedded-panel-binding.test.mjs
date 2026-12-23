@@ -474,6 +474,14 @@ test('4. Embedded sidebar reversible single-broom sweep protects active/cancel_u
     assert.equal(sweepBtn.props.disabled, false);
     assert.equal(sweepBtn.props.title, '清扫所有已结束的子智能体对话');
 
+    // The panel only lists this host, so rows skip the host name and show when the work ended instead.
+    const metas = findNodes(tree, n => n.props?.className === 'asub-hist-meta').map(textOf);
+    assert.ok(metas.length && metas.every(t => !t.includes('Claude')), metas.join(' | '));
+    assert.ok(findNodes(tree, n => n.props?.className === 'asub-hist-time').length >= 1);
+    // The broom belongs to the finished group's own heading.
+    const head = findNodes(tree, n => n.props?.className === 'asub-ws-side-head' && textOf(n).includes('已结束'))[0];
+    assert.equal(findNodes(head, n => n.props?.['data-testid'] === 'agysub-embedded-sweep').length, 1);
+
     // Click broom: Finished One is swept; Running, Cancel Unconfirmed, Needs Approval stay visible
     sweepBtn.props.onClick();
     tree = settle(SubagentWorkspaceView, props);
@@ -484,17 +492,17 @@ test('4. Embedded sidebar reversible single-broom sweep protects active/cancel_u
     assert.ok(rows.some(t => t.includes('Cancel Unconfirmed')));
     assert.ok(rows.some(t => t.includes('Needs Approval')));
 
-    // Toggle '全部历史' -> Finished One expands in-place and button label becomes '收起历史'
+    // Toggle '显示已清扫' -> Finished One expands in-place and button label becomes '收起已清扫'
     let histToggle = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-history-toggle')[0];
     assert.ok(histToggle);
-    assert.equal(textOf(histToggle), '全部历史');
+    assert.equal(textOf(histToggle), '显示已清扫');
     histToggle.props.onClick();
     tree = settle(SubagentWorkspaceView, props);
     rows = findNodes(tree, n => n.props?.className === 'asub-ov-row').map(textOf);
     assert.equal(rows.length, 4);
     assert.ok(rows.some(t => t.includes('Finished One')));
     histToggle = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-history-toggle')[0];
-    assert.equal(textOf(histToggle), '收起历史');
+    assert.equal(textOf(histToggle), '收起已清扫');
 
     // Collapse again, then simulate new progress (updatedAt > 1000) -> auto resurfaces
     histToggle.props.onClick();
@@ -574,5 +582,39 @@ test('5. Narrow 440px header uses 2-row layout, never truncates Codex -> Antigra
     assert.doesNotMatch(src, /\b(?:window|globalThis)\.confirm\b/, `${rel} must not use confirm()`);
     assert.doesNotMatch(src, /backdrop-filter/i, `${rel} must not use backdrop-filter`);
     assert.doesNotMatch(src, /from\s+['"]node:/, `${rel} must not import node:*`);
+  }
+});
+
+test('the workspace opens on the session list, and the home signal returns to it', async () => {
+  const sessions = [
+    { sessionId: 'a', conversationId: 'c', hostKind: 'claude', backend: 'codex', title: 'First', status: 'completed', updatedAt: 1000 },
+    { sessionId: 'b', conversationId: 'c', hostKind: 'claude', backend: 'codex', title: 'Second', status: 'completed', updatedAt: 900 }
+  ];
+  for (const adapter of [
+    { web: true, embedded: true, currentConversationId: () => 'c' },
+    { web: true, currentConversationId: () => '' },
+    { currentConversationId: () => '' }
+  ]) {
+    const store = makeMockStore(sessions);
+    const { R, settle, unmount } = makeReactHarness();
+    try {
+      const { SubagentWorkspaceView } = createWorkspaceView({ UI: makeMockUI(R), Widgets: {}, store, adapter });
+      const props = { visible: true, mode: 'fullscreen', homeSignal: 0 };
+      const at = tree => findNodes(tree, n => n.props?.className === 'asub-ws')[0].props['data-home'];
+      const rows = tree => findNodes(tree, n => n.props?.className === 'asub-ov-row');
+      let tree = settle(SubagentWorkspaceView, props);
+      assert.equal(at(tree), 'list');
+      assert.equal(rows(tree).length, 2);
+      assert.equal(findNodes(tree, n => n.props?.className === 'asub-ws-main').length, 0);
+      rows(tree)[1].props.onClick();
+      tree = settle(SubagentWorkspaceView, props);
+      assert.equal(at(tree), undefined);
+      assert.equal(findNodes(tree, n => n.props?.className === 'asub-ws-main').length, 1);
+      tree = settle(SubagentWorkspaceView, { ...props, homeSignal: 1 });
+      assert.equal(at(tree), 'list');
+      // An explicit target still opens directly.
+      tree = settle(SubagentWorkspaceView, { ...props, homeSignal: 1, initialSessionId: 'b' });
+      assert.equal(at(tree), undefined);
+    } finally { unmount(); }
   }
 });

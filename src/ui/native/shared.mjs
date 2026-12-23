@@ -289,26 +289,6 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
   };
 }
 
-const WORKSPACE_ERROR_HINTS = {
-  'clash-tun-down': 'TUN 虚拟网卡尚未开启。请开启 TUN 后重试。',
-  'mac-agent-bridge-offline': '本机 MCP 主机桥接离线或文件缺失，请在设置页检查 Gemini.app MCP 扩展配置后重试。',
-  'gemini-idle-no-delivery': 'Gemini Desktop 停止生成后未提交交付文件，请查看原对话确认失败原因后重试。',
-  'gemini-not-on-chat-page': 'Gemini 正在显示连接器详情页，请返回聊天后重试。',
-  'delivery-conflict': '两份交付结果不一致，请核对本轮 DONE.json 和 RESULT.md。',
-  'gemini-auth-required': 'Gemini Desktop 需要登录。请在桌面端完成登录后重试。',
-  'gemini-deadlock-detected': 'Gemini Desktop 卡住了。请确认应用恢复响应后重试。',
-  'quota-exceeded': '后端用量已达上限。请等待额度恢复，或改用其他后端。',
-  'stall-timeout': '任务长时间没有进展。请检查桌面端是否有待处理的提示，再重试。',
-  'mac-agent-issue-failed': 'Gemini Desktop 的本地工具授权失败。请检查设置页的后端健康诊断后重试。',
-  'claude-exit-error': 'Claude Code 提前退出。请查看下方错误详情，修正后重试。',
-  'conversation-busy': 'Gemini Desktop 会话仍在运行。请等当前轮次结束后重试。'
-};
-
-export function workspaceErrorHint(code, message) {
-  if (Object.hasOwn(WORKSPACE_ERROR_HINTS, code)) return WORKSPACE_ERROR_HINTS[code];
-  return Object.entries(WORKSPACE_ERROR_HINTS).find(([key]) => String(message || '').includes(key))?.[1] || '';
-}
-
 export function isRunningStatus(st) {
   return st === 'queued' || st === 'starting' || st === 'running' || st === 'cancelling';
 }
@@ -541,6 +521,62 @@ export function buildRunSegments(events = [], opts = false) {
   return buildActivityTrace(segments, { isRunning: isRunActive, backend });
 }
 
+const MAX_MD_LIST_DEPTH = 8;
+const MD_LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(\S.*)$/;
+const MD_FENCE_RE = /^\s*(`{3,}|~{3,})/;
+const mdIndent = line => {
+  let width = 0;
+  for (const ch of line) {
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+};
+const mdDedent = (line, width) => {
+  const own = mdIndent(line);
+  return ' '.repeat(Math.max(0, own - width)) + line.trimStart();
+};
+
+/**
+ * Read one list starting at `from`. Returns `{ ordered, start, items, end }`, where each item is its own
+ * dedented source lines. Children may be indented by as little as two columns, because models often do so.
+ */
+export function readMdList(lines, from) {
+  const head = MD_LIST_RE.exec(lines[from] || '');
+  if (!head) return null;
+  const ordered = /\d/.test(head[2][0]);
+  const base = mdIndent(lines[from]);
+  const items = [];
+  let content = 0, fence = '', blanks = 0, i = from;
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      items.at(-1).push(mdDedent(line, content));
+      const t = line.trim();
+      if (t.length >= fence.length && t === t[0].repeat(t.length) && t[0] === fence[0]) fence = '';
+      continue;
+    }
+    if (!line.trim()) { blanks += 1; continue; }
+    const indent = mdIndent(line);
+    const marker = MD_LIST_RE.exec(line);
+    const sibling = marker && indent < base + 2 && /\d/.test(marker[2][0]) === ordered;
+    if (sibling) {
+      content = indent + marker[2].length + Math.min(marker[3].length, 4);
+      items.push([marker[4]]);
+      fence = MD_FENCE_RE.exec(marker[4])?.[1] || '';
+      blanks = 0;
+      continue;
+    }
+    if (indent < base + 2) break;
+    const item = items.at(-1);
+    while (blanks > 0) { item.push(''); blanks -= 1; }
+    item.push(mdDedent(line, Math.min(indent, content)));
+    fence = MD_FENCE_RE.exec(line)?.[1] || '';
+  }
+  return { ordered, start: ordered ? parseInt(head[2], 10) : 1, items, end: i - blanks };
+}
+
 export function createSharedWidgets(UI) {
   const { h } = UI;
 
@@ -595,7 +631,7 @@ export function createSharedWidgets(UI) {
     if (!showLabel) return svg;
     return h('span', {
       title,
-      style: { display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 500, lineHeight: 1, letterSpacing: '-0.01em', color, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }
+      style: { display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, fontWeight: 500, lineHeight: 1, letterSpacing: '-0.01em', color, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }
     }, svg, h('span', null, fmtPct(clamped)));
   }
 
@@ -729,7 +765,8 @@ export function createSharedWidgets(UI) {
 
   function renderInlineMd(src, prefix) {
     const nodes = [];
-    const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~(?=[^\s~])([^~\n]*?[^\s~])~~|(?<![\w*/\\])\*(?=[^\s*.])([^*\n]*?[^\s*/\\])\*(?![\w*./\\])|\[([^\]]+)\]\(([^)\s]+)\)/g;
+    // Bold may contain code spans that themselves contain `*`. The plain alternative keeps a lone backtick working.
+    const re = /`([^`\n]+)`|\*\*((?:`[^`\n]+`|[^*`\n])+|[^*\n]+)\*\*|~~(?=[^\s~])([^~\n]*?[^\s~])~~|(?<![\w*/\\])\*(?=[^\s*.])([^*\n]*?[^\s*/\\])\*(?![\w*./\\])|\[([^\]]+)\]\(([^)\s]+)\)/g;
     let last = 0, match, i = 0;
     while ((match = re.exec(src))) {
       if (match.index > last) nodes.push(src.slice(last, match.index));
@@ -749,31 +786,29 @@ export function createSharedWidgets(UI) {
 
   function renderFallbackMarkdown(raw, onCopy = null) {
     const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+    return h('div', { className: 'asub-md' }, ...renderMdBlocks(lines, onCopy, { idx: 0 }, 0));
+  }
+
+  function renderMdBlocks(lines, onCopy, seq, depth) {
     const blocks = [];
-    let idx = 0, inCode = false, fenceChar = '', fenceLen = 0, codeLang = '', codeLines = [], listType = null, listItems = [], paraLines = [], quoteLines = [];
+    let inCode = false, fenceChar = '', fenceLen = 0, codeLang = '', codeLines = [], paraLines = [], quoteLines = [];
 
     const flushPara = () => {
       if (!paraLines.length) return;
       const text = joinParagraphLines(paraLines);
-      blocks.push(h('p', { key: `p-${idx++}` }, ...renderInlineMd(text, `p-${idx}`)));
+      blocks.push(h('p', { key: `p-${seq.idx++}` }, ...renderInlineMd(text, `p-${seq.idx}`)));
       paraLines = [];
     };
     const flushQuote = () => {
       if (!quoteLines.length) return;
       const text = joinParagraphLines(quoteLines);
-      blocks.push(h('blockquote', { key: `q-${idx++}` }, h('p', null, ...renderInlineMd(text, `q-${idx}`))));
+      blocks.push(h('blockquote', { key: `q-${seq.idx++}` }, h('p', null, ...renderInlineMd(text, `q-${seq.idx}`))));
       quoteLines = [];
     };
-    const flushList = () => {
-      if (!listType || !listItems.length) return;
-      blocks.push(h(listType, { key: `l-${idx++}` }, ...listItems.map((txt, li) => h('li', { key: `li-${idx}-${li}` }, ...renderInlineMd(txt, `li-${idx}-${li}`)))));
-      listType = null;
-      listItems = [];
-    };
-    const flushTextBlocks = () => { flushPara(); flushQuote(); flushList(); };
+    const flushTextBlocks = () => { flushPara(); flushQuote(); };
     const flushCode = () => {
       if (!inCode) return;
-      blocks.push(h(FallbackCodeBlock, { key: `pre-${idx++}`, lang: codeLang, code: codeLines.join('\n'), onCopy }));
+      blocks.push(h(FallbackCodeBlock, { key: `pre-${seq.idx++}`, lang: codeLang, code: codeLines.join('\n'), onCopy }));
       inCode = false;
       fenceChar = '';
       fenceLen = 0;
@@ -806,13 +841,12 @@ export function createSharedWidgets(UI) {
       if (!trimmed) { flushTextBlocks(); continue; }
       if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
         flushTextBlocks();
-        blocks.push(h('hr', { key: `hr-${idx++}` }));
+        blocks.push(h('hr', { key: `hr-${seq.idx++}` }));
         continue;
       }
       const bq = line.match(/^\s*>\s?(.*)$/);
       if (bq) {
         flushPara();
-        flushList();
         if (bq[1].trim()) quoteLines.push(bq[1].trim());
         continue;
       }
@@ -828,10 +862,10 @@ export function createSharedWidgets(UI) {
           i += 1;
         }
         i -= 1;
-        blocks.push(h('div', { key: `tbl-${idx++}`, className: 'asub-md-table-wrap' },
+        blocks.push(h('div', { key: `tbl-${seq.idx++}`, className: 'asub-md-table-wrap' },
           h('table', null,
-            h('thead', null, h('tr', null, ...headers.map((c, ci) => h('th', { key: ci, style: aligns[ci] && aligns[ci] !== 'left' ? { textAlign: aligns[ci] } : undefined }, ...renderInlineMd(c, `th-${idx}-${ci}`))))),
-            h('tbody', null, ...rows.map((r, ri) => h('tr', { key: ri }, ...r.map((c, ci) => h('td', { key: ci, style: aligns[ci] && aligns[ci] !== 'left' ? { textAlign: aligns[ci] } : undefined }, ...renderInlineMd(c, `td-${idx}-${ri}-${ci}`))))))
+            h('thead', null, h('tr', null, ...headers.map((c, ci) => h('th', { key: ci, style: aligns[ci] && aligns[ci] !== 'left' ? { textAlign: aligns[ci] } : undefined }, ...renderInlineMd(c, `th-${seq.idx}-${ci}`))))),
+            h('tbody', null, ...rows.map((r, ri) => h('tr', { key: ri }, ...r.map((c, ci) => h('td', { key: ci, style: aligns[ci] && aligns[ci] !== 'left' ? { textAlign: aligns[ci] } : undefined }, ...renderInlineMd(c, `td-${seq.idx}-${ri}-${ci}`))))))
           )
         ));
         continue;
@@ -840,34 +874,31 @@ export function createSharedWidgets(UI) {
       if (head) {
         flushTextBlocks();
         const tag = head[1].length <= 2 ? 'h3' : head[1].length === 3 ? 'h4' : head[1].length === 4 ? 'h5' : 'h6';
-        blocks.push(h(tag, { key: `h-${idx++}` }, ...renderInlineMd(head[2], `h-${idx}`)));
+        blocks.push(h(tag, { key: `h-${seq.idx++}` }, ...renderInlineMd(head[2], `h-${seq.idx}`)));
         continue;
       }
-      const ul = line.match(/^\s*[-*+]\s+(.+)$/);
-      if (ul) {
-        flushPara();
-        flushQuote();
-        if (listType && listType !== 'ul') flushList();
-        listType = 'ul';
-        listItems.push(ul[1]);
-        continue;
-      }
-      const ol = line.match(/^\s*\d+\.\s+(.+)$/);
-      if (ol) {
-        flushPara();
-        flushQuote();
-        if (listType && listType !== 'ol') flushList();
-        listType = 'ol';
-        listItems.push(ol[1]);
+      const list = depth < MAX_MD_LIST_DEPTH ? readMdList(lines, i) : null;
+      if (list) {
+        flushTextBlocks();
+        const key = `l-${seq.idx++}`;
+        blocks.push(h(list.ordered ? 'ol' : 'ul', { key, ...(list.ordered && list.start !== 1 ? { start: list.start } : {}) },
+          ...list.items.map((item, li) => h('li', { key: `${key}-${li}` }, ...renderMdItem(item, onCopy, seq, depth + 1)))));
+        i = list.end - 1;
         continue;
       }
       flushQuote();
-      flushList();
       paraLines.push(trimmed);
     }
     flushCode();
     flushTextBlocks();
-    return h('div', { className: 'asub-md' }, ...blocks);
+    return blocks;
+  }
+
+  // The first paragraph of an item is inlined so tight lists stay compact.
+  function renderMdItem(itemLines, onCopy, seq, depth) {
+    const [first, ...rest] = renderMdBlocks(itemLines, onCopy, seq, depth);
+    if (!first) return [];
+    return first.type === 'p' ? [].concat(first.props?.children ?? first.children ?? [], rest) : [first, ...rest];
   }
 
   function NativeMarkdownView({ markdown, onCopy }) {

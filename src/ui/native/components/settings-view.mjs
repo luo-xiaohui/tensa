@@ -14,14 +14,18 @@ import {
 import { formatQuotaHealthPills } from '../../shared/attention-inbox.mjs';
 import { createQuotaReminder } from './quota-reminder.mjs';
 import {folderCompareKey, foldersOverlap} from '../../../shared/relay-folders.mjs';
-import { AGY_DEFAULT_MODEL } from '../../../shared/model-catalog.mjs';
+import { AGY_DEFAULT_MODEL, effortLabel, effortOptionLabel } from '../../../shared/model-catalog.mjs';
 import { renderReleaseInfo } from '../../shared/release-info.mjs';
 import { createStorageCleanupPanel } from './storage-cleanup-panel.mjs';
 import { createUsageInsightsPanel } from './usage-insights-panel.mjs';
 import { createIsolatedSlotsNotice } from './isolated-slots.mjs';
 import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails, formatMacAgentHostSummary, healthLabels, geminiChecks, cooldownLabel } from '../../shared/diagnostics-model.mjs';
-import { subscribeSettingsNavigation } from '../../shared/settings-index.mjs';
+import { SETTINGS_PAGES, settingsPage, useSettingsPage } from '../../shared/settings-index.mjs';
+import { lineIcon } from '../../shared/line-icon.mjs';
+import { quotaWindows } from '../../shared/attention-inbox.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
+import { versionCheckText } from '../../../shared/gemini-version.mjs';
+import { createFolderAuthorize } from './folder-authorize.mjs';
 
 // The daemon redacts credentials before publishing maintenance health. Also hide
 // home paths and legacy inline credentials in diagnostic text on screen.
@@ -32,7 +36,11 @@ function maintenanceText(value) {
 }
 
 // Shared model catalog fallback for older bridges without modelCatalog.
+const SETTINGS_TOAST_MS = 4000;
 export const MODEL_OPTIONS = MODEL_CATALOG;
+
+/** A native modal closes on the same Escape keydown, so the page behind it must not react. */
+export const hasOpenDialog = doc => Boolean(doc?.querySelector?.('dialog[open]'));
 
 export function buildGeminiMcpReadiness({ macHost = null, hostVerifyResult = null, connectorId = '' } = {}) {
   const mode = typeof macHost?.mode === 'string' ? macHost.mode : '';
@@ -122,10 +130,10 @@ function formatTimeoutPresetLabel(ms) {
   return mins >= 60 && mins % 60 === 0 ? `${mins / 60} 小时` : `${mins} 分钟`;
 }
 const HEALTH_SUBTITLES = Object.freeze({
-  claude: '无头 CLI · 本地代码执行与思考链',
-  codex: '无头 CLI · 沙箱工程与代码审查',
-  agy: '无头 CLI · 自动执行 · 完整 Token 遥测',
-  'gemini-desktop': '桌面端 Gemini.app · 需辅助功能与弹窗审批'
+  claude: '命令行。能续聊、分叉，自己上报费用',
+  codex: '命令行。自带沙箱，能直接看图',
+  agy: '命令行。Antigravity 的命令行版本',
+  'gemini-desktop': '后台操作 Gemini 桌面应用，用的是桌面端额度'
 });
 const DEFAULT_LAUNCH_GUARDS = Object.freeze({
   launcherAppPath: '',
@@ -154,6 +162,8 @@ const DEFAULT_PLATFORM_POLICY = Object.freeze({
     visionFolders: [],
     relayFolders: [],
     visionAutoConnect: true,
+    folderAccess: 'workspace',
+    folderAccessReadOnly: false,
     launchGuards: { ...DEFAULT_LAUNCH_GUARDS }
   }
 });
@@ -230,19 +240,7 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
 
   const chips = [
     { key: 'status', testId: 'agysub-gemini-diag-status', label: statusLabel, tone: statusTone },
-    { key: 'driver', testId: 'agysub-gemini-diag-driver', label: driverLabel, tone: driverTone },
-    {
-      key: 'auto-images',
-      testId: 'agysub-gemini-diag-images',
-      label: autoImages ? '自动附图 开' : '自动附图 关',
-      tone: autoImages ? 'ok' : 'muted'
-    },
-    {
-      key: 'structured-delivery',
-      testId: 'agysub-gemini-diag-delivery',
-      label: structuredDelivery ? '结构化交付 开' : '结构化交付 关',
-      tone: structuredDelivery ? 'ok' : 'muted'
-    }
+    { key: 'driver', testId: 'agysub-gemini-diag-driver', label: driverLabel, tone: driverTone }
   ];
 
   const macHost = probe?.checks?.macAgentHost;
@@ -320,7 +318,10 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
     detail = '原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）';
   }
 
-  return { driver, autoImages, structuredDelivery, chips, detail };
+  const versionLine = [versionCheckText(probe?.versionCheck),
+    probe?.pendingVersion && `${probe.pendingVersion} 已下载，重启 Gemini 后生效。`].filter(Boolean).join('');
+  const versionProblem = probe?.versionCheck?.result === 'problem' ? versionLine : '';
+  return { driver, autoImages, structuredDelivery, chips, detail, versionLine, versionProblem };
 }
 
 export function normalizeVisionFolderPath(raw) {
@@ -370,6 +371,8 @@ function resolvePlatformPolicy(draft, bk) {
     merged.visionFolders = normalizeVisionFolders(merged.visionFolders);
     merged.relayFolders = normalizeRelayFolders(merged.relayFolders);
     merged.visionAutoConnect = merged.visionAutoConnect !== false;
+    merged.folderAccess = ['workspace', 'home', 'off'].includes(merged.folderAccess) ? merged.folderAccess : 'workspace';
+    merged.folderAccessReadOnly = merged.folderAccessReadOnly === true;
     merged.desktopDriver = normalizeGeminiDesktopDriver(merged.desktopDriver);
     merged.hostMode = normalizeGeminiHostMode(merged.hostMode);
     merged.hostPort = normalizeGeminiHostPort(merged.hostPort);
@@ -448,12 +451,16 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
   const { R, h } = UI;
   const StorageCleanupPanel = createStorageCleanupPanel({ R, h, store });
   const IsolatedSlotsNotice = createIsolatedSlotsNotice({ UI, store });
+  const FolderAuthorize = createFolderAuthorize({ UI, store, pickDirectory });
   const UsageInsightsPanel = createUsageInsightsPanel({ R, h, store });
 
   // macOS System Settings / Linear-style grouped inset primitives (pure `.asub-*` markup so the look
   // stays identical whether or not Antigravity exposes its own SettingRow / Section components).
-  function Row({ label, description, rightElement }) {
-    return h('div', { className: 'asub-setting-row' },
+  function Row({ label, description, rightElement, nested = false }) {
+    if (rightElement?.type === UI.Switch && !rightElement.props['aria-label'] && typeof label === 'string') {
+      rightElement = h(UI.Switch, { ...rightElement.props, 'aria-label': label });
+    }
+    return h('div', { className: 'asub-setting-row' + (nested ? ' asub-setting-row-nested' : '') },
       h('div', { className: 'asub-setting-copy' },
         h('div', { className: 'asub-setting-label' }, label),
         description && h('div', { className: 'asub-setting-desc' }, description)
@@ -464,7 +471,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
 
   function Group({ anchor, title, desc, children }) {
     return h('section', { className: 'asub-settings-sec', id: anchor ? 'pref-' + anchor : undefined },
-      h('div', { className: 'asub-settings-sec-head' },
+      title && h('div', { className: 'asub-settings-sec-head' },
         h('h2', { className: 'asub-settings-sec-title' }, title),
         desc && h('span', { className: 'asub-settings-sec-desc' }, desc)
       ),
@@ -585,8 +592,15 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const testNotifTimerRef = R.useRef(null);
     const [saving, setSaving] = R.useState(false);
     const [msg, setMsg] = R.useState(null);
+    // Good news leaves by itself. Warnings and errors stay until the next action.
+    R.useEffect(() => {
+      if (msg?.tone !== 'ok') return undefined;
+      const timer = setTimeout(() => setMsg(now => (now === msg ? null : now)), SETTINGS_TOAST_MS);
+      timer?.unref?.();
+      return () => clearTimeout(timer);
+    }, [msg]);
     const [loadError, setLoadError] = R.useState('');
-    const [mode, setMode] = R.useState('all');
+    const page = useSettingsPage(R);
     const [seenWarningSig, setSeenWarningSig] = R.useState(() => store.state.dismissedDiagnosticsSig || '');
     const pendingJumpRef = R.useRef(null);
     const draftRef = R.useRef(draft);
@@ -649,15 +663,6 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       if (testNotifTimerRef.current) clearTimeout(testNotifTimerRef.current);
     }, []);
-    R.useEffect(() => subscribeSettingsNavigation(({ sectionId, mode: targetMode, autoOpen } = {}) => {
-      if (targetMode && targetMode !== 'all') {
-        setMode(prev => (prev === 'all' ? 'all' : targetMode));
-      }
-      if (autoOpen && sectionId === 'advanced' && typeof document !== 'undefined') {
-        const el = document.getElementById('pref-advanced');
-        if (el && 'open' in el) el.open = true;
-      }
-    }), []);
     const copyToClipboard = async (text, okLabel, fallbackPrefix = '复制失败，请手动复制', { silentMsg = false } = {}) => {
       const value = typeof text === 'string' ? text.trim() : '';
       if (!value) {
@@ -766,14 +771,6 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       checks?.open ? `gemini:${checks.passed}:${checks.warnings.length}` : '',
       ...unavailableBackends.map(bk => `unavail:${bk}`)
     ].filter(Boolean).join('|');
-    const selectMode = nextMode => {
-      if (nextMode === 'diagnostics' && warningSig) {
-        store.state.dismissedDiagnosticsSig = warningSig;
-        setSeenWarningSig(warningSig);
-      }
-      setMode(nextMode);
-    };
-
     const scrollToBackendCard = bk => {
       const scrollCard = () => {
         const el = typeof document !== 'undefined'
@@ -869,22 +866,23 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     }, [dirty, confirmBack]);
 
     R.useEffect(() => {
-      if ((mode === 'all' || mode === 'config') && pendingJumpRef.current) {
+      if (page === 'backends' && pendingJumpRef.current) {
         const bk = pendingJumpRef.current;
         pendingJumpRef.current = null;
         scrollToBackendCard(bk);
       }
-    }, [mode]);
+    }, [page]);
 
     R.useEffect(() => {
       if (!warningSig && (seenWarningSig || store.state.dismissedDiagnosticsSig)) {
         store.state.dismissedDiagnosticsSig = '';
         setSeenWarningSig('');
-      } else if (mode === 'diagnostics' && warningSig && seenWarningSig !== warningSig) {
+      } else if (page === 'health' && warningSig && seenWarningSig !== warningSig) {
         store.state.dismissedDiagnosticsSig = warningSig;
         setSeenWarningSig(warningSig);
       }
-    }, [mode, warningSig, seenWarningSig]);
+      settingsPage.flag(Boolean(warningSig) && warningSig !== seenWarningSig && page !== 'health');
+    }, [page, warningSig, seenWarningSig]);
 
     const patchDraft = fn => {
       setDraft(prev => {
@@ -1343,6 +1341,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           void handleSaveRef.current();
           return;
         }
+        if (e.key === 'Escape' && hasOpenDialog(globalThis.document)) return;
         if (e.key === 'Escape' && !e.repeat && !saving && onBack) {
           e.preventDefault();
           if (confirmBack) {
@@ -1401,7 +1400,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     if (daemonStatus?.slots?.max != null) {
       coreStatusItems.push({
         key: 'slots',
-        label: `槽位 ${daemonStatus.slots.held ?? 0}/${daemonStatus.slots.max}`,
+        label: `同时运行 ${daemonStatus.slots.held ?? 0}/${daemonStatus.slots.max}`,
         tone: isolatedSlots.length > 0 ? 'warn' : undefined
       });
     }
@@ -1409,20 +1408,20 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       const pushOk = Boolean(daemonStatus.wakeup.nativePushAvailable);
       coreStatusItems.push({
         key: 'push',
-        label: pushOk ? '原生 Push 就绪' : 'Push 降级轮询',
+        label: pushOk ? '完成后能唤醒 Antigravity' : 'Antigravity 唤醒未就绪',
         tone: pushOk ? 'ok' : 'muted'
       });
       const failedWakeups = Number(daemonStatus.wakeup.failedWakeupsCount || 0);
       if (failedWakeups > 0) {
         coreStatusItems.push({
           key: 'failed-wakeups',
-          label: `唤醒失败 ${failedWakeups}`,
+          label: `唤醒失败 ${failedWakeups} 次`,
           tone: 'warn'
         });
       }
     }
     if (daemonStatus?.storage?.dbBytes != null) {
-      coreStatusItems.push({ key: 'db', label: `DB ${fmtBytes(daemonStatus.storage.dbBytes)}` });
+      coreStatusItems.push({ key: 'db', label: `数据库 ${fmtBytes(daemonStatus.storage.dbBytes)}` });
     }
     if (isolatedSlots.length > 0) {
       coreStatusItems.push({
@@ -1457,20 +1456,13 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       if (targets != null) detailStatusItems.push({ key: 'cdp', label: `CDP ${targets}` });
     }
     const hasDetails = detailStatusItems.length > 0 || Boolean(bindingSummary);
-    const showDiagnosticsDot = Boolean(warningSig) && warningSig !== seenWarningSig && mode !== 'diagnostics';
     const jumpToBackendCard = bk => {
       setCollapsedOverrides(prev => ({ ...prev, [bk]: false }));
-      if (mode === 'diagnostics') {
-        pendingJumpRef.current = bk;
-        setMode('config');
-        return;
-      }
-      scrollToBackendCard(bk);
+      pendingJumpRef.current = bk;
+      settingsPage.open('backends');
     };
 
-    const showDiagnostics = mode === 'all' || mode === 'diagnostics';
-    const showConfig = mode === 'all' || mode === 'config';
-    const showUsage = mode === 'all' || mode === 'usage';
+    const { label: pageTitle, desc: pageDesc } = SETTINGS_PAGES.find(p => p.id === page);
     const navigateToSession = sessionId => {
       if (!sessionId || saving) return;
       const jump = () => {
@@ -1495,23 +1487,31 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     };
 
     return h('div', { className: 'asub-scroll-page', 'data-testid': 'agysub-settings' },
+      h('div', { className: 'asub-toast-slot', role: 'status', 'aria-live': 'polite' },
+        msg?.tone === 'ok' && h('span', { className: 'asub-toast', 'data-testid': 'agysub-settings-toast' }, lineIcon(h, 'check', 14), msg.text)),
       h('div', { className: 'asub-container-narrow' },
-        h('div', { className: 'asub-settings-modes', role: 'group', 'aria-label': '设置视图' },
-          ...[['all', '全部'], ['diagnostics', '诊断与清理'], ['usage', '用量'], ['config', '配置']].map(([key, label]) =>
-            h('button', { type: 'button', key, 'data-settings-mode': key, 'aria-pressed': mode === key,
-              'data-testid': 'agysub-settings-mode-' + key, onClick: () => selectMode(key) },
-              label,
-              key === 'diagnostics' && showDiagnosticsDot && h('i', { 'data-testid': 'agysub-diagnostics-dot', 'aria-label': '有异常' })))),
-        mode === 'config' && alerts.length > 0 && h('button', {
-          type: 'button', className: 'asub-diagnostics-hint', onClick: () => selectMode('diagnostics')
-        }, alerts.join(' · ') + ' · 查看诊断与清理 →'),
-        showDiagnostics && renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
+        // Narrow windows have no room for the sidebar.
+        h('nav', { className: 'asub-settings-tabs', 'aria-label': '设置栏目' },
+          onBack && h('button', { type: 'button', 'aria-label': '返回', title: '返回', onClick: requestBack }, lineIcon(h, 'back', 16)),
+          ...SETTINGS_PAGES.map(({ id, label }) => h('button', {
+            type: 'button', key: id, 'data-testid': 'agysub-settings-page-' + id, 'aria-current': page === id ? 'page' : undefined,
+            onClick: () => settingsPage.open(id)
+          }, label))),
+        h('header', { className: 'asub-settings-head' },
+          h('div', null, h('h1', null, pageTitle), h('p', null, pageDesc)),
+          page === 'health' && h('button', {
+            type: 'button', className: 'asub-pill-action', 'data-testid': 'agysub-page-reprobe', disabled: probing,
+            title: '重新检查四个后端', onClick: () => { void store.loadProbes(true).catch(() => {}); }
+          }, lineIcon(h, 'refresh', 15), probing ? '检查中…' : probeError ? '重试' : '重新检查')),
+        page !== 'health' && alerts.length > 0 && h('button', {
+          type: 'button', className: 'asub-diagnostics-hint', onClick: () => settingsPage.open('health')
+        }, alerts.join(' · ') + '，去运行状态看看'),
         tamperedNotice,
         loadError && h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, loadError),
-        msg && h('div', { className: 'asub-alert', 'data-tone': msg.tone, role: msg.tone === 'err' ? 'alert' : undefined }, msg.text),
+        msg && msg.tone !== 'ok' && h('div', { className: 'asub-alert', 'data-tone': msg.tone, role: msg.tone === 'err' ? 'alert' : undefined }, msg.text),
 
         // Backend Health Diagnostics (re-probe trigger lives in the page header)
-        showDiagnostics && h(Group, { anchor:'health', title: '后端健康诊断', desc: '本机四端 CLI / 桌面端的可用性与版本' },
+        page === 'health' && h(Group, { anchor: 'health' },
           h('div', { className: 'asub-health-grid' },
             ...BACKEND_KEYS.map(bk => {
               const info = probes?.[bk];
@@ -1522,6 +1522,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               const missing = !probeError && !probes;
               const status = probing ? '探测中' : cooling ? '限额冷却' : ok ? '就绪' : missing ? '待探测' : info && !probeError ? '不可用' : '探测失败';
               const sub = HEALTH_SUBTITLES[bk] || '';
+              const [permission, ...transport] = healthLabels(bk, liveSettings, info, PERMISSION_OPTIONS);
+              const limits = health?.quota ? quotaWindows(health.quota, quotaNow) : null;
+              const bars = limits && !limits.stale ? limits.windows.map(w => ({ ...w, used: Math.max(0, Math.min(100, Math.round(w.usedPercent))) })) : [];
               const agyUnavailableHint = bk === 'agy' && !ok && !probing && !missing && !probeError
                 ? (info?.error
                     ? (/安装|登录/.test(String(info.error)) ? String(info.error) : `${info.error}（请先安装并登录 agy）`)
@@ -1552,11 +1555,13 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   ),
                   h('span', { className: 'asub-health-status', 'data-tone': probing || missing ? 'muted' : cooling ? 'warn' : ok ? 'ok' : 'err' }, status)
                 ),
-                quota && h('div', { className: 'asub-health-quota', 'data-tone': quota.tone }, quota.detail),
-                sub && h('div', { className: 'asub-health-sub', title: sub }, sub),
-                h('div', { className: 'asub-daemon-strip-row' },
-                  ...healthLabels(bk, liveSettings, info, PERMISSION_OPTIONS).map(label =>
-                    h('span', { key: label, className: 'asub-daemon-chip' }, label))),
+                h('div', { className: 'asub-health-sub', title: transport.join(' · ') }, sub),
+                quota && (bars.length > 0
+                  ? h('div', { className: 'asub-health-bars', 'aria-label': quota.detail }, ...bars.map(w => h('div', { key: w.id || w.label, 'data-tone': w.used >= 80 ? 'warn' : undefined },
+                      h('span', null, w.label), h('i', { 'aria-hidden': true }, h('b', { style: { width: `${quotaDisplayMode === 'used' ? w.used : 100 - w.used}%` } })),
+                      h('span', null, quotaDisplayMode === 'used' ? `已用 ${w.used}%` : `剩 ${100 - w.used}%`))))
+                  : h('div', { className: 'asub-health-quota', 'data-tone': quota.tone }, quota.detail)),
+                h('div', { className: 'asub-health-perm' }, permission),
                 h('div', { className: 'asub-health-foot' },
                   cooling
                     ? h(R.Fragment, null,
@@ -1666,7 +1671,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             }, ['维护异常', maintenanceText(lastError?.step), maintenanceText(lastError?.message || lastError?.code),
               maintenanceAtLabel].filter(Boolean).join(' · ')),
             h('div', { className: 'asub-daemon-strip-row' },
-              h('span', { className: 'asub-daemon-strip-title' }, '守护进程与宿主桥接'),
+              h('span', { className: 'asub-daemon-strip-title' }, '后台服务'),
               ...coreStatusItems.map(item => h('span', {
                 key: item.key,
                 className: 'asub-daemon-chip',
@@ -1798,14 +1803,14 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           )
         ),
 
-        showDiagnostics && h(Group, { anchor: 'storage', title: '存储占用与手动清理' },
-          h(StorageCleanupPanel, { focused: mode === 'diagnostics' })),
+        page === 'health' && renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
 
-        showUsage && h(Group, { anchor: 'usage', title: '跨会话用量与缓存洞察', desc: '按时间范围聚合 Token、缓存命中率与已上报账单' },
-          h(UsageInsightsPanel, { focused: true, onNavigateSession: navigateToSession })),
+        page === 'storage' && h(Group, { anchor: 'storage' }, h(StorageCleanupPanel, { focused: true })),
+
+        page === 'usage' && h(Group, { anchor: 'usage' }, h(UsageInsightsPanel, { onNavigateSession: navigateToSession })),
 
         // Global Defaults
-        showConfig && h(Group, { anchor:'global', title: '全局默认策略' }, h(InsetCard, null,
+        page === 'global' && h(Group, { anchor: 'global' }, h(InsetCard, null,
           (() => {
             const defaultBk = g.defaultBackend || 'codex';
             const defaultUnavailable = !probeError && probes?.[defaultBk]?.available === false;
@@ -1823,7 +1828,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             };
             return h(Row, {
               label: '默认执行后端',
-              description: '未指定 backend 参数时优先使用的子智能体后端。',
+              description: '派任务时没说用哪个后端，就用这个。',
               rightElement: h('div', { className: 'asub-row-stack' },
                 h('select', {
                   className: 'asub-field',
@@ -1847,8 +1852,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             });
           })(),
           h(Row, {
-            label: '全局权限上限',
-            description: '所有子智能体可申请的最高权限。',
+            label: '权限上限',
+            description: '任何任务都不能超过这个权限，后端自己的上限再高也没用。',
             rightElement: h('select', {
               className: 'asub-field',
               'aria-label': '全局权限上限',
@@ -1868,8 +1873,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             }, ...PERMISSION_OPTIONS.map(p => h('option', { key: p.value, value: p.value }, p.title)))
           }),
           h(Row, {
-            label: '全局默认权限',
-            description: '新任务未显式指定权限时采用的默认工作区权限。',
+            label: '默认权限',
+            description: '派任务时没写权限，就按这个来。',
             rightElement: h('select', {
               className: 'asub-field',
               'aria-label': '全局默认权限',
@@ -1878,8 +1883,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             }, ...permissionsWithin(PERMISSION_OPTIONS, g.permissionCeiling).map(p => h('option', { key: p.value, value: p.value }, p.title)))
           }),
           h(Row, {
-            label: '允许主会话覆写模型与档位',
-            description: '开启后主会话可按任务复杂度动态指定各子智能体的模型与推理档位。',
+            label: '允许主代理自己选模型',
+            description: '主代理可以按任务难度指定模型和推理强度。关闭后一律用后端的默认值。',
             rightElement: h(UI.Switch, {
               checked: Boolean(g.allowCallerModelOverride),
               onCheckedChange: val => patchDraft(d => { d.global.allowCallerModelOverride = val; })
@@ -1887,7 +1892,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           }),
           h(Row, {
             label: 'macOS 桌面通知',
-            description: '点击通知自动跳回对应主 Agent（Antigravity / Claude / Codex；Gemini 待审批时直达 Gemini），附带「在控制台查看」按钮。',
+            description: '点通知会跳回派任务的应用。Gemini 等你审批时，直接跳到 Gemini。',
             rightElement: h(UI.Switch, {
               'aria-label': 'macOS 桌面通知开关',
               'data-testid': 'agysub-toggle-desktop-notifications',
@@ -1899,7 +1904,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             })
           }),
           (g.desktopNotifications || 'blockers') !== 'off' && h(Row, {
-            label: '通知触发范围',
+            label: '什么时候通知',
             rightElement: h('div', { className: 'asub-row-inline' },
               h('select', {
                 className: 'asub-field',
@@ -1932,7 +1937,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           }),
           h(Row, {
             label: '额度显示方式',
-            description: '设置 5h / 7d 窗口额度默认展示剩余百分比还是已用百分比（健康诊断卡、Overview 额度角标与新建弹窗同步生效）。',
+            description: '5 小时和 7 天额度显示剩余还是已用。',
             rightElement: h('select', {
               className: 'asub-field',
               'aria-label': '额度显示方式',
@@ -1952,7 +1957,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               h('span', null, '每日自动检查更新'),
               h('span', { className: 'asub-inline-badge', 'data-testid': 'agysub-immediate-badge' }, '即时生效')
             ),
-            description: '每日通过静态发布清单静默检查新版本，不打断运行中的任务。',
+            description: '每天看一次 GitHub 上有没有新版本，不会自动安装。',
             rightElement: h(UI.Switch, {
               'aria-label': '每日自动检查更新',
               'data-testid': 'agysub-toggle-auto-check-daily',
@@ -1961,8 +1966,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             })
           }),
           h(Row, {
-            label: '显示宿主内置子智能体',
-            description: '在子智能体列表中合并展示 Antigravity、Claude Code 与 Codex 原生调起的子智能体（带「内置」角标，只读观测）',
+            label: '显示宿主自带的子代理',
+            description: 'Antigravity、Claude Code 和 Codex 自己启动的子代理也列出来，标「内置」，只能看。',
             rightElement: h(UI.Switch, {
               'aria-label': '显示宿主内置子智能体',
               'data-testid': 'agysub-toggle-host-native',
@@ -1974,8 +1979,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             })
           }),
           h(Row, {
-            label: '最大并发子智能体数量',
-            description: '同时运行的子智能体总槽位上限（1–32）。',
+            label: '最多同时运行',
+            description: '所有后端加起来，1 到 32 个。超出的任务会排队。',
             rightElement: h('input', {
               type: 'text',
               inputMode: 'numeric',
@@ -1997,8 +2002,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             })
           }),
           h(Row, {
-            label: 'Worktree 自动复制依赖文件',
-            description: '填写逗号分隔的仓库内相对路径。创建 Worktree 时复制列表中的普通文件。',
+            label: '新建 Worktree 时一并复制的文件',
+            description: '填仓库里的相对路径，用逗号隔开。适合 .env 这类没进 Git 的文件。',
             rightElement: h('input', {
               className: 'asub-field asub-field-lg',
               'aria-label': 'Worktree 自动复制依赖文件',
@@ -2017,7 +2022,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         )),
 
         // Per-Backend Profile Cards (grouped inset cards with brand dot/icon + enable switch + collapse when unavailable)
-        showConfig && (() => {
+        page === 'backends' && (() => {
           const defaultBk = g.defaultBackend || 'codex';
           const isFoldedUndetected = bk =>
             bk !== defaultBk
@@ -2060,7 +2065,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             sub: [
               p.enabled ? '已启用' : '已停用',
               activeModel?.label || formatModelLabel(bk, selectedModelId),
-              !effortDisabled && p.defaultEffort ? `推理 ${p.defaultEffort}` : ''
+              !effortDisabled && p.defaultEffort ? `推理 ${effortLabel(p.defaultEffort)}` : ''
             ].filter(Boolean).join(' · '),
             enabled: Boolean(p.enabled),
             collapsible: true,
@@ -2074,6 +2079,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               : '',
             onToggleCollapse: () => setCollapsedOverrides(prev => ({ ...prev, [bk]: !collapsed })),
             headerRight: h(UI.Switch, {
+              'aria-label': `启用 ${BACKEND_FULL_LABEL[bk] || bk}`,
               checked: Boolean(p.enabled),
               onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).enabled = val; })
             })
@@ -2098,21 +2104,21 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               }, ...models.map(m => h('option', { key: m.id, value: m.id }, m.label || formatModelLabel(bk, m.id))))
             }),
             (effortDisabled || efforts.length > 0 || staleEffort) && h(Row, {
-              label: '默认推理档位',
+              label: '默认推理强度',
               rightElement: h('select', {
                 className: 'asub-field',
-                'aria-label': `${BACKEND_FULL_LABEL[bk]} 默认推理档位`,
+                'aria-label': `${BACKEND_FULL_LABEL[bk]} 默认推理强度`,
                 value: effortDisabled ? '' : (p.defaultEffort || ''),
                 disabled: effortDisabled,
                 onChange: e => patchDraft(d => { ensurePlatformPolicy(d, bk).defaultEffort = e.target.value; })
               },
                 h('option', { value: '' }, effortDisabled ? '当前模型不支持推理档位' : '默认'),
-                ...efforts.map(ef => h('option', { key: ef, value: ef }, ef)),
+                ...efforts.map(ef => h('option', { key: ef, value: ef }, effortOptionLabel(ef))),
                 staleEffort && h('option', { key: `stale-${staleEffort}`, value: staleEffort }, `${staleEffort}（当前模型不支持）`)
               )
             }),
             h(Row, {
-              label: '默认权限 / 权限上限',
+              label: '默认权限和上限',
               rightElement: h('div', { className: 'asub-row-inline' },
                 h('select', {
                   className: 'asub-field',
@@ -2136,8 +2142,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               )
             }),
             Object.hasOwn(liveSettings?.platforms?.[bk] || {}, 'quotaTier') && h(Row, {
-              label: '额度充裕度',
-              description: '供主代理在自主分工时参考各后端额度余量；未标注则默认均衡处理。',
+              label: '额度多不多',
+              description: '告诉主代理这个后端该多用还是省着用。',
               rightElement: h('select', {
                 className: 'asub-field',
                 'aria-label': `${BACKEND_FULL_LABEL[bk]} 额度充裕度`,
@@ -2151,8 +2157,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               )
             }),
             bk === 'claude' && h(Row, {
-              label: 'Claude MCP 隔离模式',
-              description: '极简模式关闭额外的 MCP 服务，以保持较高的提示词缓存命中率。',
+              label: '子代理能用的 MCP',
+              description: '极简模式不加载其他 MCP 服务，提示词更短，缓存命中率更高。',
               rightElement: h('select', {
                 className: 'asub-field',
                 value: p.mcpProfile || 'minimal',
@@ -2165,8 +2171,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               )
             }),
             bk === 'codex' && Object.hasOwn(liveSettings?.platforms?.codex || {}, 'experimentalAppServer') && h(Row, {
-              label: 'Codex App Server（实时流式）',
-              description: '默认开启，支持逐字流式输出、长回复防超时与不中断插话；关闭后回退至 CLI exec。',
+              label: '用 App Server 连接 Codex',
+              description: '能逐字看到输出，也能中途插话。关闭后改用 codex exec，只在结束时返回结果。',
               rightElement: h(UI.Switch, {
                 checked: p.experimentalAppServer === true,
                 onCheckedChange: val => patchDraft(d => {
@@ -2175,8 +2181,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               })
             }),
             bk === 'codex' && h(Row, {
-              label: '禁用多余 Codex 插件',
-              description: '关闭 Codex 额外插件加载以加快子智能体冷启动。',
+              label: '不加载 Codex 插件',
+              description: '启动更快。任务需要用到 Codex 插件时再关掉。',
               rightElement: h(UI.Switch, {
                 checked: Boolean(p.disablePlugins),
                 onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'codex').disablePlugins = val; })
@@ -2184,7 +2190,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             }),
             bk === 'agy' && h(Row, {
               label: `最大并发数（1–${AGY_MAX_CONCURRENCY}）`,
-              description: '同时运行的 Antigravity CLI 子智能体会话上限。',
+              description: '同时运行的 Antigravity CLI 任务数。',
               rightElement: h('input', {
                 type: 'text',
                 inputMode: 'numeric',
@@ -2208,39 +2214,46 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             bk === 'agy' && h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-agy-helper-note' },
               '无头 CLI 模式自动执行工具并上报完整 Token / 思考链遥测，无需桌面弹窗审批；权限在会话启动时锁定。'
             ),
-            bk === 'gemini-desktop' && geminiDiag && h('div', {
-              className: 'asub-daemon-strip asub-gemini-diag-strip',
-              'data-testid': 'agysub-gemini-diagnostics'
-            },
-              h('div', { className: 'asub-daemon-strip-row' },
-                h('span', { className: 'asub-daemon-strip-title' }, '引擎诊断'),
-                ...geminiDiag.chips.map(chip => h('span', {
-                  key: chip.key,
-                  className: 'asub-daemon-chip asub-daemon-chip-clip',
-                  'data-tone': chip.tone || undefined,
-                  'data-testid': chip.testId
-                }, chip.label))
-              ),
-              geminiDiag.detail && h('div', {
-                className: 'asub-gemini-diag-detail',
-                'data-testid': 'agysub-gemini-diag-detail'
-              }, geminiDiag.detail)
-            ),
+            bk === 'gemini-desktop' && geminiDiag?.versionProblem && h('div', { className: 'asub-setting-helper' },
+              h('div', { className: 'asub-alert', 'data-tone': 'warn', role: 'status', 'data-testid': 'agysub-gemini-version-problem' },
+                geminiDiag.versionProblem,
+                h('small', { className: 'asub-error-detail' }, '先确认 Gemini 停在聊天页面，再点“重新探测”。仍然这样，请把 Gemini 版本反馈给 Tensa。'))),
             bk === 'gemini-desktop' && h(Row, {
-              label: '桌面驱动',
-              description: '自动模式优先使用原生驱动完整执行文本、图片与目录操作；如已安装 CUA，则在极长历史会话定位时提供可选辅助。',
-              rightElement: h('select', {
-                className: 'asub-field',
-                'aria-label': 'Gemini Desktop 桌面驱动',
-                'data-testid': 'agysub-gemini-desktop-driver',
-                value: p.desktopDriver,
-                onChange: e => patchDraft(d => {
-                  ensurePlatformPolicy(d, 'gemini-desktop').desktopDriver = normalizeGeminiDesktopDriver(e.target.value);
+              label: '可以访问的文件夹',
+              description: ({
+                workspace: '连接包含当前项目的已授权文件夹，图片和文件由 Gemini 直接读取。没授权时不连接，图片改为粘贴发送。',
+                home: '每个任务都能读写主目录里的大部分文件，包括其他项目。',
+                off: '不连接文件夹。文件通过本机 MCP 主机读写，图片粘贴发送。临时目录 /tmp 始终可读写。'
+              })[p.folderAccess] || '',
+              rightElement: h('div', { className: 'asub-folder-access' },
+                h('select', {
+                  className: 'asub-field',
+                  'aria-label': 'Gemini Desktop 可以访问的文件夹',
+                  'data-testid': 'agysub-gemini-folder-access',
+                  value: p.folderAccess,
+                  onChange: e => patchDraft(d => {
+                    ensurePlatformPolicy(d, 'gemini-desktop').folderAccess = e.target.value;
+                  })
+                }, h('option', { value: 'workspace' }, '当前项目'), h('option', { value: 'home' }, '整个主目录'), h('option', { value: 'off' }, '不连接')),
+                p.folderAccess !== 'off' && store.supportsMethod?.('gemini.authorizeFolder') === true && h(FolderAuthorize,
+                  p.folderAccess === 'home' ? { key: 'home', folders: ['home'], suggest: true } : { key: 'workspace', suggest: true })
+              )
+            }),
+            bk === 'gemini-desktop' && p.folderAccess !== 'off' && h(Row, {
+              label: '只读任务也连接',
+              nested: true,
+              description: '方便 Gemini 直接看图。它自带的工具能写文件，Tensa 只能在结束后检查当前项目的 Git 仓库有没有被改动，查不到被忽略的文件和项目以外的文件。',
+              rightElement: h(UI.Switch, {
+                checked: p.folderAccessReadOnly === true,
+                'aria-label': '只读任务也连接文件夹',
+                'data-testid': 'agysub-gemini-folder-access-readonly',
+                onCheckedChange: val => patchDraft(d => {
+                  ensurePlatformPolicy(d, 'gemini-desktop').folderAccessReadOnly = Boolean(val);
                 })
-              }, ...GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)))
+              })
             }),
             bk === 'gemini-desktop' && h(Row, {
-              label: '最大并发数（1–8）',
+              label: '同时运行的任务数（1–8）',
               rightElement: h('input', {
                 type: 'text',
                 inputMode: 'numeric',
@@ -2262,41 +2275,12 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               })
             }),
             bk === 'gemini-desktop' && h(Row, {
-              label: `自动唤起 ${appBaseName(p.launchGuards?.launcherAppPath, 'Gemini.app')}`,
-              description: '调用 Gemini 桌面端时若尚未打开，按当前启动配置自动拉起。',
+              label: `没打开时自动启动 ${appBaseName(p.launchGuards?.launcherAppPath, 'Gemini.app')}`,
               rightElement: h(UI.Switch, {
                 checked: Boolean(p.autoLaunch),
                 onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'gemini-desktop').autoLaunch = val; })
               })
             }),
-            bk === 'gemini-desktop' && h(Row, {
-              label: '自动附图',
-              description: '按需发送已授权图片。关闭后仍可随任务附带最多 8 张图片。',
-              rightElement: h(UI.Switch, {
-                checked: p.autoImages !== false,
-                'aria-label': '自动附图',
-                'data-testid': 'agysub-gemini-auto-images',
-                onCheckedChange: val => patchDraft(d => {
-                  ensurePlatformPolicy(d, 'gemini-desktop').autoImages = Boolean(val);
-                })
-              })
-            }),
-            bk === 'gemini-desktop' && h(Row, {
-              label: '结构化交付',
-              description: '优先使用专用工具。旧版连接器一次写入结果，关闭后使用双文件交付。',
-              rightElement: h(UI.Switch, {
-                checked: p.structuredDelivery !== false,
-                'aria-label': '结构化交付',
-                'data-testid': 'agysub-gemini-structured-delivery',
-                onCheckedChange: val => patchDraft(d => {
-                  ensurePlatformPolicy(d, 'gemini-desktop').structuredDelivery = Boolean(val);
-                })
-              })
-            }),
-            bk === 'gemini-desktop' && h('div', {
-              className: 'asub-setting-helper',
-              'data-testid': 'agysub-gemini-engine-note'
-            }, '免配置附件：图片直接随任务附带，无需预先配置目录；按需附图最多 3 轮；投递状态未知时不自动重发，避免重复执行。'),
             bk === 'gemini-desktop' && (() => {
               const macHost = probes?.['gemini-desktop']?.checks?.macAgentHost || daemonStatus?.macAgentHost || null;
               const hostDetails = formatMacAgentHostDetails(macHost);
@@ -2376,13 +2360,71 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               },
                 h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
                   h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
-                  h('span', null, '高级 · MCP 与兼容配置'),
+                  h('span', null, '高级'),
                   h('span', { className: 'asub-advanced-hint' }, isUnarmedBuiltin ? '待配置 MCP 桥接' : hostDetails.summary)
                 ),
                 h('div', { className: 'asub-advanced-body' },
                   h(Row, {
+                    label: '允许 Gemini 索要更多图片',
+                    description: '只在图片需要粘贴时有用，例如图片不在已连接的文件夹里。关闭后，仍会发送任务里指定的图片，最多 8 张。',
+                    rightElement: h(UI.Switch, {
+                      checked: p.autoImages !== false,
+                      'aria-label': '允许 Gemini 索要更多图片',
+                      'data-testid': 'agysub-gemini-auto-images',
+                      onCheckedChange: val => patchDraft(d => {
+                        ensurePlatformPolicy(d, 'gemini-desktop').autoImages = Boolean(val);
+                      })
+                    })
+                  }),
+                  h(Row, {
+                    label: '用专用工具提交结果',
+                    description: '一般不用改，连接器太旧时才需要关闭。',
+                    rightElement: h(UI.Switch, {
+                      checked: p.structuredDelivery !== false,
+                      'aria-label': '用专用工具提交结果',
+                      'data-testid': 'agysub-gemini-structured-delivery',
+                      onCheckedChange: val => patchDraft(d => {
+                        ensurePlatformPolicy(d, 'gemini-desktop').structuredDelivery = Boolean(val);
+                      })
+                    })
+                  }),
+                  h(Row, {
+                    label: '操作 Gemini 的方式',
+                    description: '自动会优先用原生驱动。装了 CUA 时，只在很长的旧会话里用它帮忙定位。',
+                    rightElement: h('select', {
+                      className: 'asub-field',
+                      'aria-label': 'Gemini Desktop 桌面驱动',
+                      'data-testid': 'agysub-gemini-desktop-driver',
+                      value: p.desktopDriver,
+                      onChange: e => patchDraft(d => {
+                        ensurePlatformPolicy(d, 'gemini-desktop').desktopDriver = normalizeGeminiDesktopDriver(e.target.value);
+                      })
+                    }, ...GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)))
+                  }),
+                  geminiDiag && h('div', {
+                    className: 'asub-daemon-strip asub-gemini-diag-strip',
+                    'data-testid': 'agysub-gemini-diagnostics'
+                  },
+                    h('div', { className: 'asub-daemon-strip-row' },
+                      h('span', { className: 'asub-daemon-strip-title' }, '运行状态'),
+                      ...geminiDiag.chips.map(chip => h('span', {
+                        key: chip.key,
+                        className: 'asub-daemon-chip asub-daemon-chip-clip',
+                        'data-tone': chip.tone || undefined,
+                        'data-testid': chip.testId
+                      }, chip.label))
+                    ),
+                    geminiDiag.detail && h('div', {
+                      className: 'asub-gemini-diag-detail',
+                      'data-testid': 'agysub-gemini-diag-detail'
+                    }, geminiDiag.detail),
+                    geminiDiag.versionLine && h('div', {
+                      className: 'asub-gemini-diag-detail', 'data-testid': 'agysub-gemini-version-line'
+                    }, geminiDiag.versionLine)
+                  ),
+                  h(Row, {
                     label: '本机 MCP 主机模式',
-                    description: '控制 Gemini 桌面端通过内置 Node.js 守护进程或外部 ~/.mac-agent-mcp 访问本机。',
+                    description: 'Gemini 桌面端靠它在本机执行命令。一般用内置的就行。',
                     rightElement: h('select', {
                       className: 'asub-field',
                       'aria-label': '本机 MCP 主机模式',
@@ -2395,7 +2437,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   }),
                   h(Row, {
                     label: 'MCP 连接器 ID',
-                    description: '默认 mac-agent-host；灰度切换时可填写 mac-agent-host-next 进行并行验证。',
+                    description: '要和 Gemini 设置里填的连接器名字一致。默认是 mac-agent-host。',
                     rightElement: h('input', {
                       type: 'text',
                       className: 'asub-field asub-field-lg asub-field-mono',
@@ -2724,8 +2766,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     ),
                     h('div', { className: 'asub-advanced-body' },
                       h(Row, {
-                        label: '单轮硬超时 / 空闲超时',
-                        description: '超过硬超时或长时间无活动时自动终止，避免子智能体静默挂死。',
+                        label: '最长运行时间和最长静默时间',
+                        description: '超过任何一个就停止任务，免得卡死了没人知道。',
                         rightElement: h('div', { className: 'asub-row-inline' },
                           h('select', {
                             className: 'asub-field',
@@ -2758,8 +2800,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                         )
                       }),
                       h(Row, {
-                        label: '继承系统代理环境变量',
-                        description: '关闭时剥离 HTTP(S)_PROXY / ALL_PROXY / NO_PROXY，适合直连或 TUN 虚拟网卡分流。',
+                        label: '沿用代理环境变量',
+                        description: '关闭后不把 HTTP_PROXY 这类变量传给后端，适合直连或用 TUN 分流的人。',
                         rightElement: h(UI.Switch, {
                           checked: p.inheritProxy !== false,
                           'aria-label': `${BACKEND_FULL_LABEL[bk]} 继承系统代理`,
@@ -2768,8 +2810,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                         })
                       }),
                       h(Row, {
-                        label: '隔离跨厂商 API 密钥',
-                        description: '默认开启：运行该后端时自动剥离其他厂商的 API Key 环境变量，防止误读串号。',
+                        label: '不传其他厂商的 API 密钥',
+                        description: '避免后端读到别家的密钥，用错账号。',
                         rightElement: h(UI.Switch, {
                           checked: p.isolateEnv !== false,
                           'aria-label': `${BACKEND_FULL_LABEL[bk]} 隔离跨厂商 API 密钥`,
@@ -2795,8 +2837,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               ),
               h('div', { className: 'asub-advanced-body' },
                 h(Row, {
-                  label: '单轮硬超时 / 空闲超时',
-                  description: '超过硬超时或长时间无活动时自动终止，避免子智能体静默挂死。',
+                  label: '最长运行时间和最长静默时间',
+                  description: '超过任何一个就停止任务，免得卡死了没人知道。',
                   rightElement: h('div', { className: 'asub-row-inline' },
                     h('select', {
                       className: 'asub-field',
@@ -2829,8 +2871,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   )
                 }),
                 h(Row, {
-                  label: '继承系统代理环境变量',
-                  description: '关闭时剥离 HTTP(S)_PROXY / ALL_PROXY / NO_PROXY，适合直连或 TUN 虚拟网卡分流。',
+                  label: '沿用代理环境变量',
+                  description: '关闭后不把 HTTP_PROXY 这类变量传给后端，适合直连或用 TUN 分流的人。',
                   rightElement: h(UI.Switch, {
                     checked: p.inheritProxy !== false,
                     'aria-label': `${BACKEND_FULL_LABEL[bk]} 继承系统代理`,
@@ -2839,8 +2881,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   })
                 }),
                 h(Row, {
-                  label: '隔离跨厂商 API 密钥',
-                  description: '默认开启：运行该后端时自动剥离其他厂商的 API Key 环境变量，防止误读串号。',
+                  label: '不传其他厂商的 API 密钥',
+                  description: '避免后端读到别家的密钥，用错账号。',
                   rightElement: h(UI.Switch, {
                     checked: p.isolateEnv !== false,
                     'aria-label': `${BACKEND_FULL_LABEL[bk]} 隔离跨厂商 API 密钥`,
@@ -2854,7 +2896,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           };
           const primaryBackends = BACKEND_KEYS.filter(bk => !isFoldedUndetected(bk));
           const foldedBackends = BACKEND_KEYS.filter(bk => isFoldedUndetected(bk));
-          return h(Group, { anchor: 'backends', title: '后端配置', desc: '每个后端独立的默认模型、档位与权限' },
+          return h(Group, { anchor: 'backends' },
             ...primaryBackends.map(renderBackendCard),
             foldedBackends.length > 0 && h('details', {
               className: 'asub-disclosure asub-advanced-details asub-undetected-group',
@@ -2872,17 +2914,11 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         })(),
 
         // Default-collapsed Advanced Options
-        showConfig && h('details', { className: 'asub-disclosure asub-advanced-details', id: 'pref-advanced', 'data-testid': 'agysub-settings-advanced' },
-          h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
-            h(UI.Icon, { name: 'chevron_right', size: 14, className: 'asub-disclosure-chev asub-advanced-chev' }),
-            h('span', null, '高级选项'),
-            h('span', { className: 'asub-advanced-hint' }, 'Claude 缓存 / 压缩窗口 / 沙箱，Codex 服务档位')
-          ),
-          h('div', { className: 'asub-advanced-body' },
+        page === 'advanced' && h('div', { id: 'pref-advanced', 'data-testid': 'agysub-settings-advanced' },
             h(InsetCard, null,
               h(Row, {
                 label: 'Claude 提示词缓存时长',
-                description: '新会话默认请求的提示词缓存存活时长。',
+                description: '续聊间隔长就选 1 小时。写入更贵，但不容易过期。',
                 rightElement: h('select', {
                   className: 'asub-field',
                   'aria-label': 'Claude 提示词缓存时长',
@@ -2897,8 +2933,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 )
               }),
               h(Row, {
-                label: 'Claude 自动压缩窗口阈值',
-                description: '自动压缩触发阈值（50000–2000000），删空恢复当前保存值。',
+                label: 'Claude 自动压缩上限',
+                description: '上下文到这么多 Token 时自动压缩，50000 到 2000000。',
                 rightElement: h('input', {
                   type: 'text',
                   inputMode: 'numeric',
@@ -2925,8 +2961,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 })
               }),
               h(Row, {
-                label: 'Claude 严格 Seatbelt 沙箱',
-                description: '开启后强化 macOS Seatbelt 隔离，限制工作区外路径访问。',
+                label: 'Claude 严格沙箱',
+                description: '用 macOS 的 Seatbelt 限制它读写工作目录以外的地方。',
                 rightElement: h(UI.Switch, {
                   checked: Boolean(claudeCfg.strictSeatbelt),
                   onCheckedChange: val => patchDraft(d => { d.platforms.claude.strictSeatbelt = val; })
@@ -2934,7 +2970,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               }),
               h(Row, {
                 label: 'Codex 服务档位',
-                description: '可选服务层级标识（如 flex / priority），留空使用账号默认。',
+                description: '例如 flex 或 priority。留空就用账号默认。',
                 rightElement: h('input', {
                   type: 'text',
                   className: 'asub-field asub-field-md',
@@ -2946,7 +2982,6 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 })
               })
             )
-          )
         ),
 
         // Floating glass save bar (visible across ALL Settings tabs whenever dirty === true)

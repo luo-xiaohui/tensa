@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { probeProcessIdentity } from './process-liveness.mjs';
 import { pickNewConversation } from './cua-ax-parsers.mjs';
 import { cancellationProof, drained, stopped, proofStore } from './cancellation-proof.mjs';
-import { findDispatch } from './dispatch-journal.mjs';
+import { findDispatch, neverStarted } from './dispatch-journal.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -80,7 +80,7 @@ export function createCancellationReconciler({ root, host, driver, write }) {
     if (saved) return saved;
     if (!dispatch) return null;
     return cancellationProof({ ...dispatch, manualOverride: false, drainProof: null,
-      desktopStopProof: dispatch.phase === 'prepared' ? { kind: 'not-submitted' } : null });
+      desktopStopProof: ['prepared', 'refused'].includes(dispatch.phase) ? { kind: 'not-submitted' } : null });
   }
 
   function normalizeLegacyDrain(res, key) {
@@ -158,6 +158,8 @@ export function createCancellationReconciler({ root, host, driver, write }) {
   }
 
   async function check(runId, sessionId) {
+    // Interrupted while still waiting its turn: no credentials were issued and nothing was sent.
+    if (!store.read(runId) && neverStarted(root, sessionId, runId)) return true;
     const key = load(runId, sessionId);
     if (!key || key.manualOverride) return false;
     key.drainProof = await drain(key);

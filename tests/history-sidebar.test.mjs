@@ -268,8 +268,7 @@ test('history CSS: left drawer, fixed toggle, unbroken origin, narrow degradatio
   assert.doesNotMatch(css, /asub-hist-toggle\{[^}]*\bright:/, 'toggle is never anchored to the right');
   assert.match(css, /#app \.asub-ws-header \.origin\{[^}]*white-space:nowrap/);
   assert.doesNotMatch(css, /\.origin\{display:none\}/, 'narrow header keeps the source on a second line instead of hiding it');
-  assert.match(css, /@container asub-head \(max-width:600px\)\{[^]*\.asub-ws-title\{grid-row:1;grid-column:2\/-1/);
-  assert.match(css, /\.origin\{grid-row:2;grid-column:2/);
+  assert.match(css, /\[data-narrow="true"\][^{]*\.asub-ws-head-origin\{order:3;flex:1 0 100%/, 'the source gets a line of its own');
   assert.match(css, /\.asub-ws-head-right\{flex:none\}/, 'actions never shrink under the title');
 });
 
@@ -286,5 +285,6 @@ test('web header: source once, short composer placeholder with key help, compact
     assert.match(input.props['aria-label'], /Enter 排队/);
     const fork = findAll(header, n => findAll(n, m => hasClass(m, 'asub-fork-label')).length && n.props?.onClick)[0];
     assert.equal(fork.props['aria-label'], '分支');
+    assert.equal(textOf(fork), '分支');
   } finally { restore(); }
 });

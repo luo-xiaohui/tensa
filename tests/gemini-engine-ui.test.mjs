@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -232,9 +233,7 @@ test('buildGeminiDiagnostics reflects driver, toggles, probe health, and error d
     ready.chips.map(c => [c.key, c.label, c.tone]),
     [
       ['status', '就绪 v1.4.2', 'ok'],
-      ['driver', '驱动 auto（原生优先）', 'ok'],
-      ['auto-images', '自动附图 开', 'ok'],
-      ['structured-delivery', '结构化交付 开', 'ok']
+      ['driver', '驱动 auto（原生优先）', 'ok']
     ]
   );
 
@@ -247,9 +246,7 @@ test('buildGeminiDiagnostics reflects driver, toggles, probe health, and error d
     experimental.chips.map(c => [c.key, c.label, c.tone]),
     [
       ['status', '未就绪', 'warn'],
-      ['driver', '驱动 Native', 'ok'],
-      ['auto-images', '自动附图 关', 'muted'],
-      ['structured-delivery', '结构化交付 关', 'muted']
+      ['driver', '驱动 Native', 'ok']
     ]
   );
 
@@ -273,6 +270,7 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     const { R, expand } = createMiniReact();
     const UI = createUiKit({ React: R });
     const { store, saves } = createStore();
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store });
     const render = () => expand(R.createElement(SettingsView, {}));
 
@@ -286,8 +284,6 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     assert.ok(diagStrip.props.className.includes('asub-daemon-strip'));
     assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-status')), '就绪 v1.3.0');
     assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-driver')), '驱动 auto（原生优先）');
-    assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-images')), '自动附图 开');
-    assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-delivery')), '结构化交付 开');
 
     // desktopDriver select defaults to auto, lists auto/cua/native
     const driverSelect = findByTestId(geminiCard, 'agysub-gemini-desktop-driver');
@@ -303,14 +299,14 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     assert.equal(autoImagesSwitch.props['aria-checked'], true);
     assert.equal(structuredSwitch.props['aria-checked'], true);
 
-    // Concise helper note covers zero-config attachments, max 3 image rounds, no resend on unknown delivery
-    const engineNote = findByTestId(geminiCard, 'agysub-gemini-engine-note');
-    assert.ok(engineNote);
-    assert.equal(engineNote.props.className, 'asub-setting-helper');
-    const noteText = textOf(engineNote);
-    assert.match(noteText, /免配置附件/);
-    assert.match(noteText, /(?:附图|补图)最多\s*3\s*轮/);
-    assert.match(noteText, /投递状态未知时不自动重发/);
+    // Everyday settings stay in view; the ones that rarely matter wait under 高级, in one place
+    const advanced = findByTestId(geminiCard, 'agysub-gemini-compat-disclosure');
+    for (const id of ['auto-images', 'structured-delivery', 'desktop-driver', 'diagnostics'])
+      assert.ok(findByTestId(advanced, 'agysub-gemini-' + id), id);
+    for (const id of ['folder-access', 'folder-access-readonly', 'max-concurrent']) {
+      assert.ok(findByTestId(geminiCard, 'agysub-gemini-' + id), id);
+      assert.ok(!findByTestId(advanced, 'agysub-gemini-' + id), id);
+    }
 
     // Switch driver to native, toggle both switches off, and save
     driverSelect.props.onChange({ target: { value: 'native' } });
@@ -324,8 +320,6 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     tree = render();
     assert.equal(findByTestId(tree, 'agysub-gemini-auto-images').props['aria-checked'], false);
     assert.equal(findByTestId(tree, 'agysub-gemini-structured-delivery').props['aria-checked'], false);
-    assert.equal(textOf(findByTestId(tree, 'agysub-gemini-diag-images')), '自动附图 关');
-    assert.equal(textOf(findByTestId(tree, 'agysub-gemini-diag-delivery')), '结构化交付 关');
 
     findByTestId(tree, 'agysub-settings-save').props.onClick();
     await new Promise(resolve => setImmediate(resolve));
@@ -357,6 +351,7 @@ test('Gemini settings UI adapts to web mode and narrow-screen layout constraints
     const { store } = createStore({
       probeOverrides: { available: false, error: 'Custom Gemini.app 未运行（需开启辅助功能权限）' }
     });
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({
       UI,
       store,
@@ -387,10 +382,6 @@ test('Gemini settings UI adapts to web mode and narrow-screen layout constraints
 
     const driverSelect = findByTestId(expanded, 'agysub-gemini-desktop-driver');
     assert.ok(driverSelect);
-
-    const engineNote = findByTestId(expanded, 'agysub-gemini-engine-note');
-    assert.ok(engineNote);
-    assert.equal(engineNote.props.className, 'asub-setting-helper');
   } finally {
     globalThis.document = prevDoc;
   }

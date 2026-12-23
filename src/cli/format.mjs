@@ -145,13 +145,28 @@ export function formatInstallResult(result = {}, opts = {}) {
   return lines.join('\n');
 }
 
+const BACKEND_NAMES = { 'gemini-desktop': 'Gemini', codex: 'Codex', claude: 'Claude', agy: 'agy' };
+
+function recentOutcomeLines(recent, p) {
+  const rows = Object.entries(recent?.backends || {}).sort((a, b) => b[1].runs - a[1].runs);
+  if (!rows.length) return [];
+  return ['', p.bold(`近 ${recent.days} 天的任务:`), ...rows.flatMap(([backend, r]) => {
+    const rest = [r.stopped && `已停止 ${r.stopped}`, r.external && `额度、登录或等你处理 ${r.external}`].filter(Boolean);
+    const codes = Object.entries(r.codes).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([code, n]) => `${code} ${n}`);
+    return [
+      `  ${BACKEND_NAMES[backend] || backend}: ${r.runs} 次，完成 ${r.completed}，${r.faults ? p.yellow(`失败 ${r.faults}`) : '失败 0'}${rest.length ? `（另有${rest.join('，')}）` : ''}`,
+      ...(codes.length ? [p.dim(`      ${codes.join(' · ')}`)] : [])
+    ];
+  })];
+}
+
 export function formatDoctorResult(report = {}, opts = {}) {
   const p = createPalette(opts);
   const lines = [];
 
   lines.push(p.bold('Tensa 诊断报告'), ...pathLines(report));
   lines.push(`  平台: ${report.platform ?? process.platform} (${report.platformSupported === false ? p.yellow('受限/非 macOS') : p.green('支持')})`);
-  if (report.version) lines.push(`  Node: ${report.version}`);
+  if (report.version) lines.push(`  Node: ${report.version}${report.node ? `（${report.node}）` : ''}`);
 
   if (report.platformSupported === false) {
     if (report.message) lines.push(`  说明: ${p.yellow(report.message)}`);
@@ -183,6 +198,10 @@ export function formatDoctorResult(report = {}, opts = {}) {
       lines.push(`  ${statusBadge(c.status, p)} ${c.id}${reqTag}: ${c.detail || ''}`);
     }
   }
+
+  lines.push(...managedFileLines(report, p));
+  lines.push(...recentOutcomeLines(report.recentOutcomes, p));
+  if (report.geminiVersion) lines.push(`  ${report.geminiVersion}`);
 
   const problems = Array.isArray(report.problems) ? report.problems : [];
   if (problems.length) {
@@ -277,20 +296,52 @@ export function formatUpdateCheckResult(result = {}, opts = {}) {
   return lines.join('\n');
 }
 
+const KIND_LABELS = { missing: '缺失', modified: '内容不符', outdated: '版本过旧' };
+
+function managedFileLines(report, p) {
+  const seen = new Set();
+  const rows = [];
+  for (const kind of ['missing', 'modified', 'outdated']) {
+    for (const path of Array.isArray(report[kind]) ? report[kind] : []) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      rows.push(`  - ${KIND_LABELS[kind]}: ${path}`);
+    }
+  }
+  if (!rows.length) return [];
+  return ['', p.yellow(p.bold(`受管文件需要更新 (${rows.length}):`)), ...rows,
+    `  修复: ${p.cyan('tensa upgrade')}（可先加 --dry-run 预览。提示文件冲突时改用 tensa upgrade --force，会先备份）`];
+}
+
+export function formatUninstallResult(result = {}, opts = {}) {
+  if (result.installed === false && !result.changes) return 'Tensa 未安装，无需卸载。';
+  const p = createPalette(opts);
+  const kept = Array.isArray(result.kept) ? result.kept : [];
+  return [
+    ...(result.backupDir ? ['备份目录：' + result.backupDir] : []),
+    p.green(p.bold('Tensa 已卸载完成。')),
+    ...(kept.length ? ['  以下数据没有删除，不再需要时可自行移走：', ...kept.map(path => '    - ' + path)] : [])
+  ].join('\n');
+}
+
 export function formatUpgradeResult(result = {}, opts = {}) {
   if (result.ok === false) return formatFailure(result);
   const p = createPalette(opts);
   const lines = [];
 
   const dryTag = result.dryRun ? `${p.yellow('[DRY-RUN]')} ` : '';
-  const verSuffix = result.version ? ` -> v${result.version}` : '';
-  lines.push(`${dryTag}${p.green(p.bold(`Tensa 升级${result.dryRun ? '预演' : '完成'}${verSuffix}`))}`);
+  // Without a release argument, `upgrade` re-registers this build. Its report's `version` is Node's.
+  const reregistered = Boolean(result.registrationRoot);
+  const verSuffix = result.version && !reregistered ? ` -> v${result.version}` : '';
+  if (reregistered) lines.push(`${dryTag}${p.green(p.bold(`Tensa v${PLUGIN_VERSION} ${result.dryRun ? '重新注册预演' : '已重新注册'}`))}`);
+  else lines.push(`${dryTag}${p.green(p.bold(`Tensa 升级${result.dryRun ? '预演' : '完成'}${verSuffix}`))}`);
 
   if (result.currentDir) lines.push(`  当前版本目录: ${result.currentDir}`);
   if (result.targetVersionDir) lines.push(`  目标版本目录: ${result.targetVersionDir}`);
   for (const path of [result.backupDir, result.databaseBackup, result.cliBackup, result.versionBackup]) {
     if (path) lines.push('  已保留备份：' + path);
   }
+  if (result.pruned?.length) lines.push(`  已清理 ${result.pruned.length} 项旧版本与过期备份`);
   if (result.runtime?.buildId) {
     lines.push(`  运行时构建: ${result.runtime.buildId} (epoch=${result.runtime.ownerEpoch ?? '-'})`);
   }

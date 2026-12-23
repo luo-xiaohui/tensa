@@ -1,6 +1,6 @@
 {
   "name": "tensa",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local-first multi-backend external subagent orchestrator for Antigravity, Claude Code, OpenAI Codex, and Gemini Desktop.",
   "license": "MIT",
   "repository": {
@@ -33,6 +33,7 @@
     "build:js": "node scripts/build.mjs --js-only",
     "verify:cua": "node scripts/verify-cua-compat.mjs",
     "smoke:release": "node scripts/smoke-release.mjs",
+    "deploy:local": "node scripts/deploy-local.mjs",
     "test:portable": "node --test tests/stage1-privacy-guard.test.mjs tests/stage2-install-policy.test.mjs tests/stage3-slice0-contracts.test.mjs tests/stage3-cli-and-bundle.test.mjs tests/stage3-ui-brand-and-updates.test.mjs tests/wave4b-packaging-doctor-ci.test.mjs",
     "test": "node --test tests/*.test.mjs"
   },

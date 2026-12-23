@@ -86,7 +86,7 @@ export class OwnerLock {
         5: 'SQLITE_BUSY', 6: 'SQLITE_LOCKED', 10: 'SQLITE_IOERR', 11: 'SQLITE_CORRUPT',
         14: 'SQLITE_CANTOPEN', 26: 'SQLITE_NOTADB'
       })[sqliteCode] || err.code || 'owner-lock-failed';
-      if (!contended) console.error(`[agy-subagents] Owner lock failed (${errorCode}): ${errorMessage.split('\n')[0]}`);
+      if (!contended) console.error(`[tensa] Owner lock failed (${errorCode}): ${errorMessage.split('\n')[0]}`);
       return { acquired: false, ownerEpoch: 0, contended, errorCode, errorMessage };
     }
   }

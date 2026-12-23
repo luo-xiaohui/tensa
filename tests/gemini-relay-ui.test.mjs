@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -56,6 +57,7 @@ test('Gemini relay folders UI with pickDirectory: add, cancel, duplicate, error,
       return next || null;
     };
 
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
     let tree = render();
@@ -176,6 +178,7 @@ test('Gemini folder conflict validation: NFC lowercase & nesting blocked for rel
     ];
     const pickDirectory = async () => queue.shift() || null;
 
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
     let tree = render();
@@ -292,6 +295,7 @@ test('Shared Finder picker ref blocks double-click and disables both add buttons
       });
     };
 
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
     let tree = render();
@@ -335,6 +339,7 @@ test('Gemini relay folders fallback manual input validates and enforces 2-item c
     const UI = createUiKit({ React: R });
     const { store } = createStore({ relayFolders: ['/Users/example/relay-1'] });
 
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store });
     const render = () => expand(R.createElement(SettingsView, {}));
     let tree = render();

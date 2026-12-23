@@ -22,7 +22,7 @@ export function createQuotaReminder({ UI, store }) {
     const supportsQuotaReminder = store.supportsMethod?.('backend.scheduleQuotaReminder')
       && store.supportsMethod?.('backend.cancelQuotaReminder');
     const currentNow = Math.max(now, Date.now());
-    if (!supportsQuotaReminder || !isCooling || !(resetAtMs > currentNow)) return null;
+    if (!supportsQuotaReminder || !isCooling || health.temporary || !(resetAtMs > currentNow)) return null;
     const scheduled = Boolean(health.reminderScheduled);
     const backendName = BACKEND_LABEL[backend] || backend;
     const label = pending

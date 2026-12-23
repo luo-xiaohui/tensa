@@ -31,7 +31,7 @@ const ATTENTION_LABELS = new Map([
   ['waiting_approval', '等待审批'],
   ['approval_required', '等待审批'],
   ['input_required', '需要输入'],
-  ['auth_required', '需要认证'],
+  ['auth_required', '需要登录'],
   ['paused_quota', '限额暂停']
 ]);
 

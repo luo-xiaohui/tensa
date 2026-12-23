@@ -504,7 +504,7 @@ export async function _steer(orch, {
     throw Object.assign(new Error('等待旧进程回收，暂不可插话。'), { code: 'cancel-unconfirmed' });
   }
   if (activeRunId && !session.backendSessionId) {
-    throw Object.assign(new Error('子代理首轮尚未建立后台会话，请等待 1–2 秒后重试，或使用 enqueue 排队。'), { code: 'steer-not-ready' });
+    throw Object.assign(new Error('子智能体首轮尚未建立后台会话，请等待 1–2 秒后重试，或使用 enqueue 排队。'), { code: 'steer-not-ready' });
   }
 
   if (target) {
@@ -603,7 +603,7 @@ export function _scheduleFollowUp(orch, sessionId) {
   const drain = { again: false };
   orch.followUpDrains.set(sessionId, drain);
   drain.promise = orch._dispatchFollowUp(sessionId).catch(err => {
-    process.stderr.write(`[agy-subagents] queued follow-up dispatch failed for session=${sessionId}: ${err?.code || 'db-error'}\n`);
+    process.stderr.write(`[tensa] queued follow-up dispatch failed for session=${sessionId}: ${err?.code || 'db-error'}\n`);
   }).finally(() => {
     orch.followUpDrains.delete(sessionId);
     if (drain.again) orch._scheduleFollowUp(sessionId);

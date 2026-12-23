@@ -125,8 +125,8 @@ test('Wave 4A-8: servicePlist preserves prior loopback proxy when upgrading from
 
 test('Wave 4A-7: Web main.mjs wires onNavigateSession and Native index.mjs wires unconfirmed receipt recovery bar', () => {
   const webMain = readFileSync(join(process.cwd(), 'src/ui/web/main.mjs'), 'utf8');
-  assert.match(webMain, /SettingsView,\{[^}]*onNavigateSession:/);
-  assert.match(webMain, /onSelectionChange:id=>\{selection\.remember\(id\);if\(id\)select\(id\);\}/);
+  assert.match(webMain, /SettingsView,\{onBack:leaveSettings[\s\S]*?onNavigateSession:/);
+  assert.match(webMain, /onSelectionChange:id=>\{selection\.remember\(id\);select\(id\|\|''\);\}/);
 
   const nativeIdx = readFileSync(join(process.cwd(), 'src/ui/native/index.mjs'), 'utf8');
   assert.match(nativeIdx, /nativeSubmission\.unconfirmed\(\)/);

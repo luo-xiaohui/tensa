@@ -790,6 +790,12 @@ function pauseIsolationFollowUps(sessionId, now) {
     .run(JSON.stringify({ code: 'isolation-manually-released', message: '隔离槽位已手动释放，待发指令已暂停。' }), now, sessionId);
 }
 
+function pauseStoppedFollowUps(sessionId, now) {
+  return stmt(`UPDATE queued_follow_up_items SET error_json = ?, updated_at = ?
+    WHERE session_id = ? AND error_json IS NULL`)
+    .run(JSON.stringify({ code: 'stopped-by-user', message: '已随停止操作暂停，点「继续」恢复排队。' }), now, sessionId).changes;
+}
+
 const handlers = {
   getMigrationMeta() { return migrationMeta; },
   ...deliveries.methods,
@@ -909,12 +915,21 @@ const handlers = {
     return result;
   },
 
+  pauseFollowUpsOnStop({ sessionId }) {
+    return transaction(() => ({ paused: pauseStoppedFollowUps(sessionId, Date.now()), releasedWakeFromRunId: releaseIfIdle(sessionId) }));
+  },
+
   retryQueuedFollowUp({ sessionId, itemId = '', expectedRevision, revision = randomUUID() }) {
     return transaction(() => {
       const row = targetItem(sessionId, itemId, expectedRevision);
       requireOriginal(row);
       stmt('UPDATE queued_follow_up_items SET revision = ?, error_json = NULL, updated_at = ? WHERE item_id = ?')
         .run(revision, Date.now(), row.item_id);
+      // One stop paused the whole queue, so one resume releases it.
+      if (row.error_json && JSON.parse(row.error_json).code === 'stopped-by-user') {
+        stmt(`UPDATE queued_follow_up_items SET error_json = NULL, updated_at = ?
+          WHERE session_id = ? AND json_extract(error_json, '$.code') = 'stopped-by-user'`).run(Date.now(), sessionId);
+      }
       return queueResult(sessionId, row.item_id);
     });
   },
@@ -2541,7 +2556,8 @@ const handlers = {
         COALESCE(u.updated_at, r.ended_at, r.started_at, r.created_at) AS ts,
         MAX(0,COALESCE(u.input_tokens,0)) AS inp, MAX(0,COALESCE(u.cache_read_tokens,0)) AS cached,
         MAX(0,COALESCE(u.cache_create_tokens,0)) AS created, MAX(0,COALESCE(u.output_tokens,0)) AS out,
-        MAX(0,COALESCE(u.thinking_tokens,0)) AS thinking, u.cost_usd AS cost, TRIM(u.usage_source) AS source
+        MAX(0,COALESCE(u.thinking_tokens,0)) AS thinking, u.cost_usd AS cost, u.cache_ttl LIKE '%1h%' AS longcache, TRIM(u.usage_source) AS source,
+        r.status AS status, CASE WHEN r.ended_at > r.started_at THEN r.ended_at - r.started_at ELSE 0 END AS dur
       FROM runs r LEFT JOIN usage_metrics u ON u.run_id = r.run_id
       ${safeHostKind ? 'JOIN sessions s ON s.session_id = r.session_id' : ''}
       WHERE ${[range, ...clauses].join(' AND ')}`;
@@ -2551,7 +2567,7 @@ const handlers = {
         sample('COALESCE(r.ended_at, r.started_at, r.created_at) BETWEEN ? AND ? AND u.run_id IS NULL');
 
     // Materialize the filtered projection once. Fetch titles and host metadata
-    // only for the ten sessions selected by SQLite.
+    // only for the few sessions selected by SQLite.
     const sums = `COUNT(*) AS runs, COALESCE(SUM(inp),0) AS inputTokens,
       COALESCE(SUM(cached),0) AS cacheReadTokens, COALESCE(SUM(created),0) AS cacheCreateTokens,
       COALESCE(SUM(out),0) AS outputTokens, COALESCE(SUM(thinking),0) AS thinkingTokens,
@@ -2563,7 +2579,7 @@ const handlers = {
         SELECT *, inp + cached + created + out + CASE WHEN backend='codex' THEN 0 ELSE thinking END AS tokens
         FROM samples
       ), usage AS MATERIALIZED (
-        SELECT sid, backend, model, ts, inp, cached, created, out, thinking, tokens, cost,
+        SELECT sid, backend, model, ts, local_day(ts) AS day, inp, cached, created, out, thinking, tokens, cost, longcache, status, dur,
           CASE WHEN source IN ('reported','estimated','derived') THEN source
           WHEN cost IS NOT NULL THEN 'reported' WHEN tokens>0 THEN 'derived' END AS origin
         FROM counted
@@ -2572,23 +2588,39 @@ const handlers = {
         -- model and origin from the most recent run of this session.
         SELECT sid, COUNT(*) AS runs, SUM(inp) AS inputTokens, SUM(cached) AS cacheReadTokens,
           SUM(created) AS cacheCreateTokens, SUM(tokens) AS totalTokens, SUM(cost) AS costUsd,
-          MAX(ts) AS updatedAt, model, backend,
+          SUM(dur) AS durationMs, MAX(ts) AS updatedAt, model, backend,
           CASE WHEN COUNT(cost)>0 THEN 'reported' ELSE COALESCE(origin, GROUP_CONCAT(DISTINCT origin), '') END AS usageSource
-        FROM usage GROUP BY sid ORDER BY totalTokens DESC, updatedAt DESC, sid LIMIT 10
+        FROM usage GROUP BY sid
+      ), ranked AS (
+        -- Ten per backend. One that reports no tokens ranks by time spent instead.
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY backend ORDER BY totalTokens DESC, durationMs DESC, updatedAt DESC, sid) AS place,
+          ROW_NUMBER() OVER (ORDER BY totalTokens DESC, updatedAt DESC, sid) AS overall
+        FROM leaders
       )
       SELECT 'backend' AS kind, backend AS label, ${sums}, COUNT(DISTINCT sid) AS sessions,
         GROUP_CONCAT(DISTINCT origin) AS sources, NULL AS updatedAt, NULL AS title,
-        NULL AS model, NULL AS hostKind, backend
+        NULL AS model, NULL AS hostKind, backend,
+        NULL AS completed, NULL AS unfinished, NULL AS stopped, NULL AS durationMs,
+        NULL AS uRuns, NULL AS uInput, NULL AS uCached, NULL AS uCreated, NULL AS uCreated1h, NULL AS uTokens
       FROM usage GROUP BY backend
       UNION ALL
-      SELECT 'day', date(local_day(ts)*86400,'unixepoch'), COUNT(*), SUM(inp), SUM(cached), NULL, SUM(out),
-        NULL, SUM(tokens), SUM(cost), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM usage GROUP BY local_day(ts)
+      SELECT 'cell', date(usage.day*86400,'unixepoch'), COUNT(*), SUM(inp), SUM(cached), SUM(created), SUM(out),
+        NULL, SUM(tokens), SUM(cost), COUNT(cost), NULL, NULL, NULL, NULL,
+        LOWER(COALESCE(NULLIF(usage.model,''),s.model,'')) AS cellModel, NULL, usage.backend,
+        SUM(usage.status='completed'),
+        SUM(usage.status IN ('failed','input_required','auth_required','paused_quota','cancel_unconfirmed')),
+        SUM(usage.status='interrupted'), SUM(dur),
+        -- Runs with tokens but no reported cost, to be priced later. Their output is what remains of uTokens.
+        SUM(cost IS NULL AND tokens>0), SUM(IIF(cost IS NULL,inp,0)), SUM(IIF(cost IS NULL,cached,0)),
+        SUM(IIF(cost IS NULL,created,0)), SUM(IIF(cost IS NULL AND longcache,created,0)), SUM(IIF(cost IS NULL,tokens,0))
+      FROM usage LEFT JOIN sessions s ON s.session_id=usage.sid GROUP BY usage.day, usage.backend, cellModel
       UNION ALL
       SELECT 'session', l.sid, l.runs, l.inputTokens, l.cacheReadTokens, l.cacheCreateTokens,
         NULL, NULL, l.totalTokens, l.costUsd, NULL, NULL,
         l.usageSource, l.updatedAt, COALESCE(NULLIF(s.title,''),l.sid),
-        COALESCE(NULLIF(l.model,''),s.model,''), COALESCE(NULLIF(s.owner_key,''),'antigravity'), l.backend
-      FROM leaders l JOIN sessions s ON s.session_id=l.sid
+        COALESCE(NULLIF(l.model,''),s.model,''), COALESCE(NULLIF(s.owner_key,''),'antigravity'), l.backend,
+        l.place, l.overall, NULL, l.durationMs, NULL, NULL, NULL, NULL, NULL, NULL
+      FROM ranked l JOIN sessions s ON s.session_id=l.sid WHERE l.place <= 10 OR l.overall <= 10
     `).all(...params, ...(normalizedDays === 0 ? [] : params));
 
     const ratio = r => computeCacheHitRatio(r.inputTokens, r.cacheReadTokens, r.cacheCreateTokens);
@@ -2611,16 +2643,32 @@ const handlers = {
     const byBackend = backends.map(r => ({
       backend: r.backend, ...summary(r), usageSources: r.sources ? r.sources.split(',').sort() : []
     })).sort((a, b) => b.totalTokens - a.totalTokens || b.runs - a.runs || a.backend.localeCompare(b.backend));
-    const byDay = rows.filter(r => r.kind === 'day').map(r => ({
-      day: r.label, runs: r.runs, inputTokens: r.inputTokens, cacheReadTokens: r.cacheReadTokens,
-      outputTokens: r.outputTokens, totalTokens: r.totalTokens, costUsd: roundUsd(r.costUsd)
-    })).sort((a, b) => a.day.localeCompare(b.day));
-    const topSessions = rows.filter(r => r.kind === 'session').map(r => ({
+    const cellsByDay = Map.groupBy(rows.filter(r => r.kind === 'cell'), r => r.label);
+    const byDay = [...cellsByDay].map(([day, list]) => {
+      const sum = key => list.reduce((n, r) => n + (r[key] ?? 0), 0);
+      return { day, runs: sum('runs'), inputTokens: sum('inputTokens'), cacheReadTokens: sum('cacheReadTokens'),
+        outputTokens: sum('outputTokens'), totalTokens: sum('totalTokens'), costUsd: roundUsd(sum('costUsd')) };
+    }).sort((a, b) => a.day.localeCompare(b.day));
+    // One row per day, backend and model: enough for every filter and chart without another query.
+    const cells = rows.filter(r => r.kind === 'cell').map(r => ({
+      day: r.label, backend: r.backend, model: r.model, runs: r.runs, completed: r.completed, unfinished: r.unfinished,
+      stopped: r.stopped, durationMs: r.durationMs, totalTokens: r.totalTokens, inputTokens: r.inputTokens,
+      cacheReadTokens: r.cacheReadTokens, cacheCreateTokens: r.cacheCreateTokens,
+      costUsd: r.reportedCostRuns ? r.costUsd : null, reportedCostRuns: r.reportedCostRuns,
+      unpriced: { runs: r.uRuns, input: r.uInput, cacheRead: r.uCached, cacheCreate: r.uCreated, cacheCreate1h: r.uCreated1h,
+        output: r.uTokens - r.uInput - r.uCached - r.uCreated }
+    })).sort((x, y) => x.day.localeCompare(y.day) || x.backend.localeCompare(y.backend) || y.runs - x.runs);
+    const sessions = rows.filter(r => r.kind === 'session').map(r => ({
       sessionId: r.label, title: r.title, backend: r.backend, model: r.model, hostKind: r.hostKind,
       runs: r.runs, totalTokens: r.totalTokens, cacheReadTokens: r.cacheReadTokens, cacheHitRatio: ratio(r),
-      costUsd: r.costUsd == null ? null : roundUsd(r.costUsd), usageSource: r.sources.split(',')[0], updatedAt: r.updatedAt
-    })).sort((a, b) => b.totalTokens - a.totalTokens || b.updatedAt - a.updatedAt);
-    return { range: { days: normalizedDays, sinceMs, untilMs }, totals, byBackend, byDay, topSessions };
+      costUsd: r.costUsd == null ? null : roundUsd(r.costUsd), usageSource: r.sources.split(',')[0], updatedAt: r.updatedAt,
+      durationMs: r.durationMs, place: r.completed, overall: r.unfinished
+    }));
+    // The two rankings are cut separately: they break ties differently.
+    const top = rank => sessions.filter(row => row[rank] <= 10).sort((a, b) => a[rank] - b[rank]).map(({ place, overall, ...row }) => row);
+    const topSessions = top('overall');
+    const topSessionsByBackend = Object.groupBy(top('place'), row => row.backend);
+    return { range: { days: normalizedDays, sinceMs, untilMs }, totals, byBackend, byDay, topSessions, cells, topSessionsByBackend };
   },
 
   checkpoint({ mode = 'PASSIVE' } = {}) {

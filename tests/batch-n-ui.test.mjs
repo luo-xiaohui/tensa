@@ -34,8 +34,9 @@ import {
 } from '../src/ui/shared/new-run-dialog.mjs';
 import { createPanelCall } from '../src/ui/web/panel-api.mjs';
 import {
-  SETTINGS_INDEX_SECTIONS,
-  createSettingsIndex
+  SETTINGS_PAGES,
+  createSettingsIndex,
+  settingsPage
 } from '../src/ui/shared/settings-index.mjs';
 import {
   HOST_CHOICES,
@@ -375,10 +376,10 @@ test('N2-2: unified PERMISSION_LABELS, HOST_CHOICES persistence, temp-worktree f
 // ---------------------------------------------------------------------------
 // 3. Settings Page Polish: unconditional #pref-*, SettingsIndex, daemon details drawer & clickable health cards
 // ---------------------------------------------------------------------------
-test('N2-3: SettingsView emits #pref-* unconditionally, de-noises daemon strip behind 详情 toggle, and health cards expand backend cards', () => {
+test('N2-3: SettingsView shows one #pref-* page at a time, de-noises daemon strip behind 详情 toggle, and health cards expand backend cards', () => {
   const SettingsIndex = createSettingsIndex(React);
   const tocHtml = renderToStaticMarkup(h(SettingsIndex));
-  for (const [id, label] of SETTINGS_INDEX_SECTIONS) {
+  for (const { id, label } of SETTINGS_PAGES) {
     assert.match(tocHtml, new RegExp(`data-section="${id}"`));
     assert.match(tocHtml, new RegExp(label));
   }
@@ -423,18 +424,19 @@ test('N2-3: SettingsView emits #pref-* unconditionally, de-noises daemon strip b
     }
   });
 
-  let tree = harness.render(SettingsView);
-  // Unconditional #pref-* IDs even when adapter.web === false
-  for (const id of ['pref-health', 'pref-global', 'pref-backends', 'pref-advanced']) {
-    assert.ok(findAllElements(tree, n => n.props?.id === id).length > 0, `expected #${id} in native SettingsView`);
+  let tree;
+  for (const page of ['global', 'backends', 'advanced', 'health']) {
+    settingsPage.open(page);
+    tree = harness.render(SettingsView);
+    assert.deepEqual(findAllElements(tree, n => n.props?.id?.startsWith('pref-')).map(n => n.props.id), ['pref-' + page]);
   }
 
   // De-noised daemon strip: default hides PID/Epoch/WAL/Bundle/CDP/宿主桥接
   const strip = findAllElements(tree, n => n.props?.['data-testid'] === 'agysub-daemon-status-strip')[0];
   const collapsedText = textOf(strip);
-  assert.match(collapsedText, /槽位 1\/6/);
-  assert.match(collapsedText, /原生 Push 就绪/);
-  assert.match(collapsedText, /DB 42/);
+  assert.match(collapsedText, /同时运行 1\/6/);
+  assert.match(collapsedText, /完成后能唤醒 Antigravity/);
+  assert.match(collapsedText, /数据库 42/);
   assert.doesNotMatch(collapsedText, /PID 43210/);
   assert.doesNotMatch(collapsedText, /Epoch 7/);
   assert.doesNotMatch(collapsedText, /Bundle abcdef12/);
@@ -848,7 +850,7 @@ test('N4-B1: embedded web panel strips hostKind, hides + 新建 & hostKind selec
   assert.equal('hostKind' in forwarded[0].args, false, 'panel-api must strip hostKind before forwarding runs.start');
 
   const mainSrc = readFileSync(join(REPO_ROOT, 'src/ui/web/main.mjs'), 'utf8');
-  assert.match(mainSrc, /!embedded&&canList&&!settings&&!adapter\.readOnly/, 'web main must strictly gate + 新建 on !embedded');
+  assert.match(mainSrc, /renderHome:!embedded&&!adapter\.readOnly\?/, 'only the full workbench can start work');
   assert.match(mainSrc, /!embedded&&newRun&&canList/, 'web main must not mount NewRunDialog when embedded');
 
   const rpcCalls = [];
@@ -989,11 +991,13 @@ test('N4-B5: SettingsView isolated slot 前往 obeys dirty guard and SidebarNavL
     onNavigateSession: id => navCalls.push(id),
     onCancelLeave: () => { cancelCount++; }
   };
+  settingsPage.open('global');
   let tree = expandTree(h.render(SettingsView, props));
   // Toggle a switch to make form dirty
   const switchBtn = findAllElements(tree, n => n.props?.role === 'switch' && typeof n.props?.onClick === 'function')[0];
   assert.ok(switchBtn, 'should find a switch to dirty settings');
   switchBtn.props.onClick();
+  settingsPage.open('health');
   tree = expandTree(h.render(SettingsView, props));
 
   // Click isolated slot "前往" -> should show leave guard instead of navigating directly
@@ -1068,7 +1072,7 @@ test('N4-C3: throwing localStorage getter is safe, workspaces.recent avoids unve
 
 test('N4-C4: stylesheet scoping, 3-column host filter grid, and <=560px header compression', () => {
   const webCss = readFileSync(join(REPO_ROOT, 'src/ui/web/styles.css'), 'utf8');
-  assert.match(webCss, /#app :where\(:is\(\.bar,\.shade,\.settings-index\) button/, 'web styles.css must lower generic button specificity with :where()');
+  assert.match(webCss, /#app :where\(:is\(\.bar,\.shade\) button/, 'web styles.css must lower generic button specificity with :where()');
   assert.match(webCss, /#app \.asub-dialog-card button\.asub-cwd-chip/, 'web styles.css must scope dialog cwd chip buttons');
   assert.match(NATIVE_STYLES, /\.asub-dialog-card button\.asub-cwd-chip/, 'NATIVE_STYLES must scope dialog cwd chip buttons');
   assert.match(NATIVE_STYLES, /\.asub-hist-hosts\{display:grid;grid-template-columns:repeat\(6,minmax\(0,1fr\)\)/, 'host filter grid must use 6-track 2+3 layout');

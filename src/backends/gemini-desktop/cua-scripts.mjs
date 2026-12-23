@@ -185,8 +185,10 @@ const send = async (textarea, text, imageMarkers = null) => {
   const initialChange = imageMarkers !== null && chipsChanged();
   if (initialChange) return initialChange;
   // Text and image tasks alike: a draft typed after the last guard must not be overwritten.
+  let couldRead = false;
   if (composerState?.tree_markdown === composerTop) {
     const value = inputValue(composerState, Number(textarea[1]));
+    couldRead = value !== null;
     const structured = composerState.elements || composerState.structuredContent?.elements;
     if (value === null && (structured || /(?:=|value:)/.test(textarea[0])))
       return {ok:false,code:"composer-draft-or-unknown",error:"无法确认输入框为空，未发送"};
@@ -213,6 +215,17 @@ const send = async (textarea, text, imageMarkers = null) => {
       return b && !/\bdisabled\b|enabled=false|已停用/i.test(b[2]) && b;
     }, imageMarkers === null ? 3200 : 10000);
     if (!button) return {ok: false, submitted: false, code: "no-send-button", error: "Send button did not appear"};
+    // Where the composer could be read before, it has to be readable again before Send. One bad snapshot is not a reason to give up.
+    // cua-compat.mjs only accepts drivers that return the structured tree, so a composer that is never readable does not occur.
+    const isUnread = () => {
+      const row = composerState?.tree_markdown === composerTop && replyInput(composerTop);
+      return !row || inputValue(composerState, Number(row[1])) === null;
+    };
+    for (let i = 0; couldRead && isUnread() && i < 3; i++) {
+      await cua.sleep(400);
+      button = sendButton(await readTop());
+      if (!button || /\bdisabled\b|enabled=false|已停用/i.test(button[2])) return lost;
+    }
     if (bound?.(composerTop)) {
       if (!await activeTask()) return lost;
       // The heading query invalidated every element index, including Send.
@@ -234,16 +247,18 @@ const send = async (textarea, text, imageMarkers = null) => {
       // Reuse the send-button poll's snapshot; never an index from an older one.
       const changed = chipsChanged();
       if (changed) return changed;
-      if (composerState?.tree_markdown === composerTop) {
-        const rows = [...composerTop.matchAll(/^\s*(?:-\s*)?\[(\d+)\]\s+AXText(?:Area|Field)\b/gm)];
-        const fresh = replyInput(labelledTop) || (rows.length === 1 ? rows[0] : null);
-        if (!fresh) return lost;
-        const now = fresh ? inputValue(composerState, Number(fresh[1])) : null;
-        // Unknown values are not treated as changes. Inner spacing must match exactly.
-        const tidy = v => v.replace(/[\u200b\ufeff]/g, "").replace(/\r\n?/g, "\n").trim();
-        if (typeof now === "string" && tidy(now) !== tidy(text))
-          return {ok: false, code: "composer-text-changed", error: "发送前输入框文字已变化（可能有用户草稿），未发送"};
-      }
+    }
+    // With or without pictures, only our own text may go out.
+    if (composerState?.tree_markdown === composerTop) {
+      const rows = [...composerTop.matchAll(/^\s*(?:-\s*)?\[(\d+)\]\s+AXText(?:Area|Field)\b/gm)];
+      const fresh = replyInput(labelledTop) || (rows.length === 1 ? rows[0] : null);
+      // With another text field on the page, our composer is only recognised by our own text. Not finding it means that the text changed.
+      if (!fresh) return lost;
+      const now = inputValue(composerState, Number(fresh[1]));
+      // Inner spacing must match exactly. An unknown value counts as a change where values can be read at all.
+      const tidy = v => v.replace(/[\u200b\ufeff]/g, "").replace(/\r\n?/g, "\n").trim();
+      if (typeof now === "string" ? tidy(now) !== tidy(text) : couldRead)
+        return {ok: false, code: "composer-text-changed", error: "发送前输入框文字已变化（可能有用户草稿），未发送"};
     }
   } catch (err) {
     return preSendError(dispatchStage, err);
@@ -463,7 +478,7 @@ if (connectorPage(md)) return connectorError;
 if (topTitle(md) !== ${JSON.stringify(String(expectedTitle || ''))} || (hasAnySelectedAttr(md) && !isSelected(md, ${JSON.stringify(convId)}))) {
   return {ok: false, code: "selection-drifted", error: "Conversation changed before reply"};
 }
-if (stopControl.test(md)) return {ok: false, code: "conversation-busy", error: "Conversation is still running"};
+if (stopControl.test(md)) return {ok: false, code: "conversation-busy", phase: "before-send", submitted: false, error: "Conversation is still running"};
 const textarea = replyInput(md);
 if (!textarea) return checkComposer(md, "reply");
 return send(textarea, ${JSON.stringify(text)});
@@ -646,13 +661,13 @@ if (wantModel && norm(activeModelLabel) !== norm(wantModel)) {
     if (!option) {
       const fullPopover = await readTree({query: "AXButton", max_elements: 60}).catch(() => lastPopoverMd);
       await app.pressKey("escape").catch(() => {});
-      const quotaLine = String(fullPopover || lastPopoverMd || "").split("\\n").find(l =>
-        /\\b(?:AXButton|AXMenuItem|AXRadioButton)\\b/.test(l)
-        && /\\bdisabled\\b/i.test(l)
+      const quotaLine = String(fullPopover || lastPopoverMd || "").split("\n").find(l =>
+        /\b(?:AXButton|AXMenuItem|AXRadioButton)\b/.test(l)
+        && /\bdisabled\b/i.test(l)
         && /(?:limit resets|usage limit|额度重置|用量上限|限制将于)/i.test(l)
       );
       if (quotaLine) {
-        const m = /\\(([^)]+)\\)/.exec(quotaLine);
+        const m = /\(([^)]+)\)/.exec(quotaLine);
         const detail = m ? m[1].trim() : "Limit resets soon";
         return {ok: false, submitted: false, code: "model-quota-exceeded", stage: "select_model", quotaDetail: detail, error: "Gemini model quota exceeded: " + detail};
       }
@@ -755,7 +770,7 @@ export function buildTextReplyScript({ convId, taskRoot, shortTag, text, vision,
 ${SCRIPT_STATE}
 ${SCRIPT_CONVERSATION}
 ${buildFocusPreamble({ convId, taskRoot, shortTag, skipFocus, expectedTitle, focusTimeoutMs: 6000, driftLabel: 'reply', varName: 'md', preSend: true })}
-if (stopControl.test(md)) return {ok: false, code: "conversation-busy", error: "Conversation is still running"};
+if (stopControl.test(md)) return {ok: false, code: "conversation-busy", phase: "before-send", submitted: false, error: "Conversation is still running"};
 ${vision ? SCRIPT_ATTACH + vision : ''}
 const textarea = replyInput(md);
 if (!textarea) return checkComposer(md, "reply");

@@ -7,6 +7,7 @@ import React from 'react';
 
 import { createStorageCleanupPanel } from '../src/ui/native/components/storage-cleanup-panel.mjs';
 import { createUsageInsightsPanel } from '../src/ui/native/components/usage-insights-panel.mjs';
+import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
 import { createQuotaReminder } from '../src/ui/native/components/quota-reminder.mjs';
 import { backendDisplayName, USAGE_INSIGHTS_METHOD } from '../src/ui/shared/usage-insights-model.mjs';
 import {
@@ -167,7 +168,11 @@ test('UsageInsightsPanel wraps table in .asub-table-scroll, renders .asub-usage-
       { day: '2026-12-18', runs: 1, totalTokens: 1200, cacheReadTokens: 400, costUsd: 0.04 },
       { day: '2026-12-19', runs: 1, totalTokens: 2300, cacheReadTokens: 1600, costUsd: 0.06 }
     ],
-    topSessions: []
+    topSessions: [],
+    cells: [
+      { day: '2026-12-18', backend: 'claude', model: 'opus', runs: 1, completed: 1, unfinished: 0, stopped: 0, durationMs: 60000, totalTokens: 1200, cacheReadTokens: 400, costUsd: 0.1 },
+      { day: '2026-12-19', backend: 'agy', model: 'neon', runs: 3, completed: 1, unfinished: 0, stopped: 0, durationMs: 60000, totalTokens: 2300, cacheReadTokens: 1600, costUsd: null }
+    ]
   };
   const store = {
     state: { status: { supportedMethods: [USAGE_INSIGHTS_METHOD] } },
@@ -176,14 +181,7 @@ test('UsageInsightsPanel wraps table in .asub-table-scroll, renders .asub-usage-
 
   const Panel = createUsageInsightsPanel({ R, h: R.createElement, store });
 
-  // Collapsed state copy check
-  const collapsedTree = expand(R.createElement(Panel, { focused: false }));
-  const collapsedText = textOf(collapsedTree);
-  assert.match(collapsedText, /展开查看近期用量统计/);
-  assert.doesNotMatch(collapsedText, /查询数据库/);
-
-  // Expanded state
-  const render = () => expand(R.createElement(Panel, { focused: true }));
+  const render = () => expand(R.createElement(Panel, {}));
   render();
   flushEffects();
   await Promise.resolve();
@@ -200,19 +198,23 @@ test('UsageInsightsPanel wraps table in .asub-table-scroll, renders .asub-usage-
   assert.equal(scrollWrap.props.className, 'asub-table-scroll');
   assert.equal(findAll(scrollWrap, n => n.type === 'table' && n.props?.className === 'asub-usage-table').length, 1);
 
-  // Unified backend names rendered in table
-  assert.match(textOf(scrollWrap), /Claude Code/);
-  assert.match(textOf(scrollWrap), /Antigravity CLI/);
+  // Models come first; the backend table uses the full names.
+  assert.match(textOf(scrollWrap), /opus.*neon|neon.*opus/);
+  findByTestId(tree, 'agysub-usage-tab-backend').props.onClick();
+  const byBackend = textOf(findByTestId(render(), 'agysub-usage-table-scroll'));
+  assert.match(byBackend, /Claude Code/);
+  assert.match(byBackend, /Antigravity CLI/);
 
   // Daily trend legend & peak
   const legend = findByTestId(tree, 'agysub-usage-legend');
   assert.ok(legend, 'trend section must render .asub-usage-legend');
   assert.equal(legend.props.className, 'asub-usage-legend');
-  assert.match(textOf(legend), /总 Token/);
-  assert.match(textOf(legend), /缓存命中/);
+  assert.match(textOf(legend), /Claude/);
+  assert.match(textOf(legend), /AGY/);
+  assert.equal(findAll(legend, n => n.props?.['data-series']).length, 2, 'every name in the legend has its colour swatch');
   const peak = findByTestId(tree, 'agysub-usage-peak');
   assert.ok(peak);
-  assert.match(textOf(peak), /峰值 2\.30K（12-19）/);
+  assert.equal(textOf(peak), '2.30K', 'tokens are what the chart shows first');
 });
 
 // ---------------------------------------------------------------------------
@@ -331,5 +333,15 @@ test('Wave 1B2 owned files obey all shared UI redlines', () => {
   for (const rel of ownedFiles) {
     const content = readSrc(rel);
     assert.equal(forbidden.test(content), false, `Forbidden pattern found in ${rel}`);
+  }
+});
+
+test('the narrow header keeps title and actions on one row, in both stylesheets', () => {
+  // A content-sized title pushes the actions to a third row, which the fixed header height then cuts off.
+  const web = readFileSync(new URL('../src/ui/web/history.css', import.meta.url), 'utf8');
+  for (const css of [NATIVE_STYLES, web]) {
+    const rules = [...css.matchAll(/data-has-origin="true"\] \.asub-ws-head-left\{([^}]*order:1[^}]*)\}/g)].map(m => m[1]);
+    assert.ok(rules.length);
+    for (const rule of rules) assert.match(rule, /flex:1 1 0/);
   }
 });

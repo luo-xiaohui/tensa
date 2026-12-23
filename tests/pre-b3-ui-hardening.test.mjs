@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -341,7 +342,8 @@ test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua
     }
   });
   const { SettingsView: SettingsViewA } = createSettingsView({ UI, store: storeA });
-  const htmlA = renderToStaticMarkup(React.createElement(SettingsViewA, {}));
+  const allPages = View => ['health', 'backends'].map(id => { settingsPage.open(id); return renderToStaticMarkup(React.createElement(View, {})); }).join('');
+  const htmlA = allPages(SettingsViewA);
   assert.match(htmlA, /data-testid="agysub-backend-card-gemini-desktop"[^>]*>[\s\S]*?不可用/);
   assert.doesNotMatch(htmlA, /cua v0\.9\.1/);
   assert.match(htmlA, /data-testid="agysub-health-refresh-quota-codex"/);
@@ -362,7 +364,7 @@ test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua
     }
   });
   const { SettingsView: SettingsViewB } = createSettingsView({ UI, store: storeB });
-  const htmlB = renderToStaticMarkup(React.createElement(SettingsViewB, {}));
+  const htmlB = allPages(SettingsViewB);
   assert.match(htmlB, /v3\.2\.0 · cua v0\.9\.1/);
   assert.match(htmlB, /data-testid="agysub-backend-card-gemini-desktop"[^>]*>[\s\S]*?未安装/);
 

@@ -553,6 +553,27 @@ function releaseFixture(t) {
   return { ...context, stage, release };
 }
 
+test('replaceVersion swaps the same version number without forcing edited files or a foreign CLI', async t => {
+  const { home, stage, release } = releaseFixture(t);
+  stage('1.0.0');
+  await upgradeRelease(release);
+  stage('1.0.0', 8, undefined, dir => put(join(dir, 'dist/mcp-server.mjs'), 'second build'));
+  await assert.rejects(upgradeRelease(release), /different digest/);
+  const seen = [];
+  const options = { ...release, replaceVersion: true, applyServiceUpgrade({ force }) { seen.push(force); return { ok: true }; } };
+  const result = await upgradeRelease(options);
+  assert.equal(read(join(result.targetVersionDir, 'dist/mcp-server.mjs')), 'second build');
+  assert.deepEqual(seen, [false]);
+
+  const cli = join(home, '.local/bin/tensa');
+  rmSync(cli);
+  put(cli, 'user command');
+  stage('1.0.0', 8, undefined, dir => put(join(dir, 'dist/mcp-server.mjs'), 'third build'));
+  await assert.rejects(upgradeRelease({ ...options, expectedSha256: release.expectedSha256 }), { code: 'cli-conflict' });
+  assert.equal(read(cli), 'user command');
+  assert.equal(read(join(result.targetVersionDir, 'dist/mcp-server.mjs')), 'second build');
+});
+
 test('force upgrade and recovery repair edited managed files and retain the user backup', async t => {
   const { home, opts, current, tensaHome, stage, release } = releaseFixture(t);
   stage('1.0.0');

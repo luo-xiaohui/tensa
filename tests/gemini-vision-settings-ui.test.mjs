@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -47,6 +48,7 @@ test('Gemini vision folders UI with injected pickDirectory: add, cancel, remove,
       return queue.shift() || null;
     };
 
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
     let tree = render();
@@ -132,6 +134,7 @@ test('Gemini vision folders fallback manual input preserves unsaved drafts and e
     const initialFolders = Array.from({ length: 11 }, (_, i) => `/Users/example/shots-${i}`);
     const { store } = createStore({ visionFolders: initialFolders, visionAutoConnect: true });
 
+    settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store });
     const render = () => expand(R.createElement(SettingsView, {}));
     let tree = render();

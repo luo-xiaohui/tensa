@@ -725,7 +725,7 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
       source = { root: brain, file: join(logDir, 'transcript.jsonl'), fullDir: logDir };
     }
     const parsed = loadTranscript(row, source);
-    if (host === 'antigravity' && !parsed.hasLog) fallback.output = '本机暂无可读取的 Antigravity 子代理记录。';
+    if (host === 'antigravity' && !parsed.hasLog) fallback.output = '本机暂无可读取的 Antigravity 子智能体记录。';
     const session = { ...decorateArchive(row) };
     session.model ||= clean(parsed.session.model);
     session.cwd ||= clean(parsed.session.cwd, 1024);

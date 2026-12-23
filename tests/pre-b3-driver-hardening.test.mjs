@@ -206,7 +206,7 @@ test('P0-1/P1-1 Swift preserves a complete tree and verifies the same pressable 
   const paste = src.slice(src.indexOf('func pasteImage('), src.indexOf('func send(_ a:'));
   assert.match(paste, /finalMenu = w\.menuTree[\s\S]*findContextPasteItem\(in: finalMenu.nodes\)[\s\S]*CFEqual\(item, finalMenu.elements\[j\]\)[\s\S]*press\(finalMenu.elements\[j\]\)/);
   assert.match(src, /if case \.disabled = match/);
-  assert.match(src, /if prior != folder[\s\S]*?try removeFolder[\s\S]*?try connect/);
+  assert.match(src, /if candidates\.contains\(prior\)[\s\S]*?try removeFolder[\s\S]*?try connect/);
 });
 
 test('P1-2 full directory binding survives prepare and only a fresh selection can replace a namesake', async () => {

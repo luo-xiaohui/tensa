@@ -43,7 +43,7 @@ function verifyAttribution(hostKind, context) {
 
 // Called for every MCP request, including Antigravity. Legacy rows belong to
 // the original host. The trusted user-facing workbench retains its global view.
-export async function scopeMcpRequest(db, peer, method, args, connectionId) {
+export async function scopeMcpRequest(db, peer, method, args, connectionId, { findClaudeConversation } = {}) {
   if (!['antigravity', 'agy', 'codex', 'claude'].includes(peer?.hostKind)) deny();
   const ownerKey = ['antigravity', 'agy'].includes(peer.hostKind) ? '' : peer.hostKind;
   if (peer.ownerKey !== ownerKey) deny();
@@ -60,11 +60,20 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId) {
   }
   if (ownerKey) {
     p._verifiedAttribution = verifyAttribution(peer.hostKind, _hostContext);
+    const hostSupplied = p._verifiedAttribution.conversationId;
+    if (!hostSupplied && peer.hostKind === 'claude' && findClaudeConversation &&
+        ['subagent_run', 'subagent_fork', 'subagent_list'].includes(method)) {
+      const { waitId: _waitId, reportProgress: _reportProgress, ...asked } = params; // added in transit
+      const conversationId = await findClaudeConversation(method, asked);
+      if (SAFE_CONV_ID_RE.test(conversationId)) p._verifiedAttribution = { verified: true, conversationId, source: 'claude-transcript' };
+    }
     const key = p.idempotencyKey?.trim();
     if (key) {
       // A prefix plus a SHA-512 hex digest cannot collide with any legacy
       // MCP key (maximum 128 characters).
-      const convId = p._verifiedAttribution.conversationId;
+      // An inferred conversation may resolve on one attempt and not on the retry, so it never
+      // takes part in the retry key.
+      const convId = hostSupplied;
       const parts = convId ? [ownerKey, convId, key] : [ownerKey, key];
       p.idempotencyKey = 'host:' + createHash('sha512').update(JSON.stringify(parts)).digest('hex');
       Object.defineProperty(p, SCOPED_IDEMPOTENCY_KEY_SYM, { value: p.idempotencyKey, enumerable: false, configurable: true });

@@ -207,7 +207,7 @@ for (const [mode, trusted, resume] of [['auto', true, false], ['auto', true, tru
       onStatusLine(text) { if (text.includes('正在执行任务')) setImmediate(() => signal.abort()); }
     });
     assert.equal(result.status, 'interrupted');
-    assert.deepEqual(calls, [...((mode === 'native' || (allowNative && !resume)) ? ['native.dispatch'] : []), resume ? 'cua.reply' : 'cua.dispatch',
+    assert.deepEqual(calls, [...((mode === 'native' || (allowNative && !resume)) ? ['native.dispatch'] : []), ...(resume ? ['cua.sidebar', 'cua.reply'] : ['cua.dispatch']),
       ...(allowNative ? ['observe.chosen', 'native.stop'] : ['cua.stop'])]);
     if (allowNative) assert.equal(observing.aborted, true);
   });

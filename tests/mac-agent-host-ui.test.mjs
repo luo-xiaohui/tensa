@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -197,7 +198,7 @@ test('buildGeminiDiagnostics conditionally appends host chip without overriding 
     policy: { desktopDriver: 'auto', autoImages: true, structuredDelivery: true },
     probe: { available: true, version: '1.2.0', checks: { cuaOptional: { active: false, installed: false } } }
   });
-  assert.equal(withoutHost.chips.length, 4);
+  assert.equal(withoutHost.chips.length, 2);
   assert.equal(withoutHost.chips.some(c => c.testId === 'agysub-gemini-diag-host'), false);
   assert.match(withoutHost.detail, /原生驱动已完整就绪/);
 
@@ -211,7 +212,7 @@ test('buildGeminiDiagnostics conditionally appends host chip without overriding 
       }
     }
   });
-  assert.equal(withUnarmedHost.chips.length, 5);
+  assert.equal(withUnarmedHost.chips.length, 3);
   const hostChip = withUnarmedHost.chips.find(c => c.testId === 'agysub-gemini-diag-host');
   assert.ok(hostChip);
   assert.equal(hostChip.label, '内置主机 · 未连接桥接');
@@ -268,7 +269,8 @@ test('SettingsView renders host mode, connector id, migration guide, unarmed war
     }
   });
 
-  const { SettingsView } = createSettingsView({ UI, store });
+  settingsPage.open('backends');
+    const { SettingsView } = createSettingsView({ UI, store });
   const render = () => {
     const tree = expand(R.createElement(SettingsView, {}));
     flushEffects();

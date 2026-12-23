@@ -36,6 +36,9 @@ if (!values['skip-native-check']) {
     execFileSync('/usr/bin/lipo', [path, '-verify_arch', arch === 'arm64' ? 'arm64' : 'x86_64']);
     execFileSync('/usr/bin/codesign', ['--verify', '-R', '=identifier "io.tensa.' + id + '"', path]);
   }
+  for (const name of ['peercred.node', 'tensa-launcher', 'gemini-native-driver', 'gemini-ax-reader']) {
+    if (read('dist/' + name).includes(root)) throw Error('Release gate failed: dist/' + name + ' names the folder it was built in');
+  }
   const l3 = verifyLayer3GeminiDriver({ pluginRoot, desktopDriver: 'native', required: true });
   if (!l3.ok || !l3.axReader.exists) throw Error('L3 native check failed');
   for (const [binary, source] of [['gemini-native-driver', 'gemini-native-driver'], ['gemini-ax-reader', 'ax-thinking-reader']]) {

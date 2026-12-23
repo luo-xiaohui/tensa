@@ -3,6 +3,14 @@
  * Single source of truth for both Node (profiles/backends) and Native UI.
  */
 
+const EFFORT_LABELS = Object.freeze({
+  none: '无', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大'
+});
+/** Unknown levels keep the provider's own name. */
+export const effortLabel = effort => (Object.hasOwn(EFFORT_LABELS, effort) ? EFFORT_LABELS[effort] : String(effort || ''));
+/** For menus, where users match the value against CLI documentation. */
+export const effortOptionLabel = effort => (Object.hasOwn(EFFORT_LABELS, effort) ? `${EFFORT_LABELS[effort]} (${effort})` : String(effort || ''));
+
 export const AGY_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 export const AGY_DEFAULT_MODEL = Object.freeze({ id: 'default', label: 'CLI default', efforts: AGY_EFFORTS });
 
@@ -18,12 +26,13 @@ export const MODEL_CATALOG = Object.freeze({
   claude: [
     { id: 'claude-opus-5-6', label: 'Claude Opus 5.6', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
-    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', efforts: ['low', 'medium'] },
+    { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'opus', label: 'Claude Opus (Latest)', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'sonnet', label: 'Claude Sonnet (Latest)', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
-    { id: 'haiku', label: 'Claude Haiku (Latest)', efforts: ['low', 'medium'] },
+    { id: 'haiku', label: 'Claude Haiku (Latest)', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
-    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] }
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
+    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', efforts: ['low', 'medium'] }
   ],
   codex: [
     { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] },
@@ -41,8 +50,6 @@ export const MODEL_CATALOG = Object.freeze({
   'gemini-desktop': [
     { id: 'neon', label: 'Neon', efforts: [] },
     { id: 'helium', label: 'Helium', efforts: [] },
-    { id: 'hydrogen-high', label: 'Hydrogen High', efforts: [] },
-    { id: 'hydrogen', label: 'Hydrogen', efforts: [] },
     { id: 'active', label: '保持当前模型', efforts: [] }
   ],
   agy: [
@@ -96,8 +103,8 @@ function findCatalogEntry(backend, modelId, catalog = MODEL_CATALOG) {
 }
 
 /**
- * Format a canonical model slug (e.g. `neon`, `hydrogen-high`, `claude-opus-5-5`) into its
- * consistent display label (`Neon`, `Hydrogen High`, `Claude Opus 5.5`). Unknown or custom
+ * Format a canonical model slug (e.g. `neon`, `claude-opus-5-5`) into its
+ * consistent display label (`Neon`, `Claude Opus 5.5`). Unknown or custom
  * IDs fall back safely to the raw `modelId`.
  */
 export function formatModelLabel(backend, modelId, catalog = MODEL_CATALOG) {

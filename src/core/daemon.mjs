@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { HostRegistry, SidecarLink } from './host-link.mjs';
 import { panelPreferences } from './host-scope.mjs';
 import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict } from './ui-router.mjs';
+import { createClaudeConversationLookup } from './claude-conversation.mjs';
 import { createHostNativeSubagents } from './host-native-subagents.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -238,6 +239,7 @@ export class SubagentsDaemon {
     const macHostModeEnv = process.env.TENSA_MAC_HOST_MODE || process.env.AGY_SUBAGENTS_MAC_HOST_MODE;
     this.allowTestPeers = isolated && (options.allowTestPeers ?? (allowTestEnv === '1'));
     this.homeDir = options.homeDir ?? (this.allowTestPeers ? this.paths.root : homedir());
+    this.findClaudeConversation = createClaudeConversationLookup({ homeDir: this.homeDir });
     this.universal = this.standalone || (options.universal ?? (universalEnv === '1'));
     this.enableCdpBridge = options.enableCdpBridge ?? (!this.allowTestPeers && disableCdpEnv !== '1');
     this.customBackends = options.backends || null;
@@ -315,7 +317,7 @@ export class SubagentsDaemon {
       this.idleTimer = watchIdle(this, this.idleMs);
       if (this.autoUpgradeOnIdle) this._startAutoUpgradeTimer();
     } else this.modeTimer = setInterval(() => {
-      void this.syncServiceMode().catch(e=>process.stderr.write('[agy-subagents] mode switch deferred: '+e.message+'\n'));
+      void this.syncServiceMode().catch(e=>process.stderr.write('[tensa] mode switch deferred: '+e.message+'\n'));
     },3000).unref();
     if (!this.isOwner && !this.managedSidecar) {
       this._scheduleTakeoverPoll();
@@ -1211,7 +1213,7 @@ export class SubagentsDaemon {
         try {
           const body = await this._readJsonBody(req);
           const picker = body?.method === 'workspaces.pickDirectory';
-          if ((picker || body?.method === 'attention.activateTarget') &&
+          if ((picker || ['attention.activateTarget', 'gemini.authorizeFolder'].includes(body?.method)) &&
               (!auth.isConsoleSession || !this._checkHostAndOrigin(req, { strictSameOrigin: true }).ok)) {
             return sendJson(403, { error: '请在本机工作台执行此操作。' });
           }
@@ -1336,7 +1338,7 @@ export class SubagentsDaemon {
         }
         const abortMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/abort$/.exec(url.pathname);
         if (req.method === 'POST' && abortMatch) {
-          return sendJson(200, await this.orchestrator.abort({ runId: abortMatch[1] }));
+          return sendJson(200, await this.orchestrator.abort({ runId: abortMatch[1], pauseQueue: true }));
         }
         return sendJson(404, { error: 'Not found' });
       } catch (err) {
@@ -1458,7 +1460,7 @@ export class SubagentsDaemon {
         params = { runId: diffMatch[1], section: 'diff', offset: Number(url.searchParams.get('offset') || 0), limit: Number(url.searchParams.get('limit') || 32_768) };
       } else if (req.method === 'POST' && abortMatch) {
         method = 'subagent_abort';
-        params = { runId: abortMatch[1] };
+        params = { runId: abortMatch[1], pauseQueue: true };
       } else if (req.method === 'GET' && url.pathname === '/api/probes') {
         method = 'probe_backends';
         params = { force: forceProbe(url) };
@@ -2015,7 +2017,8 @@ export class SubagentsDaemon {
     try {
       const peer = ctx.getRole() === 'mcp' ? ctx.getPeer() : null;
       if (ctx.getRole() === 'mcp') {
-        params = await scopeMcpRequest(this.db, peer, method, params, ctx.connectionId);
+        params = await scopeMcpRequest(this.db, peer, method, params, ctx.connectionId,
+          { findClaudeConversation: this.findClaudeConversation });
         if (ctx.socket.destroyed || this.stopping) return;
       } else if (method === 'subagent_run' || method === 'subagent_fork') {
         params = externalRunParams(params);

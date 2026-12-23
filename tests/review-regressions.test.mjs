@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -745,7 +746,7 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   let ws = harness.render(SubagentWorkspaceView, { ...wsProps, mode: 'fullscreen', nativeTab: false });
   let side = findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-side')[0];
   let sideHeads = findAll(side, n => n.props?.className === 'asub-ov-group-head').map(textOf);
-  assert.deepEqual(sideHeads, ['进行中 (2)', '已完成 (2)']);
+  assert.deepEqual(sideHeads, ['进行中 (2)', '已结束 (2)']);
   assert.equal(findAll(side, n => n.props?.['data-testid'] === 'agysub-hist-conv-tag').length, 0);
   assert.ok(findAll(side, n => n.props?.className === 'asub-ov-row-title').map(textOf).includes('Other conv'));
   // F8.2: active (uncleaned) worktree session is not clearable on its own
@@ -758,7 +759,7 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   ws = harness.render(SubagentWorkspaceView, { ...wsProps, mode: 'fullscreen', nativeTab: false });
   side = findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-side')[0];
   sideHeads = findAll(side, n => n.props?.className === 'asub-ov-group-head').map(textOf);
-  assert.deepEqual(sideHeads, ['进行中 (2)', '已完成 (3)']);
+  assert.deepEqual(sideHeads, ['进行中 (2)', '已结束 (3)']);
   const wsClear = findAll(side, n => n.props?.['data-testid'] === 'agysub-ws-clear')[0];
   assert.ok(wsClear && wsClear.props.className === 'asub-ws-side-clear');
   assert.equal(textOf(wsClear), '归档已结束');
@@ -812,7 +813,7 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   for (const dead of ['KanbanView', 'WorktreesView', 'NewTaskModal', 'asub-tabs', '并发看板']) {
     assert.ok(!indexSrc.includes(dead), `index.mjs must not reference ${dead}`);
   }
-  for (const id of ['agysub-page-back', 'agysub-page-reprobe', 'agysub-page-dock', 'dockToAuxPane']) {
+  for (const id of ['agysub-page-back', 'agysub-page-home', 'agysub-page-dock', 'dockToAuxPane']) {
     assert.ok(indexSrc.includes(id), `index.mjs must include ${id}`);
   }
   assert.ok(!indexSrc.includes('agysub-page-close'), 'index.mjs must drop duplicate header close button');
@@ -1429,28 +1430,34 @@ test('R9. First UI and contract batch', async t => {
     const field = (view, label) => findAll(view, n => n.props?.rightElement).flatMap(row =>
       findAll(row.props.rightElement, n => n.props['aria-label'] === label))[0];
     const change = (label, value) => field(render(), label).props.onChange({ target: { value } });
+    settingsPage.open('health');
     let view = render();
     assert.ok(byClass(view, 'asub-alert').some(n => n.props['data-tone'] === 'warn' && textOf(n).includes(store.state.tamperedAlert.message)));
     assert.match(textOf(view), /探测失败.*probe transport unavailable/);
+    settingsPage.open('backends');
+    view = render();
     assert.match(textOf(field(view, 'Claude Code 默认模型')), /RPC catalog label/);
     const codexCeiling = field(view, 'OpenAI Codex 权限上限');
     assert.deepEqual(findAll(codexCeiling, n => n.type === 'option').map(n => n.props.value), ['read-only', 'workspace-exec', 'full-access']);
 
+    settingsPage.open('global');
     change('全局权限上限', 'workspace-write');
+    assert.equal(field(render(), '全局默认权限').props.value, 'workspace-write');
+    settingsPage.open('backends');
     view = render();
-    assert.equal(field(view, '全局默认权限').props.value, 'workspace-write');
     assert.equal(field(view, 'OpenAI Codex 默认权限').props.value, 'read-only');
     change('Claude Code 权限上限', 'read-only');
     assert.equal(field(render(), 'Claude Code 默认权限').props.value, 'read-only');
-    change('Claude Code 默认推理档位', 'max');
+    change('Claude Code 默认推理强度', 'max');
     change('Claude Code 默认模型', 'claude-sonnet-5-5');
-    assert.equal(field(render(), 'Claude Code 默认推理档位').props.value, 'high');
+    assert.equal(field(render(), 'Claude Code 默认推理强度').props.value, 'high');
     change('Claude Code 默认模型', 'claude-haiku-4-5');
-    assert.equal(field(render(), 'Claude Code 默认推理档位').props.value, 'low');
+    assert.equal(field(render(), 'Claude Code 默认推理强度').props.value, 'low');
     change('Gemini Desktop 最大并发数', '99');
     assert.equal(field(render(), 'Gemini Desktop 最大并发数').props.value, '99');
     field(render(), 'Gemini Desktop 最大并发数').props.onBlur();
     assert.equal(field(render(), 'Gemini Desktop 最大并发数').props.value, '8');
+    settingsPage.open('global');
     change('Worktree 自动复制依赖文件', 'local.txt, ');
     assert.equal(field(render(), 'Worktree 自动复制依赖文件').props.value, 'local.txt, ');
     change('Worktree 自动复制依赖文件', 'local.txt, config/local.json');
@@ -1466,6 +1473,7 @@ test('R9. First UI and contract batch', async t => {
     shouldFail = false;
     await store.loadProbes(true);
     assert.equal(store.state.probeError, '');
+    settingsPage.open('health');
     assert.match(textOf(render()), /就绪.*v2\.0/);
   });
 
@@ -1499,7 +1507,7 @@ test('R9. First UI and contract batch', async t => {
     const button = (view, label) => findAll(view, n => n.type === UI.Button && textOf(n) === label)[0];
     button(render(), '分支').props.onClick();
     assert.equal(store.calls.length, 0);
-    button(render(), '再次点击沿用上下文分支').props.onClick();
+    button(render(), '再次点击沿用上下文分支确认分支').props.onClick(); // Styles show one of the two labels.
     assert.equal(store.calls[0].method, 'runs.fork');
     await sleep(0);
     session.status = 'running';
@@ -2621,14 +2629,14 @@ test('R15. Batch A: Native UI v7 visual craft, auxByConv isolation & micro-inter
   await t.test('formatModelLabel & normalizeModelId unify catalog display names and fallback safely', () => {
     assert.equal(formatModelLabel('gemini-desktop', 'neon'), 'Neon');
     assert.equal(formatModelLabel('gemini-desktop', 'Neon'), 'Neon');
-    assert.equal(formatModelLabel('gemini-desktop', 'hydrogen-high'), 'Hydrogen High');
+    assert.equal(formatModelLabel('gemini-desktop', 'helium'), 'Helium');
     assert.equal(formatModelLabel('claude', 'claude-opus-5-5'), 'Claude Opus 5.5');
     assert.equal(formatModelLabel('codex', 'gpt-6.2-sol'), 'GPT-6.2 Sol');
     assert.equal(formatModelLabel('claude', 'custom-experimental-model'), 'custom-experimental-model');
     assert.equal(formatModelLabel('gemini-desktop', ''), '');
 
     assert.equal(normalizeModelId('gemini-desktop', 'Neon'), 'neon');
-    assert.equal(normalizeModelId('gemini-desktop', 'Hydrogen High'), 'hydrogen-high');
+    assert.equal(normalizeModelId('gemini-desktop', 'Helium'), 'helium');
     assert.equal(normalizeModelId('gemini-desktop', 'neon'), 'neon');
     assert.equal(normalizeModelId('gemini-desktop', 'custom-v2'), 'custom-v2');
   });
@@ -4403,7 +4411,7 @@ process.stdin.on('end', () => {
         const inputRow = rows.find(row => textOf(row).includes('Input run'));
         const authRow = rows.find(row => textOf(row).includes('Auth run'));
         assert.match(String(inputRow?.props?.title || ''), /需要输入/);
-        assert.match(String(authRow?.props?.title || ''), /需要认证/);
+        assert.match(String(authRow?.props?.title || ''), /需要登录/);
 
         const discard = await client.call('runs.enqueue', { sessionId, prompt: 'discard this' });
         assert.equal((await client.call('runs.queue.cancel', { sessionId, revision: discard.queued.revision })).cancelled, true);

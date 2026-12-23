@@ -843,6 +843,8 @@ export class QuotaGuard {
   scheduleReminder(backend, { nowMs = Date.now() } = {}) {
     const active = this.getActive(backend, nowMs);
     if (!active) return { ok: false, code: 'no-active-cooldown' };
+    // Without a known account the cooldown lives in memory only and has no reminder.
+    if (active.temporary) return { ok: false, code: 'account-unknown' };
     this.cooldowns.get(backend).remindAtMs = active.resetAtMs;
     this._arm(backend, nowMs);
     this._changed();

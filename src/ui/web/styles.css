@@ -8,7 +8,7 @@
   --hover:light-dark(rgb(0 0 0/.04),rgb(255 255 255/.06));
   --press:light-dark(rgb(0 0 0/.07),rgb(255 255 255/.1));
   --foreground:light-dark(#171719,#f2f2f5);
-  --muted-foreground:light-dark(#6e6e73,#98989f);
+  --muted-foreground:light-dark(#626267,#98989f);
   --border:light-dark(#e5e5e8,#2c2c31);
   --border-strong:light-dark(#d2d2d7,#3d3d44);
   --hairline:light-dark(#ededf0,#232327);
@@ -18,7 +18,7 @@
   --tint:light-dark(rgb(0 102 204/.07),rgb(77 163 255/.12));
   --primary-foreground:#ffffff;
   --success:light-dark(#1a8a56,#3ecf8e);
-  --warning:light-dark(#b5651d,#f0a156);
+  --warning:light-dark(#a4570f,#f0a156);
   --error:light-dark(#c93b3b,#f06e6e);
   --accent:var(--secondary);
   --muted:var(--secondary);
@@ -112,7 +112,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   border-radius:9px;
   gap:2px;
 }
-#app :where(:is(.bar,.shade,.settings-index) button:not(.asub-cwd-chip):not(.asub-dialog-close)),.utility{
+#app :where(:is(.bar,.shade) button:not(.asub-cwd-chip):not(.asub-dialog-close)),.utility{
   display:inline-flex;
   align-items:center;
   justify-content:center;
@@ -132,11 +132,11 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   cursor:pointer;
   transition:background-color .14s cubic-bezier(.2,.8,.2,1),color .14s cubic-bezier(.2,.8,.2,1),border-color .14s cubic-bezier(.2,.8,.2,1);
 }
-#app :where(:is(.bar,.shade,.settings-index) button:not(.asub-cwd-chip):not(.asub-dialog-close):hover:not(:disabled)),.utility:hover:not(:disabled){
+#app :where(:is(.bar,.shade) button:not(.asub-cwd-chip):not(.asub-dialog-close):hover:not(:disabled)),.utility:hover:not(:disabled){
   background:var(--hover);
   border-color:var(--border-strong);
 }
-#app :where(:is(.bar,.shade,.settings-index) button:active:not(:disabled)),.utility:active:not(:disabled){
+#app :where(:is(.bar,.shade) button:active:not(:disabled)),.utility:active:not(:disabled){
   background:var(--press);
 }
 #app .bar .tabs button{
@@ -181,21 +181,6 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 }
 #app button:disabled{opacity:.46;cursor:default}
 
-#app .bar .active-runs{
-  flex:none;gap:5px;min-width:24px;min-height:24px;height:24px;padding:0 6px;border:0;border-radius:6px;
-  background:transparent;color:var(--muted-foreground);font-size:12px;font-weight:500;
-  font-variant-numeric:tabular-nums;white-space:nowrap;
-}
-#app .bar .active-runs:hover:not(:disabled){
-  background:var(--hover);border-color:transparent;color:var(--foreground);
-}
-@media(prefers-reduced-motion:reduce){
-  #app .bar .asub-nav-dot{animation:none}
-}
-@media(max-width:458px){
-  #app .bar .active-runs{padding:0 4px;font-size:11.5px}
-  .bar:has(.active-runs) .connection{order:1}
-}
 .connection{
   margin-left:auto;
   display:inline-flex;
@@ -253,7 +238,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   box-shadow:inset 0 0 0 1px var(--border-strong);
 }
 
-#app :is(.bar,.shade,.preferences,.settings-index,.locked,.receipts,.web-help,.alert-banner,.asub-ws-header) :focus-visible,
+#app :is(.bar,.shade,.preferences,.locked,.receipts,.web-help,.alert-banner,.asub-ws-header) :focus-visible,
 #app .bar .tabs button:focus-visible,
 #app summary:focus-visible{
   outline:2px solid transparent;
@@ -268,6 +253,8 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   padding:8px 16px;
   overflow-wrap:anywhere;
 }
+/* Cards bring their own padding and tone. */
+#app .asub-alert [role=alert]{color:inherit;padding:0}
 #app .alert-banner{
   display:flex;
   align-items:center;
@@ -559,42 +546,6 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 #app .asub-native-badge,#app .asub-readonly-bar{background:var(--asub-surface-2)}
 #app .asub-readonly-open-btn{color:var(--foreground)}
 
-/* Full settings page — macOS grouped inset panels, flat hairlines */
-#app .settings-page{flex-direction:row;background:var(--rail)}
-.settings-index{
-  flex:0 0 176px;
-  display:flex;
-  flex-direction:column;
-  padding:20px 12px;
-  gap:2px;
-  border-right:1px solid var(--border);
-  background:var(--rail);
-}
-.settings-index strong{
-  font-size:12px;
-  font-weight:600;
-  color:var(--muted-foreground);
-  padding:4px 10px 10px;
-  letter-spacing:.01em;
-}
-#app .settings-index button{
-  border:none;
-  height:32px;
-  text-align:left;
-  justify-content:start;
-  font-size:13px;
-  padding:0 10px;
-  color:var(--muted-foreground);
-  border-radius:7px;
-}
-#app .settings-index button:hover{background:var(--hover);color:var(--foreground)}
-#app .settings-index button[aria-current]{
-  color:var(--foreground);
-  background:var(--secondary);
-  font-weight:550;
-}
-#app .asub-scroll-page{padding:24px clamp(18px,4vw,52px) 40px;min-width:0}
-#app .asub-container-narrow{max-width:840px;gap:26px}
 #app .asub-settings-sec,#app .asub-advanced-details{scroll-margin-top:20px}
 #app .health-label{display:inline-flex;align-items:center;gap:6px;color:var(--warning);font-weight:550}
 #app .health-label[data-ready=true]{color:var(--success)}
@@ -725,7 +676,6 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
 
 /* Responsive layout: 420px ~ 1440px */
 @media(max-width:920px){
-  .settings-index{display:none}
   #app .asub-settings-sec-head{flex-wrap:wrap}
   #app .asub-ws-header{padding-right:14px;gap:8px}
   #app .asub-ws-scroll{padding:16px 18px 18px}
@@ -742,10 +692,8 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
     box-shadow:var(--asub-shadow-lg);
   }
   #app .bar button{padding:0 10px}
-  #app .asub-setting-row{padding:12px 14px;flex-wrap:wrap;gap:8px}
-  #app .asub-scroll-page{padding:18px 14px 30px}
+  #app .asub-setting-row{flex-wrap:wrap}
   #app .asub-settings-sec-desc{display:none}
-  #app .asub-health-card{padding:13px 14px}
   .preferences{padding:16px 14px 26px}
 }
 @media(max-width:560px){

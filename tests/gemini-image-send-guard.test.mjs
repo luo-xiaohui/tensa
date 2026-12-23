@@ -126,11 +126,11 @@ for (const mode of ['new', 'reply']) {
     assert.equal(h.s.setValueText, 'Inspect images');
   });
 
-  test(`[${label}] 点击前快照读不到输入框值时不误拒（不把未知当成改动）`, async () => {
+  test(`[${label}] 点击前一直读不到输入框的值：之前读得到，就不发送`, async () => {
     const h = makeHarness({ mode, images: 1, noElementsAfterSet: true });
     const res = await h.run();
-    assert.equal(res.ok, true, JSON.stringify(res));
-    assert.equal(h.s.clicked, true);
+    assert.equal(res.code, 'composer-text-changed', JSON.stringify(res));
+    assert.equal(h.s.clicked, false);
   });
 
   test(`[${label}] setValue 前：守卫之后用户新输入草稿，不得覆盖草稿或发送`, async () => {

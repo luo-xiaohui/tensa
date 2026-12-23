@@ -335,7 +335,8 @@ export const RELEASE_STYLES = `
 .asub-release-close:hover{background:var(--asub-hover,color-mix(in srgb,var(--foreground) 5%,transparent));color:var(--foreground)}
 .asub-release-close:focus-visible{outline:none;box-shadow:var(--asub-ring,0 0 0 2px color-mix(in srgb,var(--foreground) 18%,transparent))}
 .asub-release-dialog-warn{margin:10px 0 0;padding:7px 10px;border-radius:8px;font-size:12px;line-height:1.45;background:color-mix(in srgb,var(--asub-ctx-warn,#9a5b00) 9%,transparent);border:1px solid color-mix(in srgb,var(--asub-ctx-warn,#9a5b00) 24%,transparent);overflow-wrap:anywhere}
-.asub-release-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:16px 20px 20px}
+.asub-release-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:16px 20px 20px}
+:root:not(.overlay-scrollbars) .asub-release-body{scrollbar-width:thin}
 .asub-release-groups{display:grid;gap:16px}
 .asub-release-group-head{display:flex;align-items:center;gap:6px;list-style:none;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid var(--asub-hairline-soft,var(--border));background:color-mix(in srgb,var(--foreground) 3%,transparent);color:var(--muted-foreground);font-size:12px;font-weight:500;user-select:none;transition:background-color var(--asub-fast,120ms) var(--asub-ease,ease),color var(--asub-fast,120ms) var(--asub-ease,ease)}
 .asub-release-group-head::-webkit-details-marker{display:none}

@@ -45,12 +45,6 @@ export const MODEL_LABELS = Object.freeze({
   helium: 'Helium',
   'gemini-helium': 'Helium',
   'gemini-4-helium': 'Helium',
-  'hydrogen-high': 'Hydrogen High',
-  'gemini-hydrogen-high': 'Hydrogen High',
-  'gemini-4-hydrogen-high': 'Hydrogen High',
-  hydrogen: 'Hydrogen',
-  'gemini-hydrogen': 'Hydrogen',
-  'gemini-4-hydrogen': 'Hydrogen',
   active: ''
 });
 
@@ -110,6 +104,18 @@ export async function readGeminiAppVersionAsync({ exec = execFileText } = {}) {
     } catch {}
   }
   return '';
+}
+
+/** Reads the version out of `lsappinfo info`. */
+export function runningAppVersion(info) {
+  return /\bpid = [1-9]\d*\b[^\n]*\bVersion="([^"]+)"/.exec(info)?.[1] ?? null;
+}
+
+/** Version of the process that is running. Gemini replaces itself on disk long before it restarts. */
+export async function readRunningGeminiVersion({ exec = execFileText } = {}) {
+  const options = { timeout: 1500, maxBuffer: 64 * 1024 };
+  const [app] = String(await exec('/usr/bin/lsappinfo', ['find', 'bundleid=com.google.GeminiMacOS'], options)).trim().split('\n');
+  return app ? runningAppVersion(await exec('/usr/bin/lsappinfo', ['info', app], options)) || '' : '';
 }
 
 function launcherNotFoundError(launcherAppPath, detail = '') {

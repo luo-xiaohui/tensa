@@ -1,6 +1,6 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { isSensitiveKey, redactText } from './redact.mjs';
+import { isSensitiveEntry, redactText } from './redact.mjs';
 
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_FILES = 2;
@@ -18,7 +18,7 @@ function sanitizeValue(val, depth = 0, seen = new WeakSet()) {
       const out = {};
       for (const [k, v] of Object.entries(val).slice(0, 24)) {
         if (v === undefined) continue;
-        out[k] = isSensitiveKey(k) ? '<redacted>' : sanitizeValue(v, depth + 1, seen);
+        out[k] = isSensitiveEntry(k, v) ? '<redacted>' : sanitizeValue(v, depth + 1, seen);
       }
       return out;
     } finally {

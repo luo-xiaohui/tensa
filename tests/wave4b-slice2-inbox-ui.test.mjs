@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -209,7 +210,8 @@ test('Native handshake gates both RPC methods, picker, and notifications round t
   store.supportsMethod = rpc.supportsMethod;
   const { R, expand } = createMiniReact();
   const UI = createUiKit({ React: R });
-  const { SettingsView } = createSettingsView({ UI, store, pickDirectory: rpc.pickDirectory });
+  settingsPage.open('backends');
+    const { SettingsView } = createSettingsView({ UI, store, pickDirectory: rpc.pickDirectory });
   const render = () => expand(R.createElement(SettingsView));
   const toggle = () => findByTestId(render(), 'agysub-toggle-desktop-notifications');
   const select = () => findByTestId(render(), 'agysub-select-desktop-notifications');
@@ -221,6 +223,7 @@ test('Native handshake gates both RPC methods, picker, and notifications round t
   await new Promise(resolve => setImmediate(resolve));
   await rpc.activateApprovalTarget('g1');
   assert.deepEqual(sent, [[methods[0], {}], [methods[1], { sessionId: 'g1' }]]);
+  settingsPage.open('global');
   assert.equal(toggle().props['aria-checked'], true);
   assert.equal(select().props.value, 'blockers');
   assert.deepEqual(select().children.map(n => n.props.value), ['blockers', 'attention', 'all']);

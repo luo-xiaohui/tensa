@@ -67,6 +67,25 @@ export function unresolved(dir, sessionId, runId) {
   return ['sending','submitted','bound','running','unknown'].includes(item?.phase);
 }
 
+/**
+ * True when nothing of this run got as far as credentials. A turn writes its record before anything else, so a folder
+ * without one belongs to an older version. A record that cannot be read could be this run's and proves nothing.
+ */
+export function neverStarted(root, sessionId, runId) {
+  if (!sessionId || !runId) return false;
+  const dir = join(root, sessionId);
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch (error) { return error?.code === 'ENOENT'; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('turn-')) continue;
+    try {
+      const record = JSON.parse(readFileSync(join(dir, entry.name, 'dispatch.json'), 'utf8'));
+      if (record.runId === runId && (record.phase !== 'prepared' || record.hostMode || record.generation)) return false;
+    } catch (error) { if (error?.code !== 'ENOENT') return false; }
+  }
+  return true;
+}
+
 export function findDispatch(root, sessionId, runId) {
   if (!sessionId) return null;
   const dir = join(root, sessionId);

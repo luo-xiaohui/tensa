@@ -38,7 +38,7 @@ export function _startIsolatedSlotReaper(orch) {
       if (meta.pendingRecovery) {
         // Retry only the durable transition, never signal the process group again.
         void persistRecovery(orch, meta, meta.pendingRecovery, true).catch(err => {
-          process.stderr.write(`[agy-subagents] recovery retry failed for ${runId}: ${err?.code || 'db-error'}\n`);
+          process.stderr.write(`[tensa] recovery retry failed for ${runId}: ${err?.code || 'db-error'}\n`);
         });
         continue;
       }
@@ -335,7 +335,7 @@ export async function _finishOrphanRecovery(orch, staleRuns) {
         await orch.cleanupWorktree({ sessionId, force: false, allowMissingOnly: true });
       } catch (err) {
         if (!['session-busy', 'worktree-reappeared'].includes(err.code)) {
-          process.stderr.write(`[agy-subagents] worktree recovery failed for session=${sessionId}: ${err.code || 'cleanup-error'}\n`);
+          process.stderr.write(`[tensa] worktree recovery failed for session=${sessionId}: ${err.code || 'cleanup-error'}\n`);
         }
       }
     }

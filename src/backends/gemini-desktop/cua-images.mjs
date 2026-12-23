@@ -247,7 +247,7 @@ if (stopControl.test(md)) {
     const fresh = (await activeTask()) ? await readTop() : "";
     idle = !sameTarget(fresh) ? {drift:true} : stopControl.test(fresh) ? null : {md:fresh};
   }
-  if (!idle?.md) return {ok: false, code: "conversation-busy", error: "Conversation is still running", ...(settleMs > 0 ? {busySettled: idle?.drift ? "drift" : "timeout"} : {})};
+  if (!idle?.md) return {ok: false, code: "conversation-busy", phase: "before-send", submitted: false, error: "Conversation is still running", ...(settleMs > 0 ? {busySettled: idle?.drift ? "drift" : "timeout"} : {})};
   md = idle.md;
 }
 if (!replyInput(md)) return checkComposer(md, "reply");
@@ -267,7 +267,7 @@ if (topTitle(comp.md) !== title || (hasAnySelectedAttr(comp.md) && !isSelected(c
   return {ok: false, code: "selection-drifted", error: "Conversation changed while preparing image attach"};
 }
 if (!folderMatches(comp.md, expectedFolder)) return {ok:false,code:'vision-folder-changed',error:'已有其他目录，未粘贴附件'};
-if (stopControl.test(comp.md)) return {ok: false, code: "conversation-busy", error: "Conversation is still running"};
+if (stopControl.test(comp.md)) return {ok: false, code: "conversation-busy", phase: "before-send", submitted: false, folderMutationAttempted: ${Boolean(priorFolder || visionFolder)}, error: "Conversation is still running"};
 if (hasStrayAttachment(comp.md)) return {ok: false, code: "composer-has-attachments", error: "Gemini 会话输入框里已有附件，拒绝混发"};
 const notEmpty = checkComposerEmpty(comp);
 if (notEmpty) return notEmpty;

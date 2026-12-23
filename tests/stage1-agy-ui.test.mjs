@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -291,6 +292,7 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   };
 
   const { SettingsView } = createSettingsView({ UI, store });
+  settingsPage.open('health');
   let tree = expand(R.createElement(SettingsView, {}));
 
   // Health cards order & subtitles
@@ -299,19 +301,23 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
 
   const agyHealth = findByTestId(tree, 'agysub-health-agy');
   assert.match(textOf(agyHealth), /Antigravity CLI/);
-  assert.match(textOf(agyHealth), /无头 CLI · 自动执行 · 完整 Token 遥测/);
+  assert.match(textOf(agyHealth), /Antigravity 的命令行版本/);
   assert.match(textOf(agyHealth), /请先安装并登录 agy/);
   assert.ok(findAll(agyHealth, n => String(n?.props?.className || '').includes('asub-backend-dot') && n?.props?.['data-backend'] === 'agy').length >= 1, 'agy health card should render unified emerald dot');
 
   const geminiHealth = findByTestId(tree, 'agysub-health-gemini-desktop');
-  assert.match(textOf(geminiHealth), /桌面端 Gemini\.app · 需辅助功能与弹窗审批/);
+  assert.match(textOf(geminiHealth), /后台操作 Gemini 桌面应用/);
 
   // Global default backend select includes agy
+  settingsPage.open('global');
+  tree = expand(R.createElement(SettingsView, {}));
   const defaultBackendSelect = findAll(tree, n => n.type === 'select' && n.props.value === 'codex')[0];
   assert.ok(defaultBackendSelect, 'global defaultBackend select should exist');
   const defaultBackendValues = findAll(defaultBackendSelect, n => n.type === 'option').map(o => o.props.value);
   assert.ok(defaultBackendValues.includes('agy'));
 
+  settingsPage.open('backends');
+  tree = expand(R.createElement(SettingsView, {}));
   // Unavailable non-default agy card starts collapsed; installed cards start expanded
   const agyCardCollapsed = findByTestId(tree, 'agysub-backend-card-agy');
   const codexCard = findByTestId(tree, 'agysub-backend-card-codex');
@@ -337,7 +343,7 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   assert.equal(agyModelOptions[1].props.value, 'gemini-3-pro');
 
   // The CLI default offers the full catalog, including none.
-  const agyEffortSelect = findAll(agyCardExpanded, n => n.type === 'select' && n.props['aria-label'] === 'Antigravity CLI 默认推理档位')[0];
+  const agyEffortSelect = findAll(agyCardExpanded, n => n.type === 'select' && n.props['aria-label'] === 'Antigravity CLI 默认推理强度')[0];
   assert.ok(agyEffortSelect, 'agy effort select should exist');
   const agyEffortValues = findAll(agyEffortSelect, n => n.type === 'option').map(o => o.props.value);
   assert.deepEqual(agyEffortValues, ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -354,10 +360,10 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   agyEffortSelect.props.onChange({ target: { value: 'none' } });
   tree = renderSettings();
   const select = label => findAll(tree, n => n.type === 'select' && n.props['aria-label'] === label)[0];
-  assert.equal(select('Antigravity CLI 默认推理档位').props.value, 'none');
+  assert.equal(select('Antigravity CLI 默认推理强度').props.value, 'none');
   select('Antigravity CLI 默认模型').props.onChange({ target: { value: 'gemini-pro-orchestrator' } });
   tree = renderSettings();
-  const disabledEffort = select('Antigravity CLI 默认推理档位');
+  const disabledEffort = select('Antigravity CLI 默认推理强度');
   assert.equal(disabledEffort.props.disabled, true);
   assert.equal(disabledEffort.props.value, '');
   assert.deepEqual(findAll(disabledEffort, n => n.type === 'option').map(textOf), ['当前模型不支持推理档位']);
@@ -382,8 +388,8 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   assert.equal(concurrency().props.value, '3');
   select('Antigravity CLI 默认模型').props.onChange({ target: { value: 'default' } });
   tree = renderSettings();
-  assert.equal(select('Antigravity CLI 默认推理档位').props.disabled, false);
-  assert.equal(select('Antigravity CLI 默认推理档位').props.value, '');
+  assert.equal(select('Antigravity CLI 默认推理强度').props.disabled, false);
+  assert.equal(select('Antigravity CLI 默认推理强度').props.value, '');
 });
 
 test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked menu, permission caption, and gemini-desktop approval text', () => {

@@ -111,7 +111,7 @@ export function buildAgySettings({
     blockedParents.some(path => isSubPath(path, cwd))
   );
   if (!cwdForms.length || blocked) {
-    throw agyError('cwd-blocked-by-guardrail', `Antigravity CLI working directory "${effectiveCwd || ''}" is blocked by agy-subagents guardrail.`);
+    throw agyError('cwd-blocked-by-guardrail', `Antigravity CLI working directory "${effectiveCwd || ''}" is blocked by Tensa guardrail.`);
   }
   assertWebSearchPolicy('agy', permission, allowWebSearch);
   const deny = [

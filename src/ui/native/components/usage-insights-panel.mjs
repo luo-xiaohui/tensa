@@ -1,30 +1,133 @@
 import {
+  PRICE_COLUMNS,
+  TOKEN_PARTS,
+  USAGE_BACKENDS,
   USAGE_INSIGHTS_METHOD,
+  USAGE_METRICS,
+  USAGE_PRICES_METHOD,
   USAGE_RANGE_OPTIONS,
   USAGE_UPGRADE_NOTICE,
-  backendCostLabel,
   backendDisplayName,
-  backendSourceSummary,
-  dailyTrendBars,
+  backendShortName,
+  coverageNote,
+  fmtDuration,
+  fmtMetric,
   fmtPct,
+  fmtPrice,
   fmtTokens,
-  fmtUsd,
-  kpiSummary,
+  groupCells,
+  isPartialCost,
+  modelLabel,
   normalizeUsageDays,
-  supportsUsageInsights
+  sumCells,
+  supportsUsageInsights,
+  usageChart
 } from '../../shared/usage-insights-model.mjs';
+import { fmtRelTime } from '../shared.mjs';
+
+const TABS = Object.freeze([['model', '按模型'], ['backend', '按后端'], ['session', '用量最高的会话'], ['price', '模型单价']]);
 
 export function createUsageInsightsPanel({ R, h, store }) {
-  return function UsageInsightsPanel({ focused = false, onNavigateSession } = {}) {
-    const [expanded, setExpanded] = R.useState(false);
+  const dot = backend => h('i', { className: 'asub-usage-dot', 'data-series': backend, 'aria-hidden': true });
+  const dash = () => h('span', { className: 'asub-usage-na' }, '—');
+
+  function Segments({ label, options, value, onChange, disabled, testId }) {
+    return h('div', { className: 'asub-usage-ranges', role: 'group', 'aria-label': label },
+      ...options.map(([id, text]) => h('button', {
+        key: String(id), type: 'button', className: 'asub-usage-range-btn' + (value === id ? ' is-active' : ''),
+        'aria-pressed': value === id, 'data-testid': `${testId}-${id || 'all'}`, disabled, onClick: () => onChange(id)
+      }, text)));
+  }
+
+  function Chart({ cells, metric, untilMs }) {
+    const [active, setActive] = R.useState(-1);
+    const chart = usageChart(cells, metric, untilMs);
+    if (!chart.bars.length) return null;
+    const every = Math.max(1, Math.ceil(chart.bars.length / 8));
+    const last = chart.bars.length - 1;
+    const peakAt = chart.bars.findIndex(bar => bar.value === chart.peak && chart.peak > 0);
+    const shown = chart.bars[active];
+    const describe = bar => bar.parts.map(p => `${backendShortName(p.backend)} ${fmtMetric(metric, p.value)}`).join('，') || '没有记录';
+    const unit = chart.weekly ? '每周' : '每天';
+    return h('div', { className: 'asub-usage-chart', 'data-testid': 'agysub-usage-trend' },
+      h('div', { className: 'asub-usage-legend', 'data-testid': 'agysub-usage-legend' },
+        h('span', null, `${chart.series.length === 1 ? backendShortName(chart.series[0]) + ' ' : ''}${unit}的${metric === 'tokens' ? ' ' : ''}${USAGE_METRICS[metric]}`),
+        chart.series.length > 1 && h('span', { className: 'asub-usage-legend-items' },
+          chart.series.map(b => h('span', { key: b, className: 'asub-usage-legend-item' }, dot(b), backendShortName(b))))),
+      h('div', { className: 'asub-usage-plot', role: 'group', 'aria-label': `${unit}的${USAGE_METRICS[metric]}`, onMouseLeave: () => setActive(-1) },
+        ...chart.ticks.map(t => h('div', { key: 't' + t.value, className: 'asub-usage-tick', style: { bottom: `${t.pct}%` }, 'aria-hidden': true }, h('span', null, t.label))),
+        h('div', { className: 'asub-usage-bars' }, ...chart.bars.map((bar, i) => h('div', {
+          key: bar.from, className: 'asub-usage-bar-col', 'data-active': active === i || undefined, role: 'img',
+          'aria-label': `${bar.title}：${describe(bar)}`, onMouseEnter: () => setActive(i)
+        },
+          h('div', { className: 'asub-usage-bar', style: { height: `${bar.value / chart.max * 100}%` } },
+            i === peakAt && h('span', { className: 'asub-usage-peak', 'data-testid': 'agysub-usage-peak' }, fmtMetric(metric, bar.value)),
+            bar.parts.toReversed().map(p => h('i', { key: p.backend, className: 'asub-usage-seg', 'data-series': p.backend, style: { flexGrow: p.value } }))),
+          (last - i) % every === 0 && h('span', { className: 'asub-usage-bar-day', 'data-minor': (last - i) / every % 2 === 1 || undefined, 'aria-hidden': true }, bar.label)
+        ))),
+        shown && h('div', {
+          className: 'asub-usage-tip', 'data-testid': 'agysub-usage-tip', 'aria-hidden': true,
+          'data-side': active > last / 2 ? 'left' : 'right', style: { '--at': `${(active + 0.5) / chart.bars.length * 100}%` }
+        },
+          h('b', null, shown.title),
+          shown.parts.length ? shown.parts.map(p => h('span', { key: p.backend }, dot(p.backend), `${backendShortName(p.backend)} ${fmtMetric(metric, p.value)}`))
+            : h('span', null, '没有记录')))
+    );
+  }
+
+  /** Cached input is most of the tokens and the cheapest, so the total alone says little about the bill. */
+  function TokenMix({ total }) {
+    const parts = TOKEN_PARTS.filter(([key]) => total[key] > 0);
+    if (!parts.length) return null;
+    return h('div', { className: 'asub-usage-mix', 'data-testid': 'agysub-usage-mix' },
+      h('div', { className: 'asub-usage-mix-bar', 'aria-hidden': true },
+        ...parts.map(([key]) => h('i', { key, 'data-part': key, style: { flexGrow: total[key] } }))),
+      h('div', { className: 'asub-usage-mix-list' }, ...parts.map(([key, label]) =>
+        h('span', { key }, h('i', { 'data-part': key, 'aria-hidden': true }), label, ' ', h('b', null, fmtTokens(total[key]))))));
+  }
+
+  function Table({ rows, head, name }) {
+    return h('div', { className: 'asub-table-scroll', 'data-testid': 'agysub-usage-table-scroll' },
+      h('table', { className: 'asub-usage-table' },
+        h('thead', null, h('tr', null, h('th', null, head),
+          ...['Token', '费用', '运行', '完成率', '平均耗时'].map(t => h('th', { key: t, className: 'is-num' }, t)))),
+        h('tbody', null, ...rows.map(row => h('tr', { key: row.backend + '|' + row.model, 'data-testid': 'agysub-usage-backend-' + row.backend },
+          h('td', null, dot(row.backend), name(row)),
+          h('td', { className: 'is-num is-strong' }, row.tokens == null ? dash() : fmtTokens(row.tokens)),
+          h('td', { className: 'is-num' }, row.cost == null ? dash() : fmtMetric('cost', row.cost) + (isPartialCost(row) ? '（部分）' : '')),
+          h('td', { className: 'is-num' }, fmtMetric('runs', row.runs)),
+          h('td', { className: 'is-num' }, row.rate == null ? dash() : fmtPct(row.rate)),
+          h('td', { className: 'is-num' }, row.average == null ? dash() : fmtDuration(row.average)))))));
+  }
+
+  function Prices({ pricing, busy, onRefresh, onAuto }) {
+    return h('div', { className: 'asub-usage-prices', 'data-testid': 'agysub-usage-prices' },
+      h('div', { className: 'asub-usage-prices-head' },
+        h('span', null, '单价来自 ', h('a', { href: 'https://models.dev', target: '_blank', rel: 'noreferrer' }, pricing.source), ` · ${fmtRelTime(pricing.updatedAt)}更新`),
+        h('label', null, h('input', { type: 'checkbox', checked: pricing.auto, disabled: busy, onChange: e => onAuto(e.target.checked) }), '每天自动更新'),
+        h('button', { type: 'button', className: 'asub-btn asub-btn-ghost asub-btn-sm', 'data-testid': 'agysub-usage-prices-refresh', disabled: busy, onClick: onRefresh }, busy ? '更新中…' : '立即更新')),
+      pricing.error && h('div', { className: 'asub-usage-error', role: 'alert' }, `${pricing.error} 现在用的是上一份单价。`),
+      h('div', { className: 'asub-table-scroll' }, h('table', { className: 'asub-usage-table' },
+        h('thead', null, h('tr', null, h('th', null, '用过的模型'), ...PRICE_COLUMNS.map(t => h('th', { key: t, className: 'is-num' }, t)))),
+        h('tbody', null, ...pricing.models.map(m => h('tr', { key: m.backend + '|' + m.model },
+          h('td', null, dot(m.backend), modelLabel(m.model),
+            m.pricedAs && m.pricedAs !== m.model && h('small', { className: 'asub-usage-na' }, ` 按 ${m.pricedAs}`)),
+          ...(m.price ? m.price.map((p, i) => h('td', { key: i, className: 'is-num' }, p == null ? dash() : fmtPrice(p)))
+            : [h('td', { key: 'none', className: 'is-num asub-usage-na', colSpan: PRICE_COLUMNS.length }, '没有公开单价，不计费用')])))))));
+  }
+
+  return function UsageInsightsPanel({ onNavigateSession } = {}) {
     const [days, setDays] = R.useState(30);
+    const [backend, setBackend] = R.useState('');
+    const [picked, setPicked] = R.useState('tokens');
+    const [tab, setTab] = R.useState('model');
     const [data, setData] = R.useState(null);
     const [loading, setLoading] = R.useState(false);
+    const [pricingBusy, setPricingBusy] = R.useState(false);
     const [error, setError] = R.useState('');
-    const reqRef = R.useRef(0);
+    const reqRef = R.useRef(0), shownDays = R.useRef(null), pricesAsked = R.useRef(false);
     R.useEffect(() => () => { reqRef.current += 1; }, []);
 
-    const open = Boolean(expanded || focused);
     const supported = supportsUsageInsights(store);
 
     async function load(targetDays = days) {
@@ -34,6 +137,12 @@ export function createUsageInsightsPanel({ R, h, store }) {
         return null;
       }
       const seq = ++reqRef.current;
+      const fail = message => {
+        // The figures on screen still belong to the previous range.
+        if (shownDays.current != null) setDays(shownDays.current);
+        setError(/Unsupported RPC method/i.test(message) ? USAGE_UPGRADE_NOTICE : message);
+        return null;
+      };
       setLoading(true);
       setError('');
       try {
@@ -41,176 +150,117 @@ export function createUsageInsightsPanel({ R, h, store }) {
           ? await store.loadUsageInsights({ days: nextDays })
           : await store.request(USAGE_INSIGHTS_METHOD, { days: nextDays });
         if (seq !== reqRef.current) return null;
-        if (res?.error) {
-          const msg = /Unsupported RPC method/i.test(res.error) ? USAGE_UPGRADE_NOTICE : res.error;
-          setError(msg);
-          return null;
-        }
+        if (res?.error) return fail(res.error);
+        if (res && !Array.isArray(res.cells)) return fail(USAGE_UPGRADE_NOTICE);
         setData(res || null);
+        shownDays.current = nextDays;
+        if (res?.pricing?.auto && res.pricing.stale && !pricesAsked.current) void updatePrices({ refresh: true }, nextDays);
         return res || null;
       } catch (err) {
-        if (seq !== reqRef.current) return null;
-        const raw = err?.message || String(err);
-        setError(/Unsupported RPC method/i.test(raw) ? USAGE_UPGRADE_NOTICE : raw);
-        return null;
+        return seq === reqRef.current ? fail(err?.message || String(err)) : null;
       } finally {
         if (seq === reqRef.current) setLoading(false);
       }
     }
 
-    R.useEffect(() => {
-      if (open && supported && !data && !loading && !error) {
-        void load(days);
+    /** New prices change the figures, so they are read again; a failure only shows on the price tab. */
+    async function updatePrices(params, forDays = shownDays.current ?? days) {
+      pricesAsked.current = true;
+      setPricingBusy(true);
+      try {
+        const { pricing } = await store.request(USAGE_PRICES_METHOD, params);
+        setData(prev => (prev?.pricing ? { ...prev, pricing: { ...prev.pricing, ...pricing } } : prev));
+        if (params.refresh && !pricing.error) await load(forDays);
+      } catch (err) {
+        setData(prev => (prev?.pricing ? { ...prev, pricing: { ...prev.pricing, error: err?.message || '没能更新单价。' } } : prev));
+      } finally {
+        setPricingBusy(false);
       }
-    }, [open, supported]);
-
-    function handleSelectDays(nextDays) {
-      const normalized = normalizeUsageDays(nextDays);
-      setDays(normalized);
-      void load(normalized);
     }
 
-    if (!open) {
-      return h('div', { className: 'asub-usage-collapsed', 'data-testid': 'agysub-usage-panel' },
-        h('span', { className: 'asub-pref-sub' }, '按需聚合跨会话 Token、缓存命中率与已上报费用，展开查看近期用量统计。'),
-        h('button', {
-          type: 'button',
-          className: 'asub-btn asub-btn-ghost asub-btn-sm',
-          'data-testid': 'agysub-usage-expand',
-          onClick: () => setExpanded(true)
-        }, '查看用量洞察')
-      );
-    }
+    R.useEffect(() => {
+      if (supported && !data && !loading && !error) void load(days);
+    }, [supported]);
 
-    const kpis = kpiSummary(data);
-    const byBackend = Array.isArray(data?.byBackend) ? data.byBackend : [];
-    const bars = dailyTrendBars(data?.byDay, 14);
-    const peakBar = bars.reduce((best, bar) => (!best || bar.totalTokens > best.totalTokens ? bar : best), null);
-    const topSessions = Array.isArray(data?.topSessions) ? data.topSessions : [];
-    const hasRuns = Number(data?.totals?.runs || 0) > 0;
+    const all = data?.cells || [];
+    const present = USAGE_BACKENDS.filter(b => all.some(c => c.backend === b));
+    const only = present.includes(backend) ? backend : '';
+    const cells = only ? all.filter(c => c.backend === only) : all;
+    const total = sumCells(cells);
+    // A metric nobody reported cannot be plotted, so the chart falls back to runs.
+    const metric = total[picked] == null ? 'runs' : picked;
+    const untilMs = data?.range?.untilMs || Date.now();
+    const missing = only ? `${backendShortName(only)} 不提供` : '没有后端提供';
+    const list = (...parts) => parts.filter(Boolean).join(' · ');
+    const details = {
+      tokens: total.tokens == null ? missing : list(total.hitRate != null && `缓存命中率 ${fmtPct(total.hitRate)}`, coverageNote(cells, 'tokens')),
+      cost: total.cost == null ? missing : list(isPartialCost(total) ? '有模型没有单价，只算了一部分' : total.estimated > 0 ? '按 API 单价折算' : '后端上报', coverageNote(cells, 'cost')),
+      runs: list(total.rate != null && `完成率 ${fmtPct(total.rate)}`, total.unfinished > 0 && `未完成 ${total.unfinished}`),
+      duration: total.average == null ? '' : `平均每次 ${fmtDuration(total.average)}`
+    };
+    const sessions = (only ? data?.topSessionsByBackend?.[only] : data?.topSessions) || [];
+    const tabs = data?.pricing ? TABS : TABS.filter(([id]) => id !== 'price');
+    const notes = {
+      session: '按 Token 排序，含缓存命中。不提供 Token 的后端按耗时排序，请在上方单独选择。',
+      price: '每百万 Token 的美元价格。没有计入长上下文加价。'
+    };
 
     return h('div', { className: 'asub-usage-panel', 'data-testid': 'agysub-usage-panel' },
       h('div', { className: 'asub-usage-toolbar' },
-        h('div', { className: 'asub-usage-ranges', role: 'group', 'aria-label': '统计时间范围' },
-          ...USAGE_RANGE_OPTIONS.map(opt => h('button', {
-            key: opt.days,
-            type: 'button',
-            className: 'asub-usage-range-btn' + (days === opt.days ? ' is-active' : ''),
-            'aria-pressed': days === opt.days,
-            'data-testid': 'agysub-usage-range-' + opt.days,
-            disabled: loading || !supported,
-            onClick: () => handleSelectDays(opt.days)
-          }, opt.label))
-        ),
+        present.length > 1 && h(Segments, {
+          label: '后端', options: [['', '全部'], ...present.map(b => [b, backendShortName(b)])], value: only, onChange: setBackend, testId: 'agysub-usage-only'
+        }),
+        h('span', { className: 'asub-usage-spacer' }),
+        h(Segments, {
+          label: '统计时间范围', options: USAGE_RANGE_OPTIONS.map(o => [o.days, o.label]), value: days, disabled: loading || !supported,
+          testId: 'agysub-usage-range', onChange: next => { setDays(normalizeUsageDays(next)); void load(next); }
+        }),
         supported && h('button', {
-          type: 'button',
-          className: 'asub-btn asub-btn-ghost asub-btn-sm',
-          'data-testid': 'agysub-usage-refresh',
-          disabled: loading,
-          onClick: () => { void load(days); }
+          type: 'button', className: 'asub-btn asub-btn-ghost asub-btn-sm', 'data-testid': 'agysub-usage-refresh',
+          disabled: loading, onClick: () => { void load(days); }
         }, loading ? '加载中…' : '刷新')
       ),
       !supported && h('div', { className: 'asub-usage-notice', 'data-testid': 'agysub-usage-unsupported' }, USAGE_UPGRADE_NOTICE),
-      error && supported && h('div', { className: 'asub-usage-error', 'data-testid': 'agysub-usage-error' }, error),
-      loading && !data && h('div', { className: 'asub-pref-sub', 'data-testid': 'agysub-usage-loading' }, '正在聚合跨会话用量…'),
-      data && !hasRuns && h('div', { className: 'asub-usage-empty', 'data-testid': 'agysub-usage-empty' }, '所选时间范围内暂无用量记录。'),
-      data && hasRuns && h(R.Fragment, null,
-        h('div', { className: 'asub-usage-kpis', 'data-testid': 'agysub-usage-kpis' },
-          ...kpis.map(item => h('div', {
-            key: item.key,
-            className: 'asub-usage-kpi' + (item.incomplete ? ' is-warn' : ''),
-            'data-testid': 'agysub-usage-kpi-' + item.key
+      error && supported && h('div', { className: 'asub-usage-error', role: 'alert', 'data-testid': 'agysub-usage-error' }, error),
+      loading && !data && h('div', { className: 'asub-pref-sub', 'data-testid': 'agysub-usage-loading' }, '正在统计…'),
+      data && !all.length && h('div', { className: 'asub-usage-empty', 'data-testid': 'agysub-usage-empty' }, '这段时间没有运行记录。'),
+      all.length > 0 && h(R.Fragment, null,
+        h('div', { className: 'asub-usage-kpis', role: 'group', 'aria-label': '图表指标', 'data-testid': 'agysub-usage-kpis' },
+          ...Object.entries(USAGE_METRICS).map(([key, label]) => h('button', {
+            key, type: 'button', className: 'asub-usage-kpi', 'aria-pressed': metric === key, disabled: total[key] == null,
+            'data-testid': 'agysub-usage-kpi-' + key, onClick: () => setPicked(key)
           },
-            h('div', { className: 'asub-usage-kpi-label' }, item.label),
-            h('div', { className: 'asub-usage-kpi-value' }, item.value),
-            h('div', { className: 'asub-usage-kpi-detail' }, item.detail)
-          ))
-        ),
-        byBackend.length > 0 && h('div', { className: 'asub-usage-section', 'data-testid': 'agysub-usage-backends' },
-          h('div', { className: 'asub-usage-section-title' }, '按后端汇总'),
-          h('div', { className: 'asub-table-scroll', 'data-testid': 'agysub-usage-table-scroll' },
-            h('table', { className: 'asub-usage-table' },
-              h('thead', null,
-                h('tr', null,
-                  h('th', null, '后端'),
-                  h('th', { className: 'is-num' }, '运行'),
-                  h('th', { className: 'is-num' }, '总 Token'),
-                  h('th', { className: 'is-num' }, '缓存命中'),
-                  h('th', { className: 'is-num' }, '账单 / 来源')
-                )
-              ),
-              h('tbody', null,
-                ...byBackend.map(row => h('tr', {
-                  key: row.backend,
-                  'data-testid': 'agysub-usage-backend-' + row.backend
+            h('span', { className: 'asub-usage-kpi-label' }, label),
+            h('span', { className: 'asub-usage-kpi-value' }, (key === 'cost' && total.estimated > 0 ? '≈ ' : '') + fmtMetric(key, total[key])),
+            h('span', { className: 'asub-usage-kpi-detail' }, details[key])))),
+        h('div', { className: 'asub-usage-card' },
+          h(Chart, { key: metric + only + days, cells, metric, untilMs }),
+          metric === 'tokens' && h(TokenMix, { total })),
+        h('div', { className: 'asub-usage-tabs', role: 'group', 'aria-label': '明细' },
+          ...tabs.map(([id, text]) => h('button', {
+            key: id, type: 'button', 'aria-pressed': tab === id, 'data-testid': 'agysub-usage-tab-' + id, onClick: () => setTab(id)
+          }, text))),
+        tab === 'price' && data.pricing
+          ? h(Prices, { pricing: data.pricing, busy: pricingBusy, onRefresh: () => { void updatePrices({ refresh: true }); }, onAuto: auto => { void updatePrices({ auto }); } })
+          : tab === 'session'
+            ? h('div', { className: 'asub-usage-sessions', 'data-testid': 'agysub-usage-top-sessions' },
+              ...sessions.map(row => {
+                const title = String(row.title || row.sessionId).replace(/\s+/g, ' ');
+                return h('button', {
+                  key: row.sessionId, type: 'button', className: 'asub-usage-session-row', title,
+                  'data-testid': 'agysub-usage-session-' + row.sessionId, onClick: () => onNavigateSession?.(row.sessionId)
                 },
-                  h('td', null, backendDisplayName(row.backend)),
-                  h('td', { className: 'is-num' }, `${row.runs} / ${row.sessions} 会话`),
-                  h('td', { className: 'is-num' }, fmtTokens(row.totalTokens)),
-                  h('td', { className: 'is-num' }, fmtPct(row.cacheHitRatio)),
-                  h('td', { className: 'is-num' },
-                    h('span', { className: 'asub-usage-cost-cell' }, backendCostLabel(row)),
-                    h('span', { className: 'asub-usage-source-tag' }, backendSourceSummary(row))
-                  )
-                ))
-              )
-            )
-          )
-        ),
-        bars.length > 0 && h('div', { className: 'asub-usage-section', 'data-testid': 'agysub-usage-trend' },
-          h('div', { className: 'asub-usage-section-title' }, `最近每日趋势（${bars.length} 天）`),
-          h('div', { className: 'asub-usage-legend', 'data-testid': 'agysub-usage-legend' },
-            h('span', { className: 'asub-usage-legend-item' },
-              h('i', { className: 'asub-usage-legend-swatch is-total', 'aria-hidden': true }),
-              '总 Token'),
-            h('span', { className: 'asub-usage-legend-item' },
-              h('i', { className: 'asub-usage-legend-swatch is-cache', 'aria-hidden': true }),
-              '缓存命中'),
-            peakBar && peakBar.totalTokens > 0 && h('span', {
-              className: 'asub-usage-legend-peak',
-              'data-testid': 'agysub-usage-peak'
-            }, `峰值 ${fmtTokens(peakBar.totalTokens)}（${peakBar.shortDay}）`)
-          ),
-          h('div', { className: 'asub-usage-bars' },
-            ...bars.map(bar => h('div', {
-              key: bar.day,
-              className: 'asub-usage-bar-col',
-              title: `${bar.day} · ${bar.runs} 次 · ${fmtTokens(bar.totalTokens)} Token · 缓存 ${fmtTokens(bar.cacheReadTokens)}${bar.costUsd > 0 ? ' · ' + fmtUsd(bar.costUsd) : ''}`
-            },
-              h('div', { className: 'asub-usage-bar-track' },
-                h('div', { className: 'asub-usage-bar-fill', style: { height: `${bar.heightPct}%` } },
-                  bar.cachePct > 0 && h('div', { className: 'asub-usage-bar-cache', style: { height: `${bar.cachePct}%` } })
-                )
-              ),
-              h('div', { className: 'asub-usage-bar-day' }, bar.shortDay)
-            ))
-          )
-        ),
-        topSessions.length > 0 && h('div', { className: 'asub-usage-section', 'data-testid': 'agysub-usage-top-sessions' },
-          h('div', { className: 'asub-usage-section-title' }, '高用量会话（Top 10）'),
-          h('div', { className: 'asub-usage-sessions' },
-            ...topSessions.map(row => h('button', {
-              key: row.sessionId,
-              type: 'button',
-              className: 'asub-usage-session-row',
-              'data-testid': 'agysub-usage-session-' + row.sessionId,
-              onClick: () => onNavigateSession?.(row.sessionId)
-            },
-              h('div', { className: 'asub-usage-session-main' },
-                h('span', { className: 'asub-usage-session-title' }, row.title || row.sessionId),
-                h('span', { className: 'asub-usage-session-meta' },
-                  `${backendDisplayName(row.backend)}${row.model ? ' · ' + row.model : ''} · ${row.runs} 次`
-                )
-              ),
-              h('div', { className: 'asub-usage-session-stats' },
-                h('span', { className: 'asub-usage-session-tokens' }, fmtTokens(row.totalTokens)),
-                h('span', { className: 'asub-usage-session-sub' },
-                  `命中 ${fmtPct(row.cacheHitRatio)} · ${row.costUsd != null ? fmtUsd(row.costUsd) : '费用未上报'}`
-                )
-              )
-            ))
-          )
-        )
+                  dot(row.backend),
+                  h('span', { className: 'asub-usage-session-title' }, title),
+                  h('span', { className: 'asub-usage-session-meta' }, `${row.runs} 次 · ${fmtDuration(row.durationMs)}`),
+                  h('span', { className: 'asub-usage-session-tokens' }, row.totalTokens > 0 ? fmtTokens(row.totalTokens) : '—'));
+              }))
+            : h('div', { 'data-testid': 'agysub-usage-backends' }, h(Table, {
+              rows: groupCells(cells, tab === 'backend' ? 'backend' : 'model'), head: tab === 'backend' ? '后端' : '模型',
+              name: row => (tab === 'backend' ? backendDisplayName(row.backend) : modelLabel(row.model))
+            })),
+        h('p', { className: 'asub-usage-note' }, notes[tab]
+          || '“—”表示后端不提供这项数据。费用是按 API 单价折算的参考值，用订阅登录的不会按这个数扣费；Claude 自己上报了费用的，以上报为准。')
       )
     );
   };

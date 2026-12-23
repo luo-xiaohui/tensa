@@ -1,9 +1,11 @@
+import {PLUGIN_VERSION} from '../../shared/release.mjs';
 import {setHostTabTitle} from '../shared/api.mjs';
 import {describeRecoverableError} from '../shared/diagnostics-model.mjs';
 import {createSelection,subscribeInboxTitle} from './selection.mjs';
 import {icon,PanelSettings,SettingsIndex,CopyableCommand,backendLabel} from './navigation.mjs';
 import {createSubmission} from './dispatch.mjs';
 import {createNewRunDialog} from '../shared/new-run-dialog.mjs';
+import {createHomeComposer} from '../shared/home-composer.mjs';
 import {UiPushHub} from '../shared/push-hub.mjs';
 import React, {createElement as h} from 'react';
 import {createRoot} from 'react-dom/client';
@@ -103,6 +105,7 @@ store.hostScoped=embedded;
 const {SubagentWorkspaceView}=createWorkspaceView({UI,Widgets,store,adapter});
 const {SettingsView}=createSettingsView({UI,store,adapter,pickDirectory:embedded?undefined:pickDirectory});
 const NewRunDialog=createNewRunDialog({React});
+const HomeComposer=createHomeComposer({UI,Widgets});
 ensureNativeStyles();
 
 // Legacy alias note: 打开方式：⌘ 空格搜索「Subagents」 -> 搜索「Tensa」
@@ -112,8 +115,6 @@ function resolveOpenCommand(_installDir=store.state.status?.installDir,flag='--o
 }
 function Workbench(){
   useStoreSlices(React, store, ['status']);
-  const activeRuns = store.state.activeRuns || store.state.status?.activeRuns || 0;
-  const [probing,setProbing]=React.useState(false);
   const [display,setDisplay]=React.useState({});
   const [canList,setCanList]=React.useState(!embedded);
   const [help,showHelp]=React.useState(false);
@@ -124,12 +125,12 @@ function Workbench(){
   const [authCopied,setAuthCopied]=React.useState(false);
   const [authCopyFailed,setAuthCopyFailed]=React.useState(false);
   const opener=React.useRef(null);
-  const createButton=React.useRef(null);
   const formGeneration=React.useRef(0);
   const [loadingConfig,loading]=React.useState(false);
   const [newRun,compose]=React.useState(false);
   const [error,setError]=React.useState('');
   const [selection]=React.useState(()=>createSelection({embedded:embedded||location.pathname==='/embed'}));
+  const [homeSignal,goHome]=React.useState(0);
   const [seed,select]=React.useState(selection.initialId);
   const [submission]=React.useState(()=>createSubmission(store));
   const [hostBinding,setHostBinding]=React.useState(()=>embedded?getHostBinding():{hostKind:'',hostConversationId:'',bound:false,ready:true});
@@ -175,16 +176,21 @@ function Workbench(){
       history.replaceState(null,'',url.pathname+url.search);
     }
   }
+  // Leaving settings can be held up by unsaved changes; the way home is remembered until it is settled.
+  const homeAfterSettings=React.useRef(false);
+  function leaveSettings(){
+    changeTab(false);
+    if(homeAfterSettings.current)goHome(n=>n+1);
+    homeAfterSettings.current=false;
+  }
   function returnToSessions(){
-    if(!settings)return;
+    if(!settings){goHome(n=>n+1);return;}
     if(guard.current)guard.current();
-    else changeTab(false);
+    else leaveSettings();
   }
-  async function reprobe(){
-    setProbing(true);
-    try{await store.loadProbes(true);}catch{}finally{setProbing(false);}
-  }
+  // A blank task starts on the home page; the dialog is for prepared drafts such as recovery or cross review.
   function openForm(draft={}){
+    if(!Object.keys(draft||{}).length){goHome(n=>n+1);return;}
     opener.current=document.activeElement;
     const generation=++formGeneration.current;
     loading(true);
@@ -196,7 +202,7 @@ function Workbench(){
     formGeneration.current++;
     compose(false);setError('');
     const back=opener.current;
-    setTimeout(()=>{(back?.isConnected?back:createButton.current)?.focus?.();});
+    setTimeout(()=>{(back?.isConnected?back:document.querySelector('[data-testid="agysub-new-run-btn"]'))?.focus?.();});
   }
   React.useEffect(()=>{
     const stopTitle = !embedded && location.pathname !== '/embed' ? subscribeInboxTitle(store, setHostTabTitle) : null;
@@ -213,7 +219,7 @@ function Workbench(){
         setAuthCopyFailed(false);
         setStatus('已连接');
         void store.loadStatus().then(s=>{
-          if(generation===token)setStatus(embedded?'当前宿主':s?.standalone?'独立后台':'内置连接');
+          if(generation===token)setStatus(embedded?'全部对话':s?.standalone?'独立后台':'内置连接');
         }).catch(()=>{});
         if (!embedded) {
           void store.loadSettings().catch(()=>{});
@@ -277,6 +283,7 @@ function Workbench(){
     },store);
     return ()=>{generation++;hub.dispose();stop?.();stopTitle?.();};
   },[]);
+  const connection={text:status,ok:['独立后台','内置连接','已连接'].includes(status)};
   const drafts=submission.unconfirmed();
   const openCmd=resolveOpenCommand();
   const chooseFolder=embedded?null:async()=>{
@@ -285,28 +292,18 @@ function Workbench(){
     return path||'';
   };
   return h(React.Fragment,null,
-    h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':embedded},
+    (embedded||!canList)&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':embedded},
       h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa')),
       h('div',{className:'tabs',role:'tablist','aria-label':'主视图切换'},
-        h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?'返回会话':'会话',onClick:returnToSessions},icon('chat',14),'会话'),
+        h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?'返回会话':'会话',title:settings?undefined:'会话列表',onClick:returnToSessions},icon('chat',14),'会话'),
         h('button',{type:'button',role:'tab','aria-selected':settings,onClick:()=>changeTab(true)},icon('settings',14),'设置')),
-      !embedded && activeRuns > 0 && h('button',{
-        type:'button',
-        className:'active-runs',
-        'data-testid':'agysub-web-active-badge',
-        title:`${activeRuns} 个子智能体运行中`,
-        'aria-label':`${activeRuns} 个子智能体运行中`,
-        onClick:returnToSessions
-      },h('span',{className:'asub-nav-dot','aria-hidden':true}),String(activeRuns)),
       embedded && hostBinding.bound && !['无访问权限','读取失败','请重新打开工作台','正在重连'].includes(status)
         ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':'会话范围','data-testid':'agysub-embedded-scope'},
             h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},'本对话'),
-            h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'本宿主全部'))
-        : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','当前宿主'].includes(status)},status),
+            h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'全部'))
+        : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},status),
       embedded && display.fullscreen && h('button',{type:'button',className:'compact',title:display.expanded?'收起':'展开','aria-label':display.expanded?'收起':'展开',onClick:()=>expand().catch(()=>showHelp(true))},icon(display.expanded?'close_fullscreen':'open_in_full',15)),
-      embedded&&h('button',{type:'button',className:'compact',title:'网页版','aria-label':'网页版','aria-expanded':help,onClick:()=>showHelp(!help)},icon('external',15)),
-      !embedded&&settings&&h('button',{type:'button',disabled:probing,onClick:reprobe},icon('refresh',14),probing?'探测中…':'重新探测'),
-      !embedded&&canList&&!settings&&!adapter.readOnly&&h('button',{type:'button',className:'primary',ref:createButton,onClick:()=>openForm()},icon('add',14),'新建')),
+      embedded&&h('button',{type:'button',className:'compact',title:'网页版','aria-label':'网页版','aria-expanded':help,onClick:()=>showHelp(!help)},icon('external',15))),
     !embedded&&(authError>0||streamDisconnected)&&(()=>{
       const errCard=describeRecoverableError(
         authError===403
@@ -354,9 +351,14 @@ function Workbench(){
       ...drafts.map((draft,i)=>h('button',{type:'button',key:i,onClick:()=>openForm(draft)},
         '恢复填写 · '+backendLabel(draft.backend)+' · '+String(draft.prompt||'').slice(0,28)))),
     h('section',{className:'view',hidden:settings||!canList},h(SubagentWorkspaceView,{
-      visible:!settings&&canList,initialSessionId:seed,
+      visible:!settings&&canList,initialSessionId:seed,homeSignal,
+      renderHome:!embedded&&!adapter.readOnly?extra=>h(HomeComposer,{
+        store,surface:'web',submission,pickDirectory:chooseFolder,canSubmit:canList,...extra,
+        onSubmitted:result=>{if(result?.sessionId)select(result.sessionId);},onRefreshError:setError
+      }):null,
+      shellNav:embedded?null:{onSettings:()=>changeTab(true),status:connection},
       onOpenNewRunDraft:!embedded&&canList&&!adapter.readOnly?openForm:undefined,
-      onSelectionChange:id=>{selection.remember(id);if(id)select(id);},
+      onSelectionChange:id=>{selection.remember(id);select(id||'');},
       conversationId:embedded?(embeddedScope==='session'&&hostBinding.bound?hostBinding.hostConversationId:''):adapter.currentConversationId(),
       embeddedScope:embedded?embeddedScope:undefined,
       embeddedBound:embedded?hostBinding.bound:false,
@@ -365,7 +367,11 @@ function Workbench(){
       dialogOpen:Boolean(!embedded&&newRun&&canList)
     })),
     settings&&(embedded?h(PanelSettings,{mark:h(UI.Icon,{name:'subagents',size:19}),send,openSettings:canOpenSettings()?openSettings:null}):
-      h('section',{className:'view asub-page settings-page'},h(SettingsIndex),h(SettingsView,{onBack:()=>changeTab(false),onNavigateSession:sid=>{if(sid){select(sid);selection.remember(sid);}changeTab(false);},registerBackGuard:f=>{guard.current=f;}}))),
+      h('section',{className:'view asub-page settings-page'},
+        h(SettingsIndex,{brandIcon:h(UI.Icon,{name:'subagents',size:18}),onBack:returnToSessions,
+          onHome:()=>{homeAfterSettings.current=true;returnToSessions();},
+          status:{text:connection.ok?`v${PLUGIN_VERSION}`:connection.text,ok:connection.ok}}),
+        h(SettingsView,{onBack:leaveSettings,onCancelLeave:()=>{homeAfterSettings.current=false;},onNavigateSession:sid=>{if(sid){select(sid);selection.remember(sid);}changeTab(false);},registerBackGuard:f=>{guard.current=f;}}))),
     !embedded&&newRun&&canList&&h(NewRunDialog,{
       store,
       surface:'web',

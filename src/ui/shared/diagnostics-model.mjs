@@ -445,7 +445,7 @@ function checkActionHint(key, c, ok) {
   if (key === 'nativeBinary') return '请重新安装或修复原生桌面辅助组件';
   if (key === 'accessibility') {
     return c.axTrusted === false
-      ? '请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Tensa'
+      ? '请在「系统设置 → 隐私与安全性 → 辅助功能」中打开 node（Tensa 的后台进程）的开关'
       : '请确认目标应用窗口已打开并重新探测';
   }
   return '';
@@ -548,7 +548,7 @@ export function geminiChecks(probe) {
       detail: hostDetails.summary,
       meta: '',
       hint: ok ? '' : (macHost.mode === 'builtin' && macHost.armed === false
-        ? '请在下方「高级 · MCP 与兼容配置」完成桥接验证'
+        ? '请在下方 Gemini 的「高级 → Gemini.app MCP 扩展接入配置」里完成桥接验证'
         : '请检查本机 MCP 主机状态并重新探测')
     });
   }

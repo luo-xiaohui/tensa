@@ -41,7 +41,7 @@ export function verifyNativeHelper(helperPath, { sourcePath = nativeHelperSource
   verifyCache.set(key, { sig, result });
   if (!result.ok && result.reason !== 'missing' && !warned.has(key + sig)) {
     warned.add(key + sig);
-    console.warn(`[agy-subagents] Refusing native helper ${helperPath} (${result.reason}); using cua-driver. Rebuild with swiftc (npm run build).`);
+    console.warn(`[tensa] Refusing native helper ${helperPath} (${result.reason}); using cua-driver. Rebuild with swiftc (npm run build).`);
   }
   return result;
 }

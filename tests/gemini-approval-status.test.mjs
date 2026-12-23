@@ -90,7 +90,7 @@ async function approvalFixture(t, sidebar, inspect, desktopNotificationsManaged 
   const statuses = [];
   const notices = [];
   const calls = { sidebar: 0, inspect: [] };
-  let locked = false;
+  let locked = false, replied = false;
   const watcher = new EventEmitter();
   watcher.close = () => {};
   const watchStarted = Promise.withResolvers();
@@ -102,9 +102,10 @@ async function approvalFixture(t, sidebar, inspect, desktopNotificationsManaged 
     notify: (...args) => notices.push(args),
     driver: {
       async dispatchNewTask() { return { ok: true, submitted: true, convId: 'conv-own', started: true }; },
-      async replyToConversation() { return { ok: true, submitted: true }; },
+      async replyToConversation() { replied = true; return { ok: true, submitted: true }; },
       async stopConversation() { return { ok: true, stopped: true }; },
-      async getSidebar() { calls.sidebar += 1; return sidebar(); },
+      // Before the reply goes out the conversation is idle.
+      async getSidebar() { if (!replied) return [{ convId: 'conv-own', status: 'Ready' }]; calls.sidebar += 1; return sidebar(); },
       async inspectConversation(args) { calls.inspect.push(args); return inspect(args); }
     },
     adminClient: {

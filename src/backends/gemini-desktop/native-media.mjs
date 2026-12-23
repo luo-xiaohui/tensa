@@ -140,6 +140,7 @@ export async function runNativeMediaTransaction({
   clearCachedWindowIfLost,
   snapshotUnlocked,
   nativeSend,
+  onFolder = null,
   isFallbackSafe,
   formatNativeNeverError,
   fallbackPolicy,
@@ -150,13 +151,14 @@ export async function runNativeMediaTransaction({
 }) {
   const {
     convId = '',
-    text,
     expectedTitle = '',
     shortTag = '',
     taskRoot = '',
     modelLabel = '',
-    images = [],
     visionFolder = '',
+    connectFolders = null,
+    resolveDelivery = null,
+    reselectFolder = false,
     priorFolder = '',
     keepFolder = '',
     requireVisionFolder = false,
@@ -166,22 +168,36 @@ export async function runNativeMediaTransaction({
     onStatus = null
   } = args;
 
+  let { text, images = [] } = args;
   const lockSignal = mode === 'reply' ? (queueSignal ?? signal) : signal;
-  const connectFolder = folderPath(visionFolder || keepFolder);
+  // `connectFolders` lists acceptable workspace folders. The helper reports which one it connected.
+  const candidates = Array.isArray(connectFolders) ? connectFolders.map(folderPath) : null;
+  let connectFolder = folderPath(visionFolder || keepFolder);
   const previous = mode === 'reply' ? folderPath(priorFolder || keepFolder) : '';
   const requireFolder = Boolean(requireVisionFolder || keepFolder);
   const tx = createMediaTxState();
 
-  if ((priorFolder && !previous) || (keepFolder && !sameFolder(previous, connectFolder))) {
+  if ((priorFolder && !previous) || (keepFolder && !sameFolder(previous, connectFolder)) || candidates?.some(path => !path)) {
     return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '目录与会话绑定路径不符。' } };
   }
 
-  const outcome = await locked(lockSignal, async st => {
+  // Folders this task selected on the blank new-chat page. Left there, they would block every later task.
+  // Filled only from the helper's receipt: without one the folder may be the user's own.
+  let leftover = [], usedWindow = null;
+  const dropLeftover = async err => {
+    if (!leftover.length || tx.submitted || tx.submissionUnconfirmed || err?.submissionUnconfirmed || tx.pasteAttempted) return;
+    // The helper only acts on an empty new-chat page whose folder matches.
+    await run('detach-folder', { ...windowTargetPayload(usedWindow), mode: 'new', folders: leftover, allowFocus: false },
+      { timeoutMs: 15_000, signal: null }).catch(() => {});
+  };
+
+  const transact = async st => {
     if (mode === 'reply') args.checkBeforeFollowup?.();
     await runtime.ensureIpPreflight();
     if (signal?.aborted) throw decorateAbort(abortError(`Cancelled before Gemini native ${mode}`), tx);
 
-    const win = await resolveWindow({ launchIfMissing: true, autoLaunch, signal, onStatus });
+    const findWindow = () => resolveWindow({ launchIfMissing: true, autoLaunch, signal, onStatus });
+    let win = await findWindow();
     if (!win) {
       return isZeroMutationTx(tx) ? { fallback: true } : {
         res: {
@@ -196,15 +212,15 @@ export async function runNativeMediaTransaction({
       };
     }
 
-    const windowVersion = runtime.cachedWindowVersion;
+    usedWindow = win;
+    let windowVersion = runtime.cachedWindowVersion;
     if ((visionFolder || keepFolder) && !connectFolder) {
       return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '需要完整的目录路径。' } };
     }
     // Phase 1: prepare
     const context = dispatchContext.getStore();
     let prep;
-    try {
-      prep = await run('prepare', {
+    const prepare = () => run('prepare', {
         ...windowTargetPayload(win),
         mode,
         model: mode === 'new' ? (modelLabel || '') : '',
@@ -216,8 +232,21 @@ export async function runNativeMediaTransaction({
         taskRoot: taskRoot || '',
         priorFolder: previous,
         connectFolder,
+        ...(candidates && !keepFolder ? { connectFolders: candidates, reselectFolder } : {}),
         requireFolder
-      }, { timeoutMs: PREPARE_TIMEOUT_MS, signal });
+        // Interrupting a folder selection would lose the receipt that tells whose folder is connected.
+      }, { timeoutMs: PREPARE_TIMEOUT_MS, signal: candidates ? null : signal });
+    try {
+      prep = await prepare();
+      // Gemini was reopened since the last task: the remembered window is gone and nothing was touched.
+      if (!prep?.ok && prep?.uiMutated === false && clearCachedWindowIfLost(prep, win) && !signal?.aborted) {
+        const fresh = await findWindow().catch(() => null);
+        if (fresh) {
+          win = usedWindow = fresh;
+          windowVersion = runtime.cachedWindowVersion;
+          prep = await prepare();
+        }
+      }
     } catch (err) {
       // If a relay prepare lost its receipt (abort / timeout / exit), conservatively assume
       // the folder may have been attached so relaySession never prematurely releases the slot.
@@ -248,6 +277,9 @@ export async function runNativeMediaTransaction({
     }
 
     absorbTxState(tx, prep);
+    if (mode === 'new' && candidates && prep?.folderSelectionAttempted === true) {
+      leftover = [prep.selectedFolder || prep.connectedFolder].filter(Boolean);
+    }
     if (!prep?.ok) clearCachedWindowIfLost(prep);
 
     if (context?.relay && (prep?.folderConnected || prep?.folderMutationAttempted || prep?.folderSelectionAttempted)) {
@@ -261,6 +293,9 @@ export async function runNativeMediaTransaction({
     if (prep?.ok === true) {
       visionConnected = Boolean(prep.folderConnected);
       const reported = prep.connectedFolder || '';
+      if (candidates && !keepFolder) {
+        connectFolder = candidates.find(path => isAbsolute(reported) && sameFolder(folderPath(reported), path)) || '';
+      }
       const selected = prep.folderSelectionAttempted === true;
       // Only a fresh exact-path selection or the verified prior binding can establish the path.
       const matches = !reported || (isAbsolute(reported)
@@ -342,6 +377,13 @@ export async function runNativeMediaTransaction({
         }
       };
     }
+
+    // Remember it before anything can stop this task.
+    onFolder?.(connectedFolder);
+    args.onFolder?.(connectedFolder, { menuRows: prep?.folderMenuRows });
+    if (signal?.aborted) throw decorateAbort(abortError('Cancelled after Gemini native prepare'), tx);
+    // The message, the task brief and the images depend on what was really connected.
+    if (resolveDelivery) ({ text, images } = await resolveDelivery(connectedFolder));
 
     // Phase 2: per-image paste-image under PasteboardGuard lease
     let baselineAttachments = Number.isFinite(prep?.baselineAttachments) ? prep.baselineAttachments : 0;
@@ -473,7 +515,10 @@ export async function runNativeMediaTransaction({
       throw decorateAbort(abortError('Cancelled before Gemini native Send'), tx);
     }
 
-    const sendText = visionConnected && expectFolder && !String(text || '').includes('图片目录已连接')
+    // The answer may have arrived while the page was being prepared.
+    if (mode === 'reply') args.checkBeforeFollowup?.();
+
+    const sendText = visionConnected && expectFolder && !candidates && !String(text || '').includes('图片目录已连接')
       ? `${text}${VISION_FOLDER_PROMPT_SUFFIX}`
       : text;
 
@@ -585,6 +630,16 @@ export async function runNativeMediaTransaction({
       runtime.cachedWindow = { ...win };
     }
     return { res: buildResult() };
+  };
+  const outcome = await locked(lockSignal, async st => {
+    try {
+      const out = await transact(st);
+      if (!out.res?.ok) await dropLeftover(out.res);
+      return out;
+    } catch (err) {
+      await dropLeftover(err);
+      throw err;
+    }
   }).catch(err => {
     if (!tx.pasteAttempted || err?.submissionUnconfirmed) throw err;
     return { res: {
@@ -593,11 +648,18 @@ export async function runNativeMediaTransaction({
     } };
   });
   const receipt = outcome.res;
+  // A later step reports only itself, so a refusal is completed with what the whole transaction touched.
+  if (receipt && !receipt.ok) {
+    for (const flag of ['navigationAttempted', 'folderMutationAttempted', 'folderSelectionAttempted', 'pasteAttempted']) if (tx[flag]) receipt[flag] = true;
+  }
   if (!receipt?.ok && !receipt?.submissionUnconfirmed &&
       (tx.pastedCount > 0 || receipt?.pasteState === 'unknown')) {
     return { res: { ...receipt, ok: false, causeCode: receipt?.code, code: 'composer-cleanup-required',
       pastedCount: tx.pastedCount, pasteAttempted: true, uiMutated: true, fallbackSafe: false,
-      error: '输入框可能残留图片，请手动检查并清理附件后重试。' } };
+      // Send is a later step of this same transaction and was never reached.
+      ...(!tx.submitted && !tx.submissionUnconfirmed && { submitted: false }),
+      error: `${receipt?.name === 'AbortError' ? '任务已取消' : tx.pastedCount < (images?.length ?? 0)
+        ? `第 ${tx.pastedCount + 1} 张图片没有确认贴上（${receipt?.code || '原因不明'}）` : `图片已贴上，但没有发送（${receipt?.code || '原因不明'}）`}。输入框可能残留图片，请手动检查并清理附件后重试。` } };
   }
   return outcome;
 }

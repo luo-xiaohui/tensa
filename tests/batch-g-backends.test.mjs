@@ -606,6 +606,7 @@ test('G-B5: DEPRECATED_SETTING_KEYS is frozen and legacy autoApprovePopups setti
   const legacy = createDefaultSettings();
   legacy.platforms['gemini-desktop'].autoApprovePopups = true;
   legacy.platforms['gemini-desktop'].managedWriteGuard = true;
+  legacy.global.permissionCeiling = 'full-access';
   writeFileSync(file, JSON.stringify(legacy));
   const store = new SettingsStore(file);
   assert.equal(store.tamperedAlert, null);

@@ -70,7 +70,7 @@ export function checkProtectedPath(targetPath, policy, { write = false, search =
   const denied = path => ({
     blocked: true,
     canonical,
-    reason: `Access to protected path "${path}" is blocked by agy-subagents guardrail.`
+    reason: `Access to protected path "${path}" is blocked by Tensa guardrail.`
   });
   const source = (policy.readOnlyAllowedRoots || []).find(root => within(targets, root));
   const worktree = within(targets, policy.allowedWorktreeRoot);
@@ -123,7 +123,7 @@ export function createGuardPolicy({ paths, pluginRoot, permission, effectiveCwd,
   const cwdForms = pathForms(effectiveCwd);
   const cwd = cwdForms[0];
   const cwdBlocked = reason => Object.assign(new Error(
-    `Claude working directory "${cwd || ''}" is blocked by agy-subagents guardrail${reason}.`
+    `Claude working directory "${cwd || ''}" is blocked by Tensa guardrail${reason}.`
   ), { code: 'cwd-blocked-by-guardrail' });
   if (!cwd) throw cwdBlocked(' because an explicit working directory is required');
   const configuredSource = within(cwdForms, pluginRoot);

@@ -1,3 +1,4 @@
+import { effortOptionLabel } from '../../shared/model-catalog.mjs';
 import { describeBackendTrafficLight, isActiveCooldown } from './attention-inbox.mjs';
 import { describeRecoverableError } from './diagnostics-model.mjs';
 import {
@@ -23,14 +24,6 @@ import {
 } from '../web/dispatch-form.mjs';
 
 const CUSTOM_MODEL_SENTINEL = '__custom__';
-const EFFORT_LABELS = Object.freeze({
-  low: '\u4f4e (low)',
-  medium: '\u4e2d (medium)',
-  high: '\u9ad8 (high)',
-  xhigh: '\u6781\u9ad8 (xhigh)',
-  max: '\u6700\u5927 (max)'
-});
-
 function basenameOf(p) {
   const parts = String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
   return parts.at(-1) || String(p || '');
@@ -79,13 +72,11 @@ export function parseConversationIdFromPath(returnPath) {
 }
 
 /**
- * Shared "New Session" dialog used in both Web Console and Native `/subagents`.
- * Accepts `{ React }` so Native builds reuse the host's React instance.
+ * All state and rules for composing a new run. The dialog and the home page only render it,
+ * so both offer the same choices and send the same request.
  */
-export function createNewRunDialog({ React }) {
-  const h = React.createElement;
-
-  return function NewRunDialog({
+export function createNewRunForm({ React }) {
+  return function useNewRunForm({
     store,
     surface = 'web',
     embedded = false,
@@ -98,7 +89,8 @@ export function createNewRunDialog({ React }) {
     onClose,
     onSubmitted,
     onRefreshError,
-    storage
+    storage,
+    autoFocus = true
   }) {
     const [, setStoreTick] = React.useState(0);
     const config = store?.state?.settings || null;
@@ -248,7 +240,7 @@ export function createNewRunDialog({ React }) {
     // Focus first interactive element on mount
     React.useEffect(() => {
       const box = dialogRef.current;
-      if (!box) return;
+      if (!autoFocus || !box) return;
       const focusable = box.querySelector?.('select,input,textarea,button');
       focusable?.focus?.();
     }, []);
@@ -447,6 +439,127 @@ export function createNewRunDialog({ React }) {
       }
     }
 
+    function chooseBackend(next, model = '') {
+      touchedRef.current.backend = true;
+      if (model) touchedRef.current.model = true;
+      const nextProfile = backendProfile(config, next);
+      const nextModel = nextProfile.modelOverride ? model : '';
+      setBackend(next);
+      setModelSelect(nextModel);
+      setCustomModel('');
+      setEffort('');
+      const explicitPerm = draft?.lockPermission
+        ? (draft?.permission || 'read-only')
+        : (touchedRef.current.permission || draft?.permission ? permission : undefined);
+      const nextPerm = initialPermission(nextProfile, explicitPerm);
+      setPermission(nextPerm);
+      setAllowWebSearch(false);
+      scheduleReceiptCheck({ backend: next, permission: nextPerm, model: nextModel, effort: '' });
+    }
+
+    function chooseHost(value) {
+      const next = writeRememberedHostKind(value, storage);
+      setHostKind(next);
+      scheduleReceiptCheck({ hostKind: next });
+    }
+
+    function chooseModel(next) {
+      touchedRef.current.model = true;
+      setModelSelect(next);
+      if (next !== CUSTOM_MODEL_SENTINEL) setCustomModel('');
+      const nextModel = next === CUSTOM_MODEL_SENTINEL ? customModel.trim() : next;
+      const nextEfforts = effortOptionsForModel(catalog, backend, nextModel, profile.model);
+      if (!nextEfforts.includes(effort)) setEffort('');
+      scheduleReceiptCheck({ model: nextModel });
+    }
+
+    function editCustomModel(next) {
+      touchedRef.current.model = true;
+      setCustomModel(next);
+      scheduleReceiptCheck({ model: next.trim() });
+    }
+
+    function chooseEffort(next) {
+      touchedRef.current.effort = true;
+      setEffort(next);
+      scheduleReceiptCheck({ effort: next });
+    }
+
+    function chooseCwd(next) {
+      touchedRef.current.cwd = true;
+      setCwd(next);
+      scheduleReceiptCheck({ cwd: next });
+    }
+
+    function choosePermission(next) {
+      if (lockedPermSupported) return;
+      touchedRef.current.permission = true;
+      setPermission(next);
+      if (!canAllowWebSearch(backend, next)) setAllowWebSearch(false);
+      scheduleReceiptCheck({ permission: next });
+    }
+
+    function toggleWorktree(next) {
+      setWorktree(next);
+      scheduleReceiptCheck({ worktree: next });
+    }
+
+    function toggleWebSearch(next) {
+      setAllowWebSearch(next);
+      scheduleReceiptCheck({ allowWebSearch: next });
+    }
+
+    function toggleLinkConversation(next) {
+      setLinkConversation(next);
+      scheduleReceiptCheck({ linkConversation: next });
+    }
+
+    function editPrompt(next) {
+      setPrompt(next);
+      scheduleReceiptCheck({ prompt: next });
+    }
+
+    return {
+      backend, backendInfo, choices, profile, traffic, touchedRef,
+      hostKind, linkConversation, showLinkConv,
+      modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
+      effortOptions, effectiveEffort,
+      cwd, recentWorkspaces, firstRecentPath,
+      effectivePermission, permissionNote, lockedPermSupported, lockPermissionDowngraded,
+      worktree, allowWebSearch, showWebSearch, prompt,
+      pending, picking, error, matchedReceipt, changedDraft, effectiveLoadingConfig,
+      canClearBackendCooldown, clearingCooldown, handleClearBackendCooldown,
+      dialogRef, formRef, cwdInputRef, promptInputRef,
+      chooseBackend, chooseHost, chooseModel, editCustomModel, chooseEffort, chooseCwd, choosePermission,
+      toggleWorktree, toggleWebSearch, toggleLinkConversation, editPrompt, handlePickDirectory, handleSubmit
+    };
+  };
+}
+
+/**
+ * "New session" dialog for prepared drafts (recovery, cross review, trial run) in the Web Console
+ * and Native `/subagents`. Accepts `{ React }` so Native builds reuse the host's React instance.
+ */
+export function createNewRunDialog({ React }) {
+  const h = React.createElement;
+  const useNewRunForm = createNewRunForm({ React });
+
+  return function NewRunDialog(props) {
+    const { embedded = false, draft = null, pickDirectory = null, canSubmit = true, onClose } = props;
+    const {
+      backend, backendInfo, choices, profile, traffic, touchedRef,
+      hostKind, linkConversation, showLinkConv,
+      modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
+      effortOptions, effectiveEffort,
+      cwd, recentWorkspaces, firstRecentPath,
+      effectivePermission, permissionNote, lockedPermSupported, lockPermissionDowngraded,
+      worktree, allowWebSearch, showWebSearch, prompt,
+      pending, picking, error, matchedReceipt, changedDraft, effectiveLoadingConfig,
+      canClearBackendCooldown, clearingCooldown, handleClearBackendCooldown,
+      dialogRef, formRef, cwdInputRef, promptInputRef,
+      chooseBackend, chooseHost, chooseModel, editCustomModel, chooseEffort, chooseCwd, choosePermission,
+      toggleWorktree, toggleWebSearch, toggleLinkConversation, editPrompt, handlePickDirectory, handleSubmit
+    } = useNewRunForm(props);
     const hostNote = HOST_NOTES[hostKind] || HOST_NOTES.workbench;
 
     return h('div', {
@@ -505,22 +618,7 @@ export function createNewRunDialog({ React }) {
             h('select', {
               name: 'backend',
               value: backend,
-              onChange: e => {
-                const next = e.target.value;
-                touchedRef.current.backend = true;
-                setBackend(next);
-                setModelSelect('');
-                setCustomModel('');
-                setEffort('');
-                const nextProfile = backendProfile(config, next);
-                const explicitPerm = draft?.lockPermission
-                  ? (draft?.permission || 'read-only')
-                  : (touchedRef.current.permission || draft?.permission ? permission : undefined);
-                const nextPerm = initialPermission(nextProfile, explicitPerm);
-                setPermission(nextPerm);
-                setAllowWebSearch(false);
-                scheduleReceiptCheck({ backend: next, permission: nextPerm, model: '', effort: '' });
-              }
+              onChange: e => chooseBackend(e.target.value)
             }, ...choices.map(c =>
               h('option', { key: c.key, value: c.key, disabled: !c.enabled }, c.enabled ? c.label : `${c.label}\uff08\u5df2\u505c\u7528\uff09`)
             )),
@@ -535,11 +633,7 @@ export function createNewRunDialog({ React }) {
             h('select', {
               name: 'hostKind',
               value: hostKind,
-              onChange: e => {
-                const next = writeRememberedHostKind(e.target.value, storage);
-                setHostKind(next);
-                scheduleReceiptCheck({ hostKind: next });
-              }
+              onChange: e => chooseHost(e.target.value)
             }, ...HOST_CHOICES.map(c =>
               h('option', { key: c.key, value: c.key }, c.label)
             ))
@@ -566,10 +660,7 @@ export function createNewRunDialog({ React }) {
               type: 'checkbox',
               name: 'linkConversation',
               checked: linkConversation,
-              onChange: e => {
-                setLinkConversation(e.target.checked);
-                scheduleReceiptCheck({ linkConversation: e.target.checked });
-              }
+              onChange: e => toggleLinkConversation(e.target.checked)
             }),
             h('span', null, '\u5173\u8054\u5230\u5f53\u524d\u5bf9\u8bdd')
           )
@@ -583,16 +674,7 @@ export function createNewRunDialog({ React }) {
               name: isCustomModel ? 'modelPreset' : 'model',
               value: profile.modelOverride ? modelSelect : '',
               disabled: !profile.modelOverride,
-              onChange: e => {
-                const next = e.target.value;
-                touchedRef.current.model = true;
-                setModelSelect(next);
-                if (next !== CUSTOM_MODEL_SENTINEL) setCustomModel('');
-                const nextModel = next === CUSTOM_MODEL_SENTINEL ? customModel.trim() : next;
-                const nextEfforts = effortOptionsForModel(catalog, backend, nextModel, profile.model);
-                if (!nextEfforts.includes(effort)) setEffort('');
-                scheduleReceiptCheck({ model: nextModel });
-              }
+              onChange: e => chooseModel(e.target.value)
             },
               h('option', { value: '' }, `\u6cbf\u7528\u9ed8\u8ba4\uff08${defaultModelText}\uff09`),
               ...modelOptions.map(m =>
@@ -606,12 +688,7 @@ export function createNewRunDialog({ React }) {
               className: 'asub-form-custom-model',
               value: customModel,
               placeholder: '\u8f93\u5165\u81ea\u5b9a\u4e49\u6a21\u578b ID',
-              onChange: e => {
-                const next = e.target.value;
-                touchedRef.current.model = true;
-                setCustomModel(next);
-                scheduleReceiptCheck({ model: next.trim() });
-              }
+              onChange: e => editCustomModel(e.target.value)
             })
           ),
           h('label', { className: 'asub-form-field' },
@@ -620,15 +697,11 @@ export function createNewRunDialog({ React }) {
               name: 'effort',
               value: effectiveEffort,
               disabled: effortOptions.length === 0,
-              onChange: e => {
-                touchedRef.current.effort = true;
-                setEffort(e.target.value);
-                scheduleReceiptCheck({ effort: e.target.value });
-              }
+              onChange: e => chooseEffort(e.target.value)
             },
               h('option', { value: '' }, '\u6cbf\u7528\u9ed8\u8ba4'),
               ...effortOptions.map(opt =>
-                h('option', { key: opt, value: opt }, EFFORT_LABELS[opt] || opt)
+                h('option', { key: opt, value: opt }, effortOptionLabel(opt))
               )
             ),
             effortOptions.length === 0 && h('small', {
@@ -651,11 +724,7 @@ export function createNewRunDialog({ React }) {
               required: true,
               value: cwd,
               placeholder: '/Users/...',
-              onChange: e => {
-                touchedRef.current.cwd = true;
-                setCwd(e.target.value);
-                scheduleReceiptCheck({ cwd: e.target.value });
-              }
+              onChange: e => chooseCwd(e.target.value)
             }),
             pickDirectory && h('button', {
               type: 'button',
@@ -673,11 +742,7 @@ export function createNewRunDialog({ React }) {
                 className: 'asub-cwd-chip',
                 'data-active': cwd.trim() === w.path ? 'true' : undefined,
                 title: w.path,
-                onClick: () => {
-                  touchedRef.current.cwd = true;
-                  setCwd(w.path);
-                  scheduleReceiptCheck({ cwd: w.path });
-                }
+                onClick: () => chooseCwd(w.path)
               }, w.label)
             )
           )
@@ -691,14 +756,7 @@ export function createNewRunDialog({ React }) {
               name: 'permission',
               value: effectivePermission,
               disabled: lockedPermSupported,
-              onChange: e => {
-                if (lockedPermSupported) return;
-                const next = e.target.value;
-                touchedRef.current.permission = true;
-                setPermission(next);
-                if (!canAllowWebSearch(backend, next)) setAllowWebSearch(false);
-                scheduleReceiptCheck({ permission: next });
-              }
+              onChange: e => choosePermission(e.target.value)
             }, ...profile.options.map(k =>
               h('option', { key: k, value: k }, PERMISSION_LABELS[k] || k)
             )),
@@ -715,10 +773,7 @@ export function createNewRunDialog({ React }) {
                 type: 'checkbox',
                 name: 'worktree',
                 checked: worktree,
-                onChange: e => {
-                  setWorktree(e.target.checked);
-                  scheduleReceiptCheck({ worktree: e.target.checked });
-                }
+                onChange: e => toggleWorktree(e.target.checked)
               }),
               h('span', null, 'Git Worktree \u9694\u79bb')
             ),
@@ -728,10 +783,7 @@ export function createNewRunDialog({ React }) {
                 type: 'checkbox',
                 name: 'allowWebSearch',
                 checked: allowWebSearch,
-                onChange: e => {
-                  setAllowWebSearch(e.target.checked);
-                  scheduleReceiptCheck({ allowWebSearch: e.target.checked });
-                }
+                onChange: e => toggleWebSearch(e.target.checked)
               }),
               h('span', null, '\u5141\u8bb8\u8054\u7f51\u68c0\u7d22')
             )
@@ -748,10 +800,7 @@ export function createNewRunDialog({ React }) {
             required: true,
             value: prompt,
             placeholder: '\u63cf\u8ff0\u9700\u8981\u5b50\u667a\u80fd\u4f53\u5b8c\u6210\u7684\u4efb\u52a1\u2026 (\u2318+Enter \u6d3e\u53d1)',
-            onChange: e => {
-              setPrompt(e.target.value);
-              scheduleReceiptCheck({ prompt: e.target.value });
-            }
+            onChange: e => editPrompt(e.target.value)
           })
         ),
 

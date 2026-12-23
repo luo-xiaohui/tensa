@@ -1,147 +1,251 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="72" alt="">
+
 # Tensa
 
-**Local-first multi-backend external subagent orchestrator** for **Antigravity**, **Claude Code**, **OpenAI Codex**, and **Claude Desktop**.
+Let the coding agent you already use hand work to agents from other vendors.
 
 [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-Tensa runs a single-instance local daemon (`tensad`) backed by `node:sqlite`, exposes six focused MCP primitives (`tensa_core` in Antigravity, registered as `tensa` in standalone hosts), and provides both native embedded views and a standalone offline web workbench—letting your primary AI agent delegate coding, multi-angle reviews, isolated Git worktree experiments, and parallel investigations across **Claude Code**, **OpenAI Codex**, **Gemini Desktop**, and **Antigravity CLI** with prompt-cache continuity and zero-polling reactive wakeup.
+</div>
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/session-dark.webp">
+  <img src="docs/images/session.webp" alt="A code review that Claude gave to Codex: sessions on the left, every step and the conclusion on the right">
+</picture>
 
-## Highlights
+> The workbench, the installer and most command output are in Simplified Chinese for now.
 
-- **Six Clean MCP Primitives** (`tensa_core` on Antigravity / `tensa` on standalone hosts): `subagent_list`, `subagent_run`, `subagent_wait`, `subagent_fork`, `subagent_read`, and `subagent_abort`—including in-place `resume` permission switching, `subagent_fork` lineage, `enqueue`/`steer`, and closed-loop Git worktree `worktree_apply`/`worktree_cleanup`.
-- **Four Local Backends**:
-  - **Claude Code (`claude`)**: OS Seatbelt + fail-closed `PreToolUse` hook guard, 1-hour prompt cache, Opus/Sonnet 5.6 support, in-place permission switching on `resume`, and `subagent_fork`.
-  - **OpenAI Codex (`codex`)**: Native Codex sandbox, image inputs (`--image`), in-place permission switching on `resume`, `subagent_fork`, and automatic account-switch & 5h/7d quota synchronization.
-  - **Gemini Desktop (`gemini-desktop`)**: Zero-Python built-in Node.js 24 MCP host (18 host tools + native `hostsysAbi=1`), native Swift background AX driver (text, model switching, sidebar navigation, background image paste, folder attach/detach), optional `cua-driver`, and automatic deadlock recovery.
-  - **Antigravity CLI (`agy`)**: Four permission tiers with per-run sandbox isolation and ACP capability discovery.
-- **Git Worktree Isolation**: Run parallel or risky edits in isolated `~/Library/Application Support/Tensa/worktrees/<sessionId>/` branches (or `~/.local/share/tensa/worktrees/<sessionId>/` for `agy`, supporting `worktreeBase: "head" | "snapshot"`), inspect sealed diffs with read-only merge preflight, and apply or clean up atomically.
-- **Versioned Zero-Downtime Upgrades & Rollback**: macOS one-line installer (`install.sh`), dual-architecture (`arm64` / `x64`) prebuilt tarballs, single-read SHA-256 verification, immutable frozen version directories, 5-phase atomic transactions, and instant `tensa rollback`.
-- **Structured Redacted Diagnostics**: `tensa doctor --bundle` creates a `0600` pure-JS `ustar` `.tar.gz` with zero OS username/group metadata and structured redaction of credentials, cookies, tokens, PEM keys, and personal paths—excluding `state.db`, prompts, code, and salts (logs may still contain non-secret error messages; review before sharing).
+## What it does
 
----
+Claude Code, Codex and Antigravity can all start subagents, but only their own. With Tensa they can also give a task to another agent on your Mac: Claude Code, Codex, the Gemini desktop app or Antigravity CLI.
 
-## Requirements
+You keep talking to the same app. You might tell Claude:
 
-- **macOS 14.0+** (`arm64` or `x64`) for full desktop daemon, native Swift/C helpers, and LaunchAgent integration.
-- **Node.js `>= 24.2.0`** (uses built-in `node:sqlite` and `import.meta.main`).
-- At least one supported backend installed locally (`claude`, `codex`, `Gemini.app`, or `agy`).
+> Have Codex review `src/auth`, read-only. Have Gemini compare the checkout page with the designs in `shots/`. Check what they report, and fix only what is really wrong.
 
-> **Non-macOS platforms**: Desktop daemon installation is macOS-only. **Linux** supports JS-only builds (`npm run build:js`), portable tests (`npm run test:portable`), and non-macOS CLI commands (`tensa status`, `tensa doctor`, `tensa update-check`, which caches release check metadata locally). **Windows** support is currently experimental.
+Claude starts both tasks, waits for the answers, checks them and edits the code. A panel next to the conversation shows which files each subagent read, which commands it ran and how it reached its answer.
 
----
+## Why it works this way
 
-## Quick Start (macOS)
+**It is not another main agent.** Tensa has no model of its own and does not take over your conversation. Planning, judging and changing the code stay with the agent you chose. Tensa only adds six tools for calling in help. If you uninstall it, your apps work as they did before.
 
-### 1. Install the versioned binary & `tensa` CLI
+**It uses what you already have.** The backends are the apps you have installed and signed in to. Tensa asks for no API key and proxies no requests. Each vendor's quota counts separately, so when one runs low you can send work to another.
+
+**Different vendors check each other.** A model that reviews its own code tends to miss the same mistake twice. A model from elsewhere often notices something else. Every result has a button that asks another vendor's model to review it.
+
+**When it does not know, it says so.** If a task was sent and nothing came back, Tensa reports the outcome as unknown. It does not call that a success, and it does not send the task again on its own. A failed task tells you what happened, whether the message left your Mac and what to do next.
+
+**Your data stays on your Mac.** Sessions, logs and the database are local. There is no account and no telemetry. Tensa itself goes online for two things: it looks for a new release on GitHub once a day, and it updates model prices from models.dev when you open the usage page. You can turn off both.
+
+## The Gemini desktop app as a subagent
+
+Gemini for macOS has no interface for other programs. Tensa operates it in the background through macOS Accessibility: it opens a conversation, picks a model, sends the message, pastes pictures and reads the reply. The app normally stays in the background, so you can keep using your Mac.
+
+- It uses the desktop app's own quota, which is separate from Antigravity CLI.
+- Authorize a folder once and Gemini opens the project's files and pictures itself. Without that, pictures are pasted instead.
+- Commands run through a local tool server built into Tensa, within the permission of the task.
+- If Gemini is busy with another answer, follow-ups and extra pictures wait up to two minutes. They never interrupt it.
+- After Gemini updates, Tensa checks that it still recognizes the input box, the model button and so on, and warns you if it does not.
+
+One thing to know first: Gemini's own file tools can write as well as read, and Tensa cannot stop them. Read-only tasks therefore get no folder by default and use Tensa's read-only tools. You can allow folders for them in the settings. Tensa then checks after each task whether the Git repository was changed.
+
+## Supported apps
+
+Where you give out work:
+
+| Main agent | Interface | When a subagent finishes |
+| :--- | :--- | :--- |
+| Antigravity | A list in the overview on the right, and a full page | Wakes the conversation |
+| Claude Code, Claude desktop app | A panel in the desktop app that can be expanded | The agent waits and then continues |
+| Codex | A panel in the desktop app | The agent waits and then continues |
+| Browser workbench | `tensa open` | You give out the work and read the result |
+
+Who can do the work:
+
+| Subagent | Sees pictures | Web search | Follow-ups | Fork | Own worktree | Token counts |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Claude Code | | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Codex | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Gemini desktop app | ✓ | | ✓ | | | |
+| Antigravity CLI | | ✓ | ✓ | | ✓ | ✓ |
+
+Web search is only available to read-only tasks, so that text from a web page cannot steer an agent that may change files.
+
+## Install
+
+You need macOS 14 or later (Apple silicon or Intel), Node.js 24.2 or later, and at least one of the subagents above.
 
 ```sh
 curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh
 ```
 
-The installer verifies SHA-256 against the release manifest and `checksums.sha256`, installs into immutable `~/.local/share/tensa/versions/<ver>`, updates `~/.local/share/tensa/current`, and links `~/.local/bin/tensa`.
-
-If `~/.local/bin` is not on your `PATH`, add it to `~/.zshrc`:
+The script verifies SHA-256 checksums, installs into `~/.local/share/tensa` and puts the `tensa` command in `~/.local/bin`. If your shell cannot find `tensa`, add this to `~/.zshrc`:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### 2. Register hosts & start the local daemon
+Then say which apps you use:
 
 ```sh
-# Register Claude Code and OpenAI Codex MCP configs + LaunchAgent
 tensa install --claude --codex
-
-# Or start only the background daemon (e.g. standalone web workbench)
-tensa install --service-only
-
-# Optional: deploy the built-in zero-Python Gemini.app MCP bridge and print
-# the Custom Local MCP fields to paste into Gemini.app Settings
-tensa install --gemini-host
 ```
 
-### 3. Verify health & open the workbench
+Either one alone is fine. Use `--claude-desktop` for the Claude desktop app, or `--service-only` if you only want the browser workbench. Restart the app afterwards and check the setup:
 
 ```sh
 tensa doctor
-tensa open
 ```
 
----
+### Antigravity
 
-## Architecture
+The installer leaves Antigravity's plugin folder alone. Create the link yourself and restart Antigravity:
+
+```sh
+mkdir -p ~/.gemini/config/plugins
+ln -s ~/.local/share/tensa/current ~/.gemini/config/plugins/tensa
+```
+
+If `~/.gemini/config/plugins/tensa` already exists, back it up and move it away first. The link keeps working after upgrades.
+
+### Gemini desktop app
+
+1. Start one Gemini task. Then open System Settings → Privacy & Security → Accessibility and switch on `node`, which is Tensa's background process. If it is not listed, add it with `+`. `tensa doctor` shows the path.
+2. Run `tensa settings`, go to 后端配置 → Gemini Desktop → 可以访问的文件夹, click the authorize button and answer Allow in Gemini's own dialog. You can skip this step.
+3. To let Gemini run commands, run `tensa install --gemini-host` and copy the values it prints into Custom Local MCP in Gemini's settings.
+
+## Interface
+
+`tensa open` opens the workbench. You can start tasks there and choose the agent, the model, the folder and the permission:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/home-dark.webp">
+  <img src="docs/images/home.webp" alt="Workbench home page: a task box in the middle, folder and permission below it, sessions grouped by day on the left">
+</picture>
+
+The usage page shows how many tokens each backend and model used and what they would cost. For Claude it uses the cost Claude reports. For the others it applies public API prices. If you sign in with a subscription you are not billed this amount, so treat it as a way to compare.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/usage-dark.webp">
+  <img src="docs/images/usage.webp" alt="Usage page: tokens, cost, runs and time, with a bar chart per day">
+</picture>
+
+<table>
+<tr>
+<td width="320">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.webp">
+  <img src="docs/images/panel.webp" width="300" alt="The Tensa panel inside the Claude desktop app">
+</picture>
+</td>
+<td valign="top">
+
+In the Claude and Codex desktop apps you do not have to leave the conversation. Ask for a list of subagents and the panel appears in the chat. In Claude it can also be opened at the side.
+
+It starts with the tasks of the current conversation. 全部 (All) shows those of other conversations too. Open one to follow its steps, ask a follow-up or stop it.
+
+</td>
+</tr>
+</table>
+
+The project and the figures in the screenshots are made up.
+
+## Permissions and isolation
+
+Every task has a permission, which never exceeds the ceiling in your settings:
+
+| Permission | Allows |
+| :--- | :--- |
+| `read-only` | Reading files and answering |
+| `workspace-write` | Editing files in the working folder, no commands (not available for Codex) |
+| `workspace-exec` | Editing files and running tests or builds |
+| `full-access` | Working outside the folder. You have to raise the ceiling to this level yourself |
+
+To let a subagent work freely without touching your current changes, give it its own Git worktree. You see the diff first, then merge or discard it. Conflicts are reported before you merge.
+
+The backends enforce these limits in different ways. Claude and Codex run in an operating system sandbox. Antigravity CLI relies on its own permission settings. The Gemini desktop app mostly relies on instructions and checks afterwards. For code you do not trust, prefer the first two. See [Security](SECURITY.md).
+
+## Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `tensa open` | Opens the workbench |
+| `tensa settings` | Opens the settings |
+| `tensa status` | Shows whether the background service runs, without waking it |
+| `tensa doctor` | Checks the installation, permissions and backends, and lists the failures of the last 7 days |
+| `tensa upgrade --version latest` | Upgrades, and goes back by itself if the new version does not start |
+| `tensa rollback` | Returns to the previous version |
+| `tensa uninstall` | Uninstalls and lists the data it keeps |
+
+<details>
+<summary>All options</summary>
+
+| Command | Options |
+| :--- | :--- |
+| `install` | `--claude`, `--codex`, `--claude-desktop`, `--gemini-host`, `--service-only` (not together with the first three), `--dry-run` |
+| `doctor` | `--strict`, `--gemini-host`, `--bundle [path]`, `--json` |
+| `update-check` | `--force`, `--json` |
+| `upgrade` | `--version <version\|latest>`, or `--from <tarball> --sha256 <hash>`; `--force`, `--dry-run` |
+| `rollback` | `--to <version>`, `--restore-db-backup <backup>`, `--dry-run` |
+
+`tensa doctor --bundle` creates a diagnostics archive to attach to an issue. It leaves out the database, prompts and source code, and removes secrets and personal paths. The logs may still contain ordinary error messages, so have a look before you share it.
+
+</details>
+
+## How it works
 
 ```mermaid
 flowchart LR
-  Hosts["Hosts: Antigravity / Claude Code / Codex / Claude Desktop"] -->|stdio MCP| Proxy["dist/mcp-server.mjs (tensa_core / tensa)"]
-  Proxy -->|UDS + peercred.node| Daemon["tensad (Single-Owner Daemon)"]
-  Daemon --> DB["node:sqlite Single-Writer Worker"]
-  Daemon --> UI["Native React UI & Offline Web Console"]
-  Daemon --> Claude["Claude Code CLI"]
-  Daemon --> Codex["OpenAI Codex CLI"]
-  Daemon --> Agy["Antigravity CLI"]
-  Daemon --> Gemini["Gemini.app (Swift AX Driver + Built-in MCP Host)"]
+  A["Claude Code / Codex / Antigravity"] -->|MCP| D["Tensa service"]
+  B["Browser workbench"] --> D
+  D --> C1["Claude Code"]
+  D --> C2["Codex"]
+  D --> C3["Gemini desktop app"]
+  D --> C4["Antigravity CLI"]
+  D --- S[("Local SQLite")]
 ```
 
-- **Single-Owner Daemon (`tensad`)**: Managed on-demand via macOS `LaunchAgent` (`io.tensa.daemon`), authenticated over a `0600` Unix domain socket using kernel peer credentials (`dist/peercred.node`).
-- **Single-Writer SQLite**: WAL-mode `~/Library/Application Support/Tensa/state/state.db` isolated inside a dedicated worker with fail-closed forward schema version checks.
-- **Untrusted Output Isolation**: Every subagent output, error, status line, and diff returned over MCP is wrapped in a per-call cryptographic nonce envelope (`<<<SUBAGENT_OUTPUT_BEGIN:<hex>>>> ... <<<SUBAGENT_OUTPUT_END:<hex>>>>`).
+The main agent calls six MCP tools, and one background service on your Mac carries out the requests. macOS starts the service when it is needed. It only accepts connections from your own user account and keeps sessions in `~/Library/Application Support/Tensa`. Replies from subagents are marked as outside content when they go back to the main agent, so that text inside them is not taken for instructions.
 
----
+<details>
+<summary>The six MCP tools</summary>
 
-## MCP Tools (`tensa_core` on Antigravity / `tensa` on Standalone Hosts)
-
-> On Antigravity, the plugin server key is `tensa_core`. When registered into Claude Code, OpenAI Codex, or Claude Desktop via `tensa install`, the MCP server entry is named `tensa`.
-
-| Tool | Purpose |
+| Tool | What it does |
 | :--- | :--- |
-| `subagent_list` | List sessions with keyset pagination, CJK hybrid search, prompt-cache hit ratios, wakeup status, and optional live backend probes (`probe: true`). |
-| `subagent_run` | Start a new session, `resume` an existing `sessionId`, `enqueue`/`steer` an active run, or close a Git worktree via `worktree_apply` / `worktree_cleanup`. |
-| `subagent_wait` | Wait on one or more `runIds` (`mode: "all" \| "any"`) and arm a single coalesced zero-polling reactive wakeup on Antigravity. |
-| `subagent_fork` | Branch a completed `claude` or `codex` session with shared warm prompt-cache prefix and visible `Forked from` lineage. |
-| `subagent_read` | Paginated retrieval of `output`, `steps`, `tool`, `diff` (with read-only merge preflight), or `prompt`. |
-| `subagent_abort` | Idempotently cancel an active run with truthful state reporting (`cancelling`, `interrupted`, or `cancel_unconfirmed`). |
+| `subagent_run` | Starts a task, continues a session, queues or injects a message, and merges or removes a worktree |
+| `subagent_wait` | Waits for one or more tasks |
+| `subagent_list` | Lists sessions and shows which backends are available and how much quota is left |
+| `subagent_read` | Reads output, steps, one tool call, the diff or the original prompt, page by page |
+| `subagent_fork` | Branches a new session off a finished Claude or Codex session |
+| `subagent_abort` | Stops a task |
 
----
+The server is called `tensa_core` in Antigravity and `tensa` everywhere else.
 
-## `tensa` CLI Reference
+</details>
 
-| Command | Description |
-| :--- | :--- |
-| `tensa install [--claude] [--codex] [--claude-desktop] [--gemini-host] [--service-only] [--dry-run]` | Register selected host MCP configurations and LaunchAgent (`--service-only` is mutually exclusive with `--claude`/`--codex`/`--claude-desktop`; `--dry-run` is read-only). |
-| `tensa status [--json]` | Read-only daemon and LaunchAgent status check without waking a sleeping service. |
-| `tensa doctor [--strict] [--gemini-host] [--bundle [path]] [--json]` | Run layered health diagnostics (L1/L2/L3) or export a `0600` structured redacted diagnostic archive (review before sharing). |
-| `tensa update-check [--force] [--json]` | Check GitHub Releases for newer versions (24h local cache + ETag; `--force` bypasses TTL). |
-| `tensa upgrade [--version <ver\|latest> \| --from <tarball> --sha256 <hex>] [--force] [--dry-run]` | Without `--version`/`--from`, refreshes local registration in place; pass `--version latest` (or a pinned version / `--from`) for transactional release upgrade with SHA-256 verification and automatic health rollback. |
-| `tensa rollback [--to <ver>] [--restore-db-backup <db>] [--dry-run]` | Roll back atomically to the previous or specified installed version with schema safety gates. |
-| `tensa open` / `tensa settings` | Open the local web workbench or settings page. |
-| `tensa uninstall [--force]` | Cleanly unregister Tensa-managed configs, LaunchAgent, and owned CLI symlink (never touches foreign binaries). |
+## Known limits
 
----
+- The background service runs on macOS only. On Linux you can build, run the portable tests and use `status`, `doctor` and `update-check`. Windows is experimental.
+- When the Gemini desktop app changes its window a lot, that backend may stop working until Tensa is updated. Tensa warns you when something looks wrong.
+- The Gemini desktop app reports no token counts, so the usage page only shows its runs and time.
+- Costs leave out the surcharge for long contexts and can be slightly low.
 
-## Build from Source
+## Build from source
 
 ```sh
 git clone https://github.com/luo-xiaohui/tensa.git
 cd tensa
 npm ci
-npm run build -- --require-gemini-native   # macOS full build (JS + C/ObjC + Swift)
-npm test                                   # Full test suite
-npm run smoke:release                      # Package & smoke-test real release tarball
+npm run build -- --require-gemini-native
+npm test
 ```
 
-On Linux (JS build & portable tests; Windows is currently experimental):
+On Linux, use `npm run build:js` and `npm run test:portable`. Please read [Contributing](CONTRIBUTING.md) before you send a change.
 
-```sh
-npm ci
-npm run build:js
-npm run test:portable
-```
+## Credits
 
----
+Model prices come from [models.dev](https://models.dev). The usage page took ideas from [CC Switch](https://github.com/farion1231/cc-switch).
 
-## License
-
-[MIT](LICENSE)
+[MIT License](LICENSE)

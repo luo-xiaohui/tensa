@@ -1,3 +1,4 @@
+import { PLUGIN_VERSION } from '../src/shared/release.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -147,7 +148,7 @@ test('S4 P1-03: build.mjs supports --js-only, --require-gemini-native failure ex
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts['build:js'], 'node scripts/build.mjs --js-only');
   assert.equal(pkg.name, 'tensa');
-  assert.equal(pkg.version, '1.0.0');
+  assert.equal(pkg.version, PLUGIN_VERSION);
 
   // --require-gemini-native combined with --js-only exits 1 immediately
   const badCombo = spawnSync(process.execPath, [join(ROOT, 'scripts/build.mjs'), '--js-only', '--require-gemini-native'], {

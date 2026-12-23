@@ -1,146 +1,68 @@
-export const SETTINGS_SECTION_META = Object.freeze([
-  Object.freeze({ id: 'health', label: '后端诊断', mode: 'diagnostics' }),
-  Object.freeze({ id: 'storage', label: '磁盘清理', mode: 'diagnostics' }),
-  Object.freeze({ id: 'usage', label: '用量', mode: 'usage' }),
-  Object.freeze({ id: 'global', label: '全局策略', mode: 'config' }),
-  Object.freeze({ id: 'backends', label: '后端配置', mode: 'config' }),
-  Object.freeze({ id: 'advanced', label: '高级设置', mode: 'config', autoOpen: true })
-]);
+import { lineIcon } from './line-icon.mjs';
 
-export const SETTINGS_INDEX_SECTIONS = Object.freeze(
-  SETTINGS_SECTION_META.map((section) => Object.freeze([section.id, section.label]))
-);
+/** One settings page at a time, in the order people need them. */
+export const SETTINGS_PAGES = Object.freeze([
+  { id: 'health', label: '运行状态', icon: 'pulse', desc: '四个后端能不能用、是什么版本、还剩多少额度。' },
+  { id: 'usage', label: '用量', icon: 'chart', desc: 'Token、费用和耗时，可以按模型、后端或会话看。' },
+  { id: 'global', label: '默认策略', icon: 'sliders', desc: '派任务时没有写明的选项，按这里来。' },
+  { id: 'backends', label: '后端配置', icon: 'layers', desc: '每个后端自己的默认模型、推理强度和权限。' },
+  { id: 'storage', label: '磁盘空间', icon: 'disk', desc: '数据库、备份和 Worktree 占了多少，哪些可以清掉。' },
+  { id: 'advanced', label: '高级', icon: 'terminal', desc: 'Claude 的缓存、压缩窗口和沙箱，以及 Codex 的服务档位。' }
+].map(page => Object.freeze(page)));
 
-export function getSettingsSectionMode(sectionId) {
-  return SETTINGS_SECTION_META.find((section) => section.id === sectionId)?.mode || 'all';
-}
+const listeners = new Set();
+const notify = () => { for (const listener of listeners) listener(); };
 
-const navigationListeners = new Set();
-
-export function subscribeSettingsNavigation(listener) {
-  if (typeof listener !== 'function') return () => {};
-  navigationListeners.add(listener);
-  return () => { navigationListeners.delete(listener); };
-}
-
-export function requestSettingsNavigation(payload) {
-  for (const listener of navigationListeners) {
-    try { listener(payload); } catch {}
+/** The page on screen, shared by the sidebar and the view because each host places them in different parents. */
+export const settingsPage = {
+  id: 'health',
+  // A problem on the status page that the user has not looked at yet.
+  attention: false,
+  open(id) {
+    if (!SETTINGS_PAGES.some(page => page.id === id) || id === this.id) return;
+    this.id = id;
+    notify();
+  },
+  flag(attention) {
+    if (this.attention === attention) return;
+    this.attention = attention;
+    notify();
   }
+};
+
+export function useSettingsPage(R) {
+  const [, redraw] = R.useState(0);
+  R.useEffect(() => {
+    const listener = () => redraw(n => n + 1);
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  }, []);
+  return settingsPage.id;
 }
 
 /**
- * Shared left-side table of contents for the Settings page (Web Console & Native /subagents).
+ * Settings sidebar, the same shape as the one next to a session (Web Console & Native /subagents).
  * Accepts React as a factory dependency so Native builds reuse the host's React instance.
  */
 export function createSettingsIndex(React) {
   const h = React.createElement;
-  return function SettingsIndex({
-    scrollContainerRef,
-    scrollSelector = '.settings-page',
-    className = '',
-    title = 'Tensa 设置',
-    sections = SETTINGS_SECTION_META,
-    activeSection,
-    activeMode,
-    onSelectSection,
-    onRequestMode
-  } = {}) {
-    const normalizedSections = React.useMemo(() => {
-      if (!Array.isArray(sections) || sections.length === 0) return SETTINGS_SECTION_META;
-      return sections.map((entry) => (
-        Array.isArray(entry)
-          ? { id: entry[0], label: entry[1], mode: getSettingsSectionMode(entry[0]), autoOpen: entry[0] === 'advanced' }
-          : entry
-      ));
-    }, [sections]);
-
-    const [internalActive, setInternalActive] = React.useState(normalizedSections[0]?.id || 'health');
-    const currentActive = activeSection ?? internalActive;
-    const pendingRafRef = React.useRef(0);
-
-    React.useEffect(() => () => {
-      if (pendingRafRef.current) {
-        try { globalThis.cancelAnimationFrame?.(pendingRafRef.current); } catch {}
-        pendingRafRef.current = 0;
-      }
-    }, []);
-
-    React.useEffect(() => {
-      if (typeof document === 'undefined') return undefined;
-      const parent = scrollContainerRef?.current || document.querySelector?.(scrollSelector);
-      if (!parent || typeof parent.addEventListener !== 'function') return undefined;
-      const update = () => {
-        const top = (parent.getBoundingClientRect?.().top || 0) + 72;
-        const found = normalizedSections.filter(({ id }) => {
-          const el = parent.querySelector?.('#pref-' + id) || document.getElementById?.('pref-' + id);
-          const rect = el?.getBoundingClientRect?.();
-          return rect && rect.top <= top;
-        });
-        const nextId = found.at(-1)?.id || normalizedSections[0]?.id || 'health';
-        setInternalActive(nextId);
-        onSelectSection?.(nextId, { source: 'scroll' });
-      };
-      parent.addEventListener('scroll', update, true);
-      return () => parent.removeEventListener('scroll', update, true);
-    }, [scrollContainerRef, scrollSelector, normalizedSections, onSelectSection]);
-
-    const cls = className ? `settings-index ${className}` : 'settings-index';
-    return h('aside', { className: cls, 'aria-label': title, 'data-testid': 'agysub-settings-index' },
-      h('strong', null, title),
-      ...normalizedSections.map((section) => {
-        const { id, label, mode, autoOpen } = section;
-        return h('button', {
-          type: 'button',
-          key: id,
-          'data-section': id,
-          'data-target-mode': mode || 'all',
-          'aria-current': currentActive === id ? 'location' : undefined,
-          onClick: () => {
-            setInternalActive(id);
-            onSelectSection?.(id, { source: 'click', mode });
-
-            const root = scrollContainerRef?.current;
-            const target = typeof document !== 'undefined'
-              ? (root?.querySelector?.('#pref-' + id) || document.getElementById?.('pref-' + id))
-              : null;
-
-            const needsModeSwitch = !target || (activeMode && activeMode !== 'all' && mode && activeMode !== mode);
-            if (needsModeSwitch) {
-              const targetMode = mode || getSettingsSectionMode(id);
-              onRequestMode?.(targetMode, id);
-              requestSettingsNavigation({ sectionId: id, mode: targetMode, autoOpen: Boolean(autoOpen) });
-            } else if (autoOpen) {
-              requestSettingsNavigation({ sectionId: id, mode: activeMode || 'all', autoOpen: true });
-            }
-
-            if (typeof document === 'undefined') return;
-            const scope = root || document.querySelector?.(scrollSelector) || document;
-            const scrollTarget = () => {
-              pendingRafRef.current = 0;
-              const sectionEl = scope.querySelector?.('#pref-' + id) || document.getElementById?.('pref-' + id);
-              if (sectionEl && autoOpen && 'open' in sectionEl) sectionEl.open = true;
-              sectionEl?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-            };
-
-            if (!needsModeSwitch && target) {
-              if (autoOpen && 'open' in target) target.open = true;
-              target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-              return;
-            }
-
-            if (pendingRafRef.current) {
-              try { globalThis.cancelAnimationFrame?.(pendingRafRef.current); } catch {}
-              pendingRafRef.current = 0;
-            }
-            if (typeof globalThis.requestAnimationFrame === 'function') {
-              pendingRafRef.current = globalThis.requestAnimationFrame(scrollTarget) || 0;
-            } else {
-              scrollTarget();
-            }
-          }
-        }, label);
-      })
+  return function SettingsIndex({ brandIcon = null, onHome, onBack, status = null }) {
+    const current = useSettingsPage(React);
+    return h('aside', { className: 'asub-settings-side', 'aria-label': 'Tensa 设置', 'data-testid': 'agysub-settings-index' },
+      onHome && h('div', { className: 'asub-side-brand' },
+        h('button', { type: 'button', title: '回到主页', onClick: onHome }, brandIcon, 'Tensa')),
+      onBack && h('button', { type: 'button', className: 'asub-side-item', 'data-testid': 'agysub-settings-back', onClick: onBack },
+        lineIcon(h, 'back', 17), '返回'),
+      h('nav', { 'aria-label': '设置栏目' },
+        h('span', { className: 'asub-side-label' }, '设置'),
+        ...SETTINGS_PAGES.map(({ id, label, icon }) => h('button', {
+          type: 'button', key: id, className: 'asub-side-item', 'data-section': id,
+          'aria-current': current === id ? 'page' : undefined, onClick: () => settingsPage.open(id)
+        }, lineIcon(h, icon, 17), label,
+          id === 'health' && settingsPage.attention && h('i', { className: 'asub-side-alert', 'data-testid': 'agysub-diagnostics-dot', 'aria-label': '有异常' })))),
+      status && h('div', { className: 'asub-side-foot' },
+        h('span', { className: 'asub-side-foot-text' }, status.text),
+        h('span', { className: 'asub-side-status', role: 'status', title: status.text, 'data-online': status.ok ? 'true' : 'false' }))
     );
   };
 }

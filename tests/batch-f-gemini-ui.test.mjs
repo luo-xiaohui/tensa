@@ -998,7 +998,7 @@ test('OverviewSubagents omits redundant .asub-ov-attention block while preservin
     const inputRow = rowButtons.find(btn => collectText(btn).includes('Input Task'));
     const authRow = rowButtons.find(btn => collectText(btn).includes('Auth Task'));
     assert.ok(String(inputRow?.props?.title || '').includes('需要输入'), 'input_required tooltip should include 需要输入');
-    assert.ok(String(authRow?.props?.title || '').includes('需要认证'), 'auth_required tooltip should include 需要认证');
+    assert.ok(String(authRow?.props?.title || '').includes('需要登录'), 'auth_required tooltip should include 需要登录');
   } finally {
     harness.dispose();
     store.dispose();

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,7 +14,7 @@ const storageFixtures = new Set([
 ]);
 const privacyRules = [
   ['temporary reference', /[.]b3-ref/],
-  ['personal home', /\/Users\/(?!(?:example|test|tester|me|alice|bob|charlie|charlie-dev|alice-dev|dev|demo|user|x|private|<USER>|\.\.\.)(?:\/|$|[^A-Za-z0-9._-]))[A-Za-z0-9._-]+/],
+  ['personal home', /\/Users\/(?!(?:Shared|example|test|tester|me|alice|bob|charlie|charlie-dev|alice-dev|dev|demo|user|x|private|<USER>|\.\.\.)(?:\/|$|[^A-Za-z0-9._-]))[A-Za-z0-9._-]+/],
   ['personal launchd domain', /\bcom\.[a-z0-9_-]+\.mac-agent-mcp\b/i],
   ['personal migration backup', /state-\d{14}-pre-v\d+\.db/]
 ];
@@ -27,7 +28,8 @@ const uiRules = [
 function* files(dir = '') {
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
     const path = join(dir, entry.name);
-    if (ignored.has(entry.name)) continue;
+    // Local notes. The next test keeps them out of the repository.
+    if (ignored.has(entry.name) || path === 'docs/handoff') continue;
     if (entry.isDirectory()) yield* files(path);
     if (entry.isFile() && path !== 'sidecars/core/main.mjs') yield path;
   }
@@ -46,6 +48,12 @@ test('sources, public docs and fixtures contain no personal artifacts and UI sta
     }
   }
   assert.deepEqual(hits, []);
+});
+
+test('local handoff notes are ignored and never tracked', () => {
+  assert.match(readFileSync(join(root, '.gitignore'), 'utf8'), /^docs\/handoff\/$/m);
+  const tracked = spawnSync('git', ['ls-files', '--', 'docs/handoff'], { cwd: root, encoding: 'utf8' });
+  if (tracked.status === 0) assert.equal(tracked.stdout, '');
 });
 
 test('native startup installs styles directly and the unused workspace helper stays removed', () => {

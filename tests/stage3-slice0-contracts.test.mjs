@@ -56,7 +56,7 @@ test('Stage 3 Slice 0: Tensa constants, default/legacy data dirs, and release me
   assert.equal(PLUGIN_ID, 'tensa');
   assert.equal(LEGACY_PLUGIN_ID, 'agy-subagents');
   assert.equal(PRODUCT_NAME, 'Tensa');
-  assert.equal(PLUGIN_VERSION, '1.0.0');
+  assert.equal(PLUGIN_VERSION, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   assert.equal(RELEASE_EPOCH, 1);
   assert.equal(DEFAULT_RELEASE_REPO, 'luo-xiaohui/tensa');
   assert.equal(DEFAULT_HOST_CONNECTOR_ID, 'tensa-host');

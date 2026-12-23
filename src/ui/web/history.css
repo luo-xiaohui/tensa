@@ -15,39 +15,38 @@
 
 /* ---------- Drawer ---------- */
 #app .asub-ws-side.asub-hist-side{border-left:0;border-right:1px solid var(--border)}
+#app .asub-ws[data-home=list] .asub-ws-side.asub-hist-side{position:static;width:auto;max-width:760px;margin:0 auto;padding:12px 12px 8px;border:0;background:transparent;box-shadow:none}
 #app .asub-hist-side[data-overlay=true]{left:0;right:auto;width:min(320px,86vw);padding-top:14px;background:var(--rail);box-shadow:8px 0 28px rgb(0 0 0 / .14);border-right:1px solid var(--border)}
 #app .asub-hist-scrim{background:rgb(15 18 24 / .22)}
 
-/* ---------- Header: wide = title · 来源 · 状态 on one line; narrow (≤600px of header) = title / 来源 + 状态 ----------
- * The two-line block fits inside the fixed header height (18 + 2 + 16 px), so scroll padding stays unchanged.
- * Actions on the right never shrink; the title gets its own full row; on the second row the source stays whole
- * ("Codex → Claude" never breaks) and only the host name may ellipsize as a last resort. */
+/* ---------- Header: wide = title · 来源 · 状态 on one line; narrow (≤600px) = title · 状态 · actions / 来源 ----------
+ * Actions on the right never shrink, and the source stays whole ("Codex → Claude" never breaks). */
 #app .asub-ws-header{container:asub-head/inline-size}
 #app .asub-ws-head-left{min-width:0;overflow:hidden;padding-block:3px}
 #app .asub-ws-head-right{flex:none}
 #app .asub-ws-head-left .asub-ws-title{flex:0 1 auto;min-width:3.5em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#app .asub-ws-header .origin{display:inline-flex;align-items:center;gap:4px;flex:none;min-width:0;white-space:nowrap;font-size:12.5px;line-height:1;color:var(--muted-foreground)}
+#app .asub-ws-header .origin{display:inline-flex;align-items:center;gap:4px;flex:none;min-width:0;white-space:nowrap;font-size:12.5px;line-height:1.4;color:var(--muted-foreground)}
 #app .asub-ws-header .origin .asub-hist-exec{opacity:1;color:inherit;flex:none}
 #app .asub-ws-header .origin .asub-hist-arrow{flex:none;opacity:.7}
 #app .asub-ws-header .origin .asub-hist-host{min-width:0;overflow:hidden;text-overflow:ellipsis}
 #app .asub-ws-header .asub-status-pill{flex:none;white-space:nowrap}
-#app .asub-fork-label .is-short{display:none}
 @container asub-head (max-width:600px){
-  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left{display:grid;grid-template-columns:auto minmax(0,max-content) max-content minmax(0,1fr);grid-template-rows:18px 16px;column-gap:6px;row-gap:2px;align-items:center;align-content:center;flex:1 1 auto}
-  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left .asub-ws-title{grid-row:1;grid-column:2/-1;min-width:0;font-size:13.5px;line-height:18px}
-  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-header .origin{grid-row:2;grid-column:2;font-size:11.5px;line-height:16px;max-width:100%}
-  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left .asub-status-pill{grid-row:2;grid-column:3;font-size:11.5px;line-height:16px;min-height:0;height:16px;padding-block:0}
-  #app .asub-ws[data-mode=fullscreen]:not([data-narrow="true"]) .asub-ws-head-left > :not(.asub-ws-title,.origin,.asub-status-pill):last-child:not(:first-child){grid-row:2;grid-column:4;justify-self:start;min-width:0;max-width:100%;overflow:hidden}
-  /* Fork confirmation stays short via semantic .is-full / .is-short spans */
   #app .asub-fork-label:has(.is-short) .is-full{display:none}
-  #app .asub-fork-label:has(.is-short) .is-short{display:inline}
+  #app .asub-fork-label .is-short{display:inline}
 }
+/* data-narrow: the workspace is at most 600px wide */
 #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"]{flex-wrap:wrap;align-content:center;row-gap:3px;column-gap:6px;padding:6px 10px}
 #app .asub-ws[data-narrow="true"][data-history] .asub-ws-header[data-has-origin="true"]{padding-left:46px}
-#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-left{display:flex;order:1;flex:1 1 auto;min-width:0;gap:6px}
+#app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-left{display:flex;order:1;flex:1 1 0;min-width:0;gap:6px}
 #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-right{order:2;flex:none}
 #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-origin{order:3;flex:1 0 100%;display:flex;align-items:center;font-size:11.5px;line-height:16px}
 #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .origin .asub-hist-host{flex:none;overflow:visible;text-overflow:clip}
+/* Below this width the title needs the whole first row, so the status sits at the end of the second. */
+@container asub-head (max-width:380px){
+  #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-status-pill{position:absolute;right:10px;bottom:10px}
+  #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-left{position:static;overflow:visible}
+  #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-origin{padding-right:76px;box-sizing:border-box;overflow:hidden}
+}
 /* Very narrow header: fork is icon-only (aria-label/title keep the name); confirmation still shows 确认分支 */
 @container asub-head (max-width:380px){
   #app .asub-fork-label:not(:has(.is-short)){display:none}

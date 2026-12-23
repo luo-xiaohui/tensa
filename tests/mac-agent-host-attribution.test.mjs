@@ -288,6 +288,18 @@ test('concurrent session conflict poisons fallback, returns _subagent_hint, stil
   pair('b', 'fs_read', 'note.txt');
 });
 
+test('a session that opened a task cannot leave its limits by dropping the token', async t => {
+  const { task, session, call, home, runs } = setup(t);
+  const a = task('a'), bound = session(), other = session(), stray = join(home, 'stray.txt');
+  await call('fs_read', { path: a.path }, bound);
+  for (const tool of ['fs_write', 'fs_edit']) await assert.rejects(call(tool, { path: stray, content: 'x' }, bound), /_run_token/);
+  assert.ok(!existsSync(stray));
+  await call('fs_write', { path: stray, content: 'my own chat' }, other);
+  assert.equal(readFileSync(stray, 'utf8'), 'my own chat');
+  await runs.revoke('a');
+  await call('fs_write', { path: join(home, 'later.txt'), content: 'ordinary again' }, bound);
+});
+
 test('sequential session reuse rebinds after revocation', async t => {
   const { task, session, call, file, pair, runs, issue } = setup(t);
   const sid = session();

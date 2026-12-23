@@ -238,11 +238,11 @@ export function createStorageCleanupPanel({ R, h, store }) {
               reset();
               setExpanded(!open);
             }, busy, { 'aria-expanded': open }),
-            open && button('刷新盘点', 'refresh', () => load(true), busy),
+            open && button('重新统计', 'refresh', () => load(true), busy),
             busy && h('span', { role: 'status' }, '处理中…'),
-            !busy && open && inventory && h('small', null, '上次盘点 ' + new Date(inventory.scannedAt).toLocaleTimeString('zh-CN'))),
+            !busy && open && inventory && h('small', null, '统计于 ' + new Date(inventory.scannedAt).toLocaleTimeString('zh-CN'))),
           renderNotice(),
           open && inventory && group('worktrees', 'Worktrees'),
-          open && inventory && group('backups', '历史迁移备份与孤儿副文件')));
+          open && inventory && group('backups', '升级前的旧备份')));
   };
 }

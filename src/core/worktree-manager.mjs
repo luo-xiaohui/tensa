@@ -4,6 +4,7 @@ import {
   closeSync,
   constants as fsConstants,
   copyFileSync,
+  createReadStream,
   existsSync,
   fsyncSync,
   lstatSync,
@@ -252,6 +253,8 @@ const SAFE_GIT_FLAGS = [
   '-c', 'filter.lfs.smudge=',
   '-c', 'filter.lfs.clean=',
   '-c', 'filter.lfs.process=',
+  // `git lfs install` sets required=true, which makes Git abort when the filters above are disabled.
+  '-c', 'filter.lfs.required=false',
   '-c', 'diff.noprefix=false'
 ];
 const WORKTREE_OP_LIMIT = 128;
@@ -304,7 +307,8 @@ export function gitExec(args, { cwd, env = {}, timeoutMs = 20_000, maxBuffer = 1
 
 // A partially completed cleanup may already have removed the branch or either pin.
 export async function removeWorktreeRefs(cwd, branchName, force) {
-  const shortId = /^agysub\/([A-Za-z0-9._-]+)$/.exec(branchName)?.[1];
+  // `agysub/` branches and refs were created before 1.0.1 and stay cleanable.
+  const [, prefix, shortId] = /^(tensa|agysub)\/([A-Za-z0-9._-]+)$/.exec(branchName) || [];
   if (!shortId) return;
   const branchExists = await gitExec(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], { cwd })
     .then(() => true, err => {
@@ -313,7 +317,7 @@ export async function removeWorktreeRefs(cwd, branchName, force) {
     });
   if (branchExists) await gitExec(['branch', force ? '-D' : '-d', '--', branchName], { cwd });
   for (const kind of ['sealed', 'init']) {
-    await gitExec(['update-ref', '-d', `refs/agysub-${kind}/${shortId}`], { cwd });
+    await gitExec(['update-ref', '-d', `refs/${prefix}-${kind}/${shortId}`], { cwd });
   }
 }
 
@@ -388,6 +392,45 @@ function gitExecBuffer(args, { cwd, env = {}, timeoutMs = 30_000, maxBuffer = 32
   });
 }
 
+async function lfsTrackedPaths(cwd, paths) {
+  const tracked = [];
+  for (let i = 0; i < paths.length; i += PATH_BATCH_SIZE) {
+    const { stdout } = await gitExec(['check-attr', '-z', 'filter', '--', ...paths.slice(i, i + PATH_BATCH_SIZE)], { cwd });
+    const fields = stdout.split('\0');
+    for (let j = 0; j + 2 < fields.length; j += 3) if (fields[j + 2] === 'lfs') tracked.push(fields[j]);
+  }
+  return tracked;
+}
+
+// With LFS filters disabled, Git compares smudged files with their pointers. Hash the content so an
+// untouched LFS file is not reported as a local change.
+async function untouchedLfsPaths(cwd, paths) {
+  const clean = new Set();
+  for (const path of await lfsTrackedPaths(cwd, paths)) {
+    try {
+      const { stdout } = await gitExec(['cat-file', 'blob', `:${path}`], { cwd, maxBuffer: 4096 });
+      const oid = /^oid sha256:([0-9a-f]{64})$/m.exec(stdout)?.[1];
+      const size = /^size (\d+)$/m.exec(stdout)?.[1];
+      const full = join(cwd, path);
+      const stat = lstatSync(full);
+      if (!oid || !stat.isFile() || stat.size !== Number(size)) continue;
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(full)) hash.update(chunk);
+      if (hash.digest('hex') === oid) clean.add(path);
+    } catch { /* Keep reporting the file as changed. */ }
+  }
+  return clean;
+}
+
+async function assertNoLfsPaths(cwd, paths) {
+  const [first] = await lfsTrackedPaths(cwd, paths);
+  if (!first) return;
+  throw Object.assign(new Error(
+    `Git LFS file "${first}" was changed. Worktree isolation runs without LFS filters, so it cannot carry LFS content. ` +
+    'Commit or copy that file yourself, then retry without it.'
+  ), { code: 'unsupported-lfs-change' });
+}
+
 async function sourceCommitEnv(cwd) {
   async function config(key, fallback) {
     try {
@@ -399,8 +442,8 @@ async function sourceCommitEnv(cwd) {
     }
   }
   const [name, email] = await Promise.all([
-    config('user.name', 'agy-subagents'),
-    config('user.email', 'agy-subagents@local')
+    config('user.name', 'Tensa'),
+    config('user.email', 'tensa@local')
   ]);
   return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
 }
@@ -918,7 +961,7 @@ export class WorktreeManager {
   async inspectRepo(cwd) {
     const { repoRoot, repoCommonDir } = await this.inspectRepoIdentity(cwd);
     if (existsSync(join(repoRoot, '.gitmodules'))) {
-      const err = new Error('Git repositories with submodules are not supported for worktree isolation in Phase 1.');
+      const err = new Error('Git repositories with submodules are not supported for worktree isolation.');
       err.code = 'unsupported-worktree-submodule';
       throw err;
     }
@@ -926,9 +969,12 @@ export class WorktreeManager {
     const headOut = await gitExec(['rev-parse', 'HEAD'], { cwd: repoRoot });
     const baseSha = headOut.stdout.trim();
     let dirtyCount = 0;
+    const modified = [];
     for await (const batch of gitPathBatches(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: repoRoot })) {
       dirtyCount += batch.length;
+      for (const entry of batch) if (entry.startsWith(' M ')) modified.push(entry.slice(3));
     }
+    dirtyCount -= (await untouchedLfsPaths(repoRoot, modified)).size;
     return {
       repoRoot,
       repoCommonDir,
@@ -947,7 +993,7 @@ export class WorktreeManager {
     copyDependencies = []
   }) {
     if (backend === 'gemini-desktop') {
-      const err = new Error('Gemini Desktop backend does not support git worktree isolation in Phase 1.');
+      const err = new Error('Gemini Desktop backend does not support git worktree isolation.');
       err.code = 'unsupported-worktree';
       throw err;
     }
@@ -975,7 +1021,7 @@ export class WorktreeManager {
       : roots.main;
     const worktreePath = join(worktreesDir, sessionId);
     const shortId = sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-10) || randomBytes(4).toString('hex');
-    const branchName = `agysub/${shortId}`;
+    const branchName = `tensa/${shortId}`;
     const record = { sessionId, worktreePath, branchName };
 
     return await this.withRepoLock(initialRepo.repoCommonDir, async () => {
@@ -1006,7 +1052,9 @@ export class WorktreeManager {
         }
         let snapshotRef = '';
         if (baseMode === 'snapshot' && repo.isDirty) {
-          const stash = await gitExec(['stash', 'create', `agy-subagents snapshot for ${sessionId}`], { cwd: repo.repoRoot });
+          const { dirtyFiles } = await this.inspectSourceState(repo.repoRoot);
+          await assertNoLfsPaths(repo.repoRoot, dirtyFiles.filter(f => !f.status.startsWith('?')).map(f => f.path));
+          const stash = await gitExec(['stash', 'create', `Tensa snapshot for ${sessionId}`], { cwd: repo.repoRoot });
           snapshotRef = stash.stdout.trim();
         }
 
@@ -1078,7 +1126,7 @@ export class WorktreeManager {
             await gitExec(['add', '-A'], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } });
             const initTree = (await gitExec(['write-tree'], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } })).stdout.trim();
             if (initTree) {
-              await gitExec(['update-ref', `refs/agysub-init/${shortId}`, initTree], { cwd: repo.repoRoot });
+              await gitExec(['update-ref', `refs/tensa-init/${shortId}`, initTree], { cwd: repo.repoRoot });
               persistedSnapshotRef = `tree:${initTree}`;
             }
           } finally {
@@ -1153,7 +1201,7 @@ export class WorktreeManager {
           await gitExec(['worktree', 'remove', '--force', worktreePath], { cwd: repo.repoRoot }).catch(() => {
             try { rmSync(worktreePath, { recursive: true, force: true }); } catch {}
           });
-          await gitExec(['update-ref', '-d', `refs/agysub-init/${shortId}`], { cwd: repo.repoRoot }).catch(() => {});
+          await gitExec(['update-ref', '-d', `refs/tensa-init/${shortId}`], { cwd: repo.repoRoot }).catch(() => {});
           await gitExec(['branch', '-D', branchName], { cwd: repo.repoRoot }).catch(() => {});
           try { unlinkSync(this._dependencyManifestPath(worktreePath)); } catch {}
         }
@@ -1206,6 +1254,11 @@ export class WorktreeManager {
         if (origPath) dirtyPathSet.add(origPath);
         i += 1;
       }
+    }
+    const untouched = await untouchedLfsPaths(repoRoot, dirtyFiles.filter(f => f.status === 'M').map(f => f.path));
+    if (untouched.size && !hasStaged) {
+      for (const path of untouched) dirtyPathSet.delete(path);
+      dirtyFiles.splice(0, dirtyFiles.length, ...dirtyFiles.filter(f => !untouched.has(f.path)));
     }
 
     return {
@@ -1414,7 +1467,7 @@ export class WorktreeManager {
     const result = (async () => {
       try {
         const env = await sourceCommitEnv(source.repoRoot);
-        const commitSha = await sealCommit(snap, `agy-subagents: sealed worktree snapshot ${snap.snapshotHash}`, source.repoRoot, env);
+        const commitSha = await sealCommit(snap, `Tensa: sealed worktree snapshot ${snap.snapshotHash}`, source.repoRoot, env);
         return await mergeTreePreflight(source.repoRoot, source.targetHead, commitSha);
       } catch {
         return uncheckedPreflight('merge-tree-preflight-failed');
@@ -1473,8 +1526,9 @@ export class WorktreeManager {
     const repoCommonDir = worktreeRecord.repo_common_dir || worktreeRecord.repoCommonDir;
     const sourceCwd = worktreeRecord.source_cwd || worktreeRecord.sourceCwd;
     const branchName = worktreeRecord.branch_name || worktreeRecord.branchName;
-    const shortId = (branchName || '').replace(/^agysub\//, '') || randomBytes(4).toString('hex');
-    const sealedRef = `refs/agysub-sealed/${shortId}`;
+    const [, refPrefix = 'tensa', branchId = ''] = /^(tensa|agysub)\/(.+)$/.exec(branchName || '') || [];
+    const shortId = branchId || branchName || randomBytes(4).toString('hex');
+    const sealedRef = `refs/${refPrefix}-sealed/${shortId}`;
 
     if (!expectedSnapshotHash || typeof expectedSnapshotHash !== 'string') {
       const err = new Error('expectedSnapshotHash is required so apply/merge binds strictly to the reviewed snapshot.');
@@ -1510,6 +1564,7 @@ export class WorktreeManager {
       }
 
       await this._assertSafeSealedTree(wtPath, snap.baseRef, snap.treeHash);
+      await assertNoLfsPaths(wtPath, collectTouchedPaths(snap.files));
 
       const src = await this.inspectSourceState(sourceCwd);
       if (src.repoCommonDir !== repoCommonDir) {
@@ -1590,7 +1645,7 @@ export class WorktreeManager {
           err.code = 'snapshot-merge-use-apply';
           throw err;
         }
-        const msg = (commitMessage || '').trim() || `agy-subagents: sealed worktree snapshot ${snap.snapshotHash}`;
+        const msg = (commitMessage || '').trim() || `Tensa: sealed worktree snapshot ${snap.snapshotHash}`;
         const commitEnv = await sourceCommitEnv(src.repoRoot);
         const commitSha = await sealCommit(snap, msg, wtPath, commitEnv);
         const preflight = await mergeTreePreflight(src.repoRoot, src.targetHead, commitSha);

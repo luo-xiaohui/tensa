@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createDefaultSettings } from '../src/shared/profiles.mjs';
+import { createUiKit } from '../src/ui/native/bindings.mjs';
+import { splitByDay } from '../src/ui/native/components/workspace-sidebar.mjs';
+import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
+import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
+import { createSharedWidgets } from '../src/ui/native/shared.mjs';
+import { createHomeComposer } from '../src/ui/shared/home-composer.mjs';
+import { createMiniReact, findAll, findByTestId, textOf } from './gemini-settings-harness.mjs';
+
+const byClass = (tree, cls) => findAll(tree, n => n.props.className?.split(' ').includes(cls));
+const rowNamed = (tree, text) => byClass(tree, 'asub-pick-row').find(n => textOf(n).startsWith(text));
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+function setup(t, props = {}) {
+  const harness = createMiniReact();
+  const { R, expand, flushEffects } = harness;
+  const UI = createUiKit({ React: R });
+  const Widgets = createSharedWidgets(UI);
+  const store = createRpcStore();
+  t.after(() => store.dispose());
+  const sent = [], opened = [];
+  store.state.settings = createDefaultSettings();
+  for (const p of Object.values(store.state.settings.platforms)) p.enabled = true;
+  store.state.modelCatalog = { codex: [{ id: 'gpt-a', label: 'GPT A', efforts: ['low', 'high'] }, { id: 'gpt-b', label: 'GPT B', efforts: ['low', 'high'] }],
+    claude: [{ id: 'opus', label: 'Opus', efforts: ['high'] }] };
+  store.request = async (method, params) => {
+    if (method === 'workspaces.recent') return { workspaces: [{ path: '/work/app', label: 'app' }, { path: '/work/lib', label: 'lib' }] };
+    if (method === 'runs.start') { sent.push(params); return { sessionId: 's1', runId: 'r1' }; }
+    return {};
+  };
+  store.loadStatus = store.loadProbes = store.loadSettings = store.refreshSessions = async () => {};
+  const HomeComposer = createHomeComposer({ UI, Widgets });
+  const memory = { getItem: () => null, setItem() {} };
+  const once = extra => expand(R.createElement(HomeComposer, { store, surface: 'web', storage: memory,
+    onSubmitted: r => opened.push(r.sessionId), ...props, ...extra }));
+  const render = (extra = {}) => { once(extra); flushEffects(); return once(extra); };
+  return { render, sent, opened, store, UI, Widgets, R, expand };
+}
+
+const input = tree => byClass(tree, 'asub-home-input')[0];
+const send = tree => byClass(tree, 'asub-home-send')[0];
+const submit = tree => byClass(tree, 'asub-home-card')[0].props.onSubmit({ preventDefault() {} });
+
+test('home starts with the last folder and sends exactly what its pickers show', async t => {
+  const { render, sent, opened } = setup(t);
+  render(); await tick(); render(); render();
+  assert.match(textOf(findByTestId(render(), 'agysub-home-cwd')), /app/);
+  assert.equal(send(render()).props.disabled, true, 'nothing to send yet');
+
+  findByTestId(render(), 'agysub-home-model').props.onClick();
+  findAll(byClass(render(), 'asub-seg')[0], n => n.type === 'button' && textOf(n) === 'Codex')[0].props.onClick();
+  rowNamed(render(), 'GPT B').props.onClick();
+  findByTestId(render(), 'agysub-home-host').props.onClick();
+  rowNamed(render(), 'Claude').props.onClick();
+  findByTestId(render(), 'agysub-home-permission').props.onClick();
+  rowNamed(render(), '只读').props.onClick();
+  findByTestId(render(), 'agysub-home-worktree').props.onClick();
+  input(render()).props.onChange({ target: { value: '检查登录流程' } });
+  assert.match(textOf(findByTestId(render(), 'agysub-home-model')), /Codex · GPT B/);
+  assert.match(textOf(findByTestId(render(), 'agysub-home-host')), /归属 Claude/);
+  assert.equal(send(render()).props.disabled, false);
+
+  submit(render()); await tick();
+  assert.deepEqual(sent, [{ backend: 'codex', cwd: '/work/app', permission: 'read-only', prompt: '检查登录流程',
+    hostKind: 'claude', model: 'gpt-b', worktree: true }]);
+  assert.deepEqual(opened, ['s1']);
+  assert.equal(input(render()).props.value, '', 'the sent text is not kept');
+});
+
+test('sessions waiting for the user are listed and open on click', async t => {
+  const opened = [];
+  const { render } = setup(t, { attention: [{ id: 'x', backend: 'claude', title: '整理依赖', status: '待补充输入', time: '刚刚' }], onOpenSession: id => opened.push(id) });
+  const list = byClass(render(), 'asub-home-list')[0];
+  assert.match(textOf(list), /整理依赖.*待补充输入/);
+  findAll(list, n => n.type === 'button')[0].props.onClick();
+  assert.deepEqual(opened, ['x']);
+  assert.equal(byClass(render({ attention: [] }), 'asub-home-list').length, 0);
+});
+
+test('the workbench keeps its sidebar in a session and leads back to the home page', async t => {
+  const { UI, Widgets, R, expand, store } = setup(t);
+  const adapter = { web: true, currentConversationId: () => '' };
+  const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store, adapter });
+  const now = Date.now();
+  store.state.sessions = [{ sessionId: 'a', backend: 'codex', hostKind: 'claude', title: '第一个', status: 'completed', latestRunId: 'r', updatedAt: now }];
+  store.loadSessionDetail = async () => {}; store.loadRunEvents = async () => []; store.markSessionViewed = () => {};
+  let settings = 0;
+  const render = () => expand(R.createElement(SubagentWorkspaceView, { visible: true, mode: 'fullscreen',
+    renderHome: extra => R.createElement('main', { 'data-testid': 'home', focus: extra.focusSignal }),
+    shellNav: { onSettings: () => settings++, status: { text: '正在重连', ok: false } } }));
+  assert.ok(findByTestId(render(), 'home'), 'opens on the home page, not in a session');
+  assert.match(textOf(byClass(render(), 'asub-hist-side')[0]), /新建任务.*今天.*第一个/s);
+  assert.equal(byClass(render(), 'asub-side-filters')[0].props.hidden, true);
+  assert.match(textOf(byClass(render(), 'asub-side-foot')[0]), /设置.*正在重连/);
+  findAll(byClass(render(), 'asub-side-foot')[0], n => n.type === 'button')[0].props.onClick();
+  assert.equal(settings, 1);
+
+  byClass(render(), 'asub-ov-row')[0].props.onClick();
+  assert.equal(findByTestId(render(), 'home'), null);
+  assert.equal(byClass(render(), 'asub-hist-side').length, 1, 'the sidebar stays');
+  findByTestId(render(), 'agysub-new-run-btn').props.onClick();
+  assert.ok(findByTestId(render(), 'home'));
+});
+
+test('finished sessions are grouped by calendar day', () => {
+  const now = new Date(2026, 11, 23, 9).getTime(), hour = 3_600_000;
+  const s = (id, ago) => ({ sessionId: id, updatedAt: now - ago });
+  const groups = splitByDay([s('a', hour), s('b', 10 * hour), s('c', 80 * hour), s('d', 900 * hour)], now);
+  assert.deepEqual(groups.map(([title, list]) => [title, list.map(x => x.sessionId)]),
+    [['今天', ['a']], ['昨天', ['b']], ['近 7 天', ['c']], ['更早', ['d']]]);
+});

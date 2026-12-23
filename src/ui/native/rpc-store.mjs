@@ -1216,7 +1216,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   const CAPABILITY_GATED_METHODS = new Set([...STORAGE_METHODS, 'runs.steer', 'runs.queue.update', 'backend.clearCooldown', 'backend.refreshQuota', 'daemon.restartIfIdle',
     'workspaces.pickDirectory', 'attention.activateTarget',
-    'backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder', 'sessions.handoffSummary', 'usage.insights', 'slots.releaseIsolated']);
+    'gemini.authorizeFolder', 'gemini.folderAuthorization', 'backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder', 'sessions.handoffSummary', 'usage.insights', 'slots.releaseIsolated', 'sessions.dismissAttention']);
   function supportsMethod(method) {
     if (!method) return false;
     const list = state.status?.supportedMethods;

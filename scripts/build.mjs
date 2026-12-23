@@ -67,6 +67,8 @@ if (!jsOnly && process.platform === 'darwin') {
       '-shared',
       '-fPIC',
       '-undefined', 'dynamic_lookup',
+      // The default is the path of the output file, which names the build machine's folders.
+      '-install_name', '@rpath/peercred.node',
       `-I${nodeInclude}`,
       peercredSrc, hostsysSrc, '-framework', 'Security', '-framework', 'CoreFoundation',
       '-o', peercredTemp

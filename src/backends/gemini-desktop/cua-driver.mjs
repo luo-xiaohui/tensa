@@ -51,6 +51,17 @@ const RUNTIME_PROPS = [
   'checkPreflight', 'pluginLaunchedPids', '_guiLocked', '_guiWaiters', 'pasteboard'
 ];
 
+/**
+ * CUA cannot choose among authorised folders, so a task continues without one and gets matching
+ * instructions. A follow-up that relies on the connected folder must not lose it silently.
+ */
+async function withoutWorkspace({ connectFolders, resolveDelivery, ...args }) {
+  if (args.keepFolder || !resolveDelivery) {
+    throw Object.assign(new Error('CUA cannot keep the connected workspace folder'), { code: 'native-unavailable' });
+  }
+  return { ...args, ...await resolveDelivery('', 'cua-driver') };
+}
+
 export class CuaGeminiDriver {
   constructor(opts = {}) {
     this.runtime = opts.runtime || new DesktopRuntime(opts);
@@ -360,7 +371,9 @@ return readSidebar();
     return parseSidebar(md);
   }
 
-  async dispatchNewTask({ text, shortTag = '', modelLabel = '', images = [], requireVisionFolder = false, visionFolder = '', autoLaunch = this.autoLaunch, signal = null, onStatus = null }) {
+  async dispatchNewTask(args) {
+    if (args.connectFolders) args = await withoutWorkspace(args);
+    const { text, shortTag = '', modelLabel = '', images = [], requireVisionFolder = false, visionFolder = '', autoLaunch = this.autoLaunch, signal = null, onStatus = null } = args;
     const visionErr = requiredVisionError({ requireVisionFolder, visionFolder, images });
     if (visionErr) {
       throw Object.assign(new Error(visionErr), { code: 'vision-unconfirmed' });
@@ -717,7 +730,9 @@ return readSidebar();
     return attachments.detachVisionFolder(this, { convId, shortTag, taskRoot, folder, priorFolder, signal });
   }
 
-  async replyToConversation({ convId, text, shortTag = '', taskRoot = '', images = [], requireVisionFolder = false, visionFolder = '', priorFolder = '', keepFolder = '', autoLaunch = this.autoLaunch, signal = null, queueSignal = signal, checkBeforeFollowup = null, onStatus = null }) {
+  async replyToConversation(args) {
+    if (args.connectFolders) args = await withoutWorkspace(args);
+    const { convId, text, shortTag = '', taskRoot = '', images = [], requireVisionFolder = false, visionFolder = '', priorFolder = '', keepFolder = '', autoLaunch = this.autoLaunch, signal = null, queueSignal = signal, checkBeforeFollowup = null, onStatus = null } = args;
     const visionErr = requiredVisionError({ requireVisionFolder, visionFolder, images });
     if (visionErr) {
       return { ok: false, code: 'vision-unconfirmed', error: visionErr };

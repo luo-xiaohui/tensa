@@ -8,13 +8,15 @@
 import { compareAttentionFirst, isInboxRunning, isUnreadCompleted } from '../../shared/attention-inbox.mjs';
 import { describeRecoverableError } from '../../shared/diagnostics-model.mjs';
 import { matchesHistoryFilters, useArchivePreview, useHistory } from '../history.mjs';
-import { BACKEND_LABEL, getEffectiveStatus, isArchived, isRunningStatus, isWaitingApproval, permissionBadge } from '../shared.mjs';
+import { BACKEND_LABEL, getEffectiveStatus, isArchived, isRunningStatus, isWaitingApproval, permissionBadge,
+  fmtRelTime
+} from '../shared.mjs';
 import { backendProfile } from '../../web/dispatch-form.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
 import { createLiveIdleBadge } from './live-idle-badge.mjs';
 import { createWorktreeInspector } from './worktree-inspector.mjs';
 import { createReceiptLedger, createWebReceiptLedger, sendWithReceipt } from '../../shared/receipt.mjs';
-import { CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore } from './workspace-helpers.mjs';
+import { CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore, describeHistoryStatus } from './workspace-helpers.mjs';
 import { createTurnViews, turnRecoveryKind, useTurnState, useTurnRefs } from './workspace-turn.mjs';
 import { describeLiveStatus, useStreamTracking, useWorkspaceQuotes, useUsageSummary } from './workspace-stream.mjs';
 import { useQuotaRecovery, getQuotaState, isAccountResumeError } from './workspace-quota.mjs';
@@ -42,6 +44,13 @@ const LIVE_KEEPALIVE_MS = 8000;
 const FULL_RESYNC_MS = 30000;
 const STICK_THRESHOLD_PX = 64;
 const SCROLL_INTENT_MS = 300;
+
+const TRIAL_RUN = Object.freeze({
+  title: '只读试跑',
+  permission: 'read-only',
+  lockPermission: true,
+  prompt: '只读自检：列出当前目录的顶层文件，用 3 句话说明这个项目做什么。不要修改任何文件，也不要运行命令。'
+});
 
 export function createWorkspaceView({ UI, Widgets, store, adapter }) {
   const { R, h } = UI;
@@ -136,6 +145,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
 
   function SubagentWorkspaceView({
     initialSessionId = '',
+    homeSignal = 0,
+    renderHome = null,
+    shellNav = null,
     conversationId = '',
     embeddedScope,
     embeddedBound = false,
@@ -329,7 +341,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const { contentRef: colRef, onScroll: onStreamScroll, snap: snapToBottom } = useStickToBottom({
       scrollRef,
       stickRef,
-      enabled: !wtView || wideScreen,
+      enabled: (isDocked || Boolean(selectedId)) && (!wtView || wideScreen),
       onStickChange: atBottom => {
         setStickToBottom(atBottom);
         if (atBottom) setUnseenCount(0);
@@ -346,6 +358,21 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         setUnseenCount(0);
       }
     }, [initialSessionId]);
+
+    // The session list is the home page. The surrounding page asks for it by bumping `homeSignal`.
+    const homeSignalRef = R.useRef(homeSignal);
+    R.useEffect(() => {
+      if (homeSignalRef.current === homeSignal) return;
+      homeSignalRef.current = homeSignal;
+      setWtView(false);
+      setActionError(null);
+      selectSession('');
+    }, [homeSignal]);
+    const noSelection = !isDocked && !selectedId;
+    // Pages that can start work get a permanent sidebar and a composer as their home page.
+    const hasShell = !isDocked && !isEmbedded && typeof renderHome === 'function';
+    const [homeFocus, setHomeFocus] = R.useState(0);
+    const [filtersOpen, setFiltersOpen] = R.useState(false);
 
     const [hostFilter, setHostFilter] = R.useState('');
     const [backendFilter, setBackendFilter] = R.useState('');
@@ -371,8 +398,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       [historyEpoch,allSessions,store.state.reconnecting]);
     const options = {query, hostKind:hostFilter, conversationId:scopeId, revision, backend:backendFilter};
     const needPage = !!(query || hostFilter || backendFilter || allSessions.length>=50);
-    const recent = useHistory(R,store,{...options,enabled:sidebarOpen && needPage,archived:false});
-    const archive = useHistory(R,store,{...options,enabled:sidebarOpen && showArchived,archived:true});
+    const recent = useHistory(R,store,{...options,enabled:(sidebarOpen || noSelection) && needPage,archived:false});
+    const archive = useHistory(R,store,{...options,enabled:(sidebarOpen || noSelection) && showArchived,archived:true});
     const showHostNative = store.state.settings?.global?.showHostNativeSubagents !== false;
     const filteredSessions = R.useMemo(() => {
       const live = new Map(allSessions.map(s=>[s.sessionId,s]));
@@ -438,8 +465,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       }
     }, [isEmbedded, selectedId, outOfScopeSelected, filteredSessions, recent.pending, archive.pending]);
 
-    // Auto-select first visible session (post-sweep in embedded mode) in sidebar visual order if current selection is empty
+    // The docked pane has no list of its own, so it opens the first session in the list's visual order.
+    // Everywhere else an empty selection means the home page.
     R.useEffect(() => {
+      if (!isDocked) return;
       const candidates = isEmbedded ? embeddedSweepStats.visibleSessions : filteredSessions;
       if (!activeSelectedId && candidates.length > 0) {
         const grouped = groupHistory(candidates, sessionScoped);
@@ -452,7 +481,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         ].find(list => list.length > 0)?.[0] || candidates[0];
         if (firstVisible?.sessionId) selectSession(firstVisible.sessionId);
       }
-    }, [activeSelectedId, isEmbedded, embeddedSweepStats.visibleSessions, filteredSessions, sessionScoped]);
+    }, [isDocked, activeSelectedId, isEmbedded, embeddedSweepStats.visibleSessions, filteredSessions, sessionScoped]);
 
     // Explicit, non-silent detail loading: failures surface as `detailError` with a retry button
     const loadDetailSafe = async sid => {
@@ -572,7 +601,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const hasWorktree = !isReadOnlyNative && Boolean(session?.worktreePath && wtStatus && wtStatus !== 'cleaned');
     const archived = (summaryRow || session)?.status === 'archived';
     const isCancelUnconfirmed = effectiveStatus === 'cancel_unconfirmed' || latestRun?.status === 'cancel_unconfirmed';
-    const composerDisabledReason = isReadOnlyNative ? '宿主内置子代理 · 只读观测'
+    const composerDisabledReason = isReadOnlyNative ? '宿主内置子智能体 · 只读观测'
       : adapter?.readOnly ? '当前宿主仅支持查看'
       : adapter?.embedded && isRunning ? '请等待当前任务结束后再续聊'
       : wtStatus === 'cleaned' ? 'Worktree 已清理，无法续聊'
@@ -1202,7 +1231,22 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       writeEmbeddedSweepCutoff(embeddedSweepKey, nextCutoff);
       setShowAllHistory(false);
     };
-    const groups = useHistoryGroups(R, { filteredSessions: embeddedSweepStats.visibleSessions, sessionScoped, inbox });
+    // Covers the moment before refreshed rows carry the saved dismissal.
+    const [dismissed, setDismissed] = R.useState({});
+    const groups = useHistoryGroups(R, { filteredSessions: embeddedSweepStats.visibleSessions, sessionScoped, inbox, dismissed, byDay: hasShell });
+    const canDismissAttention = !isEmbedded && !adapter?.readOnly && Boolean(store.supportsMethod?.('sessions.dismissAttention'));
+    async function handleDismissAttention(items) {
+      setClearError('');
+      const patch = Object.fromEntries(items.map(item => [item.sessionId, item.runId]));
+      setDismissed(prev => ({ ...prev, ...patch }));
+      try {
+        await store.request('sessions.dismissAttention', { items });
+        void store.refreshSessions().catch(() => {});
+      } catch (err) {
+        setDismissed(prev => Object.fromEntries(Object.entries(prev).filter(([id, runId]) => patch[id] !== runId)));
+        setClearError(err?.message || '清除失败，请重试。');
+      }
+    }
     const keyboard = useHistoryKeyboard(R, { sections: groups.sections, drawer, searchInputRef });
     const { clearableCount } = groups;
     const batch = useArchivePreview(R,store,scopeId,JSON.stringify([query,hostFilter,sidebarOpen]),hostFilter);
@@ -1255,16 +1299,40 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       fork: { forkDisabledReason, forkArmed, composeWithQuotes, draft, handleFork },
       archive: { archived, archiving, archiveArmed, archiveKey, isCancelUnconfirmed, setArmedAction, handleArchiveToggle }
     });
-    const historyToggle = renderHistoryToggle({ isDocked, drawer, toggleHistory });
+    const composeHome = hasShell && !activeSelectedId;
+    // With nothing to list and no filter that could explain it, the first-run hints below are more useful.
+    const listHome = !isDocked && !hasShell && !activeSelectedId && Boolean(
+      filteredSessions.length || recent.pending || search || backendFilter || hostFilter || showArchived);
+    const home = composeHome || listHome;
+    const goHome = () => {
+      if (histOverlay) closeHistory();
+      setWtView(false);
+      setActionError(null);
+      selectSession('');
+      setHomeFocus(n => n + 1);
+    };
+    const historyToggle = !listHome && renderHistoryToggle({
+      isDocked, drawer, toggleHistory, onBack: isEmbedded && histOverlay && activeSelectedId ? goHome : null
+    });
+    const shell = hasShell ? {
+      onHome: goHome, onNew: adapter?.readOnly ? null : goHome, onSettings: shellNav?.onSettings, status: shellNav?.status
+    } : null;
+    const homeAttention = () => groupHistory(filteredSessions, sessionScoped, inbox, dismissed).attentionSessions.map(s => {
+      const state = describeHistoryStatus(s);
+      return { id: s.sessionId, backend: s.backend, title: s.title || s.role || s.sessionId,
+        status: state.label, tone: state.tone, time: fmtRelTime(s.updatedAt) };
+    });
     const renderArchiveError = () => clearError && h('div', { role: 'alert', className: 'asub-archive-error' }, clearError);
 
     return h('div', {
       ref: wsRef,
       className: 'asub-ws', tabIndex: -1,
       'data-wide-diff': wideScreen && wtView && hasWorktree ? 'true' : undefined,
-      'data-narrow': !isDocked && containerWidth > 0 && containerWidth <= 440 ? 'true' : undefined,
+      'data-narrow': !isDocked && containerWidth > 0 && containerWidth <= (adapter?.embedded ? 440 : 600) ? 'true' : undefined,
       'data-mode': isDocked ? 'docked' : 'fullscreen',
-      'data-history': isDocked ? undefined : (sidebarOpen ? 'open' : 'closed'),
+      'data-home': listHome ? 'list' : composeHome ? 'compose' : undefined,
+      'data-shell': hasShell ? 'true' : undefined,
+      'data-history': isDocked || listHome ? undefined : (sidebarOpen ? 'open' : 'closed'),
       'data-history-overlay': !isDocked && histOverlay ? 'true' : undefined
     },
       historyToggle,
@@ -1281,24 +1349,25 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           try { globalThis.getSelection?.()?.removeAllRanges?.(); } catch {}
         }
       }, '“ 引用'),
-      renderHeader(),
+      !home && renderHeader(),
 
       // Main Body: [left history drawer] + main (+ wide worktree diff)
       h('div', { className: 'asub-ws-body' },
         // Collapsible LEFT history drawer (first in DOM/focus order). Docked mode never shows it
         // (the Overview panel is the session list there).
-        !isDocked && sidebarOpen && histOverlay && h('div', {
+        !isDocked && !listHome && sidebarOpen && histOverlay && h('div', {
           className: 'asub-hist-scrim',
           'data-testid': 'agysub-ws-history-scrim',
           'aria-hidden': true,
           onClick: () => closeHistory({ restoreFocus: true })
         }),
-        !isDocked && sidebarOpen && renderSidebar({
-          drawer, closeHistory, selectedId, selectSession, setWtView, scroll, groups, keyboard, focusBody,
+        !isDocked && (sidebarOpen || listHome) && renderSidebar({
+          listHome, shell, filtersOpen, setFiltersOpen, drawer, closeHistory, selectedId, selectSession, setWtView, scroll, groups, keyboard, focusBody,
           filters: { backendFilter, setBackendFilter,
             hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, showArchived, setShowArchived },
           pages: { filteredSessions: embeddedSweepStats.visibleSessions, needPage, recent, archive },
           archiveAction: { batch, clearing, sessionScoped, handleClearFinished, renderArchiveError },
+          onDismissAttention: canDismissAttention ? handleDismissAttention : null,
           embeddedSweep: isEmbedded ? {
             canSweep: embeddedSweepStats.canSweep,
             sweptCount: embeddedSweepStats.sweptCount,
@@ -1307,7 +1376,12 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             onToggleHistory: () => setShowAllHistory(v => !v)
           } : null
         }),
-        (wideScreen || !wtView || !hasWorktree) && h('div', { className: 'asub-ws-main' },
+        composeHome && h('div', { className: 'asub-ws-main' }, renderHome({
+          attention: homeAttention(), onOpenSession: selectSession, focusSignal: homeSignal + homeFocus,
+          firstRun: allSessions.length === 0 && !recent.pending && typeof onOpenNewRunDraft === 'function' && !adapter?.readOnly
+            ? () => onOpenNewRunDraft(TRIAL_RUN) : null
+        })),
+        !home && (wideScreen || !wtView || !hasWorktree) && h('div', { className: 'asub-ws-main' },
           h('div', {
             ref: scrollRef, tabIndex: -1,
             className: 'asub-ws-scroll',
@@ -1319,13 +1393,13 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                     ? h('div', { className: 'asub-ws-empty', 'data-testid': 'agysub-embedded-empty' },
                         h('span', { className: 'asub-ws-empty-icon' }, h(UI.Icon, { name: 'subagents', size: 34 })),
                         h('div', { className: 'asub-ws-empty-title' }, '当前对话暂无子智能体'),
-                        h('div', { className: 'asub-ws-empty-desc' }, '可在当前主对话中委派子智能体，或切换到本宿主全部查看历史会话。'),
+                        h('div', { className: 'asub-ws-empty-desc' }, '在这个对话里委派后会显示在这里；其他对话的会话在「全部」里。'),
                         typeof onEmbeddedScopeChange === 'function' && h(UI.Button, {
                           variant: 'secondary',
                           size: 'sm',
                           'data-testid': 'agysub-embedded-empty-show-all',
                           onClick: () => onEmbeddedScopeChange('all')
-                        }, '查看本宿主全部')
+                        }, '查看全部')
                       )
                     : (() => {
                         const hasNoHistory = allSessions.length === 0 && !recent.pending;
@@ -1341,12 +1415,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                             variant: 'secondary',
                             size: 'sm',
                             'data-testid': 'agysub-ws-trial-run',
-                            onClick: () => onOpenNewRunDraft({
-                              title: '只读试跑',
-                              permission: 'read-only',
-                              lockPermission: true,
-                              prompt: '只读自检：列出当前目录的顶层文件，用 3 句话说明这个项目做什么。不要修改任何文件，也不要运行命令。'
-                            })
+                            onClick: () => onOpenNewRunDraft(TRIAL_RUN)
                           }, '试跑一次（只读）'),
                           showNativeExample && h(UI.Button, {
                             variant: 'secondary',

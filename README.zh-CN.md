@@ -1,125 +1,234 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="72" alt="">
+
 # Tensa
 
-**本地优先的多后端外部子智能体编排底座**，支持 **Antigravity**、**Claude Code**、**OpenAI Codex** 与 **Claude Desktop**。
+让你正在用的编程代理，把活派给别家的代理。
 
-[English](README.md) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+[English](README.md) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md) · [参与开发](CONTRIBUTING.md)
 
-Tensa 基于 `node:sqlite` 运行单实例本地守护进程（`tensad`），通过 6 个精简 MCP 原语（Antigravity 插件内为 `tensa_core`，独立宿主中注册为 `tensa`）连接主智能体，并提供 Antigravity 原生嵌入式视图与独立离线网页工作台——让主智能体能够以提示词缓存复用与零轮询原生唤醒的方式，将编码实现、跨模型盲审、Git Worktree 隔离实验与并行调研委派给 **Claude Code**、**OpenAI Codex**、**Gemini 桌面端** 和 **Antigravity CLI**。
+</div>
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/session-dark.webp">
+  <img src="docs/images/session.webp" alt="Claude 派给 Codex 的一次代码审查：左边是会话列表，右边能看到每一步操作和最后的结论">
+</picture>
 
-## 核心特性
+## 它是做什么的
 
-- **六大精简 MCP 原语**（Antigravity 为 `tensa_core` / 独立宿主为 `tensa`）：`subagent_list`、`subagent_run`、`subagent_wait`、`subagent_fork`、`subagent_read`、`subagent_abort`；支持续接原地改权限、分叉溯源（`分叉自`）、运行中排队/插话，以及主代理闭环管理 Git Worktree（`worktree_apply` / `worktree_cleanup`）。
-- **四大本地执行后端**：
-  - **Claude Code（`claude`）**：OS Seatbelt + 故障封闭 `PreToolUse` 钩子守卫、1 小时原生提示词缓存、适配 Opus/Sonnet 5.6、支持 `resume` 原地切换权限与 `subagent_fork`。
-  - **OpenAI Codex（`codex`）**：原生沙箱、多图输入（`--image`）、支持 `resume` 原地切换权限与 `subagent_fork`，以及切号自动感知与 5h/7d 实时额度同步。
-  - **Gemini 桌面端（`gemini-desktop`）**：零 Python 内置 Node.js 24 MCP 主机（18 项宿主机工具 + 原生 `hostsysAbi=1`）、Swift 原生纯后台 AX 驱动（发消息、切模型、侧栏导航、后台贴图、目录挂解）、`cua-driver` 完全可选，以及冷启动死锁自愈。
-  - **Antigravity CLI（`agy`）**：四档权限隔离与 ACP 能力自动探测。
-- **Git Worktree 隔离工作流**：将并行或高风险改动隔离在 `~/Library/Application Support/Tensa/worktrees/<sessionId>/`（`agy` 后端单独位于 `~/.local/share/tensa/worktrees/<sessionId>/`，均支持 `head` 与 `snapshot` 基线），提供只读合并冲突预检，审阅后一键合入并清理。
-- **版本化热更新与原子回滚**：提供 macOS 一键安装脚本 `install.sh`、双架构（`arm64` / `x64`）预编译发版包、单次读取 SHA-256 防篡改校验、不可变只读版本目录、五阶段原子事务切换及一键 `tensa rollback`。
-- **结构化脱敏诊断包**：`tensa doctor --bundle` 使用纯 JS `ustar` 生成 `0600` 诊断包（tar 头零系统用户名/组名、结构化 NDJSON 与请求头/Cookie/PEM/路径全值脱敏、原子防覆写），排除数据库、提示词、源码与密钥盐值（日志仍可能包含脱敏后的普通报错信息，分享前请先检查）。
+Claude Code、Codex、Antigravity 都能派子代理，但只能派自己家的。装上 Tensa 以后，它们可以把任务交给你电脑上别家的代理：Claude Code、Codex、Gemini 桌面应用，或者 Antigravity CLI。
 
----
+你还是在原来的应用里说话。比如对 Claude 说：
 
-## 环境要求
+> 让 Codex 只读审查 `src/auth`，再让 Gemini 对照 `shots/` 里的设计稿看一遍结算页。两边的结果你先核对，确认有问题的再改。
 
-- **macOS 14.0+**（`arm64` 或 `x64`）：支持完整守护进程、原生 Swift/C 辅助组件与 LaunchAgent 托管。
-- **Node.js `>= 24.2.0`**（依赖内置 `node:sqlite` 与 `import.meta.main`）。
-- 本机至少安装一个受支持的执行后端（`claude`、`codex`、`Gemini.app` 或 `agy`）。
+Claude 会派出两个任务，等结果回来，核对后动手改。两个子代理读了哪些文件、跑了什么命令、怎么得出结论，都能在旁边的面板里一步步看。
 
-> **非 macOS 平台**：桌面托管守护进程安装目前仅支持 macOS。**Linux** 支持纯 JS 构建（`npm run build:js`）、可移植测试（`npm run test:portable`）以及非 macOS CLI 命令（`tensa status`、`tensa doctor`、`tensa update-check`，其中更新检查会写入本地缓存）。**Windows** 目前为实验性支持。
+## 为什么这样做
 
----
+**不做新的主代理。** Tensa 没有自己的模型，也不接管你的对话。计划、判断和最后动手改代码，仍然是主代理的事。Tensa 只加了六个工具，让它能叫到外援。哪天不想用了，卸载就行，原来的应用不受影响。
 
-## 快速开始（macOS）
+**用你已经装好的东西。** 后端就是你本机上登录过的那几个应用。Tensa 不要 API Key，不替你转发请求。各家额度各算各的，一家快用完了，可以把活派给另一家。
 
-### 1. 一键安装版本化发行版与 `tensa` CLI
+**让不同厂商的模型互相检查。** 模型检查自己写的代码时，容易把同一个错误再放过去一次。换一家来看，常常能看出别的问题。每个任务的结果旁边都有“让另一家模型复核”。
+
+**不知道就说不知道。** 任务派出去却没有回音时，Tensa 会写明“结果不确定”，不会当作成功，也不会自己再派一遍。失败时会告诉你发生了什么、消息到底有没有发出去、下一步怎么办。
+
+**东西都留在本机。** 会话、日志和数据库都在你的电脑上，没有账号，也不收集使用数据。Tensa 自己只有两处会联网：每天到 GitHub 看一次有没有新版本，打开用量页时到 models.dev 更新模型单价。两处都能在设置里关掉。
+
+## Gemini 桌面应用也能当子代理
+
+Gemini 的 macOS 应用没有给别的程序用的接口。Tensa 通过 macOS 的“辅助功能”在后台操作它：开新对话、选模型、发消息、贴图、读回复。平时它不会跳到前台，你可以继续用电脑。
+
+- 用的是 Gemini 桌面应用自己的额度，和 Antigravity CLI 分开算。
+- 授权一次文件夹，Gemini 就能直接打开项目里的文件和图片。没授权也能用，图片会改成粘贴发送。
+- 需要执行命令时，走 Tensa 内置的本机工具，同样受任务权限约束。
+- Gemini 正在回答别的问题时，续聊和补图最多等它两分钟，不会打断。
+- Gemini 更新以后，Tensa 会先看一眼输入框、模型按钮这些位置还认不认得，不认得就提醒你。
+
+有一点要先知道：Gemini 自带的文件工具既能读也能写，Tensa 拦不住。所以只读任务默认不让它碰文件夹，改用 Tensa 自己的只读工具。你可以在设置里放开，放开后 Tensa 会在任务结束时检查 Git 仓库有没有被改动。
+
+## 能接哪些应用
+
+在这些应用里派任务：
+
+| 主代理 | 界面 | 子代理做完以后 |
+| :--- | :--- | :--- |
+| Antigravity | 右侧概览里的列表，加一个完整页面 | 自动叫醒主对话 |
+| Claude Code、Claude 桌面应用 | 桌面应用里有可以展开的面板 | 主代理等结果，拿到后继续 |
+| Codex | 桌面应用里有面板 | 主代理等结果，拿到后继续 |
+| 浏览器工作台 | `tensa open` | 自己派、自己看 |
+
+任务可以派给：
+
+| 子代理 | 看图 | 联网检索 | 续聊 | 分叉会话 | 独立 Worktree | Token 统计 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Claude Code | | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Codex | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Gemini 桌面应用 | ✓ | | ✓ | | | |
+| Antigravity CLI | | ✓ | ✓ | | ✓ | ✓ |
+
+联网检索只对只读任务开放，免得网页里的内容影响到能改文件的代理。
+
+## 安装
+
+需要 macOS 14 以上（Apple 芯片和 Intel 都行）、Node.js 24.2 以上，以及上面任意一个子代理。
 
 ```sh
 curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh
 ```
 
-安装脚本会自动校验发布清单与 `checksums.sha256`、落盘冻结到 `~/.local/share/tensa/versions/<ver>`、原子更新 `~/.local/share/tensa/current`，并创建 `~/.local/bin/tensa` 软链。
-
-若 `~/.local/bin` 尚未加入 `PATH`，将其添加到 `~/.zshrc`：
+安装脚本会核对 SHA-256，把程序放进 `~/.local/share/tensa`，把 `tensa` 命令放进 `~/.local/bin`。如果终端找不到 `tensa`，在 `~/.zshrc` 里加一行：
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### 2. 注册宿主配置并启动本地守护进程
+然后告诉它你在用哪些应用：
 
 ```sh
-# 注册 Claude Code 与 OpenAI Codex 的 MCP 配置及 LaunchAgent
 tensa install --claude --codex
-
-# 或仅启动后台守护进程（配合独立网页工作台使用）
-tensa install --service-only
-
-# 可选：部署零 Python 内置 Gemini.app MCP 桥接并打印配置，
-# 将输出的字段填入 Gemini.app 设置中的 Custom Local MCP
-tensa install --gemini-host
 ```
 
-### 3. 运行体检并打开工作台
+可以只写其中一个。Claude 桌面应用用 `--claude-desktop`；只想用浏览器工作台，就用 `--service-only`。装好后重启对应的应用，再检查一遍：
 
 ```sh
 tensa doctor
-tensa open
 ```
 
----
+### 接入 Antigravity
 
-## 系统架构
+安装脚本不会动 Antigravity 的插件目录，要自己建一个链接，再重启 Antigravity：
+
+```sh
+mkdir -p ~/.gemini/config/plugins
+ln -s ~/.local/share/tensa/current ~/.gemini/config/plugins/tensa
+```
+
+如果 `~/.gemini/config/plugins/tensa` 已经存在，先备份移走。以后升级不用重新建链接。
+
+### 使用 Gemini 桌面应用
+
+1. 派一次 Gemini 任务，然后打开“系统设置 → 隐私与安全性 → 辅助功能”，把 `node` 打开。它就是 Tensa 的后台进程。列表里没有的话，点 `+` 添加，路径在 `tensa doctor` 里能看到。
+2. 运行 `tensa settings`，在“后端配置 → Gemini Desktop → 可以访问的文件夹”里点授权，再到 Gemini 弹出的框里点 Allow。这一步可以跳过。
+3. 想让 Gemini 能执行命令，运行 `tensa install --gemini-host`，按提示把内容填进 Gemini 设置里的 Custom Local MCP。
+
+## 界面
+
+运行 `tensa open` 打开工作台。你可以在这里直接派任务，选哪家的代理、哪个模型、在哪个目录、给多大权限：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/home-dark.webp">
+  <img src="docs/images/home.webp" alt="工作台主页：中间是任务输入框，下面选目录和权限，左边是按日期分组的会话">
+</picture>
+
+用量页列出每个后端、每个模型用了多少 Token、折合多少钱。Claude 的费用以它自己上报的为准，其他后端按公开的 API 单价折算。用订阅登录的不会按这个数扣费，它只适合用来比较。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/usage-dark.webp">
+  <img src="docs/images/usage.webp" alt="用量页：Token、费用、运行次数和总耗时，下面是每天的柱状图">
+</picture>
+
+<table>
+<tr>
+<td width="320">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.webp">
+  <img src="docs/images/panel.webp" width="300" alt="Claude 桌面应用里的 Tensa 面板">
+</picture>
+</td>
+<td valign="top">
+
+在 Claude 和 Codex 的桌面应用里不用离开对话。说一句“列出子代理”，面板就会出现在对话里。Claude 里还可以把它展开到侧边。
+
+默认只列当前对话派出的任务，点“全部”能看到其他对话的。点进任意一个，可以看过程、接着追问，或者停掉它。
+
+</td>
+</tr>
+</table>
+
+截图里的项目和数据是为演示编的。界面目前只有简体中文。
+
+## 权限和隔离
+
+每个任务都有一个权限，不会超过你在设置里定的上限：
+
+| 权限 | 能做什么 |
+| :--- | :--- |
+| 只读 | 看文件、回答问题 |
+| 编辑 | 改工作目录里的文件，不跑命令（Codex 没有这一档） |
+| 编辑与命令 | 改文件，也能跑测试、构建 |
+| 完全访问 | 不限于当前目录。需要你自己把上限调到这一档 |
+
+想让子代理放手改，又不想弄乱手上的代码，可以让它在独立的 Git Worktree 里做。做完先看改动，再决定合并还是丢掉。有冲突会提前告诉你。
+
+各家怎么执行这些限制并不一样：Claude 和 Codex 有系统级沙箱，Antigravity CLI 靠它自己的权限设置，Gemini 桌面应用主要靠约定和事后检查。处理不放心的代码时，请优先用前两个。细节见[安全说明](SECURITY.md)。
+
+## 常用命令
+
+| 命令 | 用途 |
+| :--- | :--- |
+| `tensa open` | 打开工作台 |
+| `tensa settings` | 打开设置 |
+| `tensa status` | 看后台服务是否在运行，不会把它叫醒 |
+| `tensa doctor` | 检查安装、权限和后端，并列出近 7 天的失败 |
+| `tensa upgrade --version latest` | 升级。新版本起不来会自动换回旧版 |
+| `tensa rollback` | 换回上一个版本 |
+| `tensa uninstall` | 卸载，并列出保留了哪些数据 |
+
+<details>
+<summary>全部参数</summary>
+
+| 命令 | 参数 |
+| :--- | :--- |
+| `install` | `--claude`、`--codex`、`--claude-desktop`、`--gemini-host`、`--service-only`（不能和前三个一起用）、`--dry-run` |
+| `doctor` | `--strict`、`--gemini-host`、`--bundle [路径]`、`--json` |
+| `update-check` | `--force`、`--json` |
+| `upgrade` | `--version <版本\|latest>`，或 `--from <安装包> --sha256 <校验值>`；`--force`、`--dry-run` |
+| `rollback` | `--to <版本>`、`--restore-db-backup <备份>`、`--dry-run` |
+
+`tensa doctor --bundle` 会生成一份诊断包，方便提问题时附上。里面不含数据库、提示词和源码，密钥和个人路径会被抹掉。日志里仍可能有普通的报错文字，发出去之前请自己看一眼。
+
+</details>
+
+## 工作原理
 
 ```mermaid
 flowchart LR
-  Hosts["宿主客户端：Antigravity / Claude Code / Codex / Claude Desktop"] -->|stdio MCP| Proxy["dist/mcp-server.mjs (tensa_core / tensa)"]
-  Proxy -->|UDS + peercred.node| Daemon["tensad（单实例守护进程）"]
-  Daemon --> DB["node:sqlite 单写者工作线程"]
-  Daemon --> UI["原生 React 视图 & 离线网页工作台"]
-  Daemon --> Claude["Claude Code CLI"]
-  Daemon --> Codex["OpenAI Codex CLI"]
-  Daemon --> Agy["Antigravity CLI"]
-  Daemon --> Gemini["Gemini.app（Swift AX 驱动 + 内置 MCP 主机）"]
+  A["Claude Code / Codex / Antigravity"] -->|MCP| D["Tensa 后台服务"]
+  B["浏览器工作台"] --> D
+  D --> C1["Claude Code"]
+  D --> C2["Codex"]
+  D --> C3["Gemini 桌面应用"]
+  D --> C4["Antigravity CLI"]
+  D --- S[("本机 SQLite")]
 ```
 
-- **单实例守护进程（`tensad`）**：由 macOS `LaunchAgent`（`io.tensa.daemon`）按需拉起，通过 `0600` Unix Domain Socket 通信并借助内核对端凭证（`dist/peercred.node`）严格鉴权。
-- **单写者 SQLite**：WAL 模式持久化于 `~/Library/Application Support/Tensa/state/state.db`，内置前向 Schema 版本硬拦截门禁，防止旧版本破坏高版本数据库。
-- **非可信输出隔离**：经 MCP 返回的所有子代理输出、报错、状态行与 Diff 均包裹在逐次生成的随机密码学信封（`<<<SUBAGENT_OUTPUT_BEGIN:<hex>>>> ... <<<SUBAGENT_OUTPUT_END:<hex>>>>`）中。
+主代理通过 MCP 调用六个工具，请求交给本机的一个后台服务。服务由 macOS 按需启动，只接受本机当前用户的连接，会话存在 `~/Library/Application Support/Tensa`。子代理的回复交还给主代理时会标明“这是外部内容”，避免里面夹带的文字被当成指令。
 
----
-
-## MCP 工具（Antigravity 为 `tensa_core` / 独立宿主为 `tensa`）
-
-> 在 Antigravity 插件体系下服务名为 `tensa_core`；通过 `tensa install` 写入 Claude Code、OpenAI Codex 或 Claude Desktop 配置时，MCP 服务注册名为 `tensa`。
+<details>
+<summary>六个 MCP 工具</summary>
 
 | 工具 | 用途 |
 | :--- | :--- |
-| `subagent_list` | 游标分页列出会话，支持中英文混合搜索、提示词缓存命中率、唤醒状态及可选后端实时探活（`probe: true`）。 |
-| `subagent_run` | 启动新会话、续接已有 `sessionId`、运行中排队/插话（`enqueue` / `steer`），或通过 `worktree_apply` / `worktree_cleanup` 闭环管理 Git Worktree。 |
-| `subagent_wait` | 等待一个或多个 `runIds`（`mode: "all" \| "any"`），在 Antigravity 下自动挂载单次聚合免轮询唤醒。 |
-| `subagent_fork` | 从已完成的 `claude` 或 `codex` 会话热分叉出独立分支，复用提示词缓存前缀并展示「分叉自」溯源。 |
-| `subagent_read` | 分页读取 `output`、`steps`、`tool`、`diff`（附只读合并冲突预检）或脱敏后的 `prompt`。 |
-| `subagent_abort` | 幂等中止运行中任务并如实返回状态（`cancelling`、`interrupted` 或 `cancel_unconfirmed`）。 |
+| `subagent_run` | 派新任务、续聊、排队或中途插话，也用来合并和清理 Worktree |
+| `subagent_wait` | 等一个或几个任务结束 |
+| `subagent_list` | 列出会话，查看各后端能不能用、还剩多少额度 |
+| `subagent_read` | 分页读取输出、步骤、单次工具调用、改动，或当时的提示词 |
+| `subagent_fork` | 从已完成的 Claude 或 Codex 会话分出一个新会话 |
+| `subagent_abort` | 停止任务 |
 
----
+在 Antigravity 里服务名是 `tensa_core`，其他应用里是 `tensa`。
 
-## `tensa` 常用命令
+</details>
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `tensa install [--claude] [--codex] [--claude-desktop] [--gemini-host] [--service-only] [--dry-run]` | 注册宿主 MCP 配置与 LaunchAgent（`--service-only` 与 `--claude`/`--codex`/`--claude-desktop` 互斥；`--dry-run` 只读零写入）。 |
-| `tensa status [--json]` | 只读查看守护进程与 LaunchAgent 状态，不唤醒休眠服务。 |
-| `tensa doctor [--strict] [--gemini-host] [--bundle [path]] [--json]` | 执行 L1/L2/L3 分层体检，或导出 `0600` 结构化脱敏诊断包（分享前请先检查）。 |
-| `tensa update-check [--force] [--json]` | 检查 GitHub Releases 新版本（写入本地 24h 缓存与 ETag，`--force` 跳过 TTL）。 |
-| `tensa upgrade [--version <ver\|latest> \| --from <tarball> --sha256 <hex>] [--force] [--dry-run]` | 无参数时执行本地重新注册；传入 `--version latest`（或指定版本 / `--from`）执行带 SHA-256 校验与健康检查自动回滚的事务升级。 |
-| `tensa rollback [--to <ver>] [--restore-db-backup <db>] [--dry-run]` | 原子回滚到上一版本或指定已安装版本，附带 Schema 降级门禁。 |
-| `tensa open` / `tensa settings` | 打开本地网页工作台或设置页。 |
-| `tensa uninstall [--force]` | 安全卸载托管配置、LaunchAgent 与归属 Tensa 的 CLI 软链（绝不误删外部同名文件）。 |
+## 已知限制
 
----
+- 后台服务只支持 macOS。Linux 上能构建、跑部分测试，也能用 `status`、`doctor` 和 `update-check`。Windows 还在试验。
+- Gemini 桌面应用大改界面时，Tensa 可能暂时用不了，要等更新。发现不对时它会提醒你。
+- Gemini 桌面应用不提供 Token 数，所以用量页里它只有次数和耗时。
+- 费用没有计入长上下文加价，可能比实际略低。
 
 ## 从源码构建
 
@@ -127,21 +236,14 @@ flowchart LR
 git clone https://github.com/luo-xiaohui/tensa.git
 cd tensa
 npm ci
-npm run build -- --require-gemini-native   # macOS 完整构建（JS + C/ObjC + Swift）
-npm test                                   # 全量测试
-npm run smoke:release                      # 真实打包并在隔离目录执行发版冒烟
+npm run build -- --require-gemini-native
+npm test
 ```
 
-Linux 平台（纯 JS 构建与可移植测试；Windows 目前为实验性支持）：
+Linux 上用 `npm run build:js` 和 `npm run test:portable`。提交改动前请看[参与开发](CONTRIBUTING.md)。
 
-```sh
-npm ci
-npm run build:js
-npm run test:portable
-```
+## 致谢
 
----
+模型单价来自 [models.dev](https://models.dev)。用量页的统计方式参考了 [CC Switch](https://github.com/farion1231/cc-switch)。
 
-## 开源协议
-
-[MIT](LICENSE)
+[MIT 许可](LICENSE)

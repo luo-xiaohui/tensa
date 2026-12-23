@@ -6,6 +6,7 @@ export function busy(d, { idle = false, admin = false, excludeRpc = null, exclud
     || otherWeb > 0 || d.eventBus?.waits?.size || d.hosts?.pending?.size || o.admission?.pending) return true;
   if (d.macAgentHost?.hasBlockingWork?.()) return true;
   if (o.quotaGuard?.isProbing?.()) return true;
+  if (Object.values(o.backends || {}).some(backend => backend?.hasPendingWork?.())) return true;
   if (idle && (d.macAgentHost?.requiresResidency || d.udsSockets.size || d.sseClients.size)) return true;
   if (checkSse && d.sseClients?.size > 0) return true;
   if ([o.activeRuns, o.runPromises, o.startingSessionRuns, o.startingSourceWriters, o.isolatedSlots,

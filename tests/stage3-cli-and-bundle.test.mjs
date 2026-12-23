@@ -633,7 +633,7 @@ test('Stage 3 Slice 3 regressions: io.tensa.daemon default label, separate CLI c
     symlinkSync(join(ROOT, 'bin', 'tensa.mjs'), linkPath);
     const out = execFileSync(linkPath, ['--version', '--json'], { encoding: 'utf8', timeout: 5000 });
     const parsed = JSON.parse(out);
-    assert.equal(parsed.version, '1.0.0');
+    assert.equal(parsed.version, JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version);
   } finally {
     rmSync(linkDir, { recursive: true, force: true });
   }

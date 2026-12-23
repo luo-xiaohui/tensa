@@ -85,7 +85,7 @@ export class WakeupManager {
 
   _persistTransition(batch, readyRunIds) {
     return this._persistBatch(batch, [], readyRunIds).catch(err => {
-      process.stderr.write(`[agy-subagents wakeup] persistence failed for batch=${batch.batchId}: ${err?.code || 'db-error'}\n`);
+      process.stderr.write(`[tensa wakeup] persistence failed for batch=${batch.batchId}: ${err?.code || 'db-error'}\n`);
     });
   }
 
@@ -336,7 +336,7 @@ export class WakeupManager {
       try {
         await this._persistBatch(rec, suppressed.map(b => b.batchId));
       } catch (err) {
-        process.stderr.write(`[agy-subagents wakeup] arm failed for batch=${id}: ${err?.code || 'db-error'}\n`);
+        process.stderr.write(`[tensa wakeup] arm failed for batch=${id}: ${err?.code || 'db-error'}\n`);
         return fallback('persistence_failed');
       }
       if (this.shuttingDown) return fallback('shutting_down');
@@ -535,7 +535,7 @@ export class WakeupManager {
     } catch (err) {
       if (!this._isCurrent(batch, generation, 'sending')) return;
       batch.lastError = String(err?.message || err).slice(0, 400);
-      process.stderr.write(`[agy-subagents wakeup] dispatch attempt #${batch.attempts} failed for batch=${batch.batchId}: ${batch.lastError}\n`);
+      process.stderr.write(`[tensa wakeup] dispatch attempt #${batch.attempts} failed for batch=${batch.batchId}: ${batch.lastError}\n`);
       if (err?.code === 'delivery-unknown' || (this.courier && err?.code !== 'wake-not-sent')) {
         batch.state = 'unknown';
         await this._persistTransition(batch);

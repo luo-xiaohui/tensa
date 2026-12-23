@@ -1,5 +1,6 @@
 import { ACTIVE_BACKENDS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { extractBlockerFromRun } from '../shared/blocker.mjs';
+import { explainFailure } from '../shared/failure-guide.mjs';
 import { redactText } from '../shared/redact.mjs';
 import { MODEL_CATALOG } from '../shared/model-catalog.mjs';
 import { minPermission } from '../shared/profiles.mjs';
@@ -592,9 +593,9 @@ export async function wait(orch, {
     const row = await orch.db.call('getRun', { runId: id });
     if (!row || deferred(id)) continue;
     const { output, readCursor, previewOnly } = await orch._waitOutputPreview(row, perRunBudget);
-    const blocker = row.status === 'input_required'
-      ? extractBlockerFromRun(row, await orch.getRunEvents({ runId: id }), { redact: redactText })
-      : null;
+    const events = row.status === 'input_required' || row.errorCode ? await orch.getRunEvents({ runId: id }) : [];
+    const blocker = row.status === 'input_required' ? extractBlockerFromRun(row, events, { redact: redactText }) : null;
+    const failure = explainFailure(row, events);
 
     if (!sessions.has(row.sessionId)) {
       sessions.set(row.sessionId, await orch.db.call('getSession', { sessionId: row.sessionId }));
@@ -619,6 +620,7 @@ export async function wait(orch, {
       outputBytes: row.outputBytes,
       ...(readCursor ? { readCursor } : {}),
       ...(row.errorCode ? { errorCode: row.errorCode, errorMessage: row.errorMessage } : {}),
+      ...(failure ? { failure } : {}),
       ...(row.errorCode === 'quota-exceeded' ? (() => {
         const cd = orch.quotaGuard.getActive(row.backend);
         return cd ? { quotaCooldown: { resetAtMs: cd.resetAtMs, resetLabel: cd.resetLabel, estimated: cd.estimated } } : {};

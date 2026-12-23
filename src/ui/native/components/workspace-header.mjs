@@ -1,16 +1,8 @@
+import { effortLabel } from '../../../shared/model-catalog.mjs';
 import {
   BACKEND_FULL_LABEL, BACKEND_LABEL, STATUS_META, fmtCompactNum, fmtPct, formatModelLabel, getEffectiveStatus, isRunningStatus, statusTone
 } from '../shared.mjs';
 import { buildRunDiagnostics, CONFIRM_WINDOW_MS, describeSessionOrigin } from './workspace-helpers.mjs';
-
-const EFFORT_LABELS = Object.freeze({
-  minimal: '极简',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '超高',
-  max: '最大'
-});
 
 export function useDockedMenu(R, { moreOpen, setMoreOpen, setMoreArchiveArmed, moreBtnRef, moreRef }) {
   R.useEffect(() => {
@@ -271,7 +263,9 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
                 title: forkDisabledReason || (forkArmed ? '再次点击沿用上下文分支' : '复制当前上下文开一个新会话，原会话不受影响'),
                 'aria-label': forkArmed ? '再次点击沿用上下文分支' : '分支',
                 onClick: () => { void handleFork(); }
-              }, h(UI.Icon, { name: 'fork_right', size: 14 }), h('span', { className: 'asub-fork-label', 'data-short': forkArmed ? '确认分支' : undefined }, forkArmed ? '再次点击沿用上下文分支' : '分支')),
+              }, h(UI.Icon, { name: 'fork_right', size: 14 }), h('span', { className: 'asub-fork-label' },
+                h('span', { className: 'is-full' }, forkArmed ? '再次点击沿用上下文分支' : '分支'),
+                forkArmed && h('span', { className: 'is-short' }, '确认分支'))),
               !adapter?.embedded && !isRunning && h(UI.Button, {
                 variant: 'ghost',
                 size: 'icon',
@@ -325,8 +319,8 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
           (latestRun?.effort || session.effort) && h('span', {
             key: 'effort',
             className: 'asub-chip asub-effort-chip',
-            title: `推理挡位：${EFFORT_LABELS[latestRun?.effort || session.effort] || (latestRun?.effort || session.effort)}`
-          }, EFFORT_LABELS[latestRun?.effort || session.effort] || (latestRun?.effort || session.effort)),
+            title: `推理档位：${effortLabel(latestRun?.effort || session.effort)}`
+          }, effortLabel(latestRun?.effort || session.effort)),
           resumeCwd && h('span', { key: 'cwd', className: 'asub-chip asub-cwd-chip', title: resumeCwd }, resumeCwd.split(/[\\/]+/).filter(Boolean).at(-1) || resumeCwd),
           (() => {
             const forkedFromId = session?.forkedFromSessionId || session?.startFingerprint?.forkedFrom || '';

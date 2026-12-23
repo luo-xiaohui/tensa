@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -267,6 +268,7 @@ function renderSettings(t, supported = true) {
   };
   const { SettingsView } = createSettingsView({ UI: createUiKit({ React: R }), store });
   const render = () => expand(R.createElement(SettingsView, {}));
+  settingsPage.open('health');
   const get = id => findByTestId(render(), 'agysub-' + id);
   const click = id => get(id).props.onClick();
   const flush = async () => { render(); flushEffects(); await Promise.resolve(); };
@@ -278,24 +280,30 @@ test('shared SettingsView modes, diagnostics, effective live policy, automatic G
   await flush();
   assert.equal(calls.length, 0);
   const anchors = () => findAll(render(), n => n.props?.id?.startsWith('pref-')).map(n => n.props.id);
-  assert.deepEqual(anchors(), ['pref-health', 'pref-storage', 'pref-usage', 'pref-global', 'pref-backends', 'pref-advanced']);
+  assert.deepEqual(anchors(), ['pref-health']);
+  // The card says what the user can act on; how Tensa talks to the backend is in the tooltip.
+  const transport = bk => findAll(get('health-' + bk), n => n.props?.className === 'asub-health-sub')[0].props.title;
   for (const bk of ['claude', 'codex', 'agy', 'gemini-desktop']) {
-    assert.match(textOf(get('health-' + bk)), /上限 只读 · 默认 只读受全局上限限制/);
-    assert.ok(get('backend-card-' + bk));
+    assert.match(textOf(get('health-' + bk)), /上限 只读 · 默认 只读/);
+    assert.match(transport(bk), /受全局上限限制/);
   }
-  assert.match(textOf(get('health-codex')), /App Server/);
-  assert.match(textOf(get('health-agy')), /ACP/);
-  assert.match(textOf(get('health-gemini-desktop')), /混合（Native\+CUA）/);
+  assert.match(transport('codex'), /App Server/);
+  assert.match(transport('agy'), /ACP/);
+  assert.match(transport('gemini-desktop'), /混合（Native\+CUA）/);
   assert.equal(get('gemini-checks').props.open, false);
   checks.accessibility.axTrusted = false;
   assert.equal(get('gemini-checks').props.open, true);
   assert.match(textOf(get('gemini-checks')), /4\/5 通过/);
   assert.match(textOf(render()), /复制日志路径/);
-  click('settings-mode-config');
-  assert.deepEqual(anchors(), ['pref-global', 'pref-backends', 'pref-advanced']);
+  for (const page of ['global', 'backends', 'advanced']) {
+    click('settings-page-' + page);
+    assert.deepEqual(anchors(), ['pref-' + page]);
+  }
   findAll(render(), n => n.props?.className === 'asub-diagnostics-hint')[0].props.onClick();
+  assert.deepEqual(anchors(), ['pref-health']);
+  assert.equal(calls.length, 0, 'storage is only measured on its own page');
+  click('settings-page-storage');
   await flush();
-  assert.deepEqual(anchors(), ['pref-health', 'pref-storage']);
   assert.equal(calls.length, 1);
   assert.match(textOf(render()), /2 修改 · 1 未跟踪/);
   await click('storage-refresh');
@@ -304,7 +312,7 @@ test('shared SettingsView modes, diagnostics, effective live policy, automatic G
 
 test('old daemon disables all storage calls even with partial capabilities', async t => {
   const { click, flush, calls, render, get } = renderSettings(t, false);
-  click('settings-mode-diagnostics');
+  click('settings-page-storage');
   await flush();
   assert.match(textOf(render()), /当前运行的守护进程尚未支持手动清理，请先完成安全升级/);
   assert.equal(get('storage-refresh'), null);
@@ -313,7 +321,7 @@ test('old daemon disables all storage calls even with partial capabilities', asy
 
 test('inline single and batch confirmation require explicit dirty consent and exclude locked or review rows', async t => {
   const { click, get, flush, calls, render } = renderSettings(t);
-  click('storage-expand');
+  click('settings-page-storage');
   await flush();
   const box = name => findAll(get('storage-row-wt:' + name), n => n.type === 'input')[0].props;
   assert.equal(box('active').disabled, true);
@@ -613,7 +621,7 @@ test('UI regressions: null inventory response, double-click reentrancy, reconnec
   assert.match(textOf(render()), /日志路径已复制/);
 
   // Cross-mode jump from diagnostics -> config waits for commit then scrolls
-  click('settings-mode-diagnostics');
+  click('settings-page-health');
   await flush();
   click('health-codex');
   await flush();
@@ -621,7 +629,8 @@ test('UI regressions: null inventory response, double-click reentrancy, reconnec
   assert.deepEqual(scrolled, ['[data-testid="agysub-backend-card-codex"]']);
 
   // Double-click guard + cleanup response without inventory does not crash
-  click('settings-mode-diagnostics');
+  click('settings-page-storage');
+  await flush();
   await flush();
   let cleanupCalls = 0;
   let releaseCleanup;
@@ -650,32 +659,24 @@ test('UI regressions: null inventory response, double-click reentrancy, reconnec
   assert.equal(findAll(get('storage-row-wt:clean'), n => n.type === 'input')[0].props.checked, false);
 });
 
-test('diagnostics dot ignores direct-api placeholder, shows once on real warning, dismisses on click, reappears on new warning', async t => {
-  const { store, click, get, flush } = renderSettings(t);
+test('the status page is flagged on a real warning until the user has looked at it', async t => {
+  const { store, click, flush } = renderSettings(t);
   store.state.status = { buildDrift: false, logPath: '/tmp/test.log', storage: { dbBytes: 100 } };
   store.state.probes['direct-api'] = { available: false, disabled: true, implemented: false };
+  click('settings-page-global');
   await flush();
-  assert.equal(get('diagnostics-dot'), null);
-  assert.equal(textOf(get('settings-mode-diagnostics')), '诊断与清理');
+  assert.equal(settingsPage.attention, false);
 
-  // Real warning appears -> dot shown initially on 'all' mode
   store.state.status = { buildDrift: true, logPath: '/tmp/test.log', storage: { dbBytes: 100 } };
   await flush();
-  assert.ok(get('diagnostics-dot'));
-
-  // Clicking diagnostics tab dismisses the dot immediately and keeps it hidden when switching back
-  click('settings-mode-diagnostics');
+  assert.equal(settingsPage.attention, true);
+  click('settings-page-health');
   await flush();
-  assert.equal(get('diagnostics-dot'), null);
-  click('settings-mode-all');
+  click('settings-page-global');
   await flush();
-  assert.equal(get('diagnostics-dot'), null);
+  assert.equal(settingsPage.attention, false, 'seen once is enough');
 
-  // A new distinct warning makes the dot appear again until clicked
   store.state.status = { buildDrift: true, backendHealth: { codex: { state: 'cooldown', resetLabel: '稍后' } }, logPath: '/tmp/test.log' };
   await flush();
-  assert.ok(get('diagnostics-dot'));
-  click('settings-mode-diagnostics');
-  await flush();
-  assert.equal(get('diagnostics-dot'), null);
+  assert.equal(settingsPage.attention, true, 'a different warning counts again');
 });

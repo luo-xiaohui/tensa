@@ -233,7 +233,7 @@ test('#12 #14 #15 MCP and panel cannot open local UI or land changes', async t =
   const daemon = new SubagentsDaemon({ dataDir: temp(t) });
   const call = rpc(daemon);
   const panel = createPanelCall({ getHostCapabilities: () => ({ serverResources: true, serverTools: true }), getHostContext: () => ({}) });
-  for (const method of ['workspaces.pickDirectory', 'attention.activateTarget', 'apply_worktree', 'cleanup_worktree', 'worktree.apply', 'worktree.cleanup', 'ui.rpc']) {
+  for (const method of ['workspaces.pickDirectory', 'attention.activateTarget', 'gemini.authorizeFolder', 'apply_worktree', 'cleanup_worktree', 'worktree.apply', 'worktree.cleanup', 'ui.rpc']) {
     await assert.rejects(call(method, {}), { code: 'forbidden-method' });
     await assert.rejects(call('panel.read', { method }), { code: 'host-scope-denied' });
     await assert.rejects(panel(method), /本机工作台/);
@@ -471,8 +471,8 @@ test('#15 HTTP and local RPC share the owner lock and recover from cancellation 
   const ticket = new URLSearchParams(new URL(daemon._issueConsoleTicket({}).url).hash.slice(1)).get('ticket');
   const { token } = daemon._exchangeConsoleTicket(ticket);
   const pick = () => daemon.uiRouter.invoke({ method: 'workspaces.pickDirectory' });
-  async function http(url, origin = base, auth = token) {
-    const request = Readable.from([Buffer.from(JSON.stringify({ method: 'workspaces.pickDirectory' }))]);
+  async function http(url, origin = base, auth = token, method = 'workspaces.pickDirectory') {
+    const request = Readable.from([Buffer.from(JSON.stringify({ method }))]);
     Object.assign(request, { method: 'POST', url, headers: {
       origin, host: new URL(base).host, 'x-sidecar-token': auth, 'content-type': 'application/json'
     } });
@@ -483,6 +483,9 @@ test('#15 HTTP and local RPC share the owner lock and recover from cancellation 
     return response;
   }
   assert.equal((await http('/api/rpc', base, daemon.uiToken)).status, 403);
+  assert.equal((await http('/api/rpc', base, daemon.uiToken, 'gemini.authorizeFolder')).status, 403);
+  assert.equal((await http('/api/rpc', 'null', token, 'gemini.authorizeFolder')).status, 403);
+  assert.equal((await http('/api/rpc', base, token, 'gemini.authorizeFolder')).status, 200);
   assert.equal((await http('/api/pick-directory', base, 'wrong')).status, 401);
   const gate = Promise.withResolvers();
   daemon._pickDirectory = () => gate.promise;

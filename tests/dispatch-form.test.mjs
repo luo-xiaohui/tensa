@@ -17,7 +17,7 @@ test('defaults follow saved settings: backend, model, ceiling and disabled state
   const p = backendProfile(createDefaultSettings(), 'claude');
   assert.equal(p.model, 'claude-opus-5-6');
   assert.equal(p.savedPermission, 'workspace-exec');
-  assert.equal(p.ceiling, 'full-access');
+  assert.equal(p.ceiling, 'workspace-exec');
 });
 
 test('permission options never include Codex workspace-write or exceed the ceiling, start read-only', () => {
@@ -98,7 +98,7 @@ test('web form keeps receipt field names, retries and no create in embedded mode
     assert.match(dialogSrc, new RegExp(`name:\\s*'${name}'`));
   }
   assert.match(mainSrc, /!embedded&&newRun/);
-  assert.match(mainSrc, /!embedded&&canList&&!settings&&!adapter\.readOnly/);
+  assert.match(mainSrc, /renderHome:!embedded&&!adapter\.readOnly\?/);
   assert.match(mainSrc, /恢复填写/);
   assert.match(dialogSrc, /hasPendingReceipt/);
   assert.doesNotMatch(mainSrc, /\['read-only','workspace-write','workspace-exec'\]/);

@@ -469,7 +469,9 @@ test('Gemini drops the stale window on a PID change and finds the conversation a
   const f = geminiFixture(t, { driver: {
     async listGeminiPids() { return [702]; },
     async getSidebar() {
-      if (++scans === 1) throw missingWindow();
+      // The first look comes before the reply is sent.
+      if (++scans === 1) return [{ convId: 'conversation', status: 'Ready' }];
+      if (scans === 2) throw missingWindow();
       assert.equal(this.cachedWindow, null);
       this.cachedWindow = { pid: 702, windowId: 2 };
       return [{ convId: 'conversation', status: 'In progress' }];
@@ -480,7 +482,7 @@ test('Gemini drops the stale window on a PID change and finds the conversation a
   await f.advance(20_000);
   assert.ok(run.statuses.some(([line]) => line.includes('已重启，正在重新定位会话')));
   await f.advance(20_000);
-  assert.equal(scans, 2);
+  assert.equal(scans, 3);
   assert.equal(f.driver.cachedWindow.pid, 702);
   run.deliver();
   assert.equal((await run.execution).status, 'completed');

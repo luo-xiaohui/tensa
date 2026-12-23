@@ -1,4 +1,6 @@
 import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { recentOutcomes } from './failure-stats.mjs';
+import { GEMINI_VERSION_FILE, parseVersionCheck, versionCheckText } from '../shared/gemini-version.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -108,6 +110,13 @@ function extractPlistEnv(text){
   for(const pair of m[1].matchAll(/<key>([^<]+)<\/key>\s*<string>([\s\S]*?)<\/string>/g))out[pair[1]]=un(pair[2]);
   return out;
 }
+// Root of the installation the registered service still runs from, or '' when it no longer exists.
+function registeredServiceRoot(plist){
+  const m=/<string>([^<]*)\/sidecars\/core\/main\.mjs<\/string>/.exec(plist||'');
+  if(!m)return '';
+  const path=m[1].replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&');
+  return existsSync(join(path,'sidecars/core/main.mjs'))?realpathSync(path):'';
+}
 function readOptionalJson(path){
   try{
     return path ? JSON.parse(read(path)||'null') : null;
@@ -123,8 +132,10 @@ export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='
   const cfg=settings?.global?.serviceProxyEnv;
   const configuredProxy=cfg&&typeof cfg==='object'&&!Array.isArray(cfg)?cfg:null;
   const resident=geminiHost || hostMode(settings)==='builtin' ? '<true/>' : '<false/>';
-  const shellHasProxy=PROXY_ENV_KEYS.some(k=>isSafeProxyEnv(k,process.env[k]));
-  const proxySource=configuredProxy??(shellHasProxy?process.env:extractPlistEnv(existingPlist));
+  // The running service keeps its own rules. The shell only seeds a service that has none.
+  const existingProxy=extractPlistEnv(existingPlist);
+  const serviceHasProxy=PROXY_ENV_KEYS.some(k=>isSafeProxyEnv(k,existingProxy?.[k]));
+  const proxySource=configuredProxy??(serviceHasProxy?existingProxy:process.env);
   for(const k of PROXY_ENV_KEYS){
     const v=proxySource?.[k];
     if(isSafeProxyEnv(k,v))env[k]=v;
@@ -333,6 +344,11 @@ export function ensureBuilt({ pluginRoot = root, platform = process.platform, ve
   }
   if (isLegacyCall) return true;
   return { ok: true, l1, l2, l3, warnings: [...l3.warnings] };
+}
+
+/** Whether `install --gemini-host` is what keeps the installed service running. Version 1.0 has to be told again on the way back. */
+export function staysResident({home,settingsPath}){
+  return hostMode(readOptionalJson(settingsPath))==='auto'&&plistPolicy(read(join(home,'Library/LaunchAgents/'+DEFAULT_LABEL+'.plist'))||'').keepAlive;
 }
 
 function plistPolicy(plist){
@@ -747,6 +763,12 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   }
   let clients=[...new Set([...prior.clients,...clientFlags.map(f=>f.slice(2))])];
   const agent=join(home,'Library/LaunchAgents',label+'.plist');
+  if(layout.source==='development'&&!transactional&&['--install','--upgrade','--dry-run'].includes(action)){
+    const registered=registeredServiceRoot(read(agent));
+    if(registered&&registered!==realpathSync(pluginRoot)){
+      throw Object.assign(Error('服务由另一个目录提供：'+registered+'。开发目录不能接管它。请用 npm run deploy:local 部署。'),{code:'service-registered-elsewhere'});
+    }
+  }
   const bins=[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin'];
   const report={...layout,...cli,action:action.slice(2),dryRun,node,version:process.version,platform,platformSupported:true,installed:!!old,clients,paths:{},
     serviceLoaded:false,changes:[],warnings:[]};
@@ -765,6 +787,18 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   }
   const configs={claude:join(home,'.claude.json'),codex:join(home,'.codex/config.toml'),
     'claude-desktop':join(home,'Library/Application Support/Claude/claude_desktop_config.json')};
+  // Dotfile managers keep these as symlinks. Edit the real file and leave the link alone. read() still
+  // requires a regular file owned by this user.
+  for(const [k,path] of Object.entries(configs)){
+    if(!lstatSync(path,{throwIfNoEntry:false})?.isSymbolicLink())continue;
+    let target;
+    try{target=realpathSync(path);}catch{continue;}
+    configs[k]=target;
+    if(prior.files[path]&&!prior.files[target]){
+      prior.files[target]=prior.files[path];
+      delete prior.files[path];
+    }
+  }
   report.configs=Object.fromEntries(Object.entries(configs).map(([k,p])=>{
     let text;
     try{text=read(p);}catch(err){
@@ -828,6 +862,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }else if(serviceState.status==='unreachable'){
       report.runtime={unreachable:true};
     }
+    report.recentOutcomes=recentOutcomes(paths.stateDb);
+    try{report.geminiVersion=versionCheckText(parseVersionCheck(read(join(paths.stateDir,GEMINI_VERSION_FILE))));}catch{}
     report.executables=registeredExecutables({agent,configs,home});
     const missingExecs=report.executables.filter(x=>!x.ok);
     report.problems=missingExecs.map(x=>`${x.source}: ${x.role} ${x.path} is missing or not executable. Run --upgrade to re-register the current Node and plugin paths.`);
@@ -876,6 +912,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         }
         return false;
       }
+      // The running service republishes the bridge from its own build, which the manifest does not record.
+      if (p === config.args[0] && before === read(join(pluginRoot, 'dist/mac-agent-bridge.mjs'))) return false;
       const kind = Object.keys(configs).find(k => configs[k] === p);
       if (!kind || !prev.entry) return true;
       // Host-owned settings and session activity change between invocations.
@@ -1034,6 +1072,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       (owner.standalone&&existsSync(join(endpointDir,'endpoint.json')));
     const runningPid=report.serviceLoaded?parseLaunchPid(launchState):0;
     const wasRunning=runningPid>0;
+    // `install --gemini-host` is remembered in the LaunchAgent only. An upgrade must not end it.
+    const staysResident=action==='--upgrade'&&!!old&&mode==='auto'&&plistPolicy(existingPlist).keepAlive;
+    resident||=staysResident;
     const hotUpgrade=action==='--upgrade' && wasResident && !!old;
     const verifyActiveUpgrade=transactional || (action==='--upgrade' && !!old && (wasResident || wasRunning));
     const deploy=(!remove&&resident)||hotUpgrade||!!prior.files[bridgePath];
@@ -1083,7 +1124,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if (!remove && skillClients.length && (!universalSkillText || !universalSkillText.trim())) {
       throw Error(`Missing or empty universal skill source: ${skillSource}`);
     }
-    stage(agent,servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,geminiHost,pluginRoot}));
+    stage(agent,servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,geminiHost:geminiHost||staysResident,pluginRoot}));
     if(deploy){
       checkBridgeDirs();
       stage(bridgePath,remove?null:readFileSync(join(pluginRoot,'dist/mac-agent-bridge.mjs'),'utf8'));

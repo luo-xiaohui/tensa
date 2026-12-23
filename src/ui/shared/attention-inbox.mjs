@@ -157,7 +157,7 @@ export function formatIdleBadge(idleMs, backend) {
 }
 
 // A cached snapshot can outlive a reset while the UI stays open.
-function quotaWindows(quota, now) {
+export function quotaWindows(quota, now) {
   const windows = (Array.isArray(quota?.windows) ? quota.windows : []).filter(w => Number.isFinite(w?.usedPercent));
   const live = windows.filter(w => !w.resetAtMs || w.resetAtMs > now);
   const expired = windows.length > 0 && live.length === 0;

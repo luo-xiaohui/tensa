@@ -64,6 +64,7 @@ function redactUrlAuthority(match, scheme, authority) {
 
 const SECRET_PATTERNS = [
   { re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, rep: '$1<redacted>' },
+  { re: /(\bauthorization\b\\?["']?[ \t]*[:=][ \t]*\\?["']?Basic[ \t]+)[A-Za-z0-9+/=_-]{6,}/gi, rep: '$1<redacted>' },
   { re: /\b(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,})\b/g, rep: '<redacted-api-key>' },
   { re: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, rep: '<redacted-gh-token>' },
   { re: /(?<![/\\A-Za-z0-9_.-])glpat-[0-9A-Za-z_-]{20,}(?![0-9A-Za-z_-])/g, rep: '<redacted-gitlab-token>' },
@@ -97,10 +98,64 @@ const SECRET_PATTERNS = [
   { re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, rep: '<redacted-private-key>' }
 ];
 
-export const SENSITIVE_KEY_RE = /^(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|AccountKey|authorization|password|secret|token)$/i;
+const EXACT_KEY_RE = /^(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|AccountKey|authorization|password|secret|token)$/i;
+const COMPOUND_NAME_RE = /(?:password|passwd|passphrase)$|(?:^|_)(?:secret|token|credentials?|cookie|authorization)$|_pwd$|(?:^|_)(?:api|secret|private|access|auth|signing|encryption|master)_?key$/;
+const PAGING_TOKEN_RE = /(?:^|_)(?:page|progress|next|continuation|sync|cursor)_token$/;
 
-export function isSensitiveKey(key) {
-  return typeof key === 'string' && SENSITIVE_KEY_RE.test(key);
+/** One rule for environment, JSON and code spellings: `DB_PASSWORD`, `clientSecret`, `x-api-key`. */
+export function isSensitiveName(name) {
+  if (typeof name !== 'string' || !name || name.length > 128) return false;
+  if (EXACT_KEY_RE.test(name)) return true;
+  const snake = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replaceAll('-', '_').toLowerCase();
+  return COMPOUND_NAME_RE.test(snake) && !PAGING_TOKEN_RE.test(snake);
+}
+
+export const isSensitiveKey = isSensitiveName;
+
+/** Flags and counters such as `hasToken: true` stay visible. Only the original exact names hide every type. */
+export function isSensitiveEntry(key, value) {
+  if (typeof key === 'string' && EXACT_KEY_RE.test(key)) return true;
+  return isSensitiveName(key) && value != null && typeof value !== 'boolean' && typeof value !== 'number';
+}
+
+// Names are maximal identifier runs, and scanning resumes right after the separator, so a harmless outer
+// name (`config: DB_PASSWORD=...`) never hides an inner one. Separators stay on one line.
+const NAME_SEPARATOR_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{2,128})(\\?["']?[ \t]*[:=][ \t]*)/g;
+const NAMED_VALUE_RE = /(\\["'])([^"'\\\r\n]{6,})|(")((?:[^"\\\r\n]|\\.){6,})|(')((?:[^'\\\r\n]|\\.){6,})|([^\s"',}]{6,})/y;
+const CODE_VALUE_RE = /[()[\]{}<;]|^(?:\$|string\b|number\b|boolean\b|undefined\b|unknown\b|null\b|redacted)|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
+
+// `csrfToken: CsrfToken` and `clientSecret = clientSecret` are types and variables, not values.
+const looksLikeIdentifier = (name, value) => /^(?:[A-Z][a-z]+){2,}$/.test(value)
+  || value.replace(/[_-]/g, '').toLowerCase() === name.replace(/[_-]/g, '').toLowerCase();
+
+function redactNamedValues(text) {
+  let out = '';
+  let last = 0;
+  NAME_SEPARATOR_RE.lastIndex = 0;
+  for (let m; (m = NAME_SEPARATOR_RE.exec(text));) {
+    const name = m[1];
+    const at = NAME_SEPARATOR_RE.lastIndex;
+    if (!isSensitiveName(name)) continue;
+    const isCookie = /cookie$/i.test(name);
+    if (isCookie && /^:[ \t]*$/.test(m[2])) {
+      // An HTTP header holds several pairs, so hide the rest of the line.
+      const end = text.slice(at, at + 8192).search(/[\r\n"']/);
+      const line = end < 0 ? text.slice(at) : text.slice(at, at + end);
+      if (!/^[^\s=;]+=/.test(line)) continue;
+      out += text.slice(last, at) + '<redacted>';
+      last = NAME_SEPARATOR_RE.lastIndex = at + line.length;
+      continue;
+    }
+    NAMED_VALUE_RE.lastIndex = at;
+    const value = NAMED_VALUE_RE.exec(text);
+    if (!value) continue;
+    const quote = value[1] || value[3] || value[5] || '';
+    const body = value[2] || value[4] || value[6] || value[7];
+    if (body.includes('<redacted') || /^(?:Bearer|Basic|Digest)$/i.test(body) || (!quote && (CODE_VALUE_RE.test(body) || looksLikeIdentifier(name, body))) || (isCookie && !body.includes('='))) continue;
+    out += text.slice(last, at) + quote + '<redacted>';
+    last = NAME_SEPARATOR_RE.lastIndex = NAMED_VALUE_RE.lastIndex;
+  }
+  return last ? out + text.slice(last) : text;
 }
 
 export function redactText(input) {
@@ -109,7 +164,7 @@ export function redactText(input) {
   for (const { re, rep } of SECRET_PATTERNS) {
     out = out.replace(re, rep);
   }
-  return out;
+  return redactNamedValues(out);
 }
 
 // Keep account redaction scoped to diagnostics. User prompts, code and ordinary output
@@ -135,7 +190,7 @@ export function redactObject(value, depth = 0, seen = new WeakSet()) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       Object.defineProperty(out, k, {
-        value: isSensitiveKey(k) ? '<redacted>' : redactObject(v, depth + 1, seen),
+        value: isSensitiveEntry(k, v) ? '<redacted>' : redactObject(v, depth + 1, seen),
         enumerable: true,
         writable: true,
         configurable: true
@@ -276,13 +331,13 @@ function normalizeArgValue(value, ctx, depth, ancestors) {
           key = clipHeadTail(key, MAX_KEY_CHARS);
           ctx.trimmed = true;
         }
-        if (SENSITIVE_KEY_RE.test(rawKey)) {
+        let child;
+        try { child = value[rawKey]; } catch { child = '[unreadable]'; }
+        if (isSensitiveEntry(rawKey, child)) {
           ctx.nodes++;
           entries.push([key, '<redacted>']);
           continue;
         }
-        let child;
-        try { child = value[rawKey]; } catch { child = '[unreadable]'; }
         const norm = normalizeArgValue(child, ctx, depth + 1, ancestors);
         if (norm !== undefined) entries.push([key, norm]);
       }

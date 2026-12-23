@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { buildAgyArgs, createAgyBackend, createAgyStreamParser } from '../src/backends/agy/index.mjs';
@@ -241,18 +241,34 @@ else { process.stdin.resume(); setInterval(() => {}, 1000); }`, { mode: 0o700 })
   }
 }
 
-for (const locked of [false, true]) {
-  test('#21 Gemini ' + (locked ? 'hard deadline cancels a locked turn' : 'idle threshold detects a stall'), async t => {
+for (const mode of ['idle', 'locked', 'folder', 'folder-unstoppable', 'folder-late-answer']) {
+  const locked = mode === 'locked', folder = mode.startsWith('folder');
+  test('#21 Gemini ' + (locked ? 'hard deadline cancels a locked turn'
+    : folder ? 'stall stops native file tools: ' + mode : 'idle threshold detects a stall'), async t => {
     const { cwd, dir, paths } = fixture(t);
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
-    let revokes = 0, stops = 0;
+    let revokes = 0, stops = 0, brief, replied = false;
     const watching = Promise.withResolvers();
     const backend = createGeminiDesktopBackend({
       paths, thinkingReader: null, isScreenLocked: async () => locked,
       driver: {
-        async replyToConversation() { return { ok: true, submitted: true }; },
-        async stopConversation() { stops++; return { ok: true, stopped: true }; },
-        async getSidebar() { return [{ convId: 'own', status: 'In progress' }]; }
+        async replyToConversation({ connectFolders, resolveDelivery }) {
+          replied = true;
+          if (!folder) return { ok: true, submitted: true };
+          brief = (await resolveDelivery(connectFolders[0])).text.match(/\S+TASK\.md/)[0];
+          return { ok: true, submitted: true, visionConnected: true, connectedFolder: connectFolders[0] };
+        },
+        async stopConversation() { stops++; return { ok: mode !== 'folder-unstoppable', stopped: mode !== 'folder-unstoppable' }; },
+        async getSidebar() {
+          if (!replied) return [{ convId: 'own', status: 'Ready' }];
+          if (mode === 'folder-late-answer') { // Lands after this round already looked for an answer.
+            const nonce = readFileSync(brief, 'utf8').match(/Handoff Nonce\*\*: `([^`]+)`/)[1], out = join(dirname(brief), 'outbox');
+            writeFileSync(join(out, 'RESULT.md'), 'made it');
+            writeFileSync(join(out, 'DONE.json'), JSON.stringify({ task_id: ctx.sessionId, turn: 2, handoff_nonce: nonce, status: 'completed' }));
+            throw new Error('window busy');
+          }
+          return [{ convId: 'own', status: 'In progress' }];
+        }
       },
       adminClient: {
         paths: { eventsJsonl: join(dir, 'events.jsonl') },
@@ -262,17 +278,27 @@ for (const locked of [false, true]) {
       watchOutbox() { watching.resolve(); return { close() {} }; }
     });
     const ctx = context(cwd, 'gemini-desktop', { hardTimeoutMs: 60000, idleTimeoutMs: 30000 });
-    const result = backend.execute({ ...ctx, isResume: true, turn: 2, backendSessionId: 'own' });
+    const result = backend.execute({ ...ctx, isResume: true, turn: 2, backendSessionId: 'own', ...(folder && { permission: 'workspace-exec' }) });
     await Promise.race([watching.promise, result]);
     await new Promise(resolve => setImmediate(resolve));
     t.mock.timers.tick(30000);
     await new Promise(resolve => setImmediate(resolve));
     if (locked) t.mock.timers.tick(30000);
     const outcome = await result;
+    if (mode === 'folder-unstoppable') {
+      assert.equal(outcome.status, 'cancel_unconfirmed', 'the slot stays reserved while Gemini may still write');
+      assert.ok(stops >= 1);
+      return;
+    }
+    if (mode === 'folder-late-answer') {
+      assert.equal(outcome.status, 'completed');
+      assert.equal(outcome.finalText, 'made it');
+      return;
+    }
     assert.equal(outcome.errorCode, locked ? 'gemini-hard-timeout' : 'stall-timeout');
     assert.equal(outcome.status, 'failed');
     assert.equal(revokes, 1);
-    assert.equal(stops, locked ? 1 : 0);
+    assert.equal(stops, locked || folder ? 1 : 0);
     assert.equal(ctx.signal.aborted, false);
   });
 }

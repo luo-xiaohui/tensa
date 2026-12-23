@@ -104,7 +104,7 @@ for (const web of [false, true]) {
     assert.equal(card().type, 'form');
     assert.ok(byId(byClass(render(), 'asub-composer'), 'blocker-card'));
     assert.ok(card().props['aria-labelledby']);
-    assert.equal(textOf(findAll(card(), n => n.props.id === card().props['aria-labelledby'])[0]), '子代理等待答复');
+    assert.equal(textOf(findAll(card(), n => n.props.id === card().props['aria-labelledby'])[0]), '子智能体等待答复');
     const sets = findAll(card(), n => n.type === 'fieldset');
     assert.deepEqual(sets.map(s => s.children[0].type), ['legend', 'legend']);
     assert.match(textOf(card()), /请确认范围.*1\. 选哪个.*选项描述.*2\. 哪些端.*docs\/view.png.*原宿主或新任务.*5 问 \/ 6 项/);

@@ -1,6 +1,6 @@
 import {foldersOverlap} from './relay-folders.mjs';
 import {canRegisterRelay, pathProblem} from './relay-path.mjs';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { ACTIVE_BACKENDS, BACKENDS, LIMITS, PERMISSION_LEVELS, PERMISSION_RANK, getDataPaths } from './constants.mjs';
@@ -128,7 +128,7 @@ export function createDefaultSettings() {
     global: {
       defaultBackend: 'codex',
       defaultPermission: 'workspace-exec',
-      permissionCeiling: 'full-access',
+      permissionCeiling: 'workspace-exec',
       allowCallerModelOverride: true,
       maxConcurrent: 6,
       showHostNativeSubagents: true,
@@ -148,7 +148,7 @@ export function createDefaultSettings() {
         defaultModel: 'claude-opus-5-6',
         defaultEffort: 'high',
         defaultPermission: 'workspace-exec',
-        permissionCeiling: 'full-access',
+        permissionCeiling: 'workspace-exec',
         quotaTier: '',
         mcpProfile: 'minimal',
         strictSeatbelt: true,
@@ -162,7 +162,7 @@ export function createDefaultSettings() {
         defaultModel: 'gpt-6.2-sol',
         defaultEffort: 'high',
         defaultPermission: 'workspace-exec',
-        permissionCeiling: 'full-access',
+        permissionCeiling: 'workspace-exec',
         quotaTier: '',
         disablePlugins: true,
         disableMultiAgentV2: true,
@@ -176,7 +176,7 @@ export function createDefaultSettings() {
         defaultModel: 'neon',
         defaultEffort: '',
         defaultPermission: 'workspace-exec',
-        permissionCeiling: 'full-access',
+        permissionCeiling: 'workspace-exec',
         quotaTier: '',
         maxConcurrent: 2,
         autoLaunch: true,
@@ -191,6 +191,8 @@ export function createDefaultSettings() {
         visionFolders: [],
         relayFolders: [],
         visionAutoConnect: true,
+        folderAccess: 'workspace',
+        folderAccessReadOnly: false,
         launchGuards: {
           launcherAppPath: '',
           requireTunPrefix: '',
@@ -206,7 +208,7 @@ export function createDefaultSettings() {
         defaultModel: 'default',
         defaultEffort: '',
         defaultPermission: 'workspace-exec',
-        permissionCeiling: 'full-access',
+        permissionCeiling: 'workspace-exec',
         quotaTier: '',
         maxConcurrent: LIMITS.AGY_DEFAULT_CONCURRENCY,
         transport: 'stream-json',
@@ -448,6 +450,12 @@ export function validateSettings(candidate) {
           if (invalid || relays.some((path,i) => all.some((other,j) => i !== j && foldersOverlap(path,other))))
             errors.push('中转目录最多两个，请选择独立的绝对路径，不能与其他图片目录同名或嵌套。');
         }
+        if (p.folderAccess !== undefined && !['workspace', 'home', 'off'].includes(p.folderAccess)) {
+          errors.push('platforms.gemini-desktop.folderAccess must be workspace, home or off.');
+        }
+        if (p.folderAccessReadOnly !== undefined && typeof p.folderAccessReadOnly !== 'boolean') {
+          errors.push('platforms.gemini-desktop.folderAccessReadOnly must be a boolean.');
+        }
         if (p.visionAutoConnect !== undefined && typeof p.visionAutoConnect !== 'boolean') {
           errors.push('platforms.gemini-desktop.visionAutoConnect must be a boolean.');
         }
@@ -655,6 +663,8 @@ export function checkResumePermissionTransition({ backend, previousPermission, n
   return { allowed: true };
 }
 
+const LEGACY_PERMISSION_CEILING = 'full-access';
+
 export class SettingsStore {
   constructor(filePath = getDataPaths().settingsJson) {
     this.filePath = filePath;
@@ -699,6 +709,13 @@ export class SettingsStore {
         ])),
         worktree: pickKnownKeys(raw.worktree, defaults.worktree)
       };
+      // Files written before 1.0.1 relied on this default. Tightening it must not change a working install.
+      if (!Object.hasOwn(raw.global, 'permissionCeiling')) merged.global.permissionCeiling = LEGACY_PERMISSION_CEILING;
+      for (const backend of ACTIVE_BACKENDS) {
+        if (!Object.hasOwn(raw.platforms[backend] || {}, 'permissionCeiling')) merged.platforms[backend].permissionCeiling = LEGACY_PERMISSION_CEILING;
+      }
+      const gemini = raw.platforms['gemini-desktop'];
+      if (gemini && !Object.hasOwn(gemini, 'folderAccess')) Object.assign(merged.platforms['gemini-desktop'], this._keptFolderAccess());
       const rawUpdates = raw.global?.updates;
       if (rawUpdates === undefined) {
         merged.global.updates = { ...defaults.global.updates };
@@ -749,10 +766,34 @@ export class SettingsStore {
 
   _persist(settings) {
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp.${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
-    renameSync(tmp, this.filePath);
+    const write = (path, text) => {
+      const tmp = `${path}.tmp.${process.pid}`;
+      writeFileSync(tmp, text, { mode: 0o600 });
+      renameSync(tmp, path);
+    };
+    // A save that fails must leave both files as they were, or the next start could allow more than this one.
+    const { folderAccess, folderAccessReadOnly } = settings.platforms['gemini-desktop'];
+    const keptFile = this._folderAccessFile();
+    let before = null;
+    try { before = readFileSync(keptFile, 'utf8'); } catch { /* none yet */ }
+    if (folderAccess !== undefined) write(keptFile, JSON.stringify({ folderAccess, folderAccessReadOnly }) + '\n');
+    try { write(this.filePath, JSON.stringify(settings, null, 2) + '\n'); }
+    catch (error) {
+      if (before === null) rmSync(keptFile, { force: true });
+      else write(keptFile, before);
+      throw error;
+    }
     this.diskSettingsJson = JSON.stringify(settings);
+  }
+
+  /** Version 1.0 does not know the folder access keys and drops them when it saves. Whether Gemini may open folders must outlive that. */
+  _folderAccessFile() { return `${this.filePath}.folder-access`; }
+
+  _keptFolderAccess() {
+    try {
+      const { folderAccess, folderAccessReadOnly } = JSON.parse(readFileSync(this._folderAccessFile(), 'utf8'));
+      return ['workspace', 'home', 'off'].includes(folderAccess) ? { folderAccess, folderAccessReadOnly: folderAccessReadOnly === true } : {};
+    } catch { return {}; }
   }
 
   get() {

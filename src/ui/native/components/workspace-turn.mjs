@@ -1,9 +1,11 @@
+import { createFolderAuthorize, shortFolder } from './folder-authorize.mjs';
 import { formatRelativeTarget } from '../gemini-display.mjs';
 import {
   STATUS_META, stripMarkdownInline, isRunningStatus, statusTone, fmtDuration, formatToolDuration,
   toolIconName, shortToolAction, formatToolMetrics, formatToolGroupTitle,
-  resolveStepDisplay, workspaceErrorHint, permissionBadge
+  resolveStepDisplay, permissionBadge
 } from '../shared.mjs';
+import { explainFailure, failureHint } from '../../../shared/failure-guide.mjs';
 import {
   formatToolArgs, formatToolError, getCachedRunSegments, sameTurnProps, shouldShowGeminiResultSource, splitStreamingMarkdown
 } from './workspace-helpers.mjs';
@@ -14,16 +16,19 @@ const EMPTY_MAP = Object.freeze({});
 const ACTION_LABELS = {
   reply: '回复补充输入', elevate: '提权重试（预填）', fill: '填入输入框重试', reopen: '新开预填重跑'
 };
+const FILL_AFTER_LOOKING = '看过原对话后，填入输入框';
 
 export function turnRecoveryKind(run, permission, canOpen) {
   if (!run || run.status === 'paused_quota' || isRunningStatus(run.status) || run.status === 'starting'
-      || ['quota-exceeded', 'backend-quota-cooldown', 'submission-unknown'].includes(run.errorCode)) return '';
+      || ['quota-exceeded', 'model-quota-exceeded', 'backend-quota-cooldown', 'submission-unknown'].includes(run.errorCode)) return '';
   const reason = [run.errorCode, run.errorMessage].join(' ');
   if (run.status === 'input_required' || /input[-_ ]required|等待输入|补充输入/i.test(reason)) return 'reply';
-  if (permission !== 'full-access' && /permission|read[-_ ]only|sandbox|write[-_ ]denied|forbidden|权限|只读|沙箱/i.test(reason)) {
+  // These name a permission of macOS or Gemini, which a higher task permission does not grant.
+  const isOutside = ['ax-not-trusted', 'folder-not-authorized'].includes(run.errorCode);
+  if (!isOutside && run.status !== 'auth_required' && permission !== 'full-access' && /permission|read[-_ ]only|sandbox|write[-_ ]denied|forbidden|权限|只读|沙箱/i.test(reason)) {
     return canOpen ? 'elevate' : 'fill';
   }
-  if (run.status !== 'failed') return '';
+  if (run.status !== 'failed' && run.status !== 'auth_required') return '';
   return canOpen ? 'retry' : 'fill';
 }
 
@@ -54,20 +59,24 @@ export function useTurnRefs(R) {
 // Create memoized component types once per workspace factory, never during render.
 export function createTurnViews({ UI, Widgets, store }) {
   const { R, h } = UI;
+  const FolderAuthorize = createFolderAuthorize({ UI, store });
 
-  function renderError(error, recovery, ctx, quotaPaused = false, onDismiss = null) {
+  function renderError(error, recovery, ctx, quotaPaused = false, onDismiss = null, mayHaveSent = false) {
     if (!error) return null;
     const errObj = typeof error === 'string' ? { message: error } : error;
-    const hint = workspaceErrorHint(errObj.code, errObj.message);
-    const buttons = recovery === 'retry' ? ['fill', 'reopen'] : [recovery];
-    return h('div', { className: 'asub-alert', 'data-tone': quotaPaused || errObj.code === 'paused_quota' || recovery === 'reply' ? 'warn' : 'err' },
+    const failure = errObj.failure || null;
+    const hint = failure ? failure.what : failureHint(errObj.code, errObj.message);
+    // A new run would repeat work Gemini may already be doing.
+    const buttons = mayHaveSent && recovery !== 'reply' ? ['fill'] : recovery === 'retry' ? ['fill', 'reopen'] : [recovery];
+    return h('div', { className: 'asub-alert', 'data-tone': quotaPaused || errObj.code === 'paused_quota' || /-auth-required$/.test(errObj.code || '') || recovery === 'reply' ? 'warn' : 'err' },
       h('div', { role: 'alert' }, hint || errObj.message,
+        failure && h('div', { className: 'asub-error-next', 'data-testid': 'agysub-failure-next' }, [failure.sentText, failure.next].filter(Boolean).join('')),
         hint && errObj.message && h('small', { className: 'asub-error-detail' }, errObj.message)
       ),
       recovery && h('div', { className: 'asub-error-actions' },
         ...buttons.map(action => h('button', {
           key: action, type: 'button', onClick: () => ctx.recover?.(action)
-        }, ACTION_LABELS[action]))
+        }, mayHaveSent && action === 'fill' ? FILL_AFTER_LOOKING : ACTION_LABELS[action]))
       ),
       typeof onDismiss === 'function' && h('button', {
         type: 'button',
@@ -619,9 +628,10 @@ export function createTurnViews({ UI, Widgets, store }) {
    * `buildRunSegments` and their Markdown entirely (see `sameTurnProps`).
    */
   const TurnView = memo(function TurnView(view) {
-    const { run, backend, turnIndex, events, eventsGeneration = null, expandedPrompts, copiedKey, promptState, ctx } = view;
+    const { run, backend, turnIndex, isLatest = false, events, eventsGeneration = null, expandedPrompts, copiedKey, promptState, ctx } = view;
     const turnRunning = isRunningStatus(run.status);
     const effBackend = backend || run.backend || '';
+    const failure = explainFailure({ ...run, backend: effBackend }, events?.length ? events : null);
     const segs = getCachedRunSegments(run.runId, events || EMPTY_EVENTS, {
       backend: effBackend,
       isRunning: turnRunning,
@@ -696,6 +706,22 @@ export function createTurnViews({ UI, Widgets, store }) {
         return h('div',{key:'proof',role:'status',className:'asub-setting-helper'},
           '已收到结果，'+(missing.length?missing.join('、'):'交付文件')+' 缺少本轮签名记录，无法确认写入范围。');
       }),
+      isLatest && store.supportsMethod?.('gemini.authorizeFolder') === true && events?.filter(ev => ev.payload?.folderAccess?.reason === 'not-authorized'
+        && ev.payload.folderAccess.suggest?.length).slice(0, 1).map(ev => {
+        const [first, own] = ev.payload.folderAccess.suggest;
+        return h('div', { key: 'folder-authorize', className: 'asub-setting-helper' },
+          '这一轮 Gemini 没有这个项目的文件夹权限，改用本机主机读写、粘贴图片。授权一次后，它就能直接看图和改文件。',
+          h(FolderAuthorize, { folders: [
+            { path: first, label: `授权 ${shortFolder(first)}` },
+            ...(own ? [{ path: own, label: '只授权这个项目' }] : [])
+          ] }));
+      }),
+      events?.filter(ev => ev.type === 'delivery_warning' && ev.payload?.code === 'workspace-changed').slice(0, 1).map(ev => {
+        const files = Array.isArray(ev.payload.files) ? ev.payload.files : [];
+        return h('div', { key: 'workspace-changes', role: 'status', className: 'asub-setting-helper', 'data-testid': 'agysub-workspace-changes' },
+          `只读任务期间工作区有变化${ev.payload.headChanged ? '（包括新的提交）' : ''}：${files.slice(0, 5).join('、') || '仅提交记录'}`
+          + (ev.payload.count > 5 ? ` 等 ${ev.payload.count} 个文件` : '') + '。不一定是本任务造成的。');
+      }),
       promptText && h('div', { className: 'asub-user-bubble-row' },
         h('div', { className: 'asub-user-bubble' },
           h('div', { className: 'asub-user-bubble-inner' },
@@ -747,10 +773,10 @@ export function createTurnViews({ UI, Widgets, store }) {
       }, '来自 RESULT.md'),
       showFinal && h(MarkdownBlock, { key: `${run.runId}-final`, text: finalText, onCopy: ctx.copyCode }),
       (run.errorCode || run.errorMessage || view.recovery) && renderError({
-        code: run.errorCode, message: run.errorMessage ||
-          (run.errorCode === 'submission-unknown' ? '投递结果待核实，未自动重发' : run.errorCode)
+        failure, code: run.errorCode, message: run.errorMessage ||
+          run.errorCode
           || (view.recovery === 'reply' ? '待补充输入' : '本轮执行失败')
-      }, view.recovery, ctx, run.status === 'paused_quota')
+      }, view.recovery, ctx, run.status === 'paused_quota', null, Boolean(failure) && effBackend === 'gemini-desktop' && failure.sent !== 'not-sent')
     );
   }, sameTurnProps);
 
@@ -812,6 +838,7 @@ export function createTurnViews({ UI, Widgets, store }) {
           backend: run.backend || session?.backend || '',
           cwd: resumeCwd,
           turnIndex: ti,
+          isLatest: run === latestRun,
           recovery: run === latestRun && !blocker ? recovery : '',
           canCrossReview: Boolean(onCrossReview),
           events,

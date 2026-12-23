@@ -195,6 +195,17 @@ export const RETRY_BUTTON = /^\s*(?:-\s*)?\[(\d+)\]\s+AXButton\b(?!.*id=sidebar\
 const CONNECTOR_REQUEST = /(?:允许\s*Gemini\s*使用|Allow Gemini to use|Let Gemini use)\s*[“"'‘]?([\w .-]{1,100}?)[”"'’]?\s*(?:吗)?[?？]/gi;
 export const INACTIVE_LINE = /(?:\bdisabled\b|\benabled\s*[=:]\s*(?:false|0)|已停用|不可用)/i;
 
+/** Gemini's own "connect folder" dialog, told apart from every other approval. `name` may be unknown in other languages. */
+export function parseFolderDialog(treeMarkdown) {
+  const lines = String(treeMarkdown || '').split('\n');
+  // The line's own control must be the button. Quoted text and sidebar rows never count.
+  const live = id => lines.some(line => new RegExp(`^\\s*(?:-\\s*)?\\[\\d+\\]\\s+AXButton\\b(?!.*\\bid=sidebar\\.).*\\bid=${id}(?=[,\\s\\]]|$)`).test(line)
+    && !INACTIVE_LINE.test(line));
+  if (!live('tab_stop_Allow') || !live('tab_stop_Cancel')) return null;
+  const names = lines.flatMap(line => [...line.matchAll(/(?:see and control|allow access to)\s+[“"\u2068]([^”"\u2069]+)[”"\u2069]/gi)].map(match => match[1]));
+  return { name: names.at(-1) ?? '' };
+}
+
 export function parseConversationState(treeMarkdown) {
   const md = String(treeMarkdown || '');
   const lines = md.split('\n');
@@ -263,10 +274,14 @@ export function parseConversationState(treeMarkdown) {
   };
   const failed = !hasStop && !quotaExceeded && (Boolean(tryAgainBtn)
     || content.slice(-5).some(isUiErrorStaticText));
-  const stepLimitPaused = !hasStop && !failed && !quotaExceeded
-    && /回复[“"']?继续[”"']?|reply\s+["']?continue["']?|reached the step limit|已达到步数上限/i.test(tailText);
-  const question = contentLines.findLast(line =>
+  const questionAt = contentLines.findLastIndex(line =>
     /请确认以下|请先确认|请告知你的选择|which option would you prefer|please confirm before i proceed/i.test(line));
+  const question = contentLines[questionAt] || '';
+  // Continuing answers for the user, so it takes a stated limit. "Reply 继续" alone can be a request to confirm.
+  // The limit has to be the last word: a message of ours below it already answered it, and a question below it is the user's.
+  const limitAt = contentLines.findLastIndex(line => /(?<!not )(?<!n['’]t )reached the step limit|已经?达到(?:了)?(?:单轮)?(?:步数|步骤数)上限/i.test(line));
+  const stepLimitPaused = !hasStop && !failed && !quotaExceeded
+    && limitAt > questionAt && !contentLines.slice(limitAt + 1).some(line => /\[GD:[^\]]+\]|[?？]\s*$|[?？].{0,20}(?:回复|reply)/i.test(line));
   const asksQuestion = !hasStop && !stepLimitPaused && !failed && !quotaExceeded && popupCount === 0 && Boolean(question);
   const errorKind = quotaExceeded ? 'quota-exceeded' : failed ? 'gemini-ui-error' : asksQuestion ? 'input-required' : null;
   const errorText = quotaExceeded ? quotaLine.slice(0, 300) : failed ? 'Gemini 未能完成本次回复，请在原对话中查看。'
@@ -307,7 +322,16 @@ export function stripSidebarStatusSuffix(title) {
 
 /** Count composer chips only. App logos, status icons and arbitrary transcript images do not count. */
 export function countAttachmentMarkers(treeMarkdown) {
-  return String(treeMarkdown || '').split('\n').filter(hasStrayAttachment).length;
+  const chips = String(treeMarkdown || '').split('\n').filter(hasStrayAttachment);
+  // While the pointer rests on a picture Gemini adds a button that removes it. That is not another picture.
+  const removal = line => /AXButton\b[^\n]*?\((?:Remove|Delete|删除|移除)/i.test(line);
+  const file = line => /\bhelp="([^"]+)"/.exec(line)?.[1] || '';
+  const shown = chips.filter(line => !removal(line)).map(file);
+  return chips.filter(line => {
+    const at = removal(line) && file(line) ? shown.indexOf(file(line)) : -1;
+    if (at >= 0) shown.splice(at, 1);
+    return at < 0;
+  }).length;
 }
 
 /** Stronger evidence of an attachment already sitting in the composer (ignores bare AXImage logos and static text). */

@@ -61,7 +61,7 @@ EOF
   trap 'trap - EXIT; cleanup; exit 143' TERM
 
   if [ "${TENSA_HOME+x}" = x ] || [ "${TENSA_BIN_DIR+x}" = x ]; then
-    fail "当前 1.0 版本不支持环境变量 TENSA_HOME 或 TENSA_BIN_DIR，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
+    fail "当前版本不支持环境变量 TENSA_HOME 或 TENSA_BIN_DIR，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
   fi
 
   while [ "$#" -gt 0 ]; do
@@ -87,7 +87,7 @@ EOF
         shift 2
         ;;
       --install-base|--bin-dir)
-        fail "当前 1.0 版本不支持自定义 ${1}，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
+        fail "当前版本不支持自定义 ${1}，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
         ;;
       --skip-setup|--no-setup)
         SKIP_SETUP=1
@@ -167,6 +167,12 @@ EOF
     fail "未找到满足要求的 Node.js（需要 >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0）。请先安装或升级 Node.js 24.2+ 后重试。" 1
   fi
   NODE_VER="$("$NODE_EXE" -p 'process.versions.node')"
+  # The native addon has to match Node, which can be an Intel build on Apple Silicon.
+  ARCH="$("$NODE_EXE" -p 'process.arch')"
+  case "$ARCH" in
+    arm64|x64) PLATFORM_KEY="darwin-${ARCH}" ;;
+    *) fail "不支持的 Node.js 架构: ${ARCH}（仅支持 arm64 与 x64）" 69 ;;
+  esac
   info "环境预检通过: macOS ($PLATFORM_KEY), Node.js v$NODE_VER ($NODE_EXE)"
 
   # 3. Private temp workspace

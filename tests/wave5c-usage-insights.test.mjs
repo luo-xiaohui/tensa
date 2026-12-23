@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,16 +16,19 @@ import { createDefaultSettings } from '../src/shared/profiles.mjs';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
 import { createSettingsView } from '../src/ui/native/components/settings-view.mjs';
 import {
+  TOKEN_PARTS,
   USAGE_INSIGHTS_METHOD,
-  backendCostLabel,
-  costStatusText,
-  dailyTrendBars,
+  coverageNote,
+  fmtDuration,
   fmtPct,
   fmtTokens,
   fmtUsd,
-  kpiSummary,
+  groupCells,
+  isPartialCost,
   normalizeUsageDays,
-  usageSourceLabel
+  sumCells,
+  usageBuckets,
+  usageChart
 } from '../src/ui/shared/usage-insights-model.mjs';
 import { createMiniReact, createStore, findAll, findByTestId, textOf } from './gemini-settings-harness.mjs';
 
@@ -322,6 +326,19 @@ test('getUsageInsights aggregates across backends, ranges, hostKinds, and enforc
     assert.ok(invalidRes.byDay[i - 1].day < invalidRes.byDay[i].day);
   }
 
+  // cells add up to the totals and carry the outcome of each run
+  const sum = key => invalidRes.cells.reduce((n, c) => n + (c[key] ?? 0), 0);
+  assert.equal(sum('runs'), invalidRes.totals.runs);
+  assert.equal(sum('completed'), 3);
+  assert.equal(sum('totalTokens'), invalidRes.totals.totalTokens);
+  const cells = Object.fromEntries(invalidRes.cells.map(c => [c.backend, c]));
+  assert.ok(cells.codex.costUsd > 0 && cells.codex.costUsd === cells.codex.estimatedCostUsd, 'an unreported cost is estimated');
+  assert.equal(cells.claude.costUsd, 0.15, 'a reported cost is never replaced by an estimate');
+  assert.equal(cells.claude.estimatedCostUsd, 0);
+  assert.deepEqual(invalidRes.pricing.models.map(m => [m.backend, m.pricedAs]).filter(([b]) => b === 'codex'), [['codex', 'gpt-5.4']]);
+  assert.equal(cells.codex.model, 'gpt-5.4');
+  assert.deepEqual(invalidRes.topSessionsByBackend['gemini-desktop'].map(x => x.sessionId), ['s_gem_1']);
+
   // topSessions sorted by totalTokens DESC, unbilled session has costUsd: null
   assert.equal(invalidRes.topSessions[0].sessionId, 's_claude_1');
   assert.equal(invalidRes.topSessions[0].costUsd, 0.15);
@@ -382,29 +399,70 @@ test('usage-insights-model pure helpers format tokens, ratios, USD, KPIs, and da
   assert.equal(fmtUsd(null), '—');
   assert.equal(fmtUsd(0.0042), '$0.0042');
   assert.equal(fmtUsd(1.25), '$1.25');
-  assert.match(costStatusText({ runs: 2, costComplete: false }), /仅含已上报费用，部分后端未上报账单/);
-  assert.equal(usageSourceLabel('reported'), '后端上报用量');
-  assert.equal(backendCostLabel({ runs: 1, reportedCostRuns: 0, costComplete: false, costUsd: 0 }), '费用未上报');
-  assert.equal(backendCostLabel({ runs: 1, reportedCostRuns: 1, costComplete: true, costUsd: 0 }), '$0.00');
+  assert.equal(fmtUsd(1426.4), '$1,426.40');
+  assert.deepEqual([0, 30_000, 119_000, 3_600_000, 5_460_000, 400 * 3_600_000 + 60_000].map(fmtDuration),
+    ['0 分', '不到 1 分', '2 分', '1 小时', '1 小时 31 分', '400 小时']);
+});
 
-  const kpis = kpiSummary({
-    totals: {
-      runs: 3, sessions: 2, inputTokens: 1000, cacheReadTokens: 2000, cacheSavedTokens: 2000,
-      outputTokens: 500, totalTokens: 3500, cacheHitRatio: 0.6667, costUsd: 0.12,
-      reportedCostRuns: 1, missingCostRuns: 2, costComplete: false
-    }
-  });
-  assert.equal(kpis.length, 4);
-  assert.equal(kpis[2].incomplete, true);
+const cell = (day, backend, over = {}) => ({ day, backend, model: 'm', runs: 1, completed: 1, unfinished: 0, stopped: 0,
+  durationMs: 60_000, totalTokens: 0, cacheReadTokens: 0, costUsd: null, ...over });
 
-  const bars = dailyTrendBars([
-    { day: '2026-12-18', runs: 1, totalTokens: 1000, cacheReadTokens: 500, costUsd: 0.01 },
-    { day: '2026-12-19', runs: 2, totalTokens: 2000, cacheReadTokens: 1000, costUsd: 0.02 }
-  ]);
-  assert.equal(bars.length, 2);
-  assert.equal(bars[0].shortDay, '12-18');
-  assert.equal(bars[1].heightPct, 100);
-  assert.equal(bars[1].cachePct, 50);
+test('usage totals never turn missing data into zero, and the completion rate skips stopped runs', () => {
+  const gemini = cell('2026-12-18', 'gemini-desktop', { runs: 5, completed: 2, unfinished: 1, stopped: 1 });
+  const claude = cell('2026-12-19', 'claude', { totalTokens: 100, costUsd: 0 });
+  assert.equal(sumCells([gemini]).tokens, null);
+  assert.equal(sumCells([gemini]).cost, null);
+  assert.equal(sumCells([claude]).cost, 0, 'a reported zero is still a report');
+  assert.equal(sumCells([gemini]).rate, 2 / 3);
+  assert.equal(sumCells([cell('2026-12-18', 'agy', { completed: 0, stopped: 1 })]).rate, null);
+  assert.equal(coverageNote([gemini, claude], 'cost'), '只含 Claude');
+  assert.equal(coverageNote([gemini, claude, cell('2026-12-19', 'codex', { totalTokens: 5 })], 'tokens'), '不含 Gemini');
+  assert.equal(coverageNote([claude], 'cost'), '', 'nothing to explain when every backend shown reports it');
+  assert.deepEqual(groupCells([gemini, claude, claude], 'model').map(g => [g.backend, g.runs]), [['claude', 2], ['gemini-desktop', 5]], 'most tokens first');
+});
+
+test('a cost is partial only when a used model has no price', () => {
+  assert.equal(isPartialCost(sumCells([cell('2026-12-19', 'claude', { costUsd: 0.5 }), cell('2026-12-19', 'codex', { unpricedRuns: 2 })])), true);
+  assert.equal(isPartialCost(sumCells([cell('2026-12-19', 'claude', { costUsd: 0.5 })])), false);
+  assert.equal(isPartialCost(sumCells([cell('2026-12-19', 'codex', { unpricedRuns: 2 })])), false, 'without any cost there is nothing partial');
+});
+
+test('the four token parts add up to the total, and the hit rate is a share of the input', () => {
+  const total = sumCells([cell('2026-12-19', 'claude', { totalTokens: 1000, inputTokens: 50, cacheReadTokens: 800, cacheCreateTokens: 50 })]);
+  assert.equal(TOKEN_PARTS.reduce((n, [key]) => n + total[key], 0), total.tokens);
+  assert.equal(total.output, 100);
+  assert.equal(total.hitRate, 800 / 900);
+});
+
+test('the overall and the per-backend top ten are cut separately', async t => {
+  const { db, paths, router } = await setupFixture(t);
+  const now = Date.now();
+  for (let i = 1; i <= 11; i++) await seedSessionAndRun(db, { sessionId: `s_${i}`, runId: `r_${i}`, backend: 'gemini-desktop', usage: { updatedAt: now - 100_000 + i * 1000 } });
+  // The newer a session, the shorter it ran: both orders are exact opposites.
+  const raw = new DatabaseSync(paths.stateDb);
+  for (let i = 1; i <= 11; i++) raw.prepare('UPDATE runs SET started_at = ?, ended_at = ? WHERE run_id = ?').run(now - 50_000, now - 50_000 + (12 - i) * 1000, `r_${i}`);
+  raw.close();
+  const res = await router.invoke({ method: USAGE_INSIGHTS_METHOD, params: { days: 30 } });
+  assert.deepEqual(res.topSessions.map(s => s.sessionId), Array.from({ length: 10 }, (_, i) => `s_${11 - i}`));
+  assert.deepEqual(res.topSessionsByBackend['gemini-desktop'].map(s => s.sessionId), Array.from({ length: 10 }, (_, i) => `s_${i + 1}`));
+});
+
+test('usage chart keeps empty days, stacks backends in a fixed order and switches to weeks for long ranges', () => {
+  const until = new Date(2026, 11, 21, 9).getTime();
+  const cells = [cell('2026-12-18', 'claude', { runs: 2 }), cell('2026-12-18', 'gemini-desktop'), cell('2026-12-20', 'claude', { runs: 9 })];
+  const chart = usageChart(cells, 'runs', until);
+  assert.deepEqual(chart.bars.map(b => [b.label, b.value]), [['12-18', 3], ['12-19', 0], ['12-20', 9], ['12-21', 0]]);
+  assert.deepEqual(chart.series, ['gemini-desktop', 'claude']);
+  assert.deepEqual(chart.bars[0].parts.map(p => p.backend), ['gemini-desktop', 'claude']);
+  assert.ok(chart.max >= 9 && chart.ticks.at(-1).value === chart.max);
+  assert.deepEqual(usageChart(cells, 'tokens', until).series, [], 'nobody reported tokens');
+  const millions = usageChart([cell('2026-12-20', 'claude', { totalTokens: 3.2e8 })], 'tokens', until);
+  assert.deepEqual(millions.ticks.map(t => t.label), ['0', '200M', '400M']);
+
+  const long = usageBuckets([cell('2026-09-02', 'codex'), cell('2026-12-20', 'codex')], until);
+  assert.equal(long[0].from, '2026-08-31', 'weeks start on Monday');
+  assert.equal(long.flatMap(b => b.cells).length, 2, 'no record is lost when days merge');
+  assert.equal(usageBuckets([], until).length, 0);
 });
 
 test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports range/refresh/navigation, and preserves existing anchors', async t => {
@@ -434,7 +492,12 @@ test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports ra
     ],
     topSessions: [
       { sessionId: 'sess_top_1', title: 'Wave 5C Build', backend: 'claude', model: 'claude-sonnet-4-6', hostKind: 'antigravity', runs: 1, totalTokens: 6000, cacheReadTokens: 4200, cacheHitRatio: 0.7, costUsd: 0.24, usageSource: 'reported', updatedAt: Date.now() }
-    ]
+    ],
+    cells: [
+      { day: '2026-12-18', backend: 'claude', model: 'claude-sonnet-4-6', runs: 1, completed: 1, unfinished: 0, stopped: 0, durationMs: 120000, totalTokens: 6000, cacheReadTokens: 4200, costUsd: 0.24 },
+      { day: '2026-12-19', backend: 'gemini-desktop', model: 'neon', runs: 2, completed: 1, unfinished: 1, stopped: 0, durationMs: 240000, totalTokens: 0, cacheReadTokens: 0, costUsd: null }
+    ],
+    topSessionsByBackend: {}
   };
 
   store.supportsMethod = () => true;
@@ -449,29 +512,42 @@ test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports ra
   const get = id => findByTestId(render(), 'agysub-' + id);
   const flush = async () => { render(); flushEffects(); await Promise.resolve(); await Promise.resolve(); };
 
-  // Default 'all' mode includes #pref-usage and loads usage.insights({ days: 30 })
+  // Nothing is queried before the usage page is opened.
+  settingsPage.open('health');
+  await flush();
+  assert.equal(rpcCalls.filter(([m]) => m === USAGE_INSIGHTS_METHOD).length, 0);
+  get('settings-page-usage').props.onClick();
   await flush();
   assert.deepEqual(rpcCalls.filter(([m]) => m === USAGE_INSIGHTS_METHOD), [[USAGE_INSIGHTS_METHOD, { days: 30 }]]);
   const anchors = () => findAll(render(), n => n.props?.id?.startsWith('pref-')).map(n => n.props.id);
-  assert.deepEqual(anchors(), ['pref-health', 'pref-storage', 'pref-usage', 'pref-global', 'pref-backends', 'pref-advanced']);
-  assert.ok(get('settings-mode-usage'));
-
-  // Switch to 'usage' mode -> focuses exclusively on #pref-usage
-  get('settings-mode-usage').props.onClick();
-  await flush();
   assert.deepEqual(anchors(), ['pref-usage']);
 
   const tree = render();
   const fullText = textOf(tree);
-  assert.match(fullText, /仅含已上报费用，部分后端未上报账单/);
-  assert.match(fullText, /\$0\.24/);
-  assert.match(fullText, /费用未上报/);
-  assert.ok(findByTestId(tree, 'agysub-usage-kpi-tokens'));
-  assert.ok(findByTestId(tree, 'agysub-usage-kpi-cache'));
-  assert.ok(findByTestId(tree, 'agysub-usage-kpi-cost'));
-  assert.ok(findByTestId(tree, 'agysub-usage-kpi-runs'));
-  assert.ok(findByTestId(tree, 'agysub-usage-backends'));
-  assert.ok(findByTestId(tree, 'agysub-usage-trend'));
+  assert.match(textOf(findByTestId(tree, 'agysub-usage-kpi-cost')), /费用\$0\.24后端上报 · 只含 Claude/);
+  assert.match(textOf(findByTestId(tree, 'agysub-usage-kpi-runs')), /3完成率 66\.7% · 未完成 1/);
+  for (const id of ['kpi-tokens', 'kpi-cost', 'kpi-runs', 'kpi-duration', 'mix', 'backends', 'trend'])
+    assert.ok(findByTestId(tree, 'agysub-usage-' + id), id);
+  assert.match(fullText, /每天的 Token/);
+
+  // The picked metric is the one the chart draws
+  const queries = () => rpcCalls.filter(([m]) => m === USAGE_INSIGHTS_METHOD).length;
+  const before = queries();
+  assert.equal(get('usage-kpi-tokens').props['aria-pressed'], true);
+  get('usage-kpi-duration').props.onClick();
+  assert.equal(get('usage-kpi-duration').props['aria-pressed'], true);
+  assert.match(textOf(get('usage-legend')), /总耗时/);
+  assert.equal(get('usage-mix'), null, 'the token breakdown belongs to the token chart');
+
+  // Filtering to a backend without tokens says so instead of showing 0, and an unplottable metric falls back
+  get('usage-kpi-tokens').props.onClick();
+  get('usage-only-gemini-desktop').props.onClick();
+  assert.match(textOf(get('usage-kpi-tokens')), /Token—Gemini 不提供/);
+  assert.equal(get('usage-kpi-tokens').props.disabled, true);
+  assert.equal(get('usage-kpi-runs').props['aria-pressed'], true);
+  assert.equal(queries(), before, 'filters need no new query');
+  get('usage-only-all').props.onClick();
+  assert.equal(get('usage-tab-price'), null, 'an older background service sends no prices');
 
   // Range switch & manual refresh
   get('usage-range-7').props.onClick();
@@ -483,6 +559,7 @@ test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports ra
   assert.deepEqual(rpcCalls.at(-1), [USAGE_INSIGHTS_METHOD, { days: 7 }]);
 
   // Top session click -> onNavigateSession
+  get('usage-tab-session').props.onClick();
   get('usage-session-sess_top_1').props.onClick();
   assert.deepEqual(navigated, ['sess_top_1']);
 });

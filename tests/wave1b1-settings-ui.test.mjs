@@ -10,10 +10,9 @@ import {
   geminiChecks
 } from '../src/ui/shared/diagnostics-model.mjs';
 import {
-  SETTINGS_INDEX_SECTIONS,
-  SETTINGS_SECTION_META,
+  SETTINGS_PAGES,
   createSettingsIndex,
-  subscribeSettingsNavigation
+  settingsPage
 } from '../src/ui/shared/settings-index.mjs';
 import { RELEASE_STYLES, renderReleaseInfo } from '../src/ui/shared/release-info.mjs';
 import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
@@ -292,38 +291,32 @@ test('diagnostics-model translates geminiChecks semantically and exports structu
   assert.equal(byKey.macAgentHost.detail, '内置主机在线 · 已连接桥接');
 });
 
-test('SettingsIndex includes usage anchor, readable Chinese labels, and zero DOM .click() hacks', () => {
-  const src = readFileSync(join(ROOT, 'src/ui/shared/settings-index.mjs'), 'utf8');
-  assert.ok(!src.includes('\\u540e'), 'must not contain raw Unicode escapes');
-  assert.ok(!src.includes('.click(') && !src.includes('?.click?.('), 'must not use DOM .click() hack');
-
-  assert.deepEqual(
-    SETTINGS_INDEX_SECTIONS.map(([id]) => id),
-    ['health', 'storage', 'usage', 'global', 'backends', 'advanced']
-  );
-  assert.equal(SETTINGS_SECTION_META.find(s => s.id === 'usage')?.label, '用量');
-
+test('SettingsIndex opens one page at a time, marks it, and offers the way home and back', () => {
+  settingsPage.open('health');
   const { R, expand } = createMiniReact();
   const SettingsIndex = createSettingsIndex(R);
-  const events = [];
-  const requestedModes = [];
-  const unsub = subscribeSettingsNavigation(payload => events.push(payload));
-  const tree = expand(R.createElement(SettingsIndex, {
-    activeSection: 'health',
-    activeMode: 'diagnostics',
-    onRequestMode: (mode, id) => requestedModes.push([mode, id])
+  const went = [];
+  const render = () => expand(R.createElement(SettingsIndex, {
+    onHome: () => went.push('home'), onBack: () => went.push('back'), status: { text: 'v1', ok: true }
   }));
-  const usageBtn = findNode(tree, n => n.type === 'button' && n.props?.['data-section'] === 'usage');
-  assert.ok(usageBtn, 'usage anchor button should render');
-  usageBtn.props.onClick();
-  unsub();
-  assert.deepEqual(requestedModes, [['usage', 'usage']]);
-  assert.equal(events.length, 1);
-  assert.equal(events[0].sectionId, 'usage');
-  assert.equal(events[0].mode, 'usage');
+  const item = id => findNode(render(), n => n.props?.['data-section'] === id);
+  assert.deepEqual(SETTINGS_PAGES.map(p => p.label), ['运行状态', '用量', '默认策略', '后端配置', '磁盘空间', '高级']);
+  assert.equal(item('health').props['aria-current'], 'page');
+  item('usage').props.onClick();
+  assert.equal(settingsPage.id, 'usage');
+  assert.equal(item('usage').props['aria-current'], 'page');
+  assert.equal(item('health').props['aria-current'], undefined);
+  settingsPage.open('nowhere');
+  assert.equal(settingsPage.id, 'usage', 'an unknown page is ignored');
+  findNode(render(), n => n.type === 'button' && textOf(n) === 'Tensa').props.onClick();
+  findNode(render(), n => n.type === 'button' && textOf(n) === '返回').props.onClick();
+  assert.deepEqual(went, ['home', 'back']);
+  settingsPage.flag(true);
+  assert.ok(findNode(item('health'), n => n.props?.['data-testid'] === 'agysub-diagnostics-dot'));
+  settingsPage.flag(false);
 });
 
-test('SettingsView renders Usage in all mode, structured deep checks, streamlined gemini card, and sticky save across tabs', async () => {
+test('SettingsView renders usage on its own page, structured deep checks, streamlined gemini card, and sticky save across tabs', async () => {
   const { R, expand, flushEffects } = createMiniReact();
   const calls = [];
   const store = makeStore({
@@ -340,13 +333,13 @@ test('SettingsView renders Usage in all mode, structured deep checks, streamline
   });
   const { SettingsView } = createSettingsView({ UI: createUiKit({ React: R }), store });
 
-  let tree = expand(R.createElement(SettingsView, {}));
+  const show = page => { settingsPage.open(page); return expand(R.createElement(SettingsView, {})); };
+  let tree = show('health');
   flushEffects();
-  tree = expand(R.createElement(SettingsView, {}));
-
-  // Usage panel is rendered in 'all' mode
-  const usageSection = findNode(tree, n => n.props?.id === 'pref-usage');
-  assert.ok(usageSection, 'mode === all must render #pref-usage UsageInsightsPanel');
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(findNode(tree, n => n.props?.id === 'pref-usage'), null);
+  assert.ok(findNode(show('usage'), n => n.props?.id === 'pref-usage'));
+  tree = show('health');
 
   // Deep checks use .asub-disclosure + .asub-check-grid + .asub-status-dot without bare ✓ or !
   const checksEl = findByTestId(tree, 'agysub-gemini-checks');
@@ -359,20 +352,31 @@ test('SettingsView renders Usage in all mode, structured deep checks, streamline
   assert.ok(checksText.includes('签名校验通过'));
 
   // Gemini compat items folded into bottom disclosure; terminology unified
+  tree = show('backends');
   const compatDisclosure = findByTestId(tree, 'agysub-gemini-compat-disclosure');
   assert.ok(compatDisclosure, 'gemini-desktop low-freq items must be folded into agysub-gemini-compat-disclosure');
-  assert.ok(textOf(compatDisclosure).includes('高级 · MCP 与兼容配置'));
+  assert.ok(textOf(compatDisclosure).startsWith('高级'));
 
   const fullText = textOf(tree);
   assert.ok(!fullText.includes('挡位'), 'typo 挡位 must be fixed to 档位');
-  assert.ok(!fullText.includes('自动补图'), '自动补图 must be unified to 自动附图');
+  assert.ok(!fullText.includes('自动补图'), 'the picture setting has one name');
   assert.ok(!fullText.includes('(--effort)') && !fullText.includes('（--effort）'));
   assert.ok(!fullText.includes('(serviceTier)') && !fullText.includes('（serviceTier）'));
   assert.ok(!fullText.includes('(native-1h)') && !fullText.includes('（native-1h）'));
   assert.ok(!fullText.includes('(useLegacyBridgeDir)') && !fullText.includes('（useLegacyBridgeDir）'));
 
+  // Older settings without the key follow the workspace; strict mode hides the read-only switch
+  const folderAccess = findByTestId(tree, 'agysub-gemini-folder-access');
+  assert.equal(folderAccess.props.value, 'workspace');
+  assert.ok(findByTestId(tree, 'agysub-gemini-folder-access-readonly'));
+  folderAccess.props.onChange({ target: { value: 'off' } });
+  tree = expand(R.createElement(SettingsView, {}));
+  assert.equal(findByTestId(tree, 'agysub-gemini-folder-access').props.value, 'off');
+  assert.ok(!findByTestId(tree, 'agysub-gemini-folder-access-readonly'));
+
   // Immediate badge on daily auto update
-  assert.ok(findByTestId(tree, 'agysub-immediate-badge'));
+  assert.ok(findByTestId(show('global'), 'agysub-immediate-badge'));
+  tree = show('backends');
 
   // Dirty sticky bar remains visible when switching to diagnostics tab
   const autoImagesSwitch = findByTestId(tree, 'agysub-gemini-auto-images');
@@ -380,15 +384,11 @@ test('SettingsView renders Usage in all mode, structured deep checks, streamline
   tree = expand(R.createElement(SettingsView, {}));
   assert.ok(findByTestId(tree, 'agysub-settings-sticky-save'));
 
-  const diagTab = findByTestId(tree, 'agysub-settings-mode-diagnostics');
-  diagTab.props.onClick();
-  tree = expand(R.createElement(SettingsView, {}));
-  assert.ok(findByTestId(tree, 'agysub-settings-sticky-save'), 'sticky save bar must stay visible on diagnostics tab when dirty');
+  tree = show('health');
+  assert.ok(findByTestId(tree, 'agysub-settings-sticky-save'), 'unsaved changes stay in sight on every page');
 
   // Test notification inline feedback
-  const allTab = findByTestId(tree, 'agysub-settings-mode-all');
-  allTab.props.onClick();
-  tree = expand(R.createElement(SettingsView, {}));
+  tree = show('global');
   const testNotifBtn = findByTestId(tree, 'agysub-test-notification');
   assert.ok(testNotifBtn);
   testNotifBtn.props.onClick();
@@ -478,11 +478,10 @@ test('styles.mjs defines unified Wave 1 tokens, reusable classes, focus rings, a
   // Focus rings & daemon-chip-btn touch target
   for (const sel of [
     '.asub-storage-btn:focus-visible',
-    '.asub-settings-modes button:focus-visible',
+    '.asub-settings-tabs button):focus-visible',
     '.asub-diagnostics-hint:focus-visible',
     '.asub-daemon-chip-btn:focus-visible',
-    '.asub-usage-range-btn:focus-visible',
-    '.asub-usage-session-row:focus-visible'
+    '.asub-usage-session-row):focus-visible'
   ]) {
     assert.ok(NATIVE_STYLES.includes(sel), `styles.mjs must define ${sel}`);
   }

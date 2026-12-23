@@ -22,7 +22,7 @@ import {
 import { homedir, release as osRelease, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DEFAULT_LAUNCH_LABEL, getDataPaths, getPluginRoot } from '../shared/constants.mjs';
-import { redactText } from '../shared/redact.mjs';
+import { isSensitiveEntry, redactText } from '../shared/redact.mjs';
 import { createUstarTarGz } from '../shared/ustar.mjs';
 
 const SENSITIVE_KEY_RE = /^(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|AccountKey|authorization|proxy-authorization|cookie|set-cookie|password|secret|token|codex[-_]?account[-_]?salt|codexAccountSalt)$/i;
@@ -154,7 +154,7 @@ function sanitizeNode(val, ctx, depth = 0) {
   const out = {};
   for (const [k, v] of Object.entries(val)) {
     const cleanKey = sanitizeString(k, ctx, depth + 1);
-    if (SENSITIVE_KEY_RE.test(k)) {
+    if (SENSITIVE_KEY_RE.test(k) || isSensitiveEntry(k, v)) {
       bump(ctx.counts, 'sensitiveKey', 1);
       out[cleanKey] = '[REDACTED]';
     } else {

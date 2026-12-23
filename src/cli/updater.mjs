@@ -383,7 +383,7 @@ async function accessibility(result, { dataDir, home, probeNativeAx }) {
     const probe = typeof probeNativeAx === 'function' ? probeNativeAx : probeNativeAccessibilityPostUpgrade;
     const status = await probe(result.currentDir);
     if (status?.ok && status.axTrusted === false) {
-      result.accessibilityWarning = '在「系统设置 → 隐私与安全性 → 辅助功能」中，将 gemini-native-driver 的开关关闭再打开一次。';
+      result.accessibilityWarning = '如果 Gemini 任务提示没有辅助功能权限：在「系统设置 → 隐私与安全性 → 辅助功能」中，将 node（Tensa 的后台进程）的开关关闭再打开一次。';
     }
   } catch { /* A diagnostic failure must not turn a committed upgrade into a failure. */ }
 }
@@ -449,7 +449,9 @@ function inspectInstalled(target, version, options) {
 
 export async function upgradeRelease(options = {}) {
   options = releaseOptions(options);
-  const { tensaHome, dryRun, force } = options;
+  const { tensaHome, dryRun } = options;
+  // `replaceVersion` only swaps the version directory. `force` also overrides user-edited files.
+  const replace = options.force || options.replaceVersion;
   const pending = dryRun && pendingDryRun(tensaHome, 'upgrade');
   if (pending) return pending;
   if (options.pluginLinkPath || options.home || tensaHome === getTensaHomeDir()) {
@@ -461,7 +463,7 @@ export async function upgradeRelease(options = {}) {
     const { build, manifest, sha256 } = await obtain(options);
     if (manifest) verifyRuntime(manifest);
     const target = join(tensaHome, 'versions', releaseVersion(build.version));
-    if (!force && lstatSync(target, { throwIfNoEntry: false }) &&
+    if (!replace && lstatSync(target, { throwIfNoEntry: false }) &&
         inspectInstalled(target, build.version, options).sha256 !== sha256) throw Error('Version already exists with a different digest');
     const limit = schemaLimit(manifest?.minSchemaVersion ?? build.minSchemaVersion);
     if (build.minSchemaVersion && build.minSchemaVersion !== limit) throw Error('Schema metadata mismatch');
@@ -480,7 +482,7 @@ export async function upgradeRelease(options = {}) {
       const target = join(tensaHome, 'versions', build.version);
       const existing = lstatSync(target, { throwIfNoEntry: false });
       const treeSha256 = treeDigest(stagingDir);
-      if (existing && !force) {
+      if (existing && !replace) {
         if (!existing.isDirectory() || inspectInstalled(target, build.version, options).sha256 !== sha256 ||
             treeDigest(target) !== treeSha256) throw Error('Version already exists with a different digest');
       } else {
@@ -488,7 +490,9 @@ export async function upgradeRelease(options = {}) {
         freezeVersionDir(stagingDir);
         if (!existing) moveVersion(stagingDir, target);
       }
-      const result = await activate(options, target, build.version, database, existing && force ? stagingDir : undefined);
+      const result = await activate(options, target, build.version, database, existing && replace ? stagingDir : undefined);
+      // The upgrade is already committed, so a cleanup problem must not turn it into a failure.
+      try { result.pruned = pruneSupersededReleases(tensaHome, { keep: [result.versionBackup, result.databaseBackup] }); } catch {}
       await accessibility(result, options);
       return result;
     } finally {
@@ -496,6 +500,37 @@ export async function upgradeRelease(options = {}) {
       removeStagingDir(work);
     }
   });
+}
+
+const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const VERSION_ENTRY_RE = new RegExp(`^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+?)?(?:\\.(?:backup|failed)-${UUID})?$`);
+const DB_SNAPSHOT_RE = new RegExp(`^pre-(?:upgrade|rollback)-${UUID}\\.db$`);
+const KEEP_DB_SNAPSHOTS = 2;
+
+/** Remove only files this updater created. Keeps current, previous, the newest snapshots and `keep`. */
+export function pruneSupersededReleases(tensaHome, { keep = [] } = {}) {
+  const removed = [];
+  const versions = join(tensaHome, 'versions');
+  const kept = new Set(keep.filter(Boolean).map(path => resolve(path)));
+  for (const link of ['current', 'previous']) {
+    const path = join(tensaHome, link);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) kept.add(resolve(tensaHome, readlinkSync(path)));
+  }
+  const drop = path => {
+    try { removeStagingDir(path); removed.push(path); } catch { /* Retried after the next upgrade. */ }
+  };
+  if (existsSync(versions)) {
+    for (const entry of readdirSync(versions, { withFileTypes: true })) {
+      const path = join(versions, entry.name);
+      if (entry.isDirectory() && VERSION_ENTRY_RE.test(entry.name) && !kept.has(path)) drop(path);
+    }
+  }
+  const snapshots = readdirSync(tensaHome, { withFileTypes: true })
+    .filter(entry => entry.isFile() && DB_SNAPSHOT_RE.test(entry.name))
+    .map(entry => join(tensaHome, entry.name))
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  for (const path of snapshots.slice(KEEP_DB_SNAPSHOTS)) if (!kept.has(path)) drop(path);
+  return removed;
 }
 
 export async function rollbackRelease(options = {}) {

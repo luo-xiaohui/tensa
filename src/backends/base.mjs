@@ -3,8 +3,8 @@
  * Direct-API and Codex app-server remain clean pluggable abstractions without blocking Phase 1.
  */
 
-import { accessSync, constants, statSync } from 'node:fs';
-import { delimiter, resolve } from 'node:path';
+import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
 
 export function findExecutable(name, standard, path) {
   const candidates = [...standard, ...path.split(delimiter).filter(Boolean).map(dir => resolve(dir, name))];
@@ -17,6 +17,26 @@ export function findExecutable(name, standard, path) {
     } catch {}
   }
   return '';
+}
+
+export function nvmBinPaths(name, home) {
+  const root = join(home, '.nvm', 'versions', 'node');
+  try {
+    return readdirSync(root).filter(v => /^v\d+\.\d+\.\d+$/.test(v))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      .map(v => join(root, v, 'bin', name));
+  } catch { return []; }
+}
+
+/** Per-user package-manager locations that a LaunchAgent's fixed PATH does not contain. */
+export function userToolPaths(name, home) {
+  return [
+    ...nvmBinPaths(name, home),
+    join(home, '.volta', 'bin', name),
+    join(home, '.bun', 'bin', name),
+    join(home, 'Library', 'pnpm', name),
+    join(home, '.npm-global', 'bin', name)
+  ];
 }
 
 const FATAL_SESSION_ID_ERROR_CODES = new Set([

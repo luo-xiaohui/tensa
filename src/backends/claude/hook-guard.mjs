@@ -33,7 +33,7 @@ function getArg(flag) {
 }
 
 function block(reason) {
-  const message = reason.includes('agy-subagents guardrail') ? reason : `agy-subagents guardrail: ${reason}`;
+  const message = reason.includes('Tensa guardrail') ? reason : `Tensa guardrail: ${reason}`;
   process.stderr.write(JSON.stringify({ decision: 'block', reason: message }) + '\n');
   process.exit(2);
 }
@@ -231,7 +231,7 @@ function inspectBashCommand(cmd, policy) {
       const blockedSecSubs = new Set(['find-generic-password', 'find-internet-password', 'dump-keychain', 'export', 'find-key']);
       const hitSub = args.find(a => blockedSecSubs.has(a.toLowerCase()));
       if (hitSub) {
-        block(`Keychain credential extraction command "security ${hitSub}" is blocked by agy-subagents guardrail.`);
+        block(`Keychain credential extraction command "security ${hitSub}" is blocked by Tensa guardrail.`);
       }
     }
 
@@ -295,7 +295,7 @@ function inspectBashCommand(cmd, policy) {
   // Block subshell/eval wrappers attempting destructive wipes or Keychain credential theft
   if (/\b(?:bash|sh|zsh|dash|ksh)\s+-[a-z]*c\b|\beval\b/i.test(dequotedLower)) {
     if (/\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bfind\s+(?:~|\/|\$home|\$\{home\})\b.*-delete|\bsecurity\b.*\b(?:find-generic-password|find-internet-password|dump-keychain)\b/i.test(dequotedLower)) {
-      block('Destructive or credential-extracting command inside subshell/eval is blocked by agy-subagents guardrail.');
+      block('Destructive or credential-extracting command inside subshell/eval is blocked by Tensa guardrail.');
     }
   }
 }
@@ -314,7 +314,7 @@ function checkSearchPattern(pattern, policy, base, { search = true } = {}) {
   const segments = pattern.split('/');
   const firstGlob = segments.findIndex(segment => GLOB_META.test(segment));
   if (firstGlob !== -1 && segments.slice(firstGlob).some(segment => segment === '..' || segment.includes('..') && /[{}()]/.test(segment))) {
-    block('A search pattern can only traverse ".." before its first wildcard under agy-subagents guardrail.');
+    block('A search pattern can only traverse ".." before its first wildcard under Tensa guardrail.');
   }
   const prefix = globPrefix(pattern) || '.';
   const check = checkProtectedPath(prefix, policy, { search, base });
@@ -365,7 +365,7 @@ function handlePreToolUse(input) {
     allowedTools = new Set([...BUILTIN_TOOLS, ...(policy.allowedExtraTools || [])].filter(t => !WEB_TOOLS.has(t)));
   }
   if (!allowedTools.has(toolName)) {
-    block(`Tool "${toolName}" is not in the active agy-subagents tool whitelist.`);
+    block(`Tool "${toolName}" is not in the active Tensa tool whitelist.`);
   }
 
   const pathCandidates = [];
@@ -398,7 +398,7 @@ function handlePreToolUse(input) {
       const lowerParts = check.canonical.toLowerCase().split('/');
       const gitIdx = lowerParts.lastIndexOf('.git');
       if (gitIdx >= 0 && ['hooks', 'config'].includes(lowerParts[gitIdx + 1] || '')) {
-        block(`Write to .git/${lowerParts[gitIdx + 1]} is blocked by agy-subagents guardrail.`);
+        block(`Write to .git/${lowerParts[gitIdx + 1]} is blocked by Tensa guardrail.`);
       }
       const canonCwd = canonicalPath(policy.effectiveCwd);
       if ((policy.permission === 'workspace-write' || policy.permission === 'workspace-exec') && !isSubPath(check.canonical, canonCwd)) {

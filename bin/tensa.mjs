@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDirectEntry } from '../src/cli/entry.mjs';
 import { inspectCliPath, resolveInstallLayout } from '../src/cli/install-layout.mjs';
-import { manage as defaultManage, probeOwnerHealth as defaultProbeOwnerHealth } from '../src/cli/manager.mjs';
+import { manage as defaultManage, probeOwnerHealth as defaultProbeOwnerHealth, staysResident } from '../src/cli/manager.mjs';
 import {
   SELECTION_REQUIRED_EXIT_CODE,
   UNSUPPORTED_PLATFORM_EXIT_CODE,
@@ -26,6 +26,7 @@ import {
   formatInstallResult,
   formatRollbackResult,
   formatStatusResult,
+  formatUninstallResult,
   formatUnsupportedPlatform,
   formatUpdateCheckResult,
   formatUpgradeResult
@@ -83,7 +84,7 @@ function parseCommandArgs(command, rawArgs) {
     case 'uninstall':
       break;
     case 'upgrade':
-      for (const f of ['--gemini-host', '--dry-run']) boolFlags.add(f);
+      for (const f of ['--gemini-host', '--dry-run', '--replace-version']) boolFlags.add(f);
       for (const f of ['--version', '--from', '--sha256']) valueFlags.add(f);
       break;
     case 'rollback':
@@ -397,6 +398,7 @@ export async function runCli(argv = [], deps = {}) {
             version: opts.version,
             fromTarball: opts.from,
             force: Boolean(opts.force),
+            replaceVersion: Boolean(opts['replace-version']),
             dbPath: dataPaths.stateDb,
             expectedSha256: opts.sha256,
             dryRun: Boolean(opts['dry-run']),
@@ -426,7 +428,7 @@ export async function runCli(argv = [], deps = {}) {
           toVersion: opts.to,
           restoreDbBackup: opts['restore-db-backup'],
           dryRun: Boolean(opts['dry-run']),
-          geminiHost: Boolean(opts['gemini-host']),
+          geminiHost: Boolean(opts['gemini-host']) || staysResident({ home, settingsPath: dataPaths.settingsJson }),
           home,
           ...(pluginLinkPath ? { pluginLinkPath } : {}),
           dbPath: dataPaths.stateDb,
@@ -501,8 +503,8 @@ export async function runCli(argv = [], deps = {}) {
         if (asJson) {
           emitJson(result);
         } else if (command === 'uninstall') {
-          if (result.backupDir) writeLine(stdout, '备份目录：' + result.backupDir);
-          writeLine(stdout, result?.installed === false && !result.changes ? 'Tensa 未安装，无需卸载。' : 'Tensa 已卸载完成。');
+          const kept = [dataPaths.root, join(home, '.local', 'share', 'tensa')].filter(path => existsSync(path));
+          writeLine(stdout, formatUninstallResult({ ...result, kept }, fmtOpts));
         } else {
           writeLine(stdout, command === 'settings' ? '已请求打开 Tensa 设置面板。' : '已请求打开 Tensa 工作台面板。');
         }

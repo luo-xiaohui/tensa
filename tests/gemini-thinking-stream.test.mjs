@@ -424,7 +424,7 @@ for (const status of ['input_required', 'failed']) {
     const doneEv = fixture.events.findLast(e => e.type === 'thinking_done');
     assert.ok(doneEv);
     assert.deepEqual(doneEv.payload.steps, ['initial', 'final']);
-    if (status === 'failed') assert.equal(fixture.events.at(-1).type, 'thinking_done');
+    if (status === 'failed') assert.equal(fixture.events.findLast(e => e.type !== 'delivery_warning').type, 'thinking_done');
   });
 }
 

@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -432,6 +433,7 @@ test('L2-4: SettingsView shows host-native toggle defaulting to true and saves u
   };
   const h = createHookHarness();
   const UI = createUiKit({ React: h.R });
+  settingsPage.open('global');
   const { SettingsView } = createSettingsView({ UI, store, adapter: {} });
   const tree = h.render(SettingsView, {});
   const toggles = byTestId(tree, 'agysub-toggle-host-native');

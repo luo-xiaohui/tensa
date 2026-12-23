@@ -507,7 +507,7 @@ ${bundleCode}
       bundleHash: ${JSON.stringify(bundleHash)}
     });
   } catch (err) {
-    console.error('[agy-subagents] Native UI boot error:', err);
+    console.error('[tensa] Native UI boot error:', err);
   }
 })();
 }`;
@@ -671,7 +671,7 @@ ${bundleCode}
   }
 
   _pushExpr(payloadJson) {
-    return `try { if (typeof globalThis.__agysubNativePush === 'function') { globalThis.__agysubNativePush(${payloadJson}); true; } else { false; } } catch (e) { try { console.warn('[agy-subagents] native push failed', e); } catch {} false; }`;
+    return `try { if (typeof globalThis.__agysubNativePush === 'function') { globalThis.__agysubNativePush(${payloadJson}); true; } else { false; } } catch (e) { try { console.warn('[tensa] native push failed', e); } catch {} false; }`;
   }
 
   _evalOnAll(payloadJson) {

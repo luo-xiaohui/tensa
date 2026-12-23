@@ -94,7 +94,7 @@ test('2. Profiles permission resolution, Codex unsupported-permission, resume ma
     const store = new SettingsStore(join(tmp, 'settings.json'));
     const s = store.get();
     assert.equal(s.global.defaultPermission, 'workspace-exec');
-    assert.equal(s.global.permissionCeiling, 'full-access');
+    assert.equal(s.global.permissionCeiling, 'workspace-exec');
 
     // Codex workspace-write MUST throw unsupported-permission (never escalate!)
     assert.throws(
@@ -1822,7 +1822,7 @@ test('16. Phase 2 Round 2 Regressions: strict cleanup/apply contracts, run-vs-cl
     assert.equal(cleanMissing.status, 200);
     assert.equal(cleanMissing.json.cleaned, true);
 
-    // D. snapshot initTree GC pin (refs/agysub-init/<shortId>) survives git gc --prune=now & is deleted on cleanup
+    // D. snapshot initTree GC pin (refs/tensa-init/<shortId>) survives git gc --prune=now & is deleted on cleanup
     writeFileSync(join(repoDir, 'ws.txt'), 'dirty-before-snap\n');
     const wtMgr = new WorktreeManager(getDataPaths(join(tmp, 'wt-pins')));
     const wtPin = await wtMgr.createWorktree({
@@ -1831,16 +1831,16 @@ test('16. Phase 2 Round 2 Regressions: strict cleanup/apply contracts, run-vs-cl
       sourceCwd: repoDir,
       worktreeBase: 'snapshot'
     });
-    const initRefsBefore = execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/agysub-init/'], { cwd: repoDir, encoding: 'utf8' }).trim();
-    assert.ok(initRefsBefore.includes('refs/agysub-init/'), 'snapshot mode must pin initTree under refs/agysub-init/');
+    const initRefsBefore = execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/tensa-init/'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    assert.ok(initRefsBefore.includes('refs/tensa-init/'), 'snapshot mode must pin initTree under refs/tensa-init/');
     execFileSync('git', ['gc', '--prune=now'], { cwd: repoDir, stdio: 'ignore' });
     writeFileSync(join(wtPin.worktreePath, 'delta.txt'), 'after gc\n');
     const snapAfterGc = await wtMgr.createSealedSnapshot(wtPin);
     assert.equal(snapAfterGc.files.some(f => f.path === 'ws.txt'), false, 'Pinned initTree must survive git gc --prune=now');
     assert.ok(snapAfterGc.files.some(f => f.path === 'delta.txt'));
     await wtMgr.cleanupWorktree(wtPin, { force: true, expectedSnapshotHash: snapAfterGc.snapshotHash, expectedCleanupHash: snapAfterGc.cleanupHash });
-    const initRefsAfter = execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/agysub-init/'], { cwd: repoDir, encoding: 'utf8' }).trim();
-    assert.equal(initRefsAfter, '', 'cleanupWorktree must delete refs/agysub-init/ pin');
+    const initRefsAfter = execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/tensa-init/'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    assert.equal(initRefsAfter, '', 'cleanupWorktree must delete refs/tensa-init/ pin');
     execFileSync('git', ['checkout', '--', 'ws.txt'], { cwd: repoDir });
 
     // E. detectSpellCheckerDeadlock precision + non-deadlock timeout NEVER kills Gemini

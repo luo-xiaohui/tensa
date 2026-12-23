@@ -181,7 +181,7 @@ export class Orchestrator {
         return result?.ok !== false && (payload.expectedStatus ? result?.updated === true : result?.updated !== false);
       } catch (err) {
         if (waitMs === 450) {
-          process.stderr.write(`[agy-subagents] SQLite finalizeRun failed for ${payload.runId}: ${err?.code || 'db-error'}\n`);
+          process.stderr.write(`[tensa] SQLite finalizeRun failed for ${payload.runId}: ${err?.code || 'db-error'}\n`);
         }
       }
     }
@@ -885,8 +885,9 @@ export class Orchestrator {
         role: params.role || parent.role || '',
         title,
         cwd: parent.cwd,
-        effectiveCwd: parent.effectiveCwd,
+        effectiveCwd: forkEffectiveCwd,
         canonicalKey,
+        reservedCanonicalKey: worktree.isWritablePermission(permRes.effectivePermission) ? canonicalKey : '',
         worktreePath: '',
         sourceRepo,
         model: fp.model || parent.model,
@@ -1208,7 +1209,18 @@ export class Orchestrator {
   applyWorktree(params) { return worktree.applyWorktree(this, params); }
   cleanupWorktree(params, guard = null) { return worktree.cleanupWorktree(this, params, guard); }
 
-  async abort({ runId, statusMessage = '' }) {
+  async abort({ runId, statusMessage = '', pauseQueue = false }) {
+    if (pauseQueue && this.activeRuns.has(runId)) {
+      // Persist first: finishing the run schedules the next queued follow-up.
+      const { sessionId } = this.activeRuns.get(runId);
+      try {
+        const { paused, releasedWakeFromRunId } = await this.db.call('pauseFollowUpsOnStop', { sessionId });
+        this._releaseWakeTransfer(releasedWakeFromRunId);
+        if (paused) this.eventBus.notifyFollowUpChange(sessionId);
+      } catch (err) {
+        this.logger?.warn('queue_pause_failed', { runId, sessionId, error: err?.message || String(err) });
+      }
+    }
     const entry = this.activeRuns.get(runId);
     if (!entry) {
       const metaBefore = this.unconfirmedRunsMeta.get(runId);

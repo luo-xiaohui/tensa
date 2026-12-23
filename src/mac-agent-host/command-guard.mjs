@@ -416,6 +416,67 @@ function checkRawDiskWriteOperands(name, operands) {
   }
 }
 
+const FIND_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const FIND_NAME_FILTERS = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex']);
+
+// Unfiltered `find <protected root> -delete` is as destructive as `rm -rf` on that root.
+function findDeletesProtectedRoot(operands, isProtected) {
+  let i = 0;
+  while (/^-[HLPEXdsx]+$/.test(operands[i] || '')) i++;
+  const paths = [];
+  for (; i < operands.length && !/^[-(!]/.test(operands[i]); i++) paths.push(operands[i]);
+  if (!paths.some(isProtected)) return false;
+  let destructive = false;
+  for (; i < operands.length; i++) {
+    const word = operands[i];
+    if (FIND_NAME_FILTERS.has(word) && !/^[*.]*$/.test(operands[i + 1] || '')) return false;
+    if (word === '-delete') destructive = true;
+    if (FIND_ACTIONS.has(word)) {
+      const name = cmdBaseName(operands[i + 1] || '');
+      const end = operands.findIndex((part, at) => at > i && (part === ';' || part === '+'));
+      const action = operands.slice(i + 2, end < 0 ? undefined : end).join(' ');
+      if (name === 'rm' || (SHELL_INTERPRETERS.has(name) && /\brm\b/.test(action))) destructive = true;
+    }
+  }
+  return destructive;
+}
+
+// The shell also runs backticks and `$(...)` inside double quotes, where the tokenizer sees plain text.
+function commandSubstitutions(command) {
+  const found = [];
+  let double = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === "'" && !double) {
+      const end = command.indexOf("'", i + 1);
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    if (ch === '"') { double = !double; continue; }
+    if (ch === '`') {
+      let end = i + 1;
+      while (end < command.length && command[end] !== '`') end += command[end] === '\\' ? 2 : 1;
+      found.push(command.slice(i + 1, end).replace(/\\([`\\$])/g, '$1'));
+      i = end;
+    } else if (ch === '$' && command[i + 1] === '(' && command[i + 2] !== '(') {
+      let level = 1, quote = '', end = i + 2;
+      for (; end < command.length && level; end++) {
+        const c = command[end];
+        if (c === '\\') end++;
+        else if (quote) { if (c === quote) quote = ''; }
+        else if (c === "'" || c === '"') quote = c;
+        else if (c === '(') level++;
+        else if (c === ')') level--;
+      }
+      found.push(command.slice(i + 2, level ? end : end - 1));
+      i = end - 1;
+    }
+  }
+  return found.filter(part => part.trim());
+}
+
 function checkCommandInternal(command, home, depth) {
   if (typeof command !== 'string' || !command.trim()) {
     throw new ToolError('A nonempty shell command is required.');
@@ -425,6 +486,10 @@ function checkCommandInternal(command, home, depth) {
   }
   if (FORK_BOMB_RE.test(command)) {
     throw new ToolError('Refused a fork bomb.');
+  }
+
+  if (depth < MAX_RECURSION_DEPTH) {
+    for (const inner of commandSubstitutions(command)) checkCommandInternal(inner, home, depth + 1);
   }
 
   let tokens;
@@ -449,6 +514,11 @@ function checkCommandInternal(command, home, depth) {
   const homeBase = posix.basename(normHome);
   const roots = new Set([...SYSTEM_ROOTS, normHome.toLowerCase()]);
   const forcedWildcards = new Set(['*', '.*', './*']);
+  const isProtectedRoot = target => {
+    const expanded = expandRmTarget(target, homeStr, homeBase);
+    const root = expanded.endsWith('/*') ? expanded.slice(0, -2) || '/' : expanded;
+    return roots.has(root.toLowerCase());
+  };
 
   for (const rawSegment of segments) {
     if (!rawSegment.length) continue;
@@ -520,6 +590,10 @@ function checkCommandInternal(command, home, depth) {
           checkCommandInternal(remote, home, depth + 1);
         }
       }
+    }
+
+    if (name === 'find' && findDeletesProtectedRoot(operands, isProtectedRoot)) {
+      throw new ToolError('Refused an unfiltered find deletion of a protected target.');
     }
 
     if (name !== 'rm') continue;

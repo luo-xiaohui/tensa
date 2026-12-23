@@ -220,7 +220,7 @@ export function splitStreamingMarkdown(text, threshold = 1500) {
 
 // Run fields a rendered turn depends on (detail reloads recreate run objects for every turn)
 const TURN_RUN_FIELDS = ['runId', 'turn', 'status', 'promptSummary', 'promptTruncated', 'finalText', 'startedAt', 'endedAt', 'errorCode', 'errorMessage'];
-const TURN_VIEW_PROPS = ['recovery', 'canCrossReview', 'backend', 'cwd', 'events', 'eventsVersion', 'eventsGeneration', 'turnIndex', 'expandedThinking', 'expandedGroups', 'expandedTools', 'expandedPrompts', 'traceOpenRev', 'traceFilters', 'traceLimits', 'promptState'];
+const TURN_VIEW_PROPS = ['isLatest', 'recovery', 'canCrossReview', 'backend', 'cwd', 'events', 'eventsVersion', 'eventsGeneration', 'turnIndex', 'expandedThinking', 'expandedGroups', 'expandedTools', 'expandedPrompts', 'traceOpenRev', 'traceFilters', 'traceLimits', 'promptState'];
 
 function copiedKeyForRun(copiedKey, runId) {
   if (!copiedKey || !runId) return '';

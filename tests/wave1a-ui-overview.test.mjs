@@ -302,7 +302,7 @@ test('OverviewSubagents filters archived extraConvRows, excludes host-native fro
 
   const warnBadges = findAll(tree, n => n.props.className === 'asub-hist-status' && n.props['data-tone'] === 'warn').map(textOf);
   assert.ok(warnBadges.includes('需要输入'), 'input_required renders visible warn badge');
-  assert.ok(warnBadges.includes('需要认证'), 'auth_required renders visible warn badge');
+  assert.ok(warnBadges.includes('需要登录'), 'auth_required renders visible warn badge');
 
   // isolatedSlots: static label for missing sessionId + +2 overflow
   const staticLabels = findAll(tree, n => n.props['data-testid'] === 'agysub-isolated-label');

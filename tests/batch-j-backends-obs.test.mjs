@@ -39,7 +39,7 @@ test('Claude aliases share family windows and efforts, preserving pinned labels 
   const registry = new ModelWindowRegistry(join(tempDir(context), 'windows.json'));
   const pinned = MODEL_CATALOG.claude.slice(0, 3);
   assert.deepEqual(pinned.map(({ id, label }) => [id, label]), [
-    ['claude-opus-5-6', 'Claude Opus 5.6'], ['claude-sonnet-5-6', 'Claude Sonnet 5.6'], ['claude-haiku-4-5', 'Claude Haiku 4.5']
+    ['claude-opus-5-6', 'Claude Opus 5.6'], ['claude-sonnet-5-6', 'Claude Sonnet 5.6'], ['claude-haiku-5-5', 'Claude Haiku 5.5']
   ]);
   for (const [index, alias] of ['opus', 'sonnet', 'haiku'].entries()) {
     const model = pinned[index];
@@ -48,7 +48,7 @@ test('Claude aliases share family windows and efforts, preserving pinned labels 
     });
     const resolve = id => registry.resolve('claude', id, { configuredCompactWindow: 500_000 });
     assert.deepEqual(resolve(alias), resolve(model.id));
-    assert.equal(resolve(alias).contextWindow, alias === 'haiku' ? 200_000 : 1_000_000);
+    assert.equal(resolve(alias).contextWindow, 1_000_000);
     assert.equal(registry.resolve('codex', alias).contextWindow, null);
   }
 });

@@ -7,7 +7,7 @@ export const HOST_META_AUDIT_KEY = 'tensa/auditId';
 export const PREVIOUS_META_AUDIT_KEY = 'agy-subagents/auditId';
 export const LEGACY_META_AUDIT_KEY = 'mac-agent-mcp/auditId';
 
-const RW_HOME_PATHS = Object.freeze([
+export const RW_HOME_PATHS = Object.freeze([
   '.mac-agent-mcp',
   '.claude',
   '.claude.json',

@@ -200,8 +200,8 @@ test('fresh changes after apply and ignored-only worktrees require explicit revi
 });
 
 function pinRefs(repo, branchName) {
-  const id = branchName.slice('agysub/'.length);
-  const refs = ['refs/agysub-init/' + id, 'refs/agysub-sealed/' + id];
+  const [prefix, id] = branchName.split('/');
+  const refs = [`refs/${prefix}-init/${id}`, `refs/${prefix}-sealed/${id}`];
   for (const ref of refs) git(repo, 'update-ref', ref, 'HEAD');
   refs.push('refs/heads/' + branchName);
   return () => assert.equal(git(repo, 'for-each-ref', '--format=%(refname)', ...refs), '');
@@ -282,7 +282,7 @@ test('orphan cleanup checks the registered branch even with a missing .git marke
   const cleanup = () => orch.storage.cleanupWorktrees({ ids: ['wt:missinggit'], allowDirty: true });
   git(wt, 'switch', '-qc', 'unrelated');
   assert.equal((await cleanup()).skipped[0].code, 'E_WORKTREE_SCAN');
-  git(wt, 'switch', '-q', 'agysub/missinggit');
+  git(wt, 'switch', '-q', 'tensa/missinggit');
   rmSync(join(wt, '.git'));
   const result = await cleanup();
   assert.equal(result.deleted.length, 1, JSON.stringify(result));

@@ -266,11 +266,11 @@ const AGY_TOOLS = {
   webview_browser: a => ({ kind: 'web', action: '浏览器', target: pick(a, 'urls') || firstLine(a.intention) }),
   send_message: a => ({ kind: 'other', action: '发送消息', target: pick(a, 'Recipient', 'recipient') ? `→ ${pick(a, 'Recipient', 'recipient')}` : '' }),
   invoke_subagent: a => ({
-    kind: 'other', action: '派发子代理',
-    target: pick(a, 'Role', 'TypeName') || (Array.isArray(a.Subagents) ? `${a.Subagents.length} 个子代理` : '') || firstLine(a.Prompt)
+    kind: 'other', action: '派发子智能体',
+    target: pick(a, 'Role', 'TypeName') || (Array.isArray(a.Subagents) ? `${a.Subagents.length} 个子智能体` : '') || firstLine(a.Prompt)
   }),
-  manage_subagents: a => ({ kind: 'other', action: '管理子代理', target: [pick(a, 'Action'), pick(a, 'ConversationIds')].filter(Boolean).join(' ') }),
-  define_subagent: a => ({ kind: 'other', action: '定义子代理', target: pick(a, 'Name', 'name', 'Description', 'description') }),
+  manage_subagents: a => ({ kind: 'other', action: '管理子智能体', target: [pick(a, 'Action'), pick(a, 'ConversationIds')].filter(Boolean).join(' ') }),
+  define_subagent: a => ({ kind: 'other', action: '定义子智能体', target: pick(a, 'Name', 'name', 'Description', 'description') }),
   run_workflow: a => ({ kind: 'other', action: '工作流', target: pick(a, 'Description', 'ScriptPath') }),
   schedule: a => ({ kind: 'other', action: '等待', target: pick(a, 'CronExpression', 'TimerCondition') || (a.DurationSeconds != null ? `${str(a.DurationSeconds)} 秒` : '') }),
   ask_question: a => ({ kind: 'other', action: '提问', target: Array.isArray(a.questions) ? firstLine(pick(a.questions[0], 'question', 'text', 'title')) : firstLine(a.questions) }),
@@ -310,8 +310,8 @@ const CLAUDE_TOOLS = {
   killbash: a => ({ kind: 'command', action: '结束命令', target: pick(a, 'shell_id', 'bash_id') }),
   webfetch: a => ({ kind: 'web', action: '读取网页', target: pick(a, 'url') }),
   websearch: a => ({ kind: 'web', action: '联网搜索', target: pick(a, 'query') }),
-  task: a => ({ kind: 'other', action: '子代理', target: pick(a, 'description', 'subagent_type') }),
-  agent: a => ({ kind: 'other', action: '子代理', target: pick(a, 'description', 'subagent_type') }),
+  task: a => ({ kind: 'other', action: '子智能体', target: pick(a, 'description', 'subagent_type') }),
+  agent: a => ({ kind: 'other', action: '子智能体', target: pick(a, 'description', 'subagent_type') }),
   skill: a => ({ kind: 'other', action: '技能', target: pick(a, 'skill', 'command', 'name') }),
   todowrite: a => ({ note: planSummary(a.todos, { title: ['content'] }) || '更新待办' })
 };

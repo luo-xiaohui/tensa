@@ -6,6 +6,16 @@ import {
   computeCacheDiagnostics, fmtCompactNum, fmtPct, contextColor, speedColor
 } from '../shared.mjs';
 
+export function queueItemState(item, index) {
+  const code = item.error?.code;
+  const paused = code === 'stopped-by-user';
+  const unknown = code === 'delivery-unknown';
+  const failed = Boolean(item.error || (!item.itemId && (item.status === 'failed' || item.dispatchError)));
+  const label = paused ? '已暂停' : code === 'paused_quota' ? '暂停' : unknown ? '待核实' : failed ? '失败'
+    : item.dispatching ? '发送中' : item.mode === 'steer' ? '切入' : String(index + 1);
+  return { label, failed, paused, unknown, retryLabel: paused ? '继续' : '重试' };
+}
+
 export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElapsed, renderError }) {
   const { R, h } = UI;
   const BlockerQuestionCard = createBlockerQuestionCard(UI);
@@ -141,8 +151,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
     }
 
     function renderQueueItem(item, index) {
-      const failed = item.error || (!item.itemId && (item.status === 'failed' || item.dispatchError));
-      const unknown = item.error?.code === 'delivery-unknown';
+      const { label, failed, paused, unknown, retryLabel } = queueItemState(item, index);
       const canEdit = supportsQueueUpdate && item.itemId && typeof store.updateQueuedFollowUp === 'function';
       const editing = canEdit && queueEdit?.sessionId === selectedId && queueEdit.itemId === item.itemId;
       const disabled = sending || cancellingQueue || Boolean(item.dispatching);
@@ -151,8 +160,8 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         title, 'aria-label': title, disabled: disabled || extraDisabled, onClick
       }, label);
       return h('div', { key: item.itemId || item.revision || index, className: 'asub-queue-item' },
-        h('span', { className: 'asub-queue-index', 'data-error': Boolean(failed) },
-          item.error?.code === 'paused_quota' ? '暂停' : unknown ? '待核实' : failed ? '失败' : item.dispatching ? '发送中' : item.mode === 'steer' ? '切入' : String(index + 1)),
+        h('span', { className: 'asub-queue-index', 'data-error': failed && !paused },
+          label),
         editing ? h('textarea', {
           rows: 2,
           className: 'asub-queue-textarea', 'data-testid': 'agysub-queue-input', autoFocus: true,
@@ -184,9 +193,9 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         !isReadOnlyNative && !adapter?.readOnly && !adapter?.embedded && h(R.Fragment, null,
           !editing && isRunning && supportsSteer && nativeSid && daemonQueue && !failed
             && typeof store.steerFollowUp === 'function' && action('steer', '立即切入', () => steerPrompt(item), '立即切入', Boolean(composerDisabledReason)),
-          !editing && failed && !unknown && action('retry', daemonQueue ? '重试' : '重试发送', () => daemonQueue
+          !editing && failed && !unknown && action('retry', daemonQueue ? retryLabel : '重试发送', () => daemonQueue
             ? retryFollowUp(item) : sendPrompt(item.text, { targetSessionId: selectedId, queued: item }),
-            daemonQueue ? '重试' : '重试发送', Boolean(composerDisabledReason) || (!daemonQueue && isRunning)),
+            daemonQueue ? retryLabel : '重试发送', Boolean(composerDisabledReason) || (!daemonQueue && isRunning)),
           !unknown && (canEdit ? editing
             ? h(R.Fragment, null,
                 action('save', '保存', saveQueueEdit),
@@ -233,7 +242,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
             'data-testid': 'agysub-ws-readonly-bar',
             role: 'status'
           },
-            h('span', { className: 'asub-readonly-text' }, '宿主内置子代理 · 只读观测'),
+            h('span', { className: 'asub-readonly-text' }, '宿主内置子智能体 · 只读观测'),
             session.nativeHost === 'antigravity' && typeof adapter?.openNativeSubagent === 'function' && h('button', {
               type: 'button',
               className: 'asub-readonly-open-btn',
@@ -262,7 +271,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           }, `前往冲突会话${actionError.conflict.title ? `（${actionError.conflict.title}）` : ''}`)
         ),
         (() => {
-          const queueErr = queueItems.find(item => item.error)?.error;
+          const queueErr = queueItems.find(item => item.error && item.error.code !== 'stopped-by-user')?.error;
           return queueErr && queueErr !== actionError ? renderError(queueErr) : null;
         })(),
         isQuotaCooldown && !adapter?.readOnly && (quota.isCompletedHistory
@@ -513,7 +522,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               ariaLabel: '性能统计',
               trigger: h('button', {
                 type: 'button',
-                className: 'asub-metric-btn no-focus-ring',
+                className: 'asub-metric-btn asub-metric-speed no-focus-ring',
                 'aria-expanded': speedOpen
               },
                 h(Widgets.SubagentSpeedDial, { tps: usageSummary.effectiveTps, size: 14 }),

@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { registerHooks } from 'node:module';
@@ -337,34 +338,31 @@ test('late summary cannot open in a different session; quota holds local queued 
 });
 
 test('diagnostics shows redacted maintenance, measured quota, non-bubbling reminder controls and warning reset', async t => {
-  const { store, settings, calls } = setup(t);
+  const { store, settings: view, calls } = setup(t);
+  const settings = (page = 'health') => { settingsPage.open(page); return view(); };
   const status = store.state.status;
   assert.equal(byId(settings(), 'agysub-maintenance-alert'), null);
   status.backendHealth = { claude: { quota: quota(91) }, agy: { quota: quota(99, true) } };
-  assert.equal(byId(settings(), 'agysub-diagnostics-dot'), null);
   const at = Date.now();
   status.maintenance = { consecutiveFailures: 2, lastError: { step: 'dailyBackup', message: '写入失败 password=secret123', at } };
   const tree = settings();
-  assert.ok(byId(tree, 'agysub-diagnostics-dot'));
   const strip = byId(tree, 'agysub-daemon-status-strip');
   assert.match(textOf(strip), /维护异常 2/);
   const alert = textOf(byId(strip, 'agysub-maintenance-alert'));
   assert.match(alert, /dailyBackup.*写入失败/);
   assert.doesNotMatch(alert, /secret123/);
   assert.ok(alert.includes(new Date(at).toLocaleString()));
-  const measured = byClass(byId(tree, 'agysub-health-claude'), 'asub-health-quota');
-  assert.equal(textOf(measured), '5h 剩余 9% · 7d 剩余 58%');
-  assert.equal(measured.props['data-tone'], 'warn');
-  byId(tree, 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'used' } });
-  assert.equal(textOf(byClass(byId(settings(), 'agysub-health-claude'), 'asub-health-quota')), '5h 已用 91% · 7d 已用 42%');
-  byId(settings(), 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'remaining' } });
+  const measured = byClass(byId(tree, 'agysub-health-claude'), 'asub-health-bars');
+  assert.equal(measured.props['aria-label'], '5h 剩余 9% · 7d 剩余 58%');
+  assert.equal(textOf(measured), '5h剩 9%7d剩 58%');
+  assert.deepEqual(measured.children.map(n => n.props['data-tone']), ['warn', undefined]);
+  byId(settings('global'), 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'used' } });
+  assert.equal(textOf(byClass(byId(settings(), 'agysub-health-claude'), 'asub-health-bars')), '5h已用 91%7d已用 42%');
+  byId(settings('global'), 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'remaining' } });
   const stale = byClass(byId(tree, 'agysub-health-agy'), 'asub-health-quota');
   assert.match(textOf(stale), /参考/);
   assert.equal(stale.props['data-tone'], 'muted');
-  byId(tree, 'agysub-settings-mode-config').props.onClick();
-  assert.match(textOf(byClass(settings(), 'asub-diagnostics-hint')), /维护异常/);
-  byId(settings(), 'agysub-settings-mode-diagnostics').props.onClick();
-  assert.equal(byId(settings(), 'agysub-diagnostics-dot'), null);
+  assert.match(textOf(byClass(settings('global'), 'asub-diagnostics-hint')), /维护异常/);
   status.maintenance = { consecutiveFailures: 0, lastError: null };
   status.backendHealth.codex = cooling();
   assert.equal(byId(settings(), 'agysub-maintenance-alert'), null);
@@ -472,7 +470,7 @@ test('filters reach all pages, isolate cache keys and prune mixed live rows, arc
 // Run the actual Web entry with its external browser and React root bindings replaced.
 // Keep the Workbench hooks, tab callbacks, and store subscription live.
 for (const embedded of [false, true]) {
-  test('Workbench run count and guarded return to sessions, embedded=' + embedded, async t => {
+  test('Workbench guarded return from settings, embedded=' + embedded, async t => {
     const { R, expand } = createMiniReact();
     const store = createRpcStore();
     t.after(() => store.dispose());
@@ -498,33 +496,27 @@ for (const embedded of [false, true]) {
     } });
     try { await import('../src/ui/web/main.mjs?wave5a=' + embedded); }
     finally { hooks.deregister(); }
-    const badge = () => byId(expand(root), 'agysub-web-active-badge');
-    assert.equal(badge(), null);
+    expand(root);
     assert.deepEqual(subscribed, ['status']);
-    store.state.status = { activeRuns: 4 };
-    if (embedded) {
-      assert.equal(badge(), null);
-      return;
-    }
-    assert.equal(textOf(badge()), '4');
-    assert.equal(badge().props['aria-label'], '4 个子智能体运行中');
-    assert.equal(findAll(badge(), n => n.props.className === 'asub-nav-dot').length, 1);
-    store.handlePush({ kind: 'snapshot', activeRuns: 2, sessions: [] });
-    assert.equal(textOf(badge()), '2');
-    assert.equal(badge().props['aria-label'], '2 个子智能体运行中');
+    if (embedded) return;
+    const sidebar = () => findAll(expand(root), n => n.type === 'SettingsIndex')[0].props;
     const settings = findAll(expand(root), n => n.props.registerBackGuard)[0];
     let guarded = 0;
     settings.props.registerBackGuard(() => { guarded++; });
-    badge().props.onClick();
-    assert.equal(guarded, 1);
+    sidebar().onBack();
+    assert.equal(guarded, 1, 'unsaved changes are checked before leaving');
     assert.deepEqual(changes, []);
+    // The logo leads home, but only once settings really close.
+    const home = () => findAll(expand(root), n => n.props.homeSignal !== undefined)[0].props.homeSignal;
+    sidebar().onHome();
+    assert.deepEqual([guarded, home()], [2, 0]);
+    settings.props.onCancelLeave();
     settings.props.onBack();
-    assert.deepEqual(changes, ['/console']);
-    assert.equal(button(expand(root), '会话').props['aria-selected'], true);
-    badge().props.onClick();
-    assert.equal(guarded, 1);
-    store.handlePush({ kind: 'snapshot', activeRuns: 0, sessions: [] });
-    assert.equal(badge(), null);
+    assert.deepEqual([changes.at(-1), home()], ['/console', 0], 'a cancelled trip home is forgotten');
+    findAll(expand(root), n => n.props.shellNav)[0].props.shellNav.onSettings();
+    sidebar().onHome();
+    settings.props.onBack();
+    assert.equal(home(), 1);
   });
 }
 

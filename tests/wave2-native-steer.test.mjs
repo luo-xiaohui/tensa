@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
@@ -349,11 +350,12 @@ test('settings card hides App Server switch for old daemons and shows it for cur
   const UI=createUiKit({React:{...React,useSyncExternalStore:(_,snapshot)=>snapshot()}});
   const settings=createDefaultSettings();
   const store={state:{settings,probes:{}},subscribe:()=>()=>{},getSliceVersion:()=>1,getRevision:()=>1};
+  settingsPage.open('backends');
   const {SettingsView}=createSettingsView({UI,store});
   const render=()=>renderToStaticMarkup(React.createElement(SettingsView)).replace(/<dialog[\s\S]*?<\/dialog>/g,'');
-  assert.match(render(),/Codex App Server/);
+  assert.match(render(),/用 App Server 连接 Codex/);
   delete settings.platforms.codex.experimentalAppServer;
-  assert.doesNotMatch(render(),/Codex App Server/);
+  assert.doesNotMatch(render(),/用 App Server 连接 Codex/);
 });
 
 test('failed durable claim never sends and releases the queue lock', async t => {

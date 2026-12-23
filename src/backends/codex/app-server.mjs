@@ -283,7 +283,7 @@ export async function executeAppServer(ctx, options) {
             const payload = normalizeBlocker(params, { runId: ctx.runId, redact: redactText });
             if (payload) ctx.onEvent?.({ itemId: 'blocker_question', type: 'blocker_question', status: 'waiting', payload });
           }
-          ctx.onStatusLine?.('子代理请求交互输入，已拒绝。', 'warning');
+          ctx.onStatusLine?.('子智能体请求交互输入，已拒绝。', 'warning');
         } catch {}
       }
       return denyServerRequest(method, params);

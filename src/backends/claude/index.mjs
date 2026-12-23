@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, write
 import { availableParallelism, homedir, loadavg } from 'node:os';
 import { join, resolve } from 'node:path';
 import { classifyCommandDisplay } from '../../shared/command-classifier.mjs';
-import { findExecutable, sessionIdBarrier } from '../base.mjs';
+import { findExecutable, sessionIdBarrier, userToolPaths } from '../base.mjs';
 import {
   LIMITS,
   NODE24_BIN,
@@ -72,12 +72,11 @@ function claudeModelFamily(model) {
   return '';
 }
 
-export function detectClaudeBin({ home = homedir(), path = process.env.PATH || '' } = {}) {
-  return findExecutable('claude', [
-    join(home, '.local', 'bin', 'claude'),
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude'
-  ], path);
+export function detectClaudeBin({
+  home = homedir(), path = process.env.PATH || '', system = ['/opt/homebrew/bin/claude', '/usr/local/bin/claude']
+} = {}) {
+  return findExecutable('claude', [join(home, '.local', 'bin', 'claude'), ...system], path)
+    || findExecutable('claude', [join(home, '.claude', 'local', 'claude'), ...userToolPaths('claude', home)], '');
 }
 
 function sha256File(filePath) {
@@ -159,7 +158,7 @@ export function customClaudeServers(cwd, configPath = join(homedir(),'.claude.js
     cfg = JSON.parse(readFileSync(configPath, 'utf8'));
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('Invalid Claude configuration');
   } catch {
-    console.warn('[agy-subagents] Cannot read .claude.json, using an empty custom MCP list.');
+    console.warn('[tensa] Cannot read .claude.json, using an empty custom MCP list.');
     return {};
   }
   const servers = {...cfg.mcpServers, ...cfg.projects?.[cwd]?.mcpServers};
@@ -336,7 +335,7 @@ function summarizeToolTarget(name, input) {
   return '';
 }
 
-const GUARDRAIL_DENIAL_RE = /agy-subagents guardrail|denied by your permission settings/i;
+const GUARDRAIL_DENIAL_RE = /(?:Tensa|agy-subagents) guardrail|denied by your permission settings/i;
 const MAIN_SCOPE = '__main__';
 const MIN_SPEED_GEN_MS = 400;
 
@@ -872,7 +871,7 @@ export function createClaudeStreamParser({
           output: rawOut,
           cwd: effectiveCwd,
           timedOut: /timed out|timeout/i.test(rawOut) && isError,
-          denied: /agy-subagents guardrail|blocked|permission denied/i.test(rawOut) && isError
+          denied: /(?:Tensa|agy-subagents) guardrail|blocked|permission denied/i.test(rawOut) && isError
         });
       }
 

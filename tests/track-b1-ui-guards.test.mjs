@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -176,6 +177,7 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
     }
   };
 
+  settingsPage.open('health');
   const { SettingsView } = createSettingsView({ UI: createUiKit({ React: R }), store });
   const render = () => expand(R.createElement(SettingsView, {}));
 
@@ -184,15 +186,16 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
 
   // Default health subtitle & 4/4 dynamic checks denominator
   const healthCard = findByTestId(tree, 'agysub-health-gemini-desktop');
-  assert.match(textOf(healthCard), /桌面端 Gemini\.app · 需辅助功能与弹窗审批/);
+  assert.match(textOf(healthCard), /后台操作 Gemini 桌面应用/);
   const checksNode = findByTestId(tree, 'agysub-gemini-checks');
   assert.match(textOf(checksNode), /Gemini 深度自检 · 4\/4 通过/);
 
   // Default auto-launch label and generic description
+  settingsPage.open('backends');
+  tree = render();
   const geminiCard = findByTestId(tree, 'agysub-backend-card-gemini-desktop');
   const cardText = textOf(geminiCard);
-  assert.match(cardText, /自动唤起 Gemini\.app/);
-  assert.match(cardText, /按当前启动配置自动拉起/);
+  assert.match(cardText, /没打开时自动启动 Gemini\.app/);
 
   // Default collapsible summary
   const guardsDetails = findByTestId(geminiCard, 'agysub-gemini-launch-guards');
@@ -223,8 +226,8 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
     '自定义启动器 · TUN 198.18. · 时区校验'
   );
   const updatedCardText = textOf(findByTestId(tree, 'agysub-backend-card-gemini-desktop'));
-  assert.match(updatedCardText, /自动唤起 MyLauncher\.app/);
-  assert.doesNotMatch(updatedCardText, /自动唤起 Gemini\.app/);
+  assert.match(updatedCardText, /没打开时自动启动 MyLauncher\.app/);
+  assert.doesNotMatch(updatedCardText, /没打开时自动启动 Gemini\.app/);
 
   // Save trims whitespace and persists under platforms['gemini-desktop'].launchGuards
   findByTestId(tree, 'agysub-settings-save').props.onClick();
@@ -244,7 +247,7 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
   tree = render();
 
   assert.equal(textOf(findByTestId(tree, 'agysub-gemini-launch-guards-summary')), '标准直启 Gemini.app');
-  assert.match(textOf(findByTestId(tree, 'agysub-backend-card-gemini-desktop')), /自动唤起 Gemini\.app/);
+  assert.match(textOf(findByTestId(tree, 'agysub-backend-card-gemini-desktop')), /没打开时自动启动 Gemini\.app/);
 
   // Verify the 3 input placeholders match contract
   assert.equal(findByTestId(tree, 'agysub-gemini-guard-launcher').props.placeholder, '/Applications/Gemini.app（留空直启）');

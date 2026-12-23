@@ -5,9 +5,9 @@
 //   snapshot {pid, windowId, maxElements}
 //   discover                        read-only window enumeration (raw AX facts, no sorting)
 //   send     {pid, windowId, mode:"new"|"reply", convId, text, modelLabel, expectedTitle, shortTag, taskRoot, expectAttachments, switchModel?, allowFocus?, skipPrep?, expectFolder?}
-//   prepare       {pid, windowId, mode, model?, priorFolder?, connectFolder?, requireFolder?, ...}
+//   prepare       {pid, windowId, mode, model?, priorFolder?, connectFolder?, connectFolders?, reselectFolder?, requireFolder?, ...}
 //   paste-image   {pid, windowId, mode, baselineAttachments, baselineAttachmentKeys?, expectFolder?, ...}
-//   detach-folder {pid, windowId, convId, folder, ...}
+//   detach-folder {pid, windowId, mode?, convId, folder | folders, ...}
 //   stop     {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?}
 //   inspect  {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?, onlyWhenBackground?}
 //   probe                           read-only, no prompt or launch
@@ -77,7 +77,7 @@ func norm(_ s: String) -> String {
 
 let sendLabels: Set<String> = ["send", "send message", "发送", "发送消息"]
 let stopLabelSet: Set<String> = ["stop", "stop response", "stop generating", "停止", "停止回应", "停止回复", "停止回答", "停止生成", "停止响应"]
-let newChatLabels: Set<String> = ["new chat", "new task", "发起新对话", "新对话", "新任务"]
+let newChatLabels: Set<String> = ["new chat", "new task", "发起新对话", "新建对话", "新对话", "新任务"]
 let taskPlaceholders = ["assign a task", "describe a task", "分配任务", "描述任务", "输入任务", "描述一项任务"]
 let replyPlaceholders = ["what's next?", "what’s next?", "ask gemini", "reply", "接下来做什么", "接下来要做什么",
                          "问问 gemini", "询问 gemini", "向 gemini 提问", "回复", "输入回复", "输入消息", "发送消息"]
@@ -185,6 +185,16 @@ func folderBaseName(_ s: String) -> String {
     let path = s.trimmingCharacters(in: .whitespacesAndNewlines)
     return path.split(separator: "/").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
 }
+/// How Gemini may show a folder. macOS translates the names of the standard folders in the home directory.
+func folderNames(_ path: String, home: String = NSHomeDirectory()) -> Set<String> {
+    let name = folderBaseName(path)
+    var names: Set<String> = [name]
+    guard !name.isEmpty, path == home + "/" + name else { return names }
+    names.insert(FileManager.default.displayName(atPath: path))
+    names.formUnion(["Desktop": ["桌面"], "Documents": ["文稿", "文档"], "Downloads": ["下载"], "Pictures": ["图片"],
+                     "Movies": ["影片"], "Music": ["音乐"], "Public": ["公共"]][name] ?? [])
+    return names
+}
 func normalizedFolderPath(_ raw: String) -> String {
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.isEmpty { return "" }
@@ -220,7 +230,7 @@ struct FolderState {
         if chipLabel.hasPrefix("/") || chipLabel.hasPrefix("~/") {
             return normalizedFolderPath(chipLabel) == normalizedFolderPath(folder) ? nil : "folder-mismatch"
         }
-        return folderBaseName(chipLabel) == folderBaseName(folder) ? nil : "folder-mismatch"
+        return folderNames(folder).contains(folderBaseName(chipLabel)) ? nil : "folder-mismatch"
     }
 }
 
@@ -260,21 +270,37 @@ func isAttachmentChip(_ n: NodeInfo) -> Bool {
         !$0.isEmpty && attachmentLabelPattern.matchesAny($0.lowercased())
     }
 }
+/// The button that takes an attachment off again. Gemini shows it only while the pointer rests on the picture.
+func isAttachmentRemoval(_ n: NodeInfo) -> Bool {
+    n.role == "AXButton" && [n.label, n.desc].contains { text in
+        ["remove", "移除", "删除"].contains { norm(text).hasPrefix($0) }
+    }
+}
 func attachmentChipIndices(in nodes: [NodeInfo], folder: FolderState? = nil) -> [Int] {
     let chip = (folder ?? folderState(in: nodes)).chipIndex
-    return nodes.indices.filter { $0 != chip && isAttachmentChip(nodes[$0]) }
+    let found = nodes.indices.filter { $0 != chip && isAttachmentChip(nodes[$0]) }
+    // One picture, one entry: its removal button names the same file and must not look like another picture.
+    var shown: [String: Int] = [:]
+    for i in found where !isAttachmentRemoval(nodes[i]) { shown[attachmentIdentityKey(nodes[i]), default: 0] += 1 }
+    return found.filter { i in
+        guard isAttachmentRemoval(nodes[i]) else { return true }
+        let key = attachmentIdentityKey(nodes[i])
+        guard let left = shown[key], left > 0 else { return true }
+        shown[key] = left - 1
+        return false
+    }
+}
+func attachmentIdentityKey(_ n: NodeInfo) -> String {
+    let help = n.help.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !help.isEmpty { return help }
+    for raw in [n.title, n.desc, n.label, n.ident] {
+        let key = normalizedLabel(raw)
+        if !key.isEmpty { return key }
+    }
+    return ""
 }
 func attachmentIdentityKeys(in nodes: [NodeInfo], folder: FolderState? = nil) -> [String] {
-    attachmentChipIndices(in: nodes, folder: folder).map { i in
-        let n = nodes[i]
-        let help = n.help.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !help.isEmpty { return help }
-        for raw in [n.title, n.desc, n.label, n.ident] {
-            let key = normalizedLabel(raw)
-            if !key.isEmpty { return key }
-        }
-        return ""
-    }
+    attachmentChipIndices(in: nodes, folder: folder).map { attachmentIdentityKey(nodes[$0]) }
 }
 func containsAllAttachmentKeys(baseline: [String], current: [String]) -> Bool {
     guard baseline.count <= current.count else { return false }
@@ -295,6 +321,7 @@ func sameAttachmentKeys(_ expected: [String], _ current: [String]) -> Bool {
 func attachmentStatus(in nodes: [NodeInfo]) -> (busy: Bool, error: String?) {
     let composer = nodes.firstIndex { isComposer($0, mode: "reply") && !$0.inSidebar }
     let parent = composer.map { nodes[$0].parent } ?? -1
+    let pending = Set(attachmentIdentityKeys(in: nodes).filter { !$0.isEmpty })
     var busy = false
     var error: String?
     var inInput = false
@@ -303,6 +330,8 @@ func attachmentStatus(in nodes: [NodeInfo]) -> (busy: Bool, error: String?) {
         guard !n.inSidebar, !n.inHistory, !n.inMenu, !n.ident.hasPrefix("sidebar.") else { continue }
         if i == composer { inInput = true }
         let indicator = n.role == "AXProgressIndicator" || n.role == "AXBusyIndicator"
+        // The spinner precedes the chip and the composer, so position alone misses it.
+        if indicator && pending.contains(n.help.trimmingCharacters(in: .whitespacesAndNewlines)) { busy = true }
         guard i == composer || indicator || ["AXStaticText", "AXButton", "AXGroup", "AXImage", "AXAlert"].contains(n.role) else { continue }
         let id = n.ident.lowercased()
         let marked = id.contains("upload") || id.contains("attachment") || id.contains("composer") || id.contains("chat-input")
@@ -354,11 +383,25 @@ func findFolderMenuItem(in menuNodes: [NodeInfo], folderName: String) -> FolderM
               !["add new folder", "添加新文件夹"].contains(norm(title.isEmpty ? n.label : title)) else { return false }
         if requireFullPath {
             let itemPath = normalizedFolderPath(n.value)
-            guard itemPath.hasPrefix("/"), itemPath == wantPath else { return false }
-            return title.isEmpty || title == name
+            return itemPath.hasPrefix("/") && itemPath == wantPath && (title.isEmpty || folderNames(wantPath).contains(title))
         }
         return title == name || folderBaseName(n.value) == name
     }
+}
+/// The first of `candidates` the menu offers. Order is the caller's preference.
+/// A folder that cannot be selected gives way to a later one that can.
+func pickFolder(in menuNodes: [NodeInfo], candidates: [String]) -> (match: FolderMenuMatch, path: String) {
+    var unavailable: (FolderMenuMatch, String) = (.notFound, "")
+    for path in candidates {
+        let match = findFolderMenuItem(in: menuNodes, folderName: path)
+        if case .disabled = match {
+            if unavailable.0 == .notFound { unavailable = (match, path) }
+        } else if match != .notFound { return (match, path) }
+    }
+    return unavailable
+}
+func folderMenuRowCount(_ menuNodes: [NodeInfo]) -> Int {
+    menuNodes.filter { $0.role == "AXMenuItem" && normalizedFolderPath($0.value).hasPrefix("/") }.count
 }
 func isPasteTitle(_ n: NodeInfo) -> Bool {
     n.role == "AXMenuItem" && ["paste", "粘贴"].contains(n.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
@@ -507,6 +550,33 @@ func ownsDraft(original: String?, written: String, current: String?, verified: B
         && current?.utf8.elementsEqual(written.utf8) == true
 }
 
+/// Gemini puts the prompt back into the composer when a reply is stopped before any output.
+/// Compared exactly with the whole text that was sent: the user may have gone on editing it.
+func isRestoredPrompt(_ draft: String, sent: [String]) -> Bool {
+    promptMarker(draft) != nil && sent.contains { $0.utf8.elementsEqual(draft.utf8) }
+}
+
+/// The Cancel button of Gemini's own folder dialog, only when the whole dialog is live.
+func folderDialogCancel(_ nodes: [NodeInfo]) -> Int? {
+    func live(_ id: String) -> [Int] {
+        nodes.indices.filter { nodes[$0].role == "AXButton" && nodes[$0].ident == id && nodes[$0].enabled && !nodes[$0].inSidebar }
+    }
+    let cancel = live("tab_stop_Cancel")
+    return cancel.count == 1 && live("tab_stop_Allow").count == 1 ? cancel[0] : nil
+}
+
+let refusalLabels: Set<String> = ["deny", "reject", "decline", "cancel", "don't allow", "don’t allow", "拒绝", "取消", "不允许"]
+
+/// A dialog that waits for the user: a live allow control together with a live way to refuse. An allow button
+/// alone can belong to anything on the page, and a false alarm would hold back a reply that could go out.
+/// The sidebar cannot tell: it says "Needs attention" for a plain question too.
+func awaitsApproval(_ nodes: [NodeInfo]) -> Bool {
+    if folderDialogCancel(nodes) != nil { return true }
+    return hasPendingApproval(nodes) && nodes.contains {
+        $0.role == "AXButton" && $0.enabled && !$0.inSidebar && refusalLabels.contains(norm($0.label))
+    }
+}
+
 func newTaskEvidence(_ nodes: [NodeInfo], marker: String?, beforeIds: Set<String>,
                      selectedId: String?) -> (tagged: Bool, newSelected: Bool) {
     let rows = nodes.filter { row in
@@ -551,6 +621,21 @@ func sendGate(_ nodes: [NodeInfo], complete: Bool, selection: SelectionState, mo
 func composerGuard(_ nodes: [NodeInfo], expectAttachments: Int, expectFolder: String = "") -> String? {
     if let c = nodes.firstIndex(where: { isComposer($0, mode: "reply") }), !draftText(nodes[c]).isEmpty { return "draft-present" }
     return mediaGuard(nodes, expectAttachments: expectAttachments, expectFolder: expectFolder, countError: "attachment-present")
+}
+
+/// Guard before leaving the conversation on screen. nil = safe to navigate away.
+/// A connected folder belongs to its conversation and stays there. The New chat page keeps the full
+/// guard, because a folder selected there is something the user is preparing.
+func leaveGuard(_ nodes: [NodeInfo]) -> String? {
+    let folder = folderState(in: nodes)
+    guard !isNewChatWindow(nodes), folder.count == 1, !folder.hasDisabledRemove else {
+        return composerGuard(nodes, expectAttachments: 0)
+    }
+    if let c = nodes.firstIndex(where: { isComposer($0, mode: "reply") }), !draftText(nodes[c]).isEmpty { return "draft-present" }
+    let status = attachmentStatus(in: nodes)
+    if status.error != nil { return "attachment-error" }
+    if status.busy { return "attachment-uploading" }
+    return attachmentChipIndices(in: nodes, folder: folder).isEmpty ? nil : "attachment-present"
 }
 
 /// Post-press evidence; incomplete trees never count as evidence.
@@ -644,6 +729,8 @@ struct FocusTarget {
     let expectedTitle: String
     let shortTag: String
     let taskRoot: String
+    /// A conversation without a task directory. Its complete one-time tag identifies it alone.
+    let tagOnly: Bool
 
     init(_ args: [String: Any]) {
         func field(_ key: String) -> String {
@@ -653,6 +740,7 @@ struct FocusTarget {
         expectedTitle = field("expectedTitle").isEmpty ? field("titleHint") : field("expectedTitle")
         shortTag = field("shortTag")
         taskRoot = field("taskRoot")
+        tagOnly = args["tagOnly"] as? Bool == true && shortTag.contains("-") && taskRoot.isEmpty
     }
     func rows(_ nodes: [NodeInfo]) -> [Int] {
         let ident = conversationPrefix + convId
@@ -672,10 +760,11 @@ func confirmFocusGate(_ nodes: [NodeInfo], selection: SelectionState, target: Fo
         isConversationButton($0) && $0.ident != nodes[rows[0]].ident && stripSidebarStatus($0.label) == title
     }
     if !duplicate && target.shortTag.isEmpty && target.taskRoot.isEmpty { return true }
-    guard !target.shortTag.isEmpty, !target.taskRoot.isEmpty else { return false }
+    guard !target.shortTag.isEmpty, target.tagOnly || !target.taskRoot.isEmpty else { return false }
     return nodes.contains { n in
         guard n.role == "AXHeading", !n.inSidebar, !n.ident.hasPrefix("sidebar.") else { return false }
         let raw = headingRawText(n)
+        if target.tagOnly { return raw.contains("[GD:\(target.shortTag)]") }
         return matchesShortTag(raw, target.shortTag) && matchesTaskRoot(raw, target.taskRoot)
     }
 }
@@ -689,6 +778,11 @@ let authHeadingLabels: Set<String> = [
 ]
 func isMainInputControl(_ n: NodeInfo) -> Bool {
     isComposer(n, mode: "reply") || n.ident == "chat-input-mode-assign" || isModelSelectorButton(n)
+}
+/// The button that brings the sidebar back, only while it is put away. Conversations and "New chat" are then not in the tree.
+func collapsedSidebarToggle(_ nodes: [NodeInfo]) -> Int? {
+    guard !nodes.contains(where: { $0.role == "AXOutline" || isConversationButton($0) || isNewChatButton($0) }) else { return nil }
+    return nodes.firstIndex { $0.role == "AXButton" && $0.ident == "sidebar_toggle" && $0.enabled }
 }
 func hasSidebarNode(_ nodes: [NodeInfo]) -> Bool {
     nodes.contains { $0.ident == "sidebar_toggle" || $0.ident.hasPrefix("sidebar.conversation.") || isNewChatButton($0) }
@@ -1302,6 +1396,8 @@ final class OperationContext {
     var menuClosed: Bool?
     var contextStable: Bool?
     var folderSelectionAttempted = false
+    var selectedFolder = ""
+    var folderMenuRows = -1 // authorised folders seen in the menu, -1 when it was not opened
     var folderMutationAttempted = false
     var pasteAttempted = false
     var pasteState: String?
@@ -1344,6 +1440,8 @@ final class OperationContext {
         fields["menuClosed"] = menuClosed
         fields["contextStable"] = contextStable
         fields["folderSelectionAttempted"] = folderSelectionAttempted
+        fields["selectedFolder"] = selectedFolder
+        fields["folderMenuRows"] = folderMenuRows
         fields["folderMutationAttempted"] = folderMutationAttempted
         fields["pasteAttempted"] = pasteAttempted
         fields["pasteState"] = pasteState
@@ -1576,6 +1674,14 @@ struct DriverWindow {
     }
 }
 
+/// What a task needs to find in the window. Looked at after an update of Gemini, never used to act.
+/// The send button is left out: Gemini shows it only once something is typed.
+func recognizedControls(_ nodes: [NodeInfo]) -> [String: Bool] {
+    ["composer": nodes.contains { isComposer($0, mode: "reply") }, "model": currentModel(nodes) != nil,
+     // With the sidebar put away there is no button to recognize, which says nothing about this version.
+     "newChat": nodes.contains(where: isNewChatButton) || collapsedSidebarToggle(nodes) != nil]
+}
+
 func snapshotFields(_ t: LiveTree) -> [String: Any] {
     let composer = t.first { isComposer($0, mode: "reply") }
     var fields: [String: Any] = [
@@ -1585,7 +1691,9 @@ func snapshotFields(_ t: LiveTree) -> [String: Any] {
         "ioError": t.ioError, "complete": t.complete, "selectedConvId": t.selection.id ?? "",
         "selectionState": t.selection.name, "hasStop": t.first(isStopButton) != nil,
         "draftLength": composer.map { draftText(t.nodes[$0]).count } ?? -1,
-        "attachments": attachmentChipIndices(in: t.nodes).count, "folders": t.nodes.filter(isFolderChip).count
+        "attachments": attachmentChipIndices(in: t.nodes).count, "folders": t.nodes.filter(isFolderChip).count,
+        "newChat": isNewChatWindow(t.nodes), "leaveBlocked": leaveGuard(t.nodes) ?? "",
+        "controls": recognizedControls(t.nodes), "chatPage": !isConnectorDetailsPage(t.nodes, hasComposer: composer != nil)
     ]
     switch t.selection {
     case .selected(_, let source): fields["selectionSource"] = source.rawValue
@@ -1611,6 +1719,87 @@ func canNavigate(_ t: LiveTree, deadline: Date, allowControlsComplete: Bool = fa
     return prepareAX(composer, until: deadline) && (attr(composer, kAXValueAttribute) as? String) == ""
 }
 
+func axFrame(_ e: AXUIElement) -> CGRect {
+    var point = CGPoint.zero, size = CGSize.zero
+    if let v = attr(e, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgPoint, &point) }
+    if let v = attr(e, kAXSizeAttribute), CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgSize, &size) }
+    return CGRect(origin: point, size: size)
+}
+
+/// Scroll position (0...1) that centres a row, from the current one. Row positions move with the content.
+func scrollValue(current: Double, rowMid: Double, viewMid: Double, contentHeight: Double, viewHeight: Double) -> Double? {
+    let range = contentHeight - viewHeight
+    guard range > 1 else { return nil }
+    return min(1, max(0, current + (rowMid - viewMid) / range))
+}
+
+/// The sidebar only builds the rows on screen, and long lists are read in part. A row further away is
+/// either missing or listed without a frame, and pressing it does nothing. Scrolls it into view and
+/// re-reads the tree. Returns how to put the list back, or nil when nothing moved.
+func revealSidebarRow(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTarget, allowControlsComplete: Bool,
+                      ctx: OperationContext) -> (() -> Void)? {
+    var restore: (() -> Void)?
+    var fromTop = false
+    for _ in 0..<24 {
+        let i = target.rows(t.nodes).first
+        if let i, axFrame(t.elements[i]).height >= 1 { break }
+        guard ctx.deadline.timeIntervalSinceNow > 4, i != nil || t.sidebarBounded,
+              let anchor = i ?? t.nodes.lastIndex(where: isConversationButton) else { break }
+        // Nodes are in preorder, so the closest preceding container of each kind is an ancestor.
+        func enclosing(_ role: String) -> AXUIElement? {
+            t.nodes[..<anchor].lastIndex { $0.role == role }.map { t.elements[$0] }
+        }
+        guard let row = enclosing("AXRow"), let outline = enclosing("AXOutline"), let area = enclosing("AXScrollArea"),
+              prepareAX(outline, until: ctx.deadline), prepareAX(area, until: ctx.deadline),
+              let raw = attr(area, kAXVerticalScrollBarAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() else { break }
+        let bar = raw as! AXUIElement
+        guard prepareAX(bar, until: ctx.deadline),
+              let current = (attr(bar, kAXValueAttribute) as? NSNumber)?.doubleValue else { break }
+        let rows = (attr(outline, kAXRowsAttribute) as? [AXUIElement]) ?? []
+        guard let top = rows.lazy.map(axFrame).first(where: { $0.height > 0 })?.minY,
+              let bottom = rows.reversed().lazy.map(axFrame).first(where: { $0.height > 0 })?.maxY else { break }
+        let view = axFrame(area)
+        // Without a listed row, look one screen further down.
+        let rowMid = i == nil ? view.midY + view.height * 0.9 : axFrame(row).midY
+        guard i == nil || axFrame(row).height > 0,
+              var value = scrollValue(current: current, rowMid: rowMid, viewMid: view.midY,
+                                      contentHeight: bottom - top, viewHeight: view.height) else { break }
+        if i == nil, abs(value - current) <= 0.001, !fromTop {
+            // The user had scrolled past it. Look once more from the top.
+            fromTop = true
+            value = 0
+        }
+        guard abs(value - current) > 0.001 else { break }
+        if restore == nil {
+            restore = {
+                if !prepareAX(bar, until: ctx.deadline)
+                    || AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: current)) != .success {
+                    ctx.uiMutated = true
+                }
+            }
+        }
+        guard AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: value)) == .success else { break }
+        Thread.sleep(forTimeInterval: 0.25)
+        t = w.read(targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
+        guard t.complete || (allowControlsComplete && t.controlsComplete) else { break }
+    }
+    return restore
+}
+
+extension OperationContext {
+    /// Conversations can only be told apart by their sidebar rows, so a task opens the sidebar and leaves it open.
+    /// Changes nothing else in the window. When it does not open, the callers refuse as before.
+    func openSidebar(_ w: DriverWindow, tree t: inout LiveTree, targetConvId: String = "", allowControlsComplete: Bool = false) {
+        guard let i = collapsedSidebarToggle(t.nodes), prepareAX(t.elements[i], until: deadline), press(t.elements[i]) else { return }
+        _ = poll(3) { end in
+            let now = w.read(until: end, targetConvId: targetConvId, allowControlsComplete: allowControlsComplete)
+            guard now.complete || (allowControlsComplete && now.controlsComplete), collapsedSidebarToggle(now.nodes) == nil else { return false }
+            t = now
+            return true
+        }
+    }
+}
+
 func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTarget, allowFocus: Bool,
                        onlyWhenBackground: Bool = false, allowControlsComplete: Bool = false,
                        ctx: OperationContext) -> [String: Any]? {
@@ -1619,6 +1808,9 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
     }
     guard conversationID(conversationPrefix + target.convId) != nil else {
         return ctx.failure("conversation-not-selected", "Missing or invalid conversation ID")
+    }
+    if allowFocus && !(onlyWhenBackground && NSRunningApplication(processIdentifier: w.pid)?.isActive == true) {
+        ctx.openSidebar(w, tree: &t, targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
     }
     if confirmFocusGate(t.nodes, selection: t.selection, target: target) { return nil }
     if t.selection.id == target.convId {
@@ -1632,21 +1824,36 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
         onlyWhenBackground && NSRunningApplication(processIdentifier: w.pid)?.isActive == true
     }
     if active() { return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true) }
+    guard target.rows(t.nodes).count <= 1 else { return ctx.failure("conversation-ambiguous", "Duplicate target rows") }
+    func leaveRefusal() -> [String: Any]? {
+        guard t.selection.reliable else { return ctx.failure("selection-unconfirmed", "Source selection is uncertain") }
+        if let code = leaveGuard(t.nodes) {
+            return ctx.failure(code, "Source composer contains user content")
+        }
+        guard canNavigate(t, deadline: ctx.deadline, allowControlsComplete: allowControlsComplete) else {
+            return ctx.failure("composer-unverified", "Cannot verify empty source composer")
+        }
+        return nil
+    }
+    if !target.rows(t.nodes).isEmpty || t.sidebarBounded, let refusal = leaveRefusal() { return refusal }
+    var restoreScroll = revealSidebarRow(w, tree: &t, target: target, allowControlsComplete: allowControlsComplete, ctx: ctx)
+    // Runs before a failure is reported, so that a list left scrolled counts as a change.
+    func putBack() { restoreScroll?(); restoreScroll = nil }
+    defer { putBack() }
+    guard t.complete || (allowControlsComplete && t.controlsComplete) else {
+        putBack()
+        return ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+    }
     let rows = target.rows(t.nodes)
     guard rows.count <= 1 else { return ctx.failure("conversation-ambiguous", "Duplicate target rows") }
     guard let i = rows.first, t.nodes[i].enabled else {
+        putBack()
         return ctx.failure("conversation-not-visible", "No enabled visible target row", fallbackAllowed: true)
     }
-    guard t.selection.reliable else { return ctx.failure("selection-unconfirmed", "Source selection is uncertain") }
-    if let code = composerGuard(t.nodes, expectAttachments: 0) {
-        return ctx.failure(code, "Source composer contains user content")
-    }
-    guard canNavigate(t, deadline: ctx.deadline, allowControlsComplete: allowControlsComplete) else {
-        return ctx.failure("composer-unverified", "Cannot verify empty source composer")
-    }
+    if let refusal = leaveRefusal() { return refusal }
     let row = t.elements[i]
     guard prepareAX(row, until: ctx.deadline) else { return ctx.failure("selection-unconfirmed", "Row unavailable") }
-    if active() { return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true) }
+    if active() { putBack(); return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true) }
     ctx.uiMutated = true
     ctx.navigationAttempted = true
     _ = press(row)
@@ -1791,6 +1998,7 @@ struct MediaTarget {
             throw DriverError.code("selection-unconfirmed", "Reply identity changed")
         }
         if t.first(isStopButton) != nil { throw DriverError.code("conversation-busy", "Target is busy") }
+        if mode == "reply" && awaitsApproval(t.nodes) { throw DriverError.code("approval-pending", "A dialog waits for the user") }
         guard t.menus.count == (menuOpen ? 1 : 0) else { throw DriverError.code("menu-unexpected", "Unexpected menu state") }
         if let code = resolveComposer(t, mode: mode) { throw DriverError.code(code, "无法确认唯一的空输入框") }
         guard canNavigate(t, deadline: end) else { throw DriverError.code("composer-unverified", "Cannot verify empty composer") }
@@ -1809,7 +2017,7 @@ extension OperationContext {
         let f = t.folder
         folderState = f.state
         folderConnected = f.state == "connected"
-        if !folderConnected || folderBaseName(connectedFolder) != folderBaseName(f.chipLabel) {
+        if !folderConnected || !folderNames(connectedFolder).contains(folderBaseName(f.chipLabel)) {
             connectedFolder = ""
         }
         menuClosed = t.menus.isEmpty
@@ -1911,40 +2119,75 @@ extension OperationContext {
     func detachFolder(_ a: [String: Any]) throws -> [String: Any] {
         let w = try DriverWindow(a, ctx: self)
         var t = w.read()
-        let target = try MediaTarget(a, tree: t, mode: "reply")
-        if let error = focusConversation(w, tree: &t, target: target.focus, allowFocus: a["allowFocus"] as? Bool ?? true,
-                                         ctx: self) { return error }
+        // "new" cleans the blank page after a task that never got sent. It never navigates.
+        let mode = a["mode"] as? String ?? "reply"
+        let target = try MediaTarget(a, tree: t, mode: mode)
+        if mode == "reply", let error = focusConversation(w, tree: &t, target: target.focus,
+                                                          allowFocus: a["allowFocus"] as? Bool ?? true, ctx: self) { return error }
+        if mode == "new" { try checkEmpty(t, target: target, until: deadline) }
         try target.check(t, until: deadline)
         recordMedia(t)
         let absent = t.folder.state == "absent"
-        if !absent { try removeFolder(w, tree: &t, target: target, folder: a["folder"] as? String ?? "") }
+        let folders = a["folders"] as? [String] ?? [a["folder"] as? String ?? ""]
+        if !absent {
+            try removeFolder(w, tree: &t, target: target,
+                             folder: folders.first { t.folder.refusal(expecting: $0) == nil } ?? "")
+        }
         contextStable = true
         return success(["detached": true, "alreadyAbsent": absent])
     }
 
-    func connect(_ w: DriverWindow, tree t: inout LiveTree, target: MediaTarget, folder: String) throws {
+    /// Connects the first authorised candidate and returns its path.
+    func connect(_ w: DriverWindow, tree t: inout LiveTree, target: MediaTarget, candidates: [String],
+                 optional: Bool) throws -> String {
         guard let picker = t.folder.pickerIndex else { throw DriverError.code("folder-picker-missing", "Folders unavailable") }
         var menu = try openMenu(w, control: t.elements[picker], folder: true)
-        var match = findFolderMenuItem(in: menu.nodes, folderName: folder)
-        // SwiftUI initially exposes unpressable or still-populating menu rows during NSMenu opening transition.
-        if case .found = match {
-            // already pressable
-        } else {
+        var (match, folder) = pickFolder(in: menu.nodes, candidates: candidates)
+        // SwiftUI initially exposes unpressable or still-populating menu rows during NSMenu opening
+        // transition. Only the preferred folder ends the wait early, a later one needs a settled menu.
+        func settled() -> Bool { if case .found = match { return folder == candidates.first }; return false }
+        func settle() {
+            if settled() { return }
+            func rows(_ tree: LiveTree) -> [String] {
+                tree.nodes.filter { $0.role == "AXMenuItem" }
+                    .map { "\($0.title)|\($0.value)|\($0.enabled && $0.actions.contains("AXPress"))" }
+            }
             let settleWindow: TimeInterval
             if case .disabled = match { settleWindow = 2.0 } else { settleWindow = 1.5 }
             let settleEnd = min(deadline, Date().addingTimeInterval(settleWindow))
+            var last = rows(menu), since = Date()
             while Date() < settleEnd {
                 let scan = w.menuTree(until: settleEnd)
                 if scan.complete && scan.menus.count == 1 {
                     menu = scan
-                    match = findFolderMenuItem(in: menu.nodes, folderName: folder)
-                    if case .found = match { break }
+                    (match, folder) = pickFolder(in: menu.nodes, candidates: candidates)
+                    if settled() { break }
                     if case .ambiguous = match { break }
+                    let now = rows(scan)
+                    if now != last { last = now; since = Date() }
+                    if case .found = match, Date().timeIntervalSince(since) >= 0.6 { break }
                 }
                 let rem = settleEnd.timeIntervalSinceNow
                 if rem > 0 { Thread.sleep(forTimeInterval: min(0.12, rem)) }
             }
         }
+        settle()
+        folderMenuRows = folderMenuRowCount(menu.nodes)
+        // Gemini can show an empty list the first time the menu opens after a while.
+        if optional, match == .notFound, folderMenuRows == 0, closeMenu(w, known: menu) {
+            Thread.sleep(forTimeInterval: min(1.0, max(0, deadline.timeIntervalSinceNow)))
+            t = w.read()
+            try checkEmpty(t, target: target, until: deadline)
+            // If it does not open again, the clean-page check below still decides whether to go on without.
+            if let picker = t.folder.pickerIndex, let again = try? openMenu(w, control: t.elements[picker], folder: true) {
+                menu = again
+                (match, folder) = pickFolder(in: menu.nodes, candidates: candidates)
+                settle()
+                folderMenuRows = folderMenuRowCount(menu.nodes)
+            }
+        }
+        // An authorised folder that no longer opens is as good as none when the caller can do without.
+        if optional, case .disabled = match { match = .notFound }
         switch match {
         case .notFound:
             guard closeMenu(w, known: menu) else {
@@ -1978,6 +2221,7 @@ extension OperationContext {
                     throw DriverError.code("folder-menu-ambiguous", "Folder menu changed")
                 }
                 folderSelectionAttempted = true
+                selectedFolder = folder
                 folderMutationAttempted = true
                 uiMutated = true
                 folderState = "unknown"
@@ -1996,6 +2240,7 @@ extension OperationContext {
             closeMenu(w)
             throw DriverError.code("folder-connect-unconfirmed", "Could not confirm connected folder")
         }
+        return folder
     }
 
     func prepare(_ a: [String: Any]) throws -> [String: Any] {
@@ -2003,15 +2248,17 @@ extension OperationContext {
         try w.requireInteractive()
         var t = w.read()
         guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+        openSidebar(w, tree: &t)
         sidebarBefore = t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) }
         let mode = a["mode"] as? String ?? ""
         let model = (a["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let want = mode == "new" && norm(model) != "active" ? model : ""
         let initial = try MediaTarget(a, tree: t, mode: mode)
         let prior = normalizedFolderPath(a["priorFolder"] as? String ?? "")
-        let folder = normalizedFolderPath(a["connectFolder"] as? String ?? "")
-        guard (!folder.isEmpty || a["requireFolder"] as? Bool != true),
-              folder.isEmpty || (folder.hasPrefix("/") && !folderBaseName(folder).isEmpty) else {
+        let single = a["connectFolder"] as? String ?? ""
+        let candidates = (a["connectFolders"] as? [String] ?? (single.isEmpty ? [] : [single])).map(normalizedFolderPath)
+        guard (!candidates.isEmpty || a["requireFolder"] as? Bool != true),
+              candidates.allSatisfy({ $0.hasPrefix("/") && !folderBaseName($0).isEmpty }) else {
             throw DriverError.code("folder-mismatch", "Missing requested folder")
         }
         if mode == "new" {
@@ -2041,18 +2288,22 @@ extension OperationContext {
         observedModel = currentModel(t.nodes) ?? ""
         baselineAttachments = attachmentCount
         baselineAttachmentKeys = attachmentKeys
+        var folder = ""
         if t.folder.count > 0 || t.folder.hasDisabledRemove {
             // A chip only exposes a label. Its path must come from this verified conversation.
             guard mode == "reply", prior.hasPrefix("/"), t.folder.refusal(expecting: prior) == nil else {
                 throw DriverError.code("folder-mismatch", "Existing folder has no verified binding")
             }
-            if prior != folder {
+            if candidates.contains(prior) && a["reselectFolder"] as? Bool != true {
+                folder = prior
+            } else {
                 try removeFolder(w, tree: &t, target: target, folder: prior)
                 try checkEmpty(t, target: target, until: deadline)
             }
         }
-        if !folder.isEmpty && t.folder.count == 0 {
-            try connect(w, tree: &t, target: target, folder: folder)
+        if !candidates.isEmpty && t.folder.count == 0 {
+            folder = try connect(w, tree: &t, target: target, candidates: candidates,
+                                 optional: a["connectFolders"] != nil)
             try checkEmpty(t, target: target, until: deadline)
         }
         if let code = t.folder.refusal(expecting: folder) { throw DriverError.code(code, "Folder mismatch") }
@@ -2240,6 +2491,9 @@ extension OperationContext {
             if tree.first(isStopButton) != nil {
                 return failure("conversation-busy", "Target conversation is running", fallbackAllowed: mode == "new")
             }
+            if mode == "reply" && awaitsApproval(tree.nodes) {
+                return failure("approval-pending", "A dialog waits for the user")
+            }
             if let code = resolveComposer(tree, mode: mode) {
                 return failure(code, "无法确认唯一的空输入框", fallbackAllowed: !protectionCodes.contains(code))
             }
@@ -2380,7 +2634,7 @@ extension OperationContext {
 
     func prepareNewTask(_ w: DriverWindow, tree t: inout LiveTree) -> [String: Any]? {
         if !isNewChatWindow(t.nodes) {
-            if let code = resolveComposer(t, mode: "reply") ?? composerGuard(t.nodes, expectAttachments: 0) {
+            if let code = resolveComposer(t, mode: "reply") ?? leaveGuard(t.nodes) {
                 return failure(code, "Current composer holds user content")
             }
             guard canNavigate(t, deadline: deadline) else { return failure("composer-unverified", "Cannot verify empty composer") }
@@ -2402,7 +2656,7 @@ extension OperationContext {
             }
             // During concurrent sidebar insertion right after a peer send, the first New chat press
             // can be swallowed by SwiftUI relayout. Retry once only if still clean and not on New chat.
-            if !opened && t.complete && !isNewChatWindow(t.nodes) && composerGuard(t.nodes, expectAttachments: 0) == nil
+            if !opened && t.complete && !isNewChatWindow(t.nodes) && leaveGuard(t.nodes) == nil
                 && canNavigate(t, deadline: deadline),
                let nc2 = findNewChatIndex(t), t.nodes[nc2].enabled, prepareAX(t.elements[nc2], until: deadline) {
                 _ = press(t.elements[nc2])
@@ -2440,17 +2694,52 @@ extension OperationContext {
         return nil
     }
 
+    /// Clears only this task's own prompt. Left there it would look like a user draft and block every later task.
+    func clearRestoredPrompt(_ w: DriverWindow, target: FocusTarget, sent: [String], wait: TimeInterval) -> Bool {
+        guard !sent.isEmpty else { return false }
+        var cleared = false
+        _ = poll(wait) { end in
+            let t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: true)
+            let inputs = t.nodes.indices.filter { isComposer(t.nodes[$0], mode: "reply") }
+            guard t.complete || t.controlsComplete, inputs.count == 1,
+                  confirmFocusGate(t.nodes, selection: t.selection, target: target) else { return false }
+            let composer = t.elements[inputs[0]]
+            guard prepareAX(composer, until: deadline),
+                  let draft = attr(composer, kAXValueAttribute) as? String, !draft.isEmpty else { return false }
+            guard isRestoredPrompt(draft, sent: sent),
+                  w.sameWindow() else { return true }
+            uiMutated = true
+            _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+            cleared = (attr(composer, kAXValueAttribute) as? String) == ""
+            return true
+        }
+        return cleared
+    }
+
     func stop(_ a: [String: Any]) throws -> [String: Any] {
         let w = try DriverWindow(a, ctx: self)
         let target = FocusTarget(a)
+        let sent = a["sentTexts"] as? [String] ?? []
         var t = w.read(targetConvId: target.convId, allowControlsComplete: true)
         if let error = focusConversation(w, tree: &t, target: target, allowFocus: a["allowFocus"] as? Bool ?? false,
                                          allowControlsComplete: true, ctx: self) { return error }
+        // An unanswered folder request counts as idle, and only Cancel closes it. Allow is never pressed.
+        if target.tagOnly, let cancel = folderDialogCancel(t.nodes) {
+            guard prepareAX(t.elements[cancel], until: deadline) else { return failure("dialog-not-closed", "Cancel unavailable") }
+            uiMutated = true
+            _ = press(t.elements[cancel])
+            guard poll(4, { end in
+                t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: true)
+                return (t.complete || t.controlsComplete) && folderDialogCancel(t.nodes) == nil
+                    && confirmFocusGate(t.nodes, selection: t.selection, target: target)
+            }) else { return failure("dialog-not-closed", "Folder dialog is still open") }
+        }
         switch stopDecision(t.nodes, complete: t.complete, selection: t.selection,
                             convId: target.convId, controlsComplete: t.controlsComplete) {
         case "already-stopped":
             if t.complete {
-                return success(["stopped": true, "alreadyStopped": true])
+                let cleared = clearRestoredPrompt(w, target: target, sent: sent, wait: 0.3)
+                return success(["stopped": true, "alreadyStopped": true, "restoredPromptCleared": cleared])
             }
             // Truncated tree with controlsComplete: require >= 800ms dual sampling and no pending approval controls.
             guard !hasPendingApproval(t.nodes) else {
@@ -2462,7 +2751,8 @@ extension OperationContext {
             let t2 = w.read(targetConvId: target.convId, allowControlsComplete: true)
             let elapsedMs = Int(Date().timeIntervalSince(firstSampleAt) * 1000)
             if stopIdleConfirmed(first: t, second: t2, elapsedMs: elapsedMs, convId: target.convId) {
-                return success(["stopped": true, "alreadyStopped": true])
+                let cleared = clearRestoredPrompt(w, target: target, sent: sent, wait: 0.3)
+                return success(["stopped": true, "alreadyStopped": true, "restoredPromptCleared": cleared])
             }
             return failure("idle-unverified", "Could not verify idle conversation on truncated tree")
         case "press": break
@@ -2500,7 +2790,8 @@ extension OperationContext {
             return false
         }
         if ok {
-            return success(["stopped": true, "clickedStop": true])
+            let cleared = clearRestoredPrompt(w, target: target, sent: sent, wait: 1.5)
+            return success(["stopped": true, "clickedStop": true, "restoredPromptCleared": cleared])
         }
         return failure("stop-unconfirmed", "Stop attempted but target idle state unconfirmed",
                        phase: "after-stop", extra: ["clickedStop": true])
@@ -2964,6 +3255,19 @@ func selfTest() -> [String: Any] {
     let folderChip = NodeInfo(role: "AXButton", label: "Remove", help: "Remove this selection")
     check(isFolderChip(folderChip) && !isFolderChip(NodeInfo(role: "AXButton", label: "Remove")), "folder-chip")
     check(composerGuard([folderChip], expectAttachments: 0) == "folder-present", "guard-folder")
+    let oldChat = NodeInfo(role: "AXWindow", label: "Gemini — Some task")
+    let freshChat = NodeInfo(role: "AXWindow", label: "Gemini — New chat")
+    let connected = [folderChip, NodeInfo(role: "AXButton", label: "album.png")]
+    let emptyInput = NodeInfo(role: "AXTextArea", label: "What’s next?", value: "")
+    let typedInput = NodeInfo(role: "AXTextArea", label: "What’s next?", value: "draft")
+    let image = NodeInfo(role: "AXButton", label: "Preview attachment", help: "a.png")
+    check(isNewChatWindow([freshChat]) && !isNewChatWindow([oldChat])
+          && leaveGuard([oldChat, emptyInput] + connected) == nil
+          && leaveGuard([oldChat, emptyInput]) == nil
+          && leaveGuard([oldChat, typedInput] + connected) == "draft-present"
+          && leaveGuard([oldChat, image, emptyInput] + connected) == "attachment-present"
+          && leaveGuard([oldChat, emptyInput] + connected + connected) == "folder-present"
+          && leaveGuard([freshChat, emptyInput] + connected) == "folder-present", "leave-guard")
     var readyFolder = ready; readyFolder.append(folderChip)
     check(gate(readyFolder) == "folder-present", "gate-folder")
     check(renderLine(3, folderChip) == "- [3] AXButton (Remove) [help=\"Remove this selection\"]", "render-help")
@@ -3035,6 +3339,20 @@ func selfTest() -> [String: Any] {
           && isFolderChip(implicitChip) && !implicitChip.enabled, "swiftui-missing-enabled")
     check(clampedMaxElements(Int.min) == 1 && clampedMaxElements(800) == 800
           && clampedMaxElements(Int.max) == 4000, "max-elements-clamp")
+    func folderRow(_ title: String, _ path: String) -> NodeInfo {
+        var n = item(title); n.title = title; n.value = path; return n
+    }
+    let home = NSHomeDirectory()
+    let folderRows = [folderRow("micro", home), folderRow("Developer", home + "/Developer"), folderRow("app", "/other/app")]
+    let wanted = [home + "/Developer/app", home + "/Developer", home]
+    check(pickFolder(in: folderRows, candidates: wanted).path == home + "/Developer"
+          && pickFolder(in: [folderRows[2]], candidates: wanted).match == .notFound
+          && pickFolder(in: folderRows, candidates: []).match == .notFound, "folder-candidates")
+    check(folderMenuRowCount(folderRows) == 3 && folderMenuRowCount([folderRow("Add new folder…", "")]) == 0, "folder-menu-rows")
+    var blockedRows = folderRows
+    blockedRows[1].actions = []
+    check(pickFolder(in: blockedRows, candidates: wanted).path == home
+          && pickFolder(in: [blockedRows[1]], candidates: wanted).match == .disabled(0), "folder-candidate-unavailable")
     let variants = [item("Paste and Match Style"), item("粘贴并匹配样式"), item("Paste…"), item("Copy")]
     check(findContextPasteItem(in: variants) == .notFound
           && findContextPasteItem(in: variants + [item("  pASTe\n")]) == .found(4)
@@ -3056,6 +3374,12 @@ func selfTest() -> [String: Any] {
     check(!detectUploadBusy(in: history) && detectAttachmentError(in: history) == nil, "ignore-history")
     check(detectUploadBusy(in: [preview, uploading] + ready)
           && detectAttachmentError(in: [preview, failed] + ready) != nil, "attachment-before-composer")
+    // Gemini 1.159 draws the upload spinner before the chip, named after the same file.
+    let spinner = NodeInfo(role: "AXProgressIndicator", help: "3E9123C6.png")
+    let uploadingChip = NodeInfo(role: "AXButton", help: "3E9123C6.png", desc: "Preview attachment")
+    check(detectUploadBusy(in: [spinner, uploadingChip] + ready) && !detectUploadBusy(in: [uploadingChip] + ready)
+          && !detectUploadBusy(in: [NodeInfo(role: "AXProgressIndicator", help: "other.png"), uploadingChip] + ready),
+          "upload-spinner-before-chip")
     check(detectUploadBusy(in: [NodeInfo(role: "AXTextArea", label: "Assign a task", help: "Uploading")]), "composer-help")
     check(!detectUploadBusy(in: [NodeInfo(role: "AXTextArea", label: "Assign a task", value: "Uploading")])
           && detectAttachmentError(in: ready + [NodeInfo(role: "AXStaticText", label: "Upload failed", inHistory: true)]) == nil,
@@ -3195,6 +3519,12 @@ func selfTest() -> [String: Any] {
     check(!focus(replyNodes, tag: "other1") && !focus(replyNodes, tag: "cf0e0d-10d0"), "reply-tag-boundary")
     check(!focus(replyNodes, root: "/tmp/tasks/gd_999") && !focus(replyNodes, root: "/tasks/gd_123"), "reply-root")
     check(!focus(replyNodes, tag: "") && !focus(replyNodes, root: ""), "reply-missing-marker")
+    func focusTag(_ tag: String, id: String = "c1", root: String = "", tagOnly: Bool = true) -> Bool {
+        confirmFocusGate(replyNodes, selection: resolveSelection(replyNodes),
+                         target: FocusTarget(["convId": id, "shortTag": tag, "taskRoot": root, "tagOnly": tagOnly]))
+    }
+    check(focusTag("cf0e0d-10d0dd") && !focusTag("cf0e0d") && !focusTag("cf0e0d-10d0") && !focusTag("cf0e0d-10d0dd", id: "c2")
+          && !focusTag("cf0e0d-10d0dd", tagOnly: false) && !focusTag("cf0e0d-10d0dd", root: "/tmp/tasks/gd_999"), "reply-tag-only")
     check(!modelMatches(currentModel(replyNodes), "Neon High"), "reply-model")
     check(stripSidebarStatus("Fix, update， 已完成") == "Fix, update", "focus-status-suffix")
     var stale = replyNodes
@@ -3281,9 +3611,51 @@ func selfTest() -> [String: Any] {
     check(!isAuthScreen([NodeInfo(role: "AXButton", label: "Sign in with Google")], hasComposer: true), "discover-auth-composer")
     check(isConnectorDetailsPage([NodeInfo(role: "AXButton", label: "Back", ident: "tab_stop_back_header_Connectors")], hasComposer: false), "discover-connector")
     check(hasSidebarNode([NodeInfo(role: "AXButton", label: "Toggle", ident: "sidebar_toggle")]), "discover-sidebar")
+    let toggle = NodeInfo(role: "AXButton", label: "Toggle Sidebar", ident: "sidebar_toggle")
+    check(collapsedSidebarToggle([NodeInfo(role: "AXTextArea", label: "What’s next?"), toggle]) == 1
+          && collapsedSidebarToggle([toggle, NodeInfo(role: "AXOutline", label: "Sidebar")]) == nil
+          && collapsedSidebarToggle([toggle, NodeInfo(role: "AXButton", label: "New chat")]) == nil
+          && collapsedSidebarToggle([]) == nil && recognizedControls([toggle])["newChat"] == true, "collapsed-sidebar")
     // Post-send evidence ignores incomplete trees
     check(sendEvidence(nodes, complete: false) == (false, false), "evidence-incomplete")
     check(sendEvidence(nodes, complete: true).started, "evidence-started")
+    check(scrollValue(current: 0, rowMid: 1500, viewMid: 500, contentHeight: 3000, viewHeight: 1000) == 0.5
+          && scrollValue(current: 0.5, rowMid: -900, viewMid: 500, contentHeight: 3000, viewHeight: 1000) == 0
+          && scrollValue(current: 0, rowMid: 9000, viewMid: 500, contentHeight: 3000, viewHeight: 1000) == 1
+          && scrollValue(current: 0, rowMid: 10, viewMid: 5, contentHeight: 900, viewHeight: 1000) == nil, "sidebar-scroll")
+    let root = "/data/gemini/gd_1"
+    let sentPrompt = "[GD:ab-cd] read \(root)/turn-1/TASK.md"
+    check(isRestoredPrompt(sentPrompt, sent: ["other", sentPrompt])
+          && !isRestoredPrompt("[GD:ab-cd]  read \(root)/turn-1/TASK.md", sent: [sentPrompt])
+          && !isRestoredPrompt(sentPrompt + "\n", sent: [sentPrompt])
+          && !isRestoredPrompt(sentPrompt + " and my own words", sent: [sentPrompt])
+          && !isRestoredPrompt("note " + sentPrompt, sent: [sentPrompt])
+          && !isRestoredPrompt(sentPrompt, sent: [])
+          && !isRestoredPrompt("no marker", sent: ["no marker"]), "restored-prompt")
+    let dialog = [NodeInfo(role: "AXButton", label: "Cancel", ident: "tab_stop_Cancel"), NodeInfo(role: "AXButton", label: "Allow", ident: "tab_stop_Allow")]
+    var answered = dialog
+    answered[1].enabled = false
+    check(folderDialogCancel(dialog) == 0 && folderDialogCancel([dialog[0]]) == nil && folderDialogCancel(answered) == nil
+          && folderDialogCancel(dialog + dialog) == nil && folderDialogCancel([]) == nil, "folder-dialog-cancel")
+    let card = NodeInfo(role: "AXButton", label: "Allow once")
+    var usedCard = card
+    usedCard.enabled = false
+    // Read from Gemini 1.159.5 with the pointer resting on the first of two pictures.
+    let hovered = [NodeInfo(role: "AXButton", label: "Preview attachment", help: "385B202F.png"),
+                   NodeInfo(role: "AXButton", label: "Remove attachment", help: "385B202F.png"),
+                   NodeInfo(role: "AXButton", label: "Preview attachment", help: "72706B12.png")]
+    check(attachmentIdentityKeys(in: hovered) == ["385B202F.png", "72706B12.png"]
+          && attachmentChipIndices(in: [hovered[1]]).count == 1
+          && attachmentChipIndices(in: [hovered[0], hovered[0], hovered[1]]).count == 2
+          && attachmentChipIndices(in: [hovered[2], hovered[1]]).count == 2, "hovered-attachment")
+    let page = recognizedControls(nodes + [NodeInfo(role: "AXButton", label: "New chat", ident: "new_chat_button")])
+    check(page["composer"] == true && page["newChat"] == true
+          && recognizedControls([]).values.allSatisfy { !$0 }, "recognized-controls")
+    let deny = NodeInfo(role: "AXButton", label: "拒绝")
+    check(awaitsApproval(dialog) && awaitsApproval([card, deny]) && awaitsApproval([card, NodeInfo(role: "AXButton", label: "Deny")])
+          && !awaitsApproval([card]) && !awaitsApproval([deny]) && !awaitsApproval([usedCard, deny]) && !awaitsApproval(answered)
+          && !awaitsApproval([NodeInfo(role: "AXStaticText", label: "Allow Gemini to do this?"), deny]),
+          "awaits-approval")
     // Stop decision
     check(stopDecision(nodes, complete: false, selection: resolveSelection(nodes), convId: "c1") == "incomplete", "stop-incomplete")
     check(stopDecision(nodes, complete: true, selection: resolveSelection(nodes), convId: "c2") == "not-selected", "stop-not-selected")
@@ -3460,7 +3832,10 @@ do {
         let forWrite = a["forWrite"] as? Bool == true
         if forWrite { try window.requireInteractive() }
         let targetConvId = a["targetConvId"] as? String ?? (a["convId"] as? String ?? "")
-        out(snapshotFields(window.read(targetConvId: targetConvId, allowControlsComplete: !forWrite)))
+        var tree = window.read(targetConvId: targetConvId, allowControlsComplete: !forWrite)
+        // The rows seen before a task is sent tell which one is new afterwards.
+        if forWrite && tree.complete { ctx.openSidebar(window, tree: &tree, targetConvId: targetConvId) }
+        out(snapshotFields(tree))
     case "inspect": out(try inspect(a, ctx: ctx))
     case "prepare": out(try ctx.prepare(a))
     case "paste-image": out(try ctx.pasteImage(a))

@@ -6,7 +6,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, rea
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { classifyCommandDisplay } from '../../shared/command-classifier.mjs';
-import { findExecutable, sessionIdBarrier } from '../base.mjs';
+import { findExecutable, nvmBinPaths, sessionIdBarrier, userToolPaths } from '../base.mjs';
 import { getDataPaths } from '../../shared/constants.mjs';
 import { inspectAllowedHostMedia, stageHostMediaImage } from '../../shared/host-media.mjs';
 import { MODEL_CATALOG } from '../../shared/model-catalog.mjs';
@@ -62,23 +62,17 @@ export function parseCodexModelsCache(raw) {
   return entries.map(({ id, label, efforts }) => ({ id, label, efforts }));
 }
 
-export function detectCodexBin({ home = homedir(), path = process.env.PATH || '', execPath = process.execPath } = {}) {
-  const nvm = join(home, '.nvm', 'versions', 'node');
-  let versions = [];
-  try {
-    versions = readdirSync(nvm).filter(v => /^v\d+\.\d+\.\d+$/.test(v))
-      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
-  } catch {}
+export function detectCodexBin({
+  home = homedir(), path = process.env.PATH || '', execPath = process.execPath,
+  system = ['/opt/homebrew/bin/codex', '/usr/local/bin/codex']
+} = {}) {
   // The daemon's Node can outlive an nvm upgrade, even while the old CLI still exists.
   const adjacent = execPath && join(dirname(execPath), 'codex');
-  const nvmBins = versions.map(v => join(nvm, v, 'bin', 'codex'));
+  const nvmBins = nvmBinPaths('codex', home);
   const local = join(home, '.local', 'bin', 'codex');
   const preferred = nvmBins.includes(adjacent) ? [...nvmBins, local] : [adjacent, local, ...nvmBins];
-  return findExecutable('codex', [
-    ...preferred,
-    '/opt/homebrew/bin/codex',
-    '/usr/local/bin/codex'
-  ], path);
+  return findExecutable('codex', [...preferred, ...system], path)
+    || findExecutable('codex', userToolPaths('codex', home), '');
 }
 
 export function discoverCodexMcpNames(effectiveCwd = '') {
@@ -95,7 +89,7 @@ export function discoverCodexMcpNames(effectiveCwd = '') {
       servers = parse(readFileSync(file, 'utf8')).mcp_servers ?? {};
     } catch {
       // Parser diagnostics may quote credentials. Keep valid layers and self-denials.
-      console.warn('[agy-subagents] Cannot read Codex config.toml, skipping MCP discovery for this file.');
+      console.warn('[tensa] Cannot read Codex config.toml, skipping MCP discovery for this file.');
       continue;
     }
     for (const [name,server] of Object.entries(servers)) {

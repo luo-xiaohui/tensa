@@ -1,3 +1,4 @@
+import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -887,6 +888,7 @@ test('G-U8: getBindingSummary, clampIntDraft, daemon strip, advanced options, �
       }
     });
 
+    settingsPage.open('health');
     let backGuardFn = null;
     const { SettingsView } = createSettingsView({ UI, store, adapter });
     let tree = harness.expand(harness.R.createElement(SettingsView, {
@@ -916,13 +918,25 @@ test('G-U8: getBindingSummary, clampIntDraft, daemon strip, advanced options, �
     assert.match(textOf(daemonDetails), /宿主桥接 3\/8/);
 
     // Gemini Desktop helper note
+    settingsPage.open('backends');
+    tree = harness.expand(harness.R.createElement(SettingsView, {
+      registerBackGuard: fn => { backGuardFn = fn; },
+      onBack: () => { store.calls.push(['onBack']); }
+    }));
     const gemNote = findByTestId(tree, 'agysub-gemini-approval-note');
     assert.ok(gemNote, 'Gemini Desktop approval helper note should render');
 
-    // Advanced options collapsed by default
-    const adv = findByTestId(tree, 'agysub-settings-advanced');
-    assert.ok(adv && adv.type === 'details');
-    assert.equal(Boolean(adv.props.open), false);
+    settingsPage.open('advanced');
+    tree = harness.expand(harness.R.createElement(SettingsView, {
+      registerBackGuard: fn => { backGuardFn = fn; },
+      onBack: () => { store.calls.push(['onBack']); }
+    }));
+    assert.ok(findByTestId(tree, 'agysub-settings-advanced'));
+    settingsPage.open('global');
+    tree = harness.expand(harness.R.createElement(SettingsView, {
+      registerBackGuard: fn => { backGuardFn = fn; },
+      onBack: () => { store.calls.push(['onBack']); }
+    }));
 
     // Edit global.maxConcurrent to invalid "99" then blur -> clamps to 32 & marks dirty
     const findGlobalMax = t => findAll(t, n => n.type === 'input' && n.props.inputMode === 'numeric')[0];

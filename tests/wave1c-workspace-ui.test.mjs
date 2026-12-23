@@ -118,6 +118,7 @@ test('1. turnRecoveryKind docked fallback, stepped elevate & ceiling check, dock
 
   // Stepped elevate: read-only -> workspace-exec -> full-access, and blocked when ceiling === workspace-exec
   const settings = createDefaultSettings();
+  settings.global.permissionCeiling = 'full-access';
   settings.platforms.codex.permissionCeiling = 'workspace-exec';
   const session = {
     sessionId: 's1', title: 'S1', status: 'failed', latestRunId: 'r1', backend: 'codex',

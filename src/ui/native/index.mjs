@@ -25,6 +25,7 @@ import { createHostSurfaces } from './components/overview-and-aux.mjs';
 import { createSettingsView } from './components/settings-view.mjs';
 import { createSettingsIndex } from '../shared/settings-index.mjs';
 import { createNewRunDialog, parseConversationIdFromPath } from '../shared/new-run-dialog.mjs';
+import { createHomeComposer } from '../shared/home-composer.mjs';
 import { createSubmission } from '../web/dispatch.mjs';
 
 const NATIVE_UI_VERSION = 7;
@@ -397,7 +398,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       const pageTab = tab != null ? normalizeFullPageTab(tab) : readRememberedFullPageTab();
       if (tab != null) writeRememberedFullPageTab(pageTab);
       store.state.fullPageTab = pageTab;
-      store.state.fullPageSessionId = pageTab === 'workspace' ? (sessionId || store.state.auxSessionId || '') : '';
+      store.state.fullPageSessionId = pageTab === 'workspace' ? (sessionId || '') : '';
       store.state.fullPageConvId = pageTab === 'workspace' ? (store.state.auxConvId || adapter.currentConversationId() || '') : '';
       if (draft && typeof draft === 'object') {
         store.state.pendingNewRunDraft = draft;
@@ -544,6 +545,15 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
   const SettingsIndex = createSettingsIndex(R);
   const NewRunDialog = createNewRunDialog({ React: R });
 
+  const HomeComposer = createHomeComposer({ UI, Widgets });
+  function NativeHomeComposer(props) {
+    useStoreSlices(R, store, ['status']);
+    return h(HomeComposer, {
+      ...props, store, surface: 'native', submission: nativeSubmission,
+      pickDirectory: store.supportsMethod('workspaces.pickDirectory') ? pickDirectory : undefined
+    });
+  }
+
   // Only the open dialog needs to react to a late capability handshake.
   function NativeNewRunDialog(props) {
     useStoreSlices(R, store, ['status']);
@@ -558,26 +568,27 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     useStoreSlices(R, store, ['probes', 'settings']);
     useStoreSlices(R, store, ['ui:nav']);
     const mode = normalizeFullPageTab(store.state.fullPageTab);
-    const probing = Boolean(store.state.probing);
-    const probeFailed = store.state.probeError || ['claude', 'codex', 'agy', 'gemini-desktop'].some(
-      backend => store.state.probes && !store.state.probes[backend]?.available
-    );
     const [newRunDraft, setNewRunDraft] = R.useState(() => {
       const initial = store.state.pendingNewRunDraft;
       if (initial && typeof initial === 'object') {
         store.state.pendingNewRunDraft = null;
-        return initial;
+        return Object.keys(initial).length ? initial : null;
       }
       return null;
     });
     const newRunOpen = Boolean(newRunDraft);
-    const newRunBtnRef = R.useRef(null);
+    const [homeSignal, goHome] = R.useState(0);
+    // A blank task starts on the home page; the dialog is for prepared drafts such as recovery or cross review.
+    const openDraft = draft => {
+      if (Object.keys(draft || {}).length) setNewRunDraft(draft);
+      else goHome(n => n + 1);
+    };
     const pendingDraft = store.state.pendingNewRunDraft;
 
     R.useEffect(() => {
       if (pendingDraft && typeof pendingDraft === 'object') {
         store.state.pendingNewRunDraft = null;
-        setNewRunDraft(pendingDraft);
+        openDraft(pendingDraft);
       }
     }, [pendingDraft]);
 
@@ -597,9 +608,6 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       const normalized = normalizeFullPageTab(nextTab);
       writeRememberedFullPageTab(normalized);
       store.state.fullPageTab = normalized;
-      if (normalized === 'workspace' && !store.state.fullPageSessionId) {
-        store.state.fullPageSessionId = store.state.auxSessionId || '';
-      }
       notifyUi('ui:nav');
     };
 
@@ -634,9 +642,17 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       requestLeaveSettings(actions.exitFullPage);
     };
 
+    const openHome = () => {
+      const home = () => { applyTab('workspace'); goHome(n => n + 1); };
+      if (isWorkspace) home(); else requestLeaveSettings(home);
+    };
+
     const handleSwitchTab = nextTab => {
       const normalized = normalizeFullPageTab(nextTab);
-      if (normalized === mode) return;
+      if (normalized === mode) {
+        if (isWorkspace) goHome(n => n + 1);
+        return;
+      }
       if (!isWorkspace && normalized === 'workspace') {
         requestLeaveSettings(() => applyTab('workspace'));
         return;
@@ -657,7 +673,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     const closeNewRunDialog = () => {
       setNewRunDraft(null);
       setTimeout(() => {
-        const el = newRunBtnRef.current || document.querySelector?.('[data-testid="agysub-new-run-btn"]');
+        const el = document.querySelector?.('[data-testid="agysub-new-run-btn"]');
         el?.focus?.();
       }, 0);
     };
@@ -675,8 +691,9 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
               onClick: handlePageBack
             }, h(UI.Icon, { name: 'arrow_back', size: 14 }), backLabel),
             h('span', { className: 'asub-header-sep', 'aria-hidden': true }),
-            h('span', { className: 'asub-brand-icon', 'aria-hidden': true }, h(UI.Icon, { name: 'subagents', size: 22 })),
-            h('h1', null, 'Tensa'),
+            h('button', { type: 'button', className: 'asub-brand-home', title: '回到主页', 'data-testid': 'agysub-page-home', onClick: openHome },
+              h('span', { className: 'asub-brand-icon', 'aria-hidden': true }, h(UI.Icon, { name: 'subagents', size: 22 })),
+              h('h1', null, 'Tensa')),
             h('div', { className: 'asub-page-tabs', role: 'tablist', 'aria-label': 'Tensa 视图' },
               h('button', {
                 type: 'button',
@@ -699,29 +716,13 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
             )
           ),
           h('div', { className: 'asub-toolbar' },
-            isWorkspace && h(UI.Button, {
-              ref: newRunBtnRef,
-              variant: 'primary',
-              size: 'sm',
-              'data-testid': 'agysub-new-run-btn',
-              title: '新建子智能体会话',
-              onClick: () => setNewRunDraft({})
-            }, '+ 新建'),
             isWorkspace && hasConvReturn && store.state.fullPageSessionId && h(UI.Button, {
               variant: 'ghost',
               size: 'sm',
               'data-testid': 'agysub-page-dock',
               title: '收回到当前对话的右侧侧栏',
               onClick: () => actions.dockToAuxPane()
-            }, h(UI.Icon, { name: 'close_fullscreen', size: 14 }), '收回到侧栏'),
-            !isWorkspace && h(UI.Button, {
-              variant: 'ghost',
-              size: 'sm',
-              'data-testid': 'agysub-page-reprobe',
-              disabled: probing,
-              title: '探测四个后端的健康状态',
-              onClick: () => { void store.loadProbes(true).catch(() => {}); }
-            }, h(UI.Icon, { name: 'refresh', size: 14, className: probing ? 'asub-spin' : '' }), probing ? '探测中…' : probeFailed ? '重试探测' : '重新探测')
+            }, h(UI.Icon, { name: 'close_fullscreen', size: 14 }), '收回到侧栏')
           )
         )
       ),
@@ -741,10 +742,19 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
         isWorkspace
           ? h(SubagentWorkspaceView, {
               initialSessionId: store.state.fullPageSessionId,
+              homeSignal,
               conversationId: store.state.fullPageConvId,
               mode: 'fullscreen',
               dialogOpen: newRunOpen,
-              onOpenNewRunDraft: setNewRunDraft,
+              onOpenNewRunDraft: openDraft,
+              renderHome: extra => h(NativeHomeComposer, {
+                ...extra, returnConvId,
+                onSubmitted: result => {
+                  if (!result?.sessionId) return;
+                  store.state.fullPageSessionId = result.sessionId;
+                  notifyUi('ui:nav');
+                }
+              }),
               onSelectionChange: sid => {
                 const next = sid || '';
                 if (store.state.fullPageSessionId !== next) {
@@ -754,7 +764,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
               }
             })
           : h('div', { className: 'asub-settings-layout' },
-              h(SettingsIndex, { scrollSelector: '.asub-scroll-page' }),
+              h(SettingsIndex, {}),
               h(SettingsView, {
                 onBack: handleSettingsLeave,
                 onCancelLeave: handleSettingsCancelLeave,

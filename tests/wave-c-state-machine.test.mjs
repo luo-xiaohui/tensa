@@ -430,5 +430,5 @@ test('P1-13 / P2-03 SQL groups missing, zero-cost and future samples, and limits
   const recent = await db.call('getUsageInsights', { hostKind: 'antigravity', days: 7 });
   assert.equal(recent.totals.runs, 0);
   assert.equal(recent.totals.costComplete, false);
-  assert.ok(queries.some(q => /GROUP BY/i.test(q) && /ORDER BY[^;]+LIMIT 10/i.test(q)));
+  assert.ok(queries.some(q => /GROUP BY/i.test(q) && /ROW_NUMBER\(\) OVER \(PARTITION BY backend[^;]+place <= 10/i.test(q)));
 });

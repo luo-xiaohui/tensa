@@ -3,12 +3,13 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { getDataPaths } from './constants.mjs';
 
-const CLAUDE_ALIASES = new Map([['opus', 'claude-opus-5'], ['sonnet', 'claude-sonnet-5'], ['haiku', 'claude-haiku-4']]);
+const CLAUDE_ALIASES = new Map([['opus', 'claude-opus-5'], ['sonnet', 'claude-sonnet-5'], ['haiku', 'claude-haiku-5']]);
 const MODEL_FAMILY_WINDOWS = [
   { match: /^claude-opus-5/i, contextWindow: 1_000_000 },
   { match: /^claude-sonnet-5/i, contextWindow: 1_000_000 },
   { match: /^claude-opus-4-6/i, contextWindow: 1_000_000 },
   { match: /^claude-sonnet-4-6/i, contextWindow: 1_000_000 },
+  { match: /^claude-haiku-5/i, contextWindow: 1_000_000 },
   { match: /^claude-haiku-/i, contextWindow: 200_000 },
   { match: /^claude-/i, contextWindow: 200_000 },
   { match: /^gpt-6(?:[.-]\d+)?-(?:sol|terra)\b/i, contextWindow: 500_000 },

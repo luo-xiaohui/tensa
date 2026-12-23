@@ -154,6 +154,21 @@ test('opt-in upgrade keeps existing clients and adopts a matching bridge publish
   assert.match(text(plist),/<key>KeepAlive<\/key><true\/>/);
 });
 
+test('an upgrade keeps a service that was set up to stay on, unless the settings say otherwise',async t=>{
+  for(const [first,hostMode,flag] of [['--gemini-host','auto',true],['--gemini-host','external',false],[null,'auto',false]]){
+    const {paths,run,plist,opt}=setup(t),ctl=opt.ctl;
+    await run('--install',...(first?[first]:['--claude-desktop']));
+    mkdirSync(paths.stateDir,{recursive:true});
+    save(paths.settingsJson,{platforms:{'gemini-desktop':{hostMode}}});
+    // No real service answers here, so the upgrade is undone. What it handed to launchd is what counts.
+    let handed='';
+    opt.ctl=(action,...rest)=>{if(action==='bootstrap')handed||=text(plist);return ctl(action,...rest);};
+    await run('--upgrade').catch(error=>assert.match(error.message,/New owner not ready/));
+    handed||=text(plist);
+    for(const name of ['RunAtLoad','KeepAlive'])assert.ok(handed.includes('<key>'+name+'</key><'+flag+'/>'),`${first} ${hostMode} ${name}`);
+  }
+});
+
 test('bridge directory symlinks are rejected before any installation writes',async t=>{
   const {paths,home,dir,manifest,run}=setup(t);
   mkdirSync(paths.runtimeDir,{recursive:true});

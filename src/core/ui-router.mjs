@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { suggestFolders } from '../backends/gemini-desktop/folder-authorization.mjs';
 import { OVERVIEW_LIMIT } from '../shared/overview.mjs';
 import { MODEL_CATALOG } from '../shared/profiles.mjs';
 import { LIMITS } from '../shared/constants.mjs';
@@ -9,6 +12,8 @@ import { panelPreferences } from './host-scope.mjs';
 import { collectRecentWorkspaces } from './recent-workspaces.mjs';
 import { readConversationTitles } from './conversation-titles.mjs';
 import { sendMacNotification } from './notifications.mjs';
+import { AttentionDismissals } from './attention-dismissals.mjs';
+import { ModelPricingService } from './model-pricing.mjs';
 import { UpdateCheckService } from './update-check-service.mjs';
 
 export const VALID_UI_HOST_KINDS = Object.freeze(['workbench', 'antigravity', 'claude', 'codex']);
@@ -27,6 +32,7 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'sessions.archive',
   'sessions.clearFinished',
   'sessions.previewArchive',
+  'sessions.dismissAttention',
   'runs.start',
   'runs.fork',
   'runs.enqueue',
@@ -46,6 +52,7 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'probes.get',
   'status.get',
   'usage.insights',
+  'usage.prices',
   'storage.inventory',
   'storage.cleanupWorktrees',
   'storage.cleanupBackups',
@@ -53,13 +60,15 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'backend.scheduleQuotaReminder',
   'backend.cancelQuotaReminder',
   'backend.refreshQuota',
+  'gemini.authorizeFolder',
+  'gemini.folderAuthorization',
   'slots.releaseIsolated',
   'daemon.restartIfIdle',
   'update.status',
   'update.check'
 ]);
 
-export const isMutation = method => /^(sessions\.(archive|clearFinished)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
+export const isMutation = method => /^(sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.authorizeFolder|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
 
 export function sanitizeConflict(conflict) {
   if (!conflict || typeof conflict !== 'object' || Array.isArray(conflict)) return null;
@@ -141,6 +150,12 @@ export class UiRpcRouter {
 
   scheduleSnapshotPush() { this.onChange?.(); }
 
+  _getPricing() {
+    const cache = this.paths?.updateCacheJson || this.orchestrator?.paths?.updateCacheJson;
+    this.pricing ??= new ModelPricingService({ cachePath: cache ? join(dirname(cache), 'model-prices.json') : '' });
+    return this.pricing;
+  }
+
   _getUpdateCheckService() {
     if (!this.updateCheckService) {
       this.updateCheckService = new UpdateCheckService({
@@ -171,8 +186,21 @@ export class UiRpcRouter {
     return this.hostNativeSubagents;
   }
 
+  // The owner has one orchestrator, so all of its routers share one record.
+  _attention() {
+    const stateDir = !this.remote && this.orchestrator?.paths?.stateDir;
+    return stateDir ? (this.orchestrator.attentionDismissals ??= new AttentionDismissals(stateDir)) : null;
+  }
+
   _withConversationTitles(page) {
     if (!page?.sessions?.length) return page;
+    const dismissals = this._attention();
+    if (dismissals?.items.size) {
+      page = { ...page, sessions: page.sessions.map(s => {
+        const attentionDismissedRunId = dismissals.runFor(s.sessionId);
+        return attentionDismissedRunId ? { ...s, attentionDismissedRunId } : s;
+      }) };
+    }
     const ids = page.sessions.filter(s => s.conversationId && !s.conversationTitle).map(s => s.conversationId);
     const titles = readConversationTitles(ids, { homeDir: this.homeDir, dbPath: this.dbPath });
     if (!titles.size) return page;
@@ -330,6 +358,11 @@ export class UiRpcRouter {
         });
       } else if (method === 'sessions.detail') {
         reply = await this._reader(params.sessionId, isHostNativeSessionId).getSessionDetail({ sessionId: params.sessionId });
+      } else if (method === 'sessions.dismissAttention') {
+        const dismissals = this._attention();
+        if (!dismissals) throw Object.assign(new Error('Attention state is unavailable.'), { code: 'not-supported' });
+        reply = { ok: true, dismissed: dismissals.dismiss(params.items) };
+        this.scheduleSnapshotPush();
       } else if (method === 'sessions.archive') {
         if (nativeTarget(params.sessionId)) {
           if (!this._nativeEnabled() || typeof this.hostNativeSubagents?.archiveSession !== 'function') {
@@ -428,7 +461,7 @@ export class UiRpcRouter {
       } else if (method === 'runs.prompt') {
         reply = await this._reader(params.runId, isHostNativeRunId).getRunPrompt({ runId: typeof params.runId === 'string' ? params.runId : '' });
       } else if (method === 'runs.abort') {
-        reply = await this.orchestrator.abort({ runId: params.runId });
+        reply = await this.orchestrator.abort({ runId: params.runId, pauseQueue: true });
         this.scheduleSnapshotPush();
       } else if (method === 'worktree.inspect') {
         reply = await this.orchestrator.inspectWorktree({
@@ -467,11 +500,15 @@ export class UiRpcRouter {
       } else if (method === 'status.get') {
         reply = this.buildStatusPayload ? await this.buildStatusPayload() : { ok: true };
       } else if (method === 'usage.insights') {
-        reply = await this.orchestrator.getUsageInsights({
+        reply = this._getPricing().apply(await this.orchestrator.getUsageInsights({
           days: params?.days,
           backend: typeof params?.backend === 'string' ? params.backend.trim() : '',
           hostKind: typeof params?.hostKind === 'string' ? params.hostKind.trim() : ''
-        });
+        }));
+      } else if (method === 'usage.prices') {
+        const pricing = this._getPricing();
+        if (typeof params?.auto === 'boolean') pricing.setAuto(params.auto);
+        reply = { pricing: params?.refresh === true ? await pricing.refresh() : pricing.status() };
       } else if (method === 'backend.scheduleQuotaReminder' || method === 'backend.cancelQuotaReminder') {
         const backend = typeof params.backend === 'string' ? params.backend.trim() : '';
         reply = method === 'backend.scheduleQuotaReminder'
@@ -487,6 +524,17 @@ export class UiRpcRouter {
           ? this.orchestrator.clearBackendCooldown(typeof params.backend === 'string' ? params.backend.trim() : '')
           : { ok: true, cleared: false, backendHealth: {} };
         this.scheduleSnapshotPush();
+      } else if (method === 'gemini.authorizeFolder' || method === 'gemini.folderAuthorization') {
+        const gemini = this.orchestrator?.backends?.['gemini-desktop'];
+        if (typeof gemini?.authorizeFolder !== 'function') {
+          reply = { ok: false, code: 'not-supported', message: '当前后台不支持授权文件夹。' };
+        } else if (method === 'gemini.authorizeFolder') {
+          reply = gemini.authorizeFolder(params.path, { activate: this.activateGemini || activateRunningGemini });
+        } else {
+          const recent = params.suggest === true
+            ? (await this.orchestrator.list({ excludeArchived: true, limit: 80 })).sessions.map(row => row.cwd) : null;
+          reply = { ok: true, state: gemini.folderAuthorizationStatus(), ...(recent && { suggest: suggestFolders(recent), home: homedir() }) };
+        }
       } else if (method === 'slots.releaseIsolated') {
         if (typeof this.orchestrator?.releaseIsolatedSlots !== 'function') {
           throw Object.assign(new Error('Method slots.releaseIsolated is not mounted.'), { code: 'method-not-found' });

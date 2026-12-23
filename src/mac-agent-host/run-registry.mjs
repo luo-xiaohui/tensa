@@ -698,7 +698,8 @@ export class RunRegistry {
     return false;
   }
 
-  #enforceConditionalAttribution(name, args, ctx) {
+  /** `bound`: the live run whose task this session opened, when the path itself says nothing about a run. */
+  #enforceConditionalAttribution(name, args, ctx, bound = null) {
     if (MANDATORY_ATTRIBUTION_EXEC_TOOLS.has(name) && this.#hasActiveOrUnconfirmedRun()) {
       throw Error(
         `Managed subagent run is active or unconfirmed; ${name} requires _run_token. Re-read TASK.md and pass _run_token on every tool call.`
@@ -715,6 +716,11 @@ export class RunRegistry {
       );
     }
     if (!targetPath) return;
+    if (!ctx && bound && !(bound.outboxDir && within(targetPath, bound.outboxDir))) {
+      throw Error(
+        `This session works on managed subagent run ${bound.runId}; ${name} outside its workspace requires _run_token. Re-read TASK.md and pass _run_token.`
+      );
+    }
     for (const row of this.runs.values()) {
       if (!row.cwd || !within(targetPath, row.cwd)) continue;
       if (row.outboxDir && within(targetPath, row.outboxDir)) continue;
@@ -756,11 +762,13 @@ export class RunRegistry {
         anchor = detail.isAnchor;
         ambiguous = detail.ambiguousSharedCwd;
         const session = !ctx && sessionKey && this.sessions.get(sessionKey);
+        let bound = null;
         if (session?.telemetryRunId && !session.telemetryShared &&
             this.runs.get(session.telemetryRunId)?.generation === session.telemetryGeneration) {
           ctx = this.attributeTelemetryForSession(session.telemetryRunId, name, args, { callId });
+          if (this.isTelemetryActive(session.telemetryRunId)) bound = this.runs.get(session.telemetryRunId);
         }
-        this.#enforceConditionalAttribution(name, args, ctx);
+        this.#enforceConditionalAttribution(name, args, ctx, bound);
       }
       if (ctx) {
         if (anchor && sessionKey) {

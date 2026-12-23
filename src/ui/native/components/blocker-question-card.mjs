@@ -50,7 +50,7 @@ export function createBlockerQuestionCard({ R, h }) {
       className: 'asub-blocker-card', 'data-testid': 'agysub-blocker-card',
       'aria-labelledby': headingId, onSubmit: submit
     },
-      h('strong', { id: headingId }, '子代理等待答复'),
+      h('strong', { id: headingId }, '子智能体等待答复'),
       blocker?.summary && blocker.summary !== firstQuestion && h('div', null, blocker.summary),
       ...questions.map((q, i) => {
         const name = prefix + '-q' + i;

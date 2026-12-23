@@ -80,7 +80,9 @@ export function relaySession({permission, settings, cwd, stateDir, runId, driver
       notify('未找到已连接的中转目录，改用原生附件');
       rewrite();
       Object.assign(args,{images:original,visionFolder:'',priorFolder:'',requireVisionFolder:false});
-      return method(args);
+      const again = await method(args);
+      if (again && !again.ok && result.folderMutationAttempted) again.folderMutationAttempted = true;
+      return again;
     },
     close(convId) {
       return closing ??= this.finish(convId);

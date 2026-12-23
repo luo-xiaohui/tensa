@@ -209,7 +209,7 @@ test('offline upgrade, immutable versions, digest conflict, failed service recov
   assert.equal((await upgradeRelease({ ...opts, dryRun: true })).dryRun, true);
   assert.equal(existsSync(join(tensaHome, 'current')), false);
   const one = await upgradeRelease({ ...opts, probeNativeAx: probeNativeAccessibilityPostUpgrade });
-  assert.match(one.accessibilityWarning, /辅助功能.*gemini-native-driver/);
+  assert.match(one.accessibilityWarning, /辅助功能.*node（Tensa 的后台进程）/);
   assert.equal(realpathSync(pluginLinkPath), realpathSync(one.targetVersionDir));
   assert.equal(statSync(one.targetVersionDir).mode & 0o777, 0o555);
   assert.equal(statSync(join(one.currentDir, 'dist/mcp-server.mjs')).mode & 0o222, 0);

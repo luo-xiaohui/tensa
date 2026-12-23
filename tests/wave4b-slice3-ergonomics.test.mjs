@@ -194,6 +194,8 @@ test('#13 dialog subscribes to live status/probes, keeps backend and permits man
 test('#13 latest failure only fills, focuses or opens a same-backend draft, with capped permission', async t => {
   const session = row('failed', 'failed');
   const { render, store, drafts, calls, adapter } = setup(t, [session]);
+  store.state.settings.global.permissionCeiling = 'full-access';
+  store.state.settings.platforms.codex.permissionCeiling = 'full-access';
   const runs = store.state.details.get('failed').runs;
   const latest = runs[0];
   runs.unshift({ ...latest, runId: 'past', errorCode: 'permission-denied' });
