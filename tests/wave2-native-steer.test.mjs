@@ -440,7 +440,8 @@ test('queued concurrent steers pick up updated steerHandle and reject post-finis
   const run = h.runs[0];
   const p1 = h.submit({ commandId: 'c1', prompt: 'first' });
   const p2 = h.submit({ commandId: 'c2', prompt: 'second' });
-  await delay(20);
+  // The first message must have left with the old turn before the handler changes, however slow the machine is.
+  for (let i = 0; i < 500 && !seenTurns.length; i++) await delay(10);
   run.registerSteerHandler({
     turnId: 'V',
     steer: async req => {
