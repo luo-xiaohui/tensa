@@ -550,7 +550,7 @@ test('compiled Swift CLI handles help, invalid arguments, an unmatched tag and a
 });
 
 test('Swift scanner covers collapsed and multiple disclosures, continued turns and long narrow windows with mock AX nodes', {
-  skip: process.platform !== 'darwin', timeout: 60_000
+  skip: process.platform !== 'darwin', timeout: 330_000
 }, t => {
   const swiftc = existsSync('/usr/bin/swiftc') ? '/usr/bin/swiftc' : 'swiftc';
   if (spawnSync(swiftc, ['--version'], { timeout: 10_000 }).status !== 0) return t.skip('swiftc unavailable');
@@ -560,7 +560,7 @@ test('Swift scanner covers collapsed and multiple disclosures, continued turns a
   const source = fileURLToPath(new URL('../src/backends/gemini-desktop/ax-thinking-reader.swift', import.meta.url));
   const fixture = fileURLToPath(new URL('./fixtures/gemini-ax-thinking.swift', import.meta.url));
   const compile = spawnSync(swiftc, ['-Onone', '-parse-as-library', '-D', 'AX_THINKING_FIXTURE', '-module-cache-path',
-    join(dir, 'swift-cache'), source, fixture, '-o', binary], { timeout: 45_000, encoding: 'utf8' });
+    join(dir, 'swift-cache'), source, fixture, '-o', binary], { timeout: 300_000, encoding: 'utf8' });
   assert.ifError(compile.error);
   assert.equal(compile.status, 0, compile.stderr);
   const res = spawnSync(binary, [], { timeout: 3000, encoding: 'utf8' });

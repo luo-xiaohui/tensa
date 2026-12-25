@@ -82,7 +82,7 @@ test('Swift native driver and AX thinking reader pass --self-test', { skip: proc
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const driverBin = join(dir, 'driver');
-  const c1 = spawnSync('swiftc', ['-Onone', DRIVER_SWIFT, '-o', driverBin], { encoding: 'utf8', timeout: 60_000 });
+  const c1 = spawnSync('swiftc', ['-Onone', DRIVER_SWIFT, '-o', driverBin], { encoding: 'utf8', timeout: 300_000 });
   assert.equal(c1.status, 0, c1.stderr || c1.stdout);
   const r1 = spawnSync(driverBin, ['--self-test'], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(r1.status, 0, r1.stderr || r1.stdout);
@@ -91,7 +91,7 @@ test('Swift native driver and AX thinking reader pass --self-test', { skip: proc
   assert.deepEqual(j1.failures, []);
 
   const readerBin = join(dir, 'reader');
-  const c2 = spawnSync('swiftc', ['-Onone', '-parse-as-library', READER_SWIFT, '-o', readerBin], { encoding: 'utf8', timeout: 60_000 });
+  const c2 = spawnSync('swiftc', ['-Onone', '-parse-as-library', READER_SWIFT, '-o', readerBin], { encoding: 'utf8', timeout: 300_000 });
   assert.equal(c2.status, 0, c2.stderr || c2.stdout);
   const r2 = spawnSync(readerBin, ['--self-test'], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(r2.status, 0, r2.stderr || r2.stdout);

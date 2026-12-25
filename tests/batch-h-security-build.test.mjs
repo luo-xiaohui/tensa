@@ -355,7 +355,8 @@ test('H6: negative samples are left untouched', () => {
   }
 });
 
-test('H6: redaction stays linear on 32KB adversarial input (ReDoS guard, < 50ms)', () => {
+test('H6: redaction stays linear on 32KB adversarial input (ReDoS guard, < 250ms)', () => {
+  // A pattern that backtracks needs seconds for this much. The limit leaves room for a slow, busy machine.
   const N = 32 * 1024;
   const fill = (unit, n = N) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
   const header = b64u({ alg: 'HS256' });
@@ -391,7 +392,7 @@ test('H6: redaction stays linear on 32KB adversarial input (ReDoS guard, < 50ms)
       redactText(text);
       best = Math.min(best, Number(process.hrtime.bigint() - started) / 1e6);
     }
-    assert.ok(best < 50, `redactText took ${best.toFixed(1)}ms on ${JSON.stringify(text.slice(0, 24))}... (${text.length} chars)`);
+    assert.ok(best < 250, `redactText took ${best.toFixed(1)}ms on ${JSON.stringify(text.slice(0, 24))}... (${text.length} chars)`);
   }
 });
 

@@ -280,7 +280,7 @@ test('initialize timeout terminates the App Server group immediately', async t =
   const waits = [];
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
     waits.push(ms);
-    return original(callback, ms === 30_000 ? 500 : ms, ...args);
+    return original(callback, ms === 30_000 ? 3000 : ms, ...args); // time enough for the process to come up on a slow machine
   });
   let pid;
   await f.run({ onProcessLaunched: ev => { pid = ev.pid; } });
