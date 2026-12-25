@@ -18,7 +18,7 @@ const FULL_SCAN_BUDGET = 96 * 1024 * 1024;
 const SCAN_CHUNK = 1024 * 1024;
 const PARSE_CACHE_MAX = 12;
 const FULL_INDEX_MAX = 16;
-const AGY_STALE_RUNNING_MS = 5 * 60_000;
+const AGY_STALE_RUNNING_MS = 15 * 60_000; // one long command or thought writes nothing for minutes
 const RUN_PREFIX = 'nativerun:';
 const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 const clean = (text, limit = 160) => redactText(text).trim().slice(0, limit);
@@ -413,12 +413,33 @@ function agySummary(parent, item, fallback) {
   });
 }
 
-function decayAgyRow(row, time) {
-  if (row.status !== 'running' || time - row.updatedAt < AGY_STALE_RUNNING_MS) return row;
-  return summary('antigravity', row.nativeId, row.nativeParentId, { ...row, status: 'completed' });
+// `activeAt` is when the conversation last wrote something. The summary of Antigravity keeps the time of
+// the last finished step, which can be most of an hour old while the subagent works.
+function decayAgyRow(row, time, activeAt) {
+  if (row.status !== 'running') return row;
+  const latestEventAt = activeAt(row.nativeId);
+  if (time - Math.max(row.updatedAt, latestEventAt) < AGY_STALE_RUNNING_MS) return latestEventAt ? { ...row, latestEventAt } : row;
+  // The page may know better that it still runs, and then has to say since when it is quiet.
+  return { ...summary('antigravity', row.nativeId, row.nativeParentId, { ...row, status: 'completed' }), ...(latestEventAt ? { latestEventAt } : {}) };
 }
 
-function agyCache(stateDir, now) {
+const AGY_WATCH_MS = 30_000;
+
+function agyActivity(home) {
+  // Looking at a conversation leaves a new, empty -wal behind. Only a file with something in it was written to.
+  const mtime = path => {
+    try {
+      const info = statSync(path, { throwIfNoEntry: false });
+      return info?.size ? Math.floor(info.mtimeMs) : 0;
+    } catch { return 0; }
+  };
+  return id => Math.max(
+    mtime(join(home, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')),
+    mtime(join(home, 'conversations', `${id}.db`)), mtime(join(home, 'conversations', `${id}.db-wal`))
+  );
+}
+
+function agyCache(stateDir, now, activeAt, onActivity) {
   const file = stateDir && join(stateDir, 'native-agy-cache.json');
   const rows = new Map();
   const cached = file && json(readBounded(stateDir, file));
@@ -471,15 +492,36 @@ function agyCache(stateDir, now) {
     else if (!timer) timer = setTimeout(flush, delay).unref();
     return true;
   }
+  const list = time => [...rows.values()].map(row => decayAgyRow(row, time, activeAt));
+  // Pages cannot see the files. While something runs, tell them when it moved.
+  let watcher = null, seen = '';
+  const running = () => list(now()).filter(row => row.status === 'running').map(row => `${row.nativeId}:${row.latestEventAt}`).join();
+  const unwatch = () => { clearInterval(watcher); watcher = null; };
+  function watch(current) {
+    if (watcher || !onActivity || !current.some(row => row.status === 'running')) return;
+    seen = running();
+    watcher = setInterval(() => {
+      const next = running();
+      if (!next) unwatch();
+      if (next === seen) return;
+      seen = next;
+      onActivity();
+    }, AGY_WATCH_MS);
+    watcher.unref();
+  }
   return {
     rows,
-    list: time => [...rows.values()].map(row => decayAgyRow(row, time)),
+    list: time => {
+      const current = list(time);
+      watch(current);
+      return current;
+    },
     get: (id, time) => {
       const row = rows.get(id);
-      return row ? decayAgyRow(row, time) : null;
+      return row ? decayAgyRow(row, time, activeAt) : null;
     },
     report,
-    close: () => { if (timer) flush(); }
+    close: () => { unwatch(); if (timer) flush(); }
   };
 }
 
@@ -540,7 +582,7 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
   const projects = join(homeDir, '.claude', 'projects');
   const codex = join(homeDir, '.codex');
   const brain = join(homeDir, '.gemini', 'antigravity', 'brain');
-  const agy = agyCache(paths?.stateDir, now);
+  const agy = agyCache(paths?.stateDir, now, agyActivity(join(homeDir, '.gemini', 'antigravity')), onScanComplete);
   const claude = claudeCache(projects, onScanComplete);
   const codexStore = codexCache(codex);
   const archivedStore = nativeArchiveStore(paths?.stateDir);

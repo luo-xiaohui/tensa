@@ -6,7 +6,7 @@ import { redactText } from '../shared/redact.mjs';
 import { normalizeBlocker } from '../shared/blocker.mjs';
 import { DaemonUdsClient } from '../shared/service-client.mjs';
 import { z } from 'zod/v3';
-import { extractHostContext, panelUri, registerPanel } from './panel.mjs';
+import { addToolIcons, createPanelAddress, extractHostContext, registerPanel } from './panel.mjs';
 import { kernelProcessInfo } from '../shared/peer-auth.mjs';
 import { readSubagentRecursionEnv } from '../shared/env.mjs';
 import {
@@ -27,8 +27,9 @@ if (readSubagentRecursionEnv(process.env).isManagedChild) {
 export const PRODUCT_TITLE = 'Tensa';
 export const PRODUCT_DESCRIPTION = 'Tensa：调度 Claude Code、Codex、Antigravity CLI 与 Gemini Desktop 子任务。';
 export const TOOL_TITLES = Object.freeze({
-  subagent_list: 'Tensa 工作台 · 会话与设置',
-  subagent_run: '运行子智能体',
+  // Where the list opens the panel, hosts show this as its name, next to the logo.
+  subagent_list: 'Tensa',
+  subagent_run: '派发或合并子智能体',
   subagent_wait: '等待子智能体',
   subagent_fork: '分叉子智能体会话',
   subagent_read: '读取运行记录',
@@ -196,12 +197,13 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
   });
 
   if (enableMcpApp) registerPanel(server, udsClient);
+  const panel = enableMcpApp ? createPanelAddress() : null;
   // 1. subagent_list
-  server.registerTool(
+  const listTool = server.registerTool(
     'subagent_list',
     {
-      title: TOOL_TITLES.subagent_list,
-      ...(enableMcpApp ? { _meta: { ui: { resourceUri: panelUri } } } : {}),
+      title: enableMcpApp ? TOOL_TITLES.subagent_list : '列出子智能体',
+      ...(panel ? { _meta: { ui: { resourceUri: panel.current() } } } : {}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       description: 'List sessions and up to 20 pendingWorktrees for this host. Includes cursor pagination, filters, CJK search, turnCount, contextWindow.usedPercent, cache hit ratios, backendHealth (quota cooldowns), platformSummary (enabled/defaults/quotaTier/slots), capabilities, modelCatalog, wakeup capability, and optional probes. Run with limit:1, probe:true for pre-flight routing, check turnCount/usedPercent before resume, and inspect runs after outcome-unknown.',
       inputSchema: z.object({
@@ -236,6 +238,9 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     }
   );
 
+  // Tells a running host about a new panel, so that it does not take a restart to see it.
+  panel?.watch(resourceUri => listTool.update({ _meta: { ui: { resourceUri } } }));
+
   // 2. subagent_run
   server.registerTool(
     'subagent_run',
@@ -244,10 +249,12 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       description: 'Start, resume/enqueue/steer a subagent session, or run worktree_apply/worktree_cleanup on Claude, Codex, Gemini Desktop, or agy. Resume only for same-module follow-ups (re-read disk); omit sessionId (fresh) for blind review or model/cwd changes; Claude, Codex, and Gemini Desktop accept permission changes on resume while agy needs fresh. Require exact fixes on P0/P1; close worktree:true runs via worktree_apply (cleanupAfter:true) or worktree_cleanup. Supports images, worktree isolation, waitMs=0 async dispatch, and Antigravity native wakeup (wakeArmed: true -> end turn).',
       inputSchema: z.object({
-        operation: z.enum(['run', 'enqueue', 'steer', 'worktree_apply', 'worktree_cleanup']).optional().describe('Default run. Enqueue/steer a follow-up with sessionId, or apply/cleanup a completed session worktree with sessionId.'),
+        operation: z.enum(['run', 'enqueue', 'enqueue_cancel', 'enqueue_resume', 'steer', 'worktree_apply', 'worktree_cleanup']).optional().describe('Default run. Enqueue/steer a follow-up with sessionId, take a queued one back with enqueue_cancel, continue a queue paused by the user with enqueue_resume, or apply/cleanup a completed session worktree with sessionId.'),
+        queueItemId: z.string().min(1).max(128).optional().describe('For enqueue_cancel and enqueue_resume: queued.item.itemId from the enqueue result.'),
+        expectedRevision: z.string().min(1).max(128).optional().describe('For enqueue_cancel and enqueue_resume: only if the item still has this revision.'),
         expectedRunId: z.string().min(1).max(128).optional().describe('Optimistic lock for enqueue or steer. A stale steer queues only with the queue fallback.'),
         fallback: z.enum(['queue', 'reject', 'interrupt']).optional().describe('Steer only. Defaults to queue. Only interrupt may cancel the active run.'),
-        prompt: z.string().min(1).max(200_000).optional().describe('Task prompt for run/enqueue/steer. Omit for worktree_apply and worktree_cleanup.'),
+        prompt: z.string().min(1).max(200_000).optional().describe('Task prompt for run/enqueue/steer. Omit for enqueue_cancel, enqueue_resume, worktree_apply and worktree_cleanup.'),
         backend: z.enum(ACTIVE_BACKENDS).optional().describe('Backend for a new session. A resumed session retains its backend.'),
         sessionId: z.string().min(1).max(128).optional().describe('Existing session to resume, steer, enqueue, or manage worktree for.'),
         cwd: z.string().min(1).max(4096).optional().describe('Absolute working directory for a new session.'),
@@ -304,6 +311,10 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
         } catch (err) {
           return errorContent(err);
         }
+      }
+      if (args?.operation === 'enqueue_cancel' || args?.operation === 'enqueue_resume') {
+        try { return jsonContent(await udsClient.call('subagent_run', toolPayload(args, extra), { signal: extra?.signal })); }
+        catch (err) { return errorContent(err); }
       }
       if (typeof args?.prompt !== 'string' || !args.prompt.trim()) {
         return errorContent(Object.assign(new Error('prompt is required for run, enqueue, and steer operations.'), { code: 'invalid-params' }));
@@ -449,7 +460,8 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
       description: 'Idempotently abort a running subagent by runId and return truthful cancellation state (cancelling / interrupted / cancel_unconfirmed). On cancel_unconfirmed the process may still be running: freeze writes to that workspace and never immediately re-dispatch.',
       inputSchema: z.object({
-        runId: z.string().min(1).max(128).describe('Run to cancel.')
+        runId: z.string().min(1).max(128).describe('Run to cancel.'),
+        pauseQueue: z.boolean().optional().describe('Also hold queued follow-ups until enqueue_resume. By default the next one starts.')
       }).strict()
     },
     async (args, extra) => {
@@ -462,6 +474,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     }
   );
 
+  if (enableMcpApp) addToolIcons(server);
   return server;
 }
 

@@ -20,8 +20,11 @@ import {
   recentCwdsFromSessions
 } from '../src/ui/web/dispatch-form.mjs';
 import {
+  _resetPanelStateForTest,
+  applyHostBindingHint,
   computePollDelay,
   sessionChangeSignature,
+  subscribe as subscribePanel,
   syncRunsWithLimit
 } from '../src/ui/web/panel.mjs';
 
@@ -605,6 +608,45 @@ test('J3-2: panel.mjs adaptive polling, detailRevision signature, concurrency li
   assert.match(panelSrc, /removeEventListener\(['"]visibilitychange['"]/);
   assert.doesNotMatch(panelSrc, /setInterval\(/, 'fixed setInterval must be replaced with recursive setTimeout');
   assert.match(panelSrc, /mode\s*===\s*['"]fullscreen['"]/);
+});
+
+test('"conversation unknown" is no answer while the tool result is still on its way', () => {
+  _resetPanelStateForTest();
+  assert.equal(applyHostBindingHint({ hostKind: 'claude', hostConversationId: '', bound: false }).ready, false);
+  assert.deepEqual(applyHostBindingHint({ hostKind: 'claude', hostConversationId: 'c1', bound: true }),
+    { hostKind: 'claude', hostConversationId: 'c1', bound: true, ready: true });
+  _resetPanelStateForTest();
+});
+
+test('the panel reads its first list while the host still hides it, and then waits until it is shown', async t => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const page = Object.assign(new EventTarget(), { hidden: true });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+  _resetPanelStateForTest();
+  applyHostBindingHint({ hostKind: 'claude', hostConversationId: 'c1', bound: true });
+  let lists = 0, ready = 0;
+  const store = {
+    state: { sessions: [], details: new Map() },
+    refreshSessions: async () => { lists += 1; return { partial: lists === 2 }; }
+  };
+  const stop = subscribePanel({ onReady: () => { ready += 1; }, onStateChange() {}, onDisplay() {}, onListAccess() {} }, store);
+  t.after(() => {
+    stop();
+    _resetPanelStateForTest();
+    if (before) Object.defineProperty(globalThis, 'document', before); else delete globalThis.document;
+  });
+  const settle = () => new Promise(r => setTimeout(r, 5));
+  await settle();
+  assert.deepEqual([lists, ready], [1, 1]);
+  page.dispatchEvent(new Event('visibilitychange'));
+  await settle();
+  assert.equal(lists, 1, 'a hidden panel does not keep asking');
+  page.hidden = false;
+  page.dispatchEvent(new Event('visibilitychange'));
+  await settle();
+  assert.equal(lists, 2, 'and is refreshed when it is shown');
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(lists, 3, 'a list that may lack older sessions is completed at once, and only once');
 });
 
 // ---------------------------------------------------------------------------

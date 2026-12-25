@@ -17,6 +17,34 @@ const WT_STATUS_META = {
   cleaned: { label: '已清理', tone: 'muted' }
 };
 
+/**
+ * State of the changes of a session that a main agent looks after (`owner`), in the words of the review page.
+ * `current` tells whether what landed is still all there is.
+ */
+export function ownedWorktreeState({ owner, status, landing, files = null, current = true, running = false, conflict = false, overlap = false }) {
+  if (landing?.commit && (status === 'cleaned' || (status === 'merged' && current))) return { kind: 'merged', label: `已合并到 ${landing.branch || '主分支'}`, tone: 'ok' };
+  if (status === 'merged' && current) return { kind: 'merged', label: '已合并', tone: 'ok' };
+  if (status === 'applied' && current) return { kind: 'applied', label: '已放进你的文件夹', tone: 'ok' };
+  if (status === 'cleaned') return { kind: 'cleaned', label: '已清理', tone: 'muted' };
+  if (running) return { kind: 'running', label: '还在改', tone: 'running' };
+  if (files === 0) return { kind: 'empty', label: '没有改动', tone: 'muted' };
+  if (conflict) return { kind: 'conflict', label: '有冲突，需要你看', tone: 'warn' };
+  if (overlap) return { kind: 'overlap', label: '你也改了同样的文件', tone: 'warn' };
+  return { kind: 'waiting', label: `等 ${owner} 合并`, tone: 'muted' };
+}
+
+/** "Claude 在 14:32 合并，提交 3f9c1ab。" */
+export function landingSentence(landing, owner, now = new Date()) {
+  if (!landing) return '';
+  const at = new Date(landing.at), pad = n => String(n).padStart(2, '0');
+  const clock = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  const when = at.toDateString() === now.toDateString() ? clock : `${at.getMonth() + 1} 月 ${at.getDate()} 日 ${clock}`;
+  const who = landing.by !== 'agent' ? '你' : owner ? `${owner} ` : '主代理';
+  return landing.mode === 'merge'
+    ? `${who}在 ${when} 合并${landing.commit ? `，提交 ${landing.commit.slice(0, 7)}` : ''}。`
+    : `${who}在 ${when} 把改动放进了你的文件夹，没有生成提交。`;
+}
+
 const FILE_STATUS_TONE = { A: 'add', D: 'del', M: 'mod', R: 'ren', C: 'ren', T: 'mod' };
 
 const HEADER_META_RE = /^(index |new file mode|deleted file mode|old mode|new mode|similarity index|dissimilarity index|rename from|rename to|copy from|copy to|Binary files|GIT binary patch)/;
@@ -299,7 +327,7 @@ export function createWorktreeInspector({ UI, store }) {
     return out;
   }
 
-  function WorktreeInspector({ sessionId, onBack, onCleaned, onQuoteLine }) {
+  function WorktreeInspector({ sessionId, owner = '', title = '', onBack, onCleaned, onQuoteLine, onCopy, copied = false }) {
     const [info, setInfo] = R.useState(null);
     const [loading, setLoading] = R.useState(false);
     const [loadError, setLoadError] = R.useState(null); // { code, message }
@@ -312,6 +340,7 @@ export function createWorktreeInspector({ UI, store }) {
     const [commitMsg, setCommitMsg] = R.useState('');
     const [collapsed, setCollapsed] = R.useState({}); // group key -> explicit collapsed override
     const [jumpTick, setJumpTick] = R.useState(0);
+    const [manual, setManual] = R.useState(false);
     const rootRef = R.useRef(null);
     const diffBoxRef = R.useRef(null);
     const seqRef = R.useRef(0);
@@ -456,7 +485,7 @@ export function createWorktreeInspector({ UI, store }) {
             expectedCleanupHash: cleanupReview?.cleanupHash || info.cleanupHash || ''
           });
           await refreshStore();
-          onCleaned?.('Worktree 已安全清理，会话已归档（可在会话列表「显示已归档」中找回）。');
+          onCleaned?.(owner ? '临时文件夹已清理，会话已归档。' : 'Worktree 已安全清理，会话已归档（可在会话列表「显示已归档」中找回）。');
           return;
         }
         const res = await store.request('worktree.apply', {
@@ -465,7 +494,8 @@ export function createWorktreeInspector({ UI, store }) {
           expectedSnapshotHash: info.snapshotHash || '',
           expectedTargetHead: info.targetHead || '',
           expectedTargetRef: info.targetRef || '',
-          ...(mode === 'apply' ? { allowDirtyNonOverlapping: Boolean(allowDirty) } : {}),
+          // With a main agent the confirmation itself names the uncommitted files.
+          ...(mode === 'apply' ? { allowDirtyNonOverlapping: Boolean(allowDirty || owner) } : {}),
           ...(mode === 'merge' && commitMsg.trim() ? { commitMessage: commitMsg.trim() } : {})
         });
         if (!mountedRef.current) return;
@@ -486,7 +516,8 @@ export function createWorktreeInspector({ UI, store }) {
           setNotice({ tone: 'warn', text: 'Worktree 无代码差异，未改动源仓库。' });
         } else {
           if (mode === 'merge') setCommitMsg('');
-          setNotice({
+          // With a main agent the line at the bottom of the page already says it.
+          if (!owner) setNotice({
             tone: 'ok',
             text: mode === 'merge'
               ? `已合并到 ${info.targetBranch || '源分支'}${res?.mergeHead ? `（HEAD ${String(res.mergeHead).slice(0, 8)}）` : ''}。`
@@ -580,7 +611,6 @@ export function createWorktreeInspector({ UI, store }) {
     const ignoredFileCount = info?.ignoredFileCount ?? ignoredFiles.length;
     const overlapping = Array.isArray(info?.overlappingDirtyFiles) ? info.overlappingDirtyFiles : [];
     const wtStatus = info?.cleaned ? 'cleaned' : (wt.status || 'active');
-    const stMeta = WT_STATUS_META[wtStatus] || { label: wtStatus, tone: 'muted' };
     const hasChanges = files.length > 0;
     const alreadyAppliedExact = ['applied', 'merged'].includes(wt.status) && wt.snapshot_hash === info?.snapshotHash;
     const blockedByOverlap = overlapping.length > 0;
@@ -597,6 +627,11 @@ export function createWorktreeInspector({ UI, store }) {
     const preflightConflicts = preflight?.checked && preflight.clean === false
       ? (Array.isArray(preflight.conflictFiles) ? preflight.conflictFiles : Array.isArray(preflight.files) ? preflight.files : [])
       : null;
+    const owned = owner && ownedWorktreeState({ owner, status: wtStatus, landing: info?.landing, files: files.length,
+      current: info?.cleaned || alreadyAppliedExact, running: Boolean(info?.activeRunInSession), conflict: Boolean(preflightConflicts), overlap: blockedByOverlap && canLand });
+    const stMeta = owned || WT_STATUS_META[wtStatus] || { label: wtStatus, tone: 'muted' };
+    const conflictPaths = owned?.kind === 'conflict' ? new Set(preflightConflicts.map(f => (typeof f === 'string' ? f : f?.path || '')).filter(Boolean)) : null;
+    const targetName = info?.targetBranch || '主分支';
     const rows = R.useMemo(() => parseUnifiedDiff(diffText), [diffText]);
     const groups = R.useMemo(() => groupDiffFiles(rows), [rows]);
     const wordDiff = R.useMemo(() => buildWordDiffMap(rows), [rows]);
@@ -640,6 +675,17 @@ export function createWorktreeInspector({ UI, store }) {
 
     const confirmCopy = (() => {
       if (!confirm) return null;
+      if (owner && confirm.mode === 'apply') {
+        return {
+          title: '应用到你的文件夹？',
+          body: `${files.length} 个文件会变成还没提交的改动。${applyDirty > 0 ? `文件夹里另外 ${applyDirty} 个没提交的文件不会动。` : ''}放不进去的话什么都不改。`,
+          label: '应用',
+          danger: false
+        };
+      }
+      if (owner && confirm.mode === 'merge') {
+        return { title: `合并到 ${targetName}？`, body: '会生成一个提交。有冲突的话什么都不改。', label: '合并', danger: false };
+      }
       if (confirm.mode === 'apply') {
         return {
           title: '确认将密封快照应用到源工作区？',
@@ -673,6 +719,15 @@ export function createWorktreeInspector({ UI, store }) {
       const ignoredNote = reviewedIgnoredCount > 0
         ? `另有 ${reviewedIgnoredCount} 个被 .gitignore 忽略的本地文件（${reviewedIgnored.slice(0, 4).join(', ')}${reviewedIgnoredCount > 4 ? '…' : ''}）将被永久删除。`
         : '';
+      if (owner) {
+        return {
+          title: hasChanges && !alreadyAppliedExact ? '丢弃这些改动？' : '清理临时文件夹？',
+          body: `会删掉子智能体用的临时文件夹，并归档这个会话，对话还能看。${pendingNote ? `${files.length} 个文件的改动会丢掉，不能恢复。` : ''}${stagedNote}${ignoredNote}`,
+          label: pendingNote ? '丢弃' : '清理',
+          danger: true,
+          force
+        };
+      }
       return {
         title: force ? '确认强制清理 Worktree 并归档会话？' : '确认清理 Worktree 并归档会话？',
         body: `将删除 Worktree 目录与临时分支 ${wt.branch_name || ''}，并把该会话标记为已归档（对话记录仍保留）。${pendingNote}${stagedNote}${ignoredNote}`,
@@ -754,10 +809,10 @@ export function createWorktreeInspector({ UI, store }) {
           '正在生成密封 Diff 快照…'
         );
       }
-      if (info?.cleaned) {
+      if (info?.cleaned && rows.length === 0) {
         return h('div', { className: 'asub-wtv-empty' },
           h(UI.Icon, { name: 'check_circle', size: 18 }),
-          '该会话的 Worktree 已清理，分支与临时目录均已移除。'
+          info.landing?.commit ? '仓库里已经找不到这次合并的提交，看不了改动。' : '该会话的 Worktree 已清理，分支与临时目录均已移除。'
         );
       }
       if (!info) return null;
@@ -773,6 +828,47 @@ export function createWorktreeInspector({ UI, store }) {
           h('span', null, `已展示 ${diffText.length} / ${info.totalChars || diffText.length} 字符`),
           h(UI.Button, { variant: 'ghost', size: 'sm', disabled: Boolean(busy), onClick: () => { void loadMore(); } },
             busy === 'more' || busy === 'jump' ? '加载中…' : '加载更多 Diff')
+        )
+      );
+    };
+
+    const renderOwnedFoot = () => {
+      const { kind } = owned;
+      const done = kind === 'merged' || kind === 'applied';
+      const say = kind === 'conflict' ? '合并不进去，文件都没有动。'
+        : done ? `${landingSentence(info.landing, owner) || `${stMeta.label}。`}${info.cleaned ? '临时文件夹已清理。' : ''}`
+        : kind === 'cleaned' ? '临时文件夹已清理。'
+        : kind === 'empty' ? '这次没有改文件，不用合并。'
+        : kind === 'overlap' ? `有 ${overlapping.length} 个文件你也改了，还没提交：${overlapping.slice(0, 3).map(f => (typeof f === 'string' ? f : f?.path)).join('、')}${overlapping.length > 3 ? ' 等' : ''}。先提交或收起来，${owner} 才能合并。`
+        : kind === 'running' ? `改完后 ${owner} 会检查并合并，你不用操作。`
+        : `${owner} 检查后会合并，你不用操作。`;
+      const sentence = `请处理一下这次合并冲突：子智能体会话 ${sessionId}${title ? `（${title}）` : ''} 的改动合并不进 ${targetName}，`
+        + `${conflictPaths?.size ? `冲突的文件是 ${[...conflictPaths].join('、')}。` : ''}请看过两边的改动再合并，拿不准的地方先问我。`;
+      const busyElsewhere = info.activeRunInSession ? '子智能体还在改' : info.hasConcurrentSourceWriter ? '有别的任务正在改这个文件夹' : '';
+      const items = !info.cleaned && !store.hostScoped ? [
+        canLand && { id: 'apply', label: '应用到我的文件夹', note: '不提交', mode: { mode: 'apply' },
+          why: busyElsewhere || (blockedByOverlap && `有 ${overlapping.length} 个文件你也改了，还没提交`) },
+        canLand && { id: 'merge', label: `合并到 ${targetName}`, note: '生成一个提交', mode: { mode: 'merge' },
+          why: busyElsewhere || (isSnapshotBase && '开始时你有没提交的改动，只能用上面那项') || (targetDirty > 0 && '你的文件夹里有没提交的改动，要先提交') },
+        { id: 'cleanup', label: canLand ? '丢弃这些改动' : '清理临时文件夹', note: canLand ? '不能恢复' : '会话会归档', danger: canLand,
+          mode: { mode: 'cleanup', force: needsForce, cleanupReview: info }, why: info.activeRunInSession && '子智能体还在改' }
+      ].filter(Boolean) : [];
+      return h(R.Fragment, null,
+        h('div', { className: 'asub-wtv-say', 'data-testid': 'agysub-wt-say' }, say),
+        (kind === 'conflict' || items.length > 0) && h('div', { className: 'asub-wtv-actions' },
+          kind === 'conflict' && onCopy && h(UI.Button, {
+            variant: 'secondary', size: 'sm', 'data-testid': 'agysub-wt-copy', title: sentence, onClick: () => { void onCopy(sentence); }
+          }, copied ? '已复制' : `复制一句话给 ${owner}`),
+          items.length > 0 && h('button', {
+            type: 'button', className: 'asub-wtv-manual', 'data-testid': 'agysub-wt-manual', 'aria-expanded': manual, onClick: () => setManual(v => !v)
+          }, '手动处理', h(UI.Icon, { name: 'expand_more', size: 14 }))
+        ),
+        manual && items.length > 0 && h('div', { className: 'asub-wtv-items' },
+          canLand && h('div', { className: 'asub-wtv-hint' }, `${owner} 的对话已经结束，或你想自己决定时才需要。`),
+          items.map(item => h('button', {
+            key: item.id, type: 'button', className: 'asub-wtv-item', 'data-testid': `agysub-wt-${item.id}`,
+            'data-danger': item.danger ? 'true' : undefined, disabled: Boolean(busy || item.why), onClick: () => setConfirm(item.mode)
+          }, h('span', null, busy === item.id ? '处理中…' : item.label), h('small', null, item.why || item.note)))
         )
       );
     };
@@ -796,9 +892,9 @@ export function createWorktreeInspector({ UI, store }) {
         h('span', { className: 'asub-wtv-sep', 'aria-hidden': true }),
         h('span', { className: 'asub-wtv-title', title: wt.branch_name || '' },
           h(UI.Icon, { name: 'account_tree', size: 13 }),
-          wt.branch_name || 'Worktree 审阅'
+          owner ? '改动' : wt.branch_name || 'Worktree 审阅'
         ),
-        info && h('span', { className: 'asub-pill', 'data-tone': stMeta.tone }, stMeta.label),
+        info && h('span', { className: 'asub-pill', 'data-tone': stMeta.tone, 'data-testid': 'agysub-wt-state' }, stMeta.label),
         h('span', { style: { flex: 1 } }),
         h(UI.Button, {
           variant: 'ghost',
@@ -814,11 +910,11 @@ export function createWorktreeInspector({ UI, store }) {
         h('div', { className: 'asub-wtv-col' },
           loadError && h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' },
             loadError.code === 'worktree-missing'
-              ? `Worktree 目录已缺失：${loadError.message}。可直接清理残留记录并归档会话。`
+              ? `Worktree 目录已缺失：${loadError.message}。${store.hostScoped ? '请到网页工作台清理残留记录。' : '可直接清理残留记录并归档会话。'}`
               : `读取 Worktree 状态失败：${loadError.message}`
           ),
 
-          info && !info.cleaned && h('div', { className: 'asub-wtv-meta' },
+          info && !info.cleaned && !owner && h('div', { className: 'asub-wtv-meta' },
             h('span', { className: 'asub-pill' }, `${files.length} 个文件变更`),
             info.snapshotHash && h('span', { className: 'asub-pill', title: '密封快照哈希' }, `快照 ${info.snapshotHash}`),
             h('span', { className: 'asub-pill', title: info.targetRef || '' }, `目标 ${info.targetBranch || 'HEAD'} @ ${String(info.targetHead || '').slice(0, 8)}`),
@@ -830,7 +926,7 @@ export function createWorktreeInspector({ UI, store }) {
             info.activeRunInSession && h('span', { className: 'asub-pill', 'data-tone': 'running' }, '本会话运行中')
           ),
 
-          ignoredFileCount > 0 && h('div', { className: 'asub-alert asub-wtv-notice', 'data-tone': 'warn', 'data-testid': 'agysub-wt-ignored' },
+          !owner && ignoredFileCount > 0 && h('div', { className: 'asub-alert asub-wtv-notice', 'data-tone': 'warn', 'data-testid': 'agysub-wt-ignored' },
             h(UI.Icon, { name: 'warning', size: 15, className: 'asub-wtv-notice-ico' }),
             h('div', { className: 'asub-wtv-notice-body' },
               h('strong', null, `安全提示：Worktree 内含 ${ignoredFileCount} 个被 .gitignore 忽略的本地文件`),
@@ -839,7 +935,7 @@ export function createWorktreeInspector({ UI, store }) {
             )
           ),
 
-          preflightConflicts && h('div', { className: 'asub-alert asub-wtv-notice', 'data-tone': 'warn', 'data-testid': 'agysub-wt-merge-preflight' },
+          !owner && preflightConflicts && h('div', { className: 'asub-alert asub-wtv-notice', 'data-tone': 'warn', 'data-testid': 'agysub-wt-merge-preflight' },
             h(UI.Icon, { name: 'warning', size: 15, className: 'asub-wtv-notice-ico' }),
             h('div', { className: 'asub-wtv-notice-body' },
               h('strong', null, '合并预检发现潜在冲突'),
@@ -859,13 +955,14 @@ export function createWorktreeInspector({ UI, store }) {
                 type: 'button',
                 className: 'asub-file-chip',
                 'data-testid': 'agysub-wt-file-chip',
+                'data-conflict': conflictPaths?.has(f.path) ? 'true' : undefined,
                 disabled: busy === 'jump' || undefined,
                 title: f.oldPath ? `${f.oldPath} → ${f.path}` : `跳转到 ${f.path}`,
                 onClick: () => { void jumpToFile(f.path); }
               },
                 h('span', { className: 'asub-file-chip-st', 'data-tone': FILE_STATUS_TONE[code] || 'mod' }, code),
                 h('span', { className: 'asub-file-chip-path' }, f.oldPath ? `${f.oldPath} → ${f.path}` : f.path),
-                renderStat(fileStats.get(f.path))
+                conflictPaths?.has(f.path) ? h('span', { className: 'asub-file-chip-conflict' }, '冲突') : renderStat(fileStats.get(f.path))
               );
             }),
             groups.length > 1 && h('button', {
@@ -905,7 +1002,11 @@ export function createWorktreeInspector({ UI, store }) {
             busy === 'cleanup' ? '清理中…' : '清理残留记录并归档')
         ),
 
-        !store.hostScoped && !confirmCopy && info && !info.cleaned && h(R.Fragment, null,
+        owner && !confirmCopy && info && renderOwnedFoot(),
+
+        !owner && info?.cleaned && info.landing && h('div', { className: 'asub-wtv-say' }, landingSentence(info.landing, ''), '临时文件夹已清理。'),
+
+        !owner && !store.hostScoped && !confirmCopy && info && !info.cleaned && h(R.Fragment, null,
           canLand && applyDirty > 0 && !blockedByOverlap && h('label', { className: 'asub-wtv-check' },
             h('input', { type: 'checkbox', checked: allowDirty, onChange: e => setAllowDirty(e.target.checked) }),
             `允许在含 ${applyDirty} 个额外未提交改动的源工作区应用补丁`

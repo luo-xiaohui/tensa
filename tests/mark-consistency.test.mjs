@@ -167,28 +167,22 @@ test('compact and wide web views never show duplicate brand marks simultaneously
 
   const mediaBlocks = extractMediaBlocks(webCss);
   const hideBarBlock = mediaBlocks.find(b => /\.bar\s+\.brand\s*\{[^}]*display:\s*none/.test(b.body));
-  const hidePrefWideBlock = mediaBlocks.find(b => /^width >\s*\d+px$/.test(b.condition) && /\.pref-head\s+\.asub-mark\s*\{[^}]*display:\s*none/.test(b.body));
-  const hidePrefTinyBlock = mediaBlocks.find(b => /^max-width:\s*\d+px$/.test(b.condition) && /\.pref-head\s+\.asub-mark\s*\{[^}]*display:\s*none/.test(b.body));
+  const hidePrefWideBlock = mediaBlocks.find(b => /^width >\s*\d+px$/.test(b.condition) && /\.pref-version\s+\.asub-mark\s*\{[^}]*display:\s*none/.test(b.body));
 
   assert.ok(hideBarBlock, 'hides .bar .brand on compact widths');
-  assert.ok(hidePrefWideBlock, 'hides .pref-head .asub-mark on wide widths');
-  assert.ok(hidePrefTinyBlock, 'hides .pref-head .asub-mark on ultra-narrow widths');
+  assert.ok(hidePrefWideBlock, 'hides .pref-version .asub-mark on wide widths');
 
   const barMax = Number(hideBarBlock.condition.match(/max-width:\s*(\d+)px/)[1]);
   const prefMin = Number(hidePrefWideBlock.condition.match(/width >\s*(\d+)px/)[1]);
-  const prefTinyMax = Number(hidePrefTinyBlock.condition.match(/max-width:\s*(\d+)px/)[1]);
   assert.equal(barMax, 700);
   assert.equal(prefMin, 700);
-  assert.equal(prefTinyMax, 280);
 
   for (const width of [240, 280, 304, 375, 560, 700, 700.5, 701, 960, 1280]) {
     const barBrandVisible = !(width <= barMax);
-    const prefMarkVisible = !(width > prefMin) && !(width <= prefTinyMax);
+    const prefMarkVisible = !(width > prefMin);
     const visibleCount = Number(barBrandVisible) + Number(prefMarkVisible);
     assert.ok(visibleCount <= 1, `width ${width}px must not show duplicate marks (got ${visibleCount})`);
-    if (width > prefTinyMax) {
-      assert.equal(visibleCount, 1, `width ${width}px should show exactly one brand mark`);
-    }
+    assert.equal(visibleCount, 1, `width ${width}px should show exactly one brand mark`);
   }
 });
 

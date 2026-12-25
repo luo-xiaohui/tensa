@@ -86,7 +86,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 #app .asub-traffic-light{margin-block:-3px 2px}
 
 /* Top navigation bar — minimalist macOS wordmark & lightweight controls */
-.bar,.brand,.tabs,.pref-head,.shade strong,.rail-title{display:flex;align-items:center}
+.bar,.brand,.tabs,.shade strong,.rail-title{display:flex;align-items:center}
 .bar{
   min-height:var(--bar-h);
   padding:0 20px;
@@ -201,42 +201,6 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   opacity:.9;
 }
 .connection[data-online=false]:before{background:var(--warning)}
-.asub-embedded-scope{
-  margin-left:auto;
-  display:inline-flex;
-  align-items:center;
-  gap:2px;
-  padding:2px;
-  border-radius:8px;
-  background:var(--secondary);
-  border:1px solid var(--asub-hairline);
-  flex:none;
-}
-#app .bar .asub-embedded-scope button{
-  height:24px;
-  min-height:24px;
-  padding:0 8px;
-  border:0;
-  border-radius:6px;
-  background:transparent;
-  font-size:12px;
-  font-weight:500;
-  color:var(--muted-foreground);
-}
-#app .bar .asub-embedded-scope button:hover:not(:disabled){
-  background:transparent;
-  border-color:transparent;
-  color:var(--foreground);
-}
-#app .bar .asub-embedded-scope button[aria-pressed="true"]{
-  background:light-dark(var(--card),#34343a);
-  color:var(--foreground);
-  box-shadow:var(--asub-shadow-sm);
-}
-#app .bar .asub-embedded-scope button:focus-visible{
-  outline:none;
-  box-shadow:inset 0 0 0 1px var(--border-strong);
-}
 
 #app :is(.bar,.shade,.preferences,.locked,.receipts,.web-help,.alert-banner,.asub-ws-header) :focus-visible,
 #app .bar .tabs button:focus-visible,
@@ -547,21 +511,32 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 #app .asub-readonly-open-btn{color:var(--foreground)}
 
 #app .asub-settings-sec,#app .asub-advanced-details{scroll-margin-top:20px}
-#app .health-label{display:inline-flex;align-items:center;gap:6px;color:var(--warning);font-weight:550}
-#app .health-label[data-ready=true]{color:var(--success)}
-#app .health-label .asub-status-dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:none;background:currentColor}
 
 /* Embedded panel read-only settings */
 .panel-settings{overflow:auto;background:var(--rail)}
-.preferences{max-width:740px;margin:0 auto;padding:20px 22px 32px}
-.pref-head{justify-content:space-between;gap:12px}
-.pref-head h2{font-size:16px;font-weight:600;letter-spacing:-.01em;margin:0}
-.preferences :is(p,small,summary),.preferences [role=status]{
-  font-size:12.5px;
-  line-height:1.6;
-  color:var(--muted-foreground);
-  margin:8px 0 14px;
-}
+.preferences{max-width:560px;margin:0 auto;padding:12px 14px 24px}
+.preferences p{margin:8px 0;font-size:12.5px;line-height:1.6;color:var(--muted-foreground)}
+.pref-open,.pref-title,.pref-version{display:flex;align-items:center;gap:8px;min-width:0}
+.pref-open{justify-content:space-between;flex-wrap:wrap;font-size:12.5px;color:var(--muted-foreground)}
+#app .pref-open .utility{height:28px;padding:0 11px;font-size:12.5px}
+.pref-title{justify-content:space-between;height:26px;margin:12px 2px 4px 8px}
+.pref-title h2{margin:0;font-size:12px;font-weight:600;color:var(--muted-foreground)}
+.pref-refresh{display:grid;place-items:center;width:24px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted-foreground);cursor:pointer}
+.pref-refresh:hover{background:var(--hover);color:var(--foreground)}
+.pref-card{margin:0;padding:0 12px;list-style:none;border:1px solid var(--border);border-radius:11px;background:var(--card)}
+.pref-card>*+*{border-top:1px solid var(--hairline)}
+/* Name and state on the first line, what a new task gets on the second, like a row of the session list. */
+.pref-backends li{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:2px 8px;padding:9px 0}
+.pref-backends .asub-backend-dot{width:6px;height:6px;box-shadow:none}
+.pref-backends strong{font-size:13px;font-weight:550;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pref-backends small span{white-space:nowrap}
+.pref-backends small span:not(:last-child)::after{content:' ·'}
+.pref-backends small{display:flex;flex-wrap:wrap;column-gap:4px;grid-column:2/-1;font-size:11.5px;line-height:16px;color:var(--muted-foreground);overflow-wrap:anywhere}
+.pref-backends [data-off] :is(strong,.asub-backend-dot){opacity:.55}
+.pref-state{display:inline-flex;align-items:center;gap:5px;max-width:150px;font-size:11.5px;color:var(--muted-foreground)}
+.pref-state .asub-status-dot{width:5px;height:5px;border-radius:50%;flex:none;background:var(--success)}
+.pref-state[data-ready=false]{color:var(--warning)}
+.pref-state[data-ready=false] .asub-status-dot{background:currentColor}
 .preferences summary,.settings-gate summary,.locked summary,.web-details>summary{
   list-style:none;
   display:flex;
@@ -579,54 +554,18 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 }
 details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--foreground)}
 @media(prefers-reduced-motion:reduce){.web-details-chevron{transition:none}}
-.preferences details{border-top:1px solid var(--hairline);padding:6px 0}
-.preferences details[open]{padding-bottom:10px}
-.preferences details .web-copy-row,.settings-gate details .web-copy-row{margin-top:8px}
-.pref-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.pref-grid article,.preferences dl{
-  background:var(--card);
-  border:1px solid var(--border);
-  border-radius:11px;
-  padding:14px 15px;
-}
-.pref-grid article{display:grid;gap:6px;overflow-wrap:anywhere}
-.pref-grid strong{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600}
-.pref-grid span,.pref-grid small{font-size:12px;color:var(--muted-foreground);margin:0}
-.preferences dl{padding:0 15px;margin:14px 0}
-.preferences dl div{
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  gap:8px;
-  padding:11px 0;
-  font-size:13px;
-}
-.preferences dl div+div{border-top:1px solid var(--hairline)}
+.preferences .web-details{margin:14px 0 6px}
+.preferences summary{font-size:12.5px}
+.settings-gate details .web-copy-row{margin-top:8px}
+.preferences .web-copy-row{margin:6px 0 10px}
+.preferences dl div{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;font-size:12.5px}
 .preferences dt{color:var(--muted-foreground)}
-.preferences dd{font-weight:550;margin:0;color:var(--foreground)}
+.preferences dd{margin:0;font-weight:500;color:var(--foreground)}
+.pref-version{margin-top:10px;padding-top:10px;border-top:1px solid var(--hairline)}
+.pref-version>.asub-release{flex:1}
+/* The bar shows the mark itself when it is wide. */
+@media(width > 700px){.pref-version .asub-mark{display:none}}
 
-.launcher-row,.launcher-row span{display:flex;align-items:center;gap:6px}
-.launcher-row{
-  justify-content:space-between;
-  gap:12px;
-  flex-wrap:wrap;
-  margin:14px 0 8px;
-  padding:11px 14px;
-  border:1px solid var(--border);
-  background:var(--card);
-  border-radius:11px;
-}
-.launcher-row span{font-size:12.5px;font-weight:500;flex-wrap:wrap;color:var(--foreground)}
-.launcher-row kbd{
-  display:inline-block;
-  background:var(--rail);
-  border:1px solid var(--border);
-  padding:1px 6px;
-  border-radius:5px;
-  font-family:inherit;
-  font-size:11.5px;
-  font-weight:550;
-}
 
 /* Entry & auth gates (settings-gate / locked) */
 .locked{
@@ -694,7 +633,6 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
   #app .bar button{padding:0 10px}
   #app .asub-setting-row{flex-wrap:wrap}
   #app .asub-settings-sec-desc{display:none}
-  .preferences{padding:16px 14px 26px}
 }
 @media(max-width:560px){
   .bar{gap:6px;padding:6px 10px}
@@ -710,25 +648,27 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
   #app .asub-setting-ctrl{max-width:100%;flex-wrap:wrap}
   #app .asub-field{max-width:100%}
 }
-@media(max-width:458px){
-  .pref-grid{gap:8px}
-  .pref-grid article{padding:12px;font-size:12.5px}
-}
-@media(max-width:390px){
-  .pref-grid{grid-template-columns:1fr}
-}
 
-/* Keep the host panel toolbar on one line, even inside a narrow split view. */
-.bar[data-embedded=true]{flex-wrap:nowrap}
-.bar[data-embedded=true] .connection{min-width:0;overflow:hidden}
-@media(max-width:340px){
-  .bar[data-embedded=true]{padding-inline:6px;gap:3px}
-  #app .bar[data-embedded=true] .tabs button{padding-inline:7px}
-  .bar[data-embedded=true] .tabs{gap:1px}
-}
-@media(max-width:270px){
-  .bar[data-embedded=true] .connection[data-online=true]{width:6px;gap:0}
-}
+/* Host panel: one slim line above the list, with the words of the list and no frames. An open session has its own head. */
+#app .bar[data-embedded=true]{flex-wrap:nowrap;gap:2px;min-height:40px;padding:0 9px 0 20px}
+#app .bar[data-embedded=true] button{min-height:0;padding:0;border:0;background:none;color:var(--muted-foreground);font-size:13px}
+#app .bar[data-embedded=true] button:hover{color:var(--foreground)}
+#app .bar[data-embedded=true] button:focus-visible{outline:none;box-shadow:var(--asub-ring)}
+.asub-embedded-scope{display:flex;gap:14px}
+#app .bar .asub-embedded-scope button{height:26px;border-radius:5px;font-weight:500}
+#app .bar .asub-embedded-scope button[aria-pressed=true]{color:var(--foreground);font-weight:600}
+#app .bar[data-embedded=true] .bar-back{gap:5px;height:26px;margin-left:-10px;color:var(--foreground);font-weight:600}
+#app .bar .bar-icon{width:28px;height:26px;border-radius:7px}
+#app .bar .bar-icon:is(:hover,[aria-expanded=true]){background:var(--hover);color:var(--foreground)}
+#app .bar .asub-more-menu{width:156px}
+#app .bar[data-embedded=true] .asub-more-item{justify-content:flex-start;height:auto;min-height:28px;padding:4px 8px;color:var(--foreground);font-size:12px}
+#app .bar[data-embedded=true] .asub-more-item:hover{background:var(--hover)}
+.bar-gap{flex:1}
+.bar[data-embedded=true] .connection{margin-left:0;min-width:0;overflow:hidden}
+/* Everything in the list starts under the first word above it, and the right edges meet the ⋯. */
+.bar[data-embedded=true]~.view .asub-hist-side{--asub-list-top:6px}
+#app .bar[data-embedded=true]~.view .asub-ws[data-home=list] .asub-hist-side{scrollbar-gutter:auto}
+#app .bar[data-embedded=true]~.view .asub-ws[data-home=list] .asub-hist-row .asub-ov-row{padding-inline:8px 6px}
 
 .shade .run-directory{display:grid;min-width:0;gap:5px}
 .shade .directory-row{display:flex;gap:7px;align-items:stretch;min-width:0}
@@ -736,9 +676,6 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
 .shade .directory-row input::placeholder{color:var(--muted-foreground)}
 @media(max-width:390px){#app .shade .pick-directory,#app .asub-cwd-pick{padding-inline:7px}.shade .directory-row input,.cwd-row input{padding-inline:7px}}
 
-.pref-head h2{display:flex;align-items:center;gap:7px}
-@media(width > 700px){.pref-head .asub-mark{display:none}}
-@media(max-width:280px){.pref-head .asub-mark{display:none}}
 
 /* Shared NewRunDialog compact layout & fixes */
 .asub-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:8px}

@@ -1,7 +1,7 @@
 import {App} from '@modelcontextprotocol/ext-apps';
 import {PLUGIN_VERSION} from '../../shared/release.mjs';
 const app=new App({name:'tensa',title:'Tensa',version:PLUGIN_VERSION},{},{autoResize:false});
-import {applyTheme, capabilities, createPanelCall, panelDisplay, panelFailure, requestLocalSettings} from './panel-api.mjs';
+import {applyTheme, capabilities, createPanelCall, markPanel, panelDisplay, panelFailure, requestLocalSettings} from './panel-api.mjs';
 
 const ACTIVE_RUN_STATUSES=new Set(['queued','starting','running','cancelling','cancel_unconfirmed']);
 const POLL_ACTIVE_SELECTED_MS=2000;
@@ -11,7 +11,8 @@ const POLL_BACKOFF_CAP_MS=30000;
 const MAX_SYNC_CONCURRENCY=2;
 const CONTEXT_META_KEY='tensa/context';
 const LEGACY_CONTEXT_META_KEY='agy-subagents/context';
-const FIRST_POLL_BINDING_WAIT_MS=450;
+const FIRST_POLL_BINDING_WAIT_MS=1500;
+const COMPLETE_LIST_MS=50;
 const FLEXIBLE_PANEL_HEIGHT=520;
 const COMPACT_HEIGHT_THRESHOLD=280;
 
@@ -19,6 +20,7 @@ let hostBinding={hostKind:'',hostConversationId:'',bound:false,ready:false};
 let bindingFromToolResult=false;
 const bindingListeners=new Set();
 let bindingReadyResolvers=[];
+let bindingWaitOver=false;
 
 function normalizeHostBinding(raw){
   const hostKind=typeof raw?.hostKind==='string'?raw.hostKind.trim():'';
@@ -76,6 +78,12 @@ export function applyHostBindingHint(hint){
     }
     return {...hostBinding};
   }
+  if(!parsed.bound && !hostBinding.ready && !bindingWaitOver){
+    // "Unknown" is no answer yet: the tool result that names the conversation may still be on its way.
+    // Taking it for one would show the sessions of all conversations for a moment.
+    hostBinding={...hostBinding,hostKind:parsed.hostKind || hostBinding.hostKind};
+    return {...hostBinding};
+  }
   const changed=hostBinding.hostKind!==parsed.hostKind
     || hostBinding.hostConversationId!==parsed.hostConversationId
     || hostBinding.bound!==parsed.bound
@@ -108,7 +116,11 @@ function waitForInitialBinding(timeoutMs=FIRST_POLL_BINDING_WAIT_MS){
       resolve();
     };
     bindingReadyResolvers.push(done);
-    timer=setTimeout(done,timeoutMs);
+    timer=setTimeout(()=>{
+      bindingWaitOver=true;
+      if(!hostBinding.ready){hostBinding={...hostBinding,ready:true};emitHostBinding();}
+      done();
+    },timeoutMs);
   });
 }
 
@@ -275,6 +287,7 @@ export async function connect(hostApp=app){
     return {};
   };
   hostApp.ontoolinput=()=>{};
+  markPanel('scriptMs');
   hostApp.ontoolresult=result=>{
     applyToolResultBinding(result);
   };
@@ -287,6 +300,7 @@ export async function connect(hostApp=app){
     await Promise.race([hostApp.connect(),new Promise((_,reject)=>{
       timer=setTimeout(()=>reject(Error('宿主连接超时。')),10000);
     })]);
+    markPanel('connectedMs');
     const ctx=hostApp.getHostContext?.();
     if(typeof document!=='undefined')applyTheme(document.documentElement,ctx);
     const caps=capabilities(hostApp);
@@ -308,7 +322,7 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
     }
   });
   let state;
-  let busy=false, stopped=false;
+  let busy=false, stopped=false, asked=false, incomplete=false;
   let pollTimer=null;
   let consecutiveFailures=0;
   const previous=new Map();
@@ -317,7 +331,9 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
     if(stopped)return;
     clearTimeout(pollTimer);
     const activeSessionId=store.state.fullPageSessionId || store.state.auxSessionId || '';
-    const delay=computePollDelay({
+    const soon=incomplete && !consecutiveFailures;
+    incomplete=false;
+    const delay=soon ? COMPLETE_LIST_MS : computePollDelay({
       sessions:store.state.sessions,
       details:store.state.details,
       activeSessionId,
@@ -328,15 +344,20 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
 
   async function poll(){
     if(stopped||busy)return;
-    if(typeof document!=='undefined' && document.hidden){
+    const hidden=typeof document!=='undefined' && document.hidden===true;
+    // The first list is worth reading before the host shows the panel, so that it appears filled.
+    if(hidden && asked){
       scheduleNext();
       return;
     }
+    if(!asked)markPanel(hidden?'hiddenListMs':'listMs');
+    asked=true;
     busy=true;
     let listing=true;
     try{
-      await store.refreshSessions();
+      incomplete=(await store.refreshSessions())?.partial===true;
       if(stopped)return;
+      markPanel('listedMs');
       listing=false;
       consecutiveFailures=0;
       onListAccess(true);
@@ -381,7 +402,8 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
   const initialBindingPromise=(()=>{
     if(initialBindingDone)return Promise.resolve();
     if(capabilities(app).read){
-      void panelCall('panel.preferences',{}).then(pref=>{
+      void panelCall('panel.preferences',{quick:true,start:true}).then(pref=>{
+        markPanel('firstReadMs');
         if(stopped || !pref || typeof pref!=='object')return;
         if('hostConversationId' in pref || 'bound' in pref || 'hostKind' in pref){
           applyHostBindingHint({
@@ -439,6 +461,7 @@ export const pickDirectory=async()=>({path:''});
 export function _resetPanelStateForTest(){
   hostBinding={hostKind:'',hostConversationId:'',bound:false,ready:false};
   bindingFromToolResult=false;
+  bindingWaitOver=false;
   bindingListeners.clear();
   flushBindingWaiters();
   mergedHostContext={};

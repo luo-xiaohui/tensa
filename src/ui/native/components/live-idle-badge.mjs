@@ -1,5 +1,17 @@
 import { formatIdleBadge } from '../../shared/attention-inbox.mjs';
 
+/** How long a running row has been quiet: the live clock, else its newest known sign of activity. */
+export function sessionIdleMs(session, store) {
+  const live = store.liveIdleMs?.(session.latestRunId);
+  const reported = Number(session.latestEventAt) || 0;
+  if (Number.isFinite(live)) return reported ? Math.min(live, Math.max(0, Date.now() - reported)) : live;
+  // Antigravity's own summary stands still while its subagent works, so it says nothing about silence.
+  if (session.nativeHost === 'antigravity' && !reported) return null;
+  const at = Math.max(...[session.latestEventAt, session.updatedAt, session.latestStartedAt]
+    .map(value => Number(value) || 0));
+  return at > 0 ? Math.max(0, Date.now() - at) : null;
+}
+
 // Each running row owns its clock. A live event may reset the clock without changing the summary.
 export function createLiveIdleBadge({ UI, store }) {
   const { R, h } = UI;
@@ -10,16 +22,7 @@ export function createLiveIdleBadge({ UI, store }) {
       timer?.unref?.();
       return () => clearInterval(timer);
     }, []);
-    const live = store.liveIdleMs?.(session.latestRunId);
-    const updated = Number(session.updatedAt || 0);
-    const started = Number(session.latestStartedAt || 0);
-    const fallbackAt = Math.max(
-      Number.isFinite(updated) && updated > 0 ? updated : 0,
-      Number.isFinite(started) && started > 0 ? started : 0
-    );
-    const idleMs = Number.isFinite(live) ? live
-      : fallbackAt > 0 ? Math.max(0, Date.now() - fallbackAt) : null;
-    const badge = formatIdleBadge(idleMs, session.backend);
+    const badge = formatIdleBadge(sessionIdleMs(session, store), session.backend);
     return badge && h('span', { className: 'asub-idle-pill', 'data-tone': badge.tone }, badge.text);
   };
 }

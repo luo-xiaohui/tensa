@@ -97,7 +97,7 @@ test('70 rows: a 50-row sweep covers the first 60-row refresh and all later snap
   assert.deepEqual(Object.keys(saved.A), ['cutoff']);
   assert.ok(saved.A.cutoff >= before);
   assert.deepEqual(saved.B, { cutoff: 200 });
-  assert.equal(textOf(toggle(overview())), '全部历史');
+  assert.equal(textOf(toggle(overview())), '显示历史');
   assert.equal(byClass(overview(), 'asub-ov-list').length, 0);
   adapter.id = 'B';
   assert.equal(overview(), null, 'swept unread rows stay hidden while the previous snapshot is still loaded');
@@ -111,9 +111,9 @@ test('70 rows: a 50-row sweep covers the first 60-row refresh and all later snap
   assert.deepEqual(titles(overview()), [], 'first render, before effects');
   flushEffects();
   assert.deepEqual(titles(overview()), []);
-  assert.equal(textOf(toggle(overview())), '全部历史');
-  assert.equal(toggle(overview()).props['aria-pressed'], false);
-  assert.equal(toggle(overview()).props.title, '显示本主对话全部历史子智能体（含已清扫的 60 条）');
+  assert.equal(textOf(toggle(overview())), '显示历史');
+  assert.equal(toggle(overview()).props['aria-expanded'], false);
+  assert.equal(toggle(overview()).props.title, '显示本对话的全部会话，包括收起的 60 个');
   store.request = async (method, params) => {
     if (method === 'sessions.list' && params.history && params.conversationId === 'A') {
       if (params.cursor === 'page2') return { sessions: rows.slice(60, 70), nextCursor: '' };
@@ -123,9 +123,9 @@ test('70 rows: a 50-row sweep covers the first 60-row refresh and all later snap
   };
   toggle(overview()).props.onClick();
   assert.deepEqual(titles(overview()), rows.slice(0, 60).map(s => s.title));
-  assert.equal(textOf(toggle(overview())), '收起历史');
-  assert.equal(toggle(overview()).props.title, '收起已清扫的历史子智能体');
-  assert.equal(toggle(overview()).props['aria-pressed'], true);
+  assert.equal(textOf(toggle(overview())), '收起');
+  assert.equal(toggle(overview()).props.title, '收起历史会话');
+  assert.equal(toggle(overview()).props['aria-expanded'], true);
   assert.equal(byId(overview(), 'agysub-overview-open-conv'), null);
   flushEffects();
   await new Promise(resolve => setImmediate(resolve));
@@ -140,7 +140,7 @@ test('70 rows: a 50-row sweep covers the first 60-row refresh and all later snap
   for (const size of [50, 60, 70]) {
     store.handlePush({ kind: 'snapshot', conversationId: 'A', sessions: rows.slice(0, size) });
     assert.deepEqual(titles(overview()), []);
-    assert.equal(textOf(toggle(overview())), '全部历史');
+    assert.equal(textOf(toggle(overview())), '显示历史');
   }
   assert.deepEqual(JSON.parse(data.get(CLEARED)), saved);
 });
@@ -157,7 +157,7 @@ test('legacy sweep survives reload, keeps active approvals and running rows, mig
   broom(overview()).props.onClick();
   assert.deepEqual(titles(overview()), ['approval', 'running']);
   assert.equal(broom(overview()), null);
-  assert.equal(textOf(toggle(overview())), '全部历史');
+  assert.equal(textOf(toggle(overview())), '显示历史');
   const cutoff = JSON.parse(data.get(CLEARED)).A.cutoff;
   assert.ok(cutoff > 0);
   toggle(overview()).props.onClick();
@@ -165,20 +165,20 @@ test('legacy sweep survives reload, keeps active approvals and running rows, mig
   store.state.sessions = [...rows, row('next', 'A', 'failed', cutoff + 60000)];
   broom(overview()).props.onClick();
   assert.equal(JSON.parse(data.get(CLEARED)).A.cutoff, cutoff + 60000);
-  assert.equal(textOf(toggle(overview())), '全部历史');
+  assert.equal(textOf(toggle(overview())), '显示历史');
   toggle(overview()).props.onClick();
   data.set(CLEARED, JSON.stringify({ A: { cutoff }, B: { cutoff: 100 } }));
   adapter.id = 'B';
   store.state.sessions = [row('b', 'B')];
   assert.deepEqual(titles(overview()), [], 'switch reads new storage before the first paint');
   flushEffects();
-  assert.equal(textOf(toggle(overview())), '全部历史');
+  assert.equal(textOf(toggle(overview())), '显示历史');
   adapter.id = 'A';
   store.state.sessions = rows;
   overview();
   flushEffects();
   assert.deepEqual(titles(overview()), ['approval', 'running']);
-  assert.equal(toggle(overview()).props['aria-pressed'], false);
+  assert.equal(toggle(overview()).props['aria-expanded'], false);
 });
 
 function database(t) {
@@ -456,7 +456,7 @@ test('non-sweepable cancel_unconfirmed and hasActiveRun rows stay visible after 
   flushEffects();
   broom(overview()).props.onClick();
   assert.deepEqual(titles(overview()), ['activeFlag', 'unconfirmed', 'latestUnconfirmed']);
-  assert.equal(textOf(toggle(overview())), '全部历史');
+  assert.equal(textOf(toggle(overview())), '显示历史');
 });
 
 test('remote UiRpcRouter sessions.list attaches conversationTitle', async t => {

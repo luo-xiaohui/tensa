@@ -163,6 +163,46 @@ test('Codex rejects sibling paths and symlink escapes; damaged, missing and infl
   assert.deepEqual(native.list().sessions, []);
 });
 
+test('a built-in subagent of Antigravity is as fresh as its conversation files, not as its summary', context => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const { homeDir, paths } = fixture(context);
+  let time = epoch, pushes = 0;
+  const native = createHostNativeSubagents({ homeDir, paths, now: () => time, onScanComplete: () => { pushes += 1; } });
+  context.after(() => native.close());
+  const home = join(homeDir, '.gemini', 'antigravity');
+  const touch = (file, at) => { write(file, 'x'); utimesSync(file, at / 1000, at / 1000); };
+  const transcript = id => join(home, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  // The host still shows the time of the last finished step.
+  native.reportAntigravity('conv', ['busy', 'unseen'].map(id => ({ id, status: 'running', stepCount: 3, updatedAt: epoch })));
+  const row = id => native.list({ ownerKey: '' }).sessions.find(item => item.nativeId === id);
+  assert.equal('latestEventAt' in row('busy'), false, 'nothing is known without a file');
+  time += 46 * 60_000;
+  touch(transcript('busy'), time - 60_000);
+  touch(join(home, 'conversations', 'busy.db-wal'), time - 20_000);
+  assert.equal(row('busy').status, 'running');
+  assert.equal(row('busy').latestEventAt, time - 20_000);
+  write(join(home, 'conversations', 'busy.db-wal'), '');
+  assert.equal(row('busy').latestEventAt, time - 60_000, 'opening a conversation is not activity');
+  assert.equal(row('busy').updatedAt, epoch);
+  assert.equal(row('unseen').status, 'completed', 'no sign of life for longer than fifteen minutes');
+
+  context.mock.timers.tick(30_000);
+  pushes = 0;
+  context.mock.timers.tick(30_000);
+  assert.equal(pushes, 0, 'nothing moved');
+  touch(transcript('busy'), time);
+  context.mock.timers.tick(30_000);
+  assert.equal(pushes, 1, 'pages hear about it although Antigravity reported nothing');
+  time += 10 * 60_000;
+  assert.equal(row('busy').status, 'running', 'ten quiet minutes are no end');
+  time += 6 * 60_000;
+  context.mock.timers.tick(30_000);
+  assert.equal(pushes, 2);
+  assert.equal(row('busy').status, 'completed');
+  context.mock.timers.tick(90_000);
+  assert.equal(pushes, 2, 'and the watch ends with the last running one');
+});
+
 test('Antigravity filters reports, persists sanitized metadata, reads transcript and rejects escaping symlinks', context => {
   const { native, homeDir, paths, options } = fixture(context);
   const items = [{ id: 'cascade', subagentSpec: { role: 'writer' }, title: secret, model: 'model', status: 'running', stepCount: 7 },

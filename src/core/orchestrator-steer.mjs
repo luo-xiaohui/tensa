@@ -286,6 +286,24 @@ export async function dispatchFollowUp(orch, {
   }
 }
 
+/** Takes one queued follow-up back. An item that was already sent stays sent and is reported as such. */
+export async function cancelOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision }) {
+  if (typeof sessionId !== 'string' || !sessionId.trim() || typeof queueItemId !== 'string' || !queueItemId.trim()) {
+    throw Object.assign(new Error('A sessionId and queueItemId are required to take a queued follow-up back.'), { code: 'invalid-follow-up' });
+  }
+  const { cancelled, remainingCount } = await orch.cancelQueuedFollowUp({ sessionId: sessionId.trim(), itemId: queueItemId.trim(), expectedRevision });
+  return { sessionId: sessionId.trim(), cancelled, remainingCount };
+}
+
+/** Lets a queue continue that a stop has paused. One resume releases every item the same stop held back. */
+export async function resumeOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision }) {
+  if (typeof sessionId !== 'string' || !sessionId.trim() || typeof queueItemId !== 'string' || !queueItemId.trim()) {
+    throw Object.assign(new Error('A sessionId and queueItemId are required to resume a queued follow-up.'), { code: 'invalid-follow-up' });
+  }
+  await orch.retryQueuedFollowUp({ sessionId: sessionId.trim(), itemId: queueItemId.trim(), expectedRevision });
+  return { ok: true, sessionId: sessionId.trim(), resumed: true };
+}
+
 export async function enqueue(orch, {
   sessionId,
   prompt,
@@ -306,8 +324,9 @@ export async function enqueue(orch, {
   if (commandId) {
     const existing = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId });
     if (existing?.runId) return { sessionId, runId: existing.runId, deduplicated: true, queued: existing };
-    checkExpectedRun(orch, sessionId, expectedRunId);
+    // Already queued is the answer, also when the run it was sent under has ended since.
     if (existing) return { sessionId, queued: existing };
+    checkExpectedRun(orch, sessionId, expectedRunId);
   }
   const session = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
   const release = await orch._reserve('enqueue', { sessionId, prompt: text, ownerKey: sessionOwnerKey(session || {}) });
@@ -586,7 +605,18 @@ export async function updateQueuedFollowUp(orch, { sessionId, itemId, prompt, ex
 
 export async function retryQueuedFollowUp(orch, { sessionId, itemId, expectedRevision }) {
   if (orch.stopping) throw Object.assign(new Error('Daemon is shutting down.'), { code: 'daemon-stopping' });
-  const queued = await orch.db.call('retryQueuedFollowUp', { sessionId, itemId, expectedRevision, revision: randomUUID() });
+  // Continued while the stopped run is still ending: that end must not pause it again. Said before the
+  // write, because the end may be written in between.
+  const run = orch.activeRuns.get(orch.activeSessionRuns.get(sessionId));
+  const ending = run?.holdQueue ? run : null;
+  let queued;
+  if (ending) ending.holdQueue = false;
+  try {
+    queued = await orch.db.call('retryQueuedFollowUp', { sessionId, itemId, expectedRevision, revision: randomUUID() });
+  } finally {
+    // Another item was retried, or nothing was: what the user stopped stays stopped.
+    if (ending && !queued?.resumedStop) ending.holdQueue = true;
+  }
   orch.eventBus.notifyFollowUpChange(sessionId);
   orch._scheduleFollowUp(sessionId);
   return { ok: true, sessionId, queued };

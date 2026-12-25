@@ -120,7 +120,7 @@ export async function deploy(deps) {
     await switchTo(deps, record);
     const { epoch } = await deps.live();
     const gemini = deps.geminiVersion();
-    log('真实运行：新任务、续聊、贴图…');
+    log('真实运行：新任务、续聊、贴图、连接文件夹…');
     acceptance = await deps.accept();
     if (!acceptance.ok) fail('acceptance-failed', acceptance.timedOut ? '真实运行超时，没有等到全部结果。' : '真实运行没有通过。', { acceptance });
     // The epoch grows with every start, so a detour through another version is visible too.

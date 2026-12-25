@@ -2,7 +2,7 @@
   "command": "/bin/sh",
   "args": ["../../scripts/run-node.sh", "main.mjs"],
   "env": {
-    "TENSA_VERSION": "1.1.0",
+    "TENSA_VERSION": "1.1.1",
     "NODE_USE_ENV_PROXY": "0"
   },
   "restart_policy": "always",

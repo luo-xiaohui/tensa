@@ -40,7 +40,7 @@ export function suggestFolders(cwds, { home = homedir(), limit = 2 } = {}) {
 const requestText = (tag, path) => `[GD:${tag}] 用户在 Tensa 里点了“授权文件夹”。请只调用一次 client:connect_folders，请求连接这个文件夹：${JSON.stringify(path)}。`
   + '不要读写任何文件，不要使用其他工具，不要重试。用户同意或拒绝后，只回复“完成”。';
 
-const POLL_MS = 1500, START_MS = 15_000, DIALOG_MS = 45_000, ANSWER_MS = 120_000;
+const POLL_MS = 1500, START_MS = 15_000, DIALOG_MS = 45_000, ANSWER_MS = 120_000, CHOOSE_MS = 180_000, SKIP_REQUEST_MS = 30 * 60_000;
 // macOS translates the names of these folders of the home directory. The Chinese ones are known; for any other
 // language the user is told which name to expect in the dialog.
 const TRANSLATED = { Desktop: ['桌面'], Documents: ['文稿', '文档'], Downloads: ['下载'], Movies: ['影片'], Music: ['音乐'], Pictures: ['图片'], Public: ['公共'] };
@@ -60,8 +60,11 @@ const CLOSED = new Set(['gemini-window-not-found', 'gemini-not-running']);
  * The result is read back from Gemini's folder menu, never inferred from the click.
  */
 export function createFolderAuthorization({ getDriver, isBusy, validate = checkAuthorizableFolder, autoLaunch = () => true,
-  now = Date.now, sleep = delay }) {
+  account = () => '', now = Date.now, sleep = delay }) {
   let state = { phase: 'idle' }, running = null;
+  // After an account switch Gemini lacks the request tool until it is restarted, because the feature flags of the
+  // new account are not loaded before that. A miss only saves the wait for a while, and a restarted Gemini is asked again.
+  let missed = null;
   const set = patch => { state = { ...state, ...patch }; };
 
   async function findConversation(driver, tag) {
@@ -113,6 +116,9 @@ export function createFolderAuthorization({ getDriver, isBusy, validate = checkA
     const before = await check();
     if (before.authorized) return { ok: true, result: 'already-authorized' };
     if (!before.ok) return refuse(before.code, before.error || '无法读取 Gemini 的文件夹列表。');
+    const win = driver.cachedWindow;
+    const asked = `${account()}:${win?.expectedStartUs ?? win?.startUs ?? win?.pid ?? ''}`;
+    if (missed?.asked === asked && now() - missed.at < SKIP_REQUEST_MS) return chooseByHand(driver, path, activate);
 
     set({ phase: 'requesting' });
     const tag = `${randomBytes(5).toString('hex')}-${randomBytes(5).toString('hex')}`;
@@ -135,7 +141,33 @@ export function createFolderAuthorization({ getDriver, isBusy, validate = checkA
     const after = await check().catch(error => ({ ok: false, code: error?.code || 'folder-check-failed', error: error?.message }));
     if (after.authorized) return { ok: true, result: 'authorized' };
     if (!after.ok) return refuse(after.code, (after.error || '没能核实授权结果，请再点一次。') + leftover);
-    return shown ? refuse('declined', '没有授权。' + leftover) : refuse('dialog-missing', '没有看到 Gemini 的授权框，请再试一次。' + leftover);
+    if (shown) return refuse('declined', '没有授权。' + leftover);
+    if (leftover || typeof driver.openFolderPanel !== 'function') return refuse('dialog-missing', '没有看到 Gemini 的授权框，请再试一次。' + leftover);
+    missed = { asked, at: now() };
+    return chooseByHand(driver, path, activate);
+  }
+
+  /** Opens Gemini's own folder window. The user chooses and confirms there, and the result is read back. */
+  async function chooseByHand(driver, path, activate) {
+    set({ phase: 'opening' });
+    const opened = await driver.openFolderPanel({ path, autoLaunch: autoLaunch() }).catch(error => ({ ok: false, code: error?.code, error: error?.message }));
+    if (!opened?.ok) return refuse(opened?.code || 'folder-panel-missing', '没能打开 Gemini 的选文件夹窗口。请在 Gemini 输入框下面点 Folders，再点 Add new folder。');
+    set({ phase: 'choosing', preselected: opened.preselected === true });
+    await Promise.resolve(activate?.()).catch(() => {});
+    const started = now();
+    for (let gone = 0, closed = 0; gone < 2;) {
+      if (now() - started > CHOOSE_MS) return refuse('declined', '等了 3 分钟还没有选好。Gemini 的选文件夹窗口还开着，不需要时请点 Cancel。');
+      await sleep(POLL_MS);
+      const seen = await driver.folderPanelOpen({}).catch(error => ({ ok: false, code: error?.code }));
+      closed = CLOSED.has(seen?.code) ? closed + 1 : 0;
+      if (closed >= 3) return refuse('gemini-closed', 'Gemini 已关闭，授权没有完成。');
+      gone = seen?.ok && seen.open === false ? gone + 1 : 0;
+    }
+    set({ phase: 'verifying' });
+    const after = await driver.checkFolder({ path, dropFolder: true, autoLaunch: autoLaunch() }).catch(error => ({ ok: false, code: error?.code, error: error?.message }));
+    if (after.authorized) return { ok: true, result: 'authorized' };
+    if (!after.ok) return refuse(after.code || 'folder-check-failed', after.error || '没能核实授权结果，请再点一次。');
+    return refuse('declined', '没有选中这个文件夹，所以还没有授权。');
   }
 
   return {

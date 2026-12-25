@@ -27,6 +27,8 @@ const GUIDE = [
   ['gemini-active-no-focus', 'yours', WAIT, '你正在用 Gemini，所以没有切换对话。', '用完后重试。'],
   ['gemini-not-on-chat-page', 'yours', USER, 'Gemini 没有停在聊天页面。', '在 Gemini 里回到聊天页面，再重试。'],
   ['gemini-window-not-found window-thumbnail', 'yours', USER, '看不到 Gemini 的主窗口。', '打开或还原 Gemini 的主窗口，再重试。'],
+  ['composer-unverified', 'yours', USER, 'Gemini 的输入框不是空的，所以没有发送。', '看一下输入框里有没有残留的文字或空格，清掉后重试。'],
+  ['screen-locked', 'yours', USER, '电脑锁屏了，操作不了 Gemini。', '解锁后重试。'],
   ['folder-not-authorized', 'yours', USER, 'Gemini 还没有这个文件夹的权限。', '在设置的“可以访问的文件夹”里授权，再重试。'],
 
   // Gemini's window did not behave as expected
@@ -38,7 +40,7 @@ const GUIDE = [
     'Gemini 的发送按钮没有准备好。', '先看输入框里有没有残留的文字，清掉后重试。'],
   ['composer-changed composer-text-changed text-changed task-mode-lost', 'interface', USER,
     'Gemini 的输入框在操作途中变了，所以没有继续。', '看一下输入框里有没有残留的文字，清掉后重试。'],
-  ['composer-ambiguous composer-state-unknown composer-unverified composer-wrong-mode idle-unverified menu-unexpected not-new-task', 'interface', REPORT,
+  ['composer-ambiguous composer-state-unknown composer-wrong-mode idle-unverified menu-unexpected not-new-task', 'interface', REPORT,
     '没认出 Gemini 的输入框，所以没有继续。', '重试一次。仍然失败，可能是 Gemini 更新后界面变了，请反馈给 Tensa。'],
   ['model-selector-missing model-selector-disabled model-selector-ambiguous model-popover-missing model-popover-ambiguous model-popover-present popover-not-dismissed model-not-selected model-switch-unavailable model-mismatch', 'interface', USER,
     '没能切换 Gemini 的模型。', '在 Gemini 里选好模型，再把 Tensa 的模型改成“保持当前模型”后重试。'],
@@ -60,7 +62,7 @@ const GUIDE = [
     '图片没有全部贴好。', '在 Gemini 的输入框里删掉残留的图片，再重试。'],
   ['invalid-image invalid-images symlink', 'image', USER, '有图片不能用。', '确认图片在项目文件夹里，格式是 png、jpg 或 webp。'],
   ['relay-prepare-failed relay-not-connected vision-unconfirmed vision-folder-changed', 'image', USER, '图片文件夹没有准备好。', '把图片放在项目文件夹里，再重试。'],
-  ['folder-mismatch folder-present folder-cleanup-required folder-connect-unconfirmed folder-detach-unconfirmed folder-connect-failed folder-detach-failed folder-not-found folder-unconfirmed folder-ambiguous folder-menu-not-closed folder-missing folder-item-ambiguous folder-item-disabled disabled-remove folder-menu-ambiguous folder-menu-not-dismissed folder-picker-missing folder-remove-disabled dialog-not-closed', 'interface', RETRY,
+  ['folder-mismatch folder-present folder-cleanup-required folder-connect-unconfirmed folder-detach-unconfirmed folder-connect-failed folder-detach-failed folder-not-found folder-unconfirmed folder-ambiguous folder-menu-not-closed folder-missing folder-item-ambiguous folder-item-disabled disabled-remove folder-menu-ambiguous folder-menu-not-dismissed folder-picker-missing folder-panel-missing folder-remove-disabled dialog-not-closed', 'interface', RETRY,
     'Gemini 的文件夹没有连好。', '重试一次。反复出现时，在 Gemini 里新建一个空对话，去掉已选的文件夹。'],
 
   // While working

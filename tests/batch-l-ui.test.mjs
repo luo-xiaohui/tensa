@@ -292,7 +292,7 @@ test('L2-2: rpc-store syncs/filters host-native subagents and Overview handles b
     nativeBroom[0].props.onClick({ stopPropagation() {} });
     const sweptNative = hOnlyNative.render(OvOnly, {});
     assert.equal(byTestId(sweptNative, 'agysub-native-badge').length, 0, 'local sweep hides the completed host-native row immediately');
-    assert.equal(textOf(byTestId(sweptNative, 'agysub-overview-toggle-swept')[0]), '全部历史');
+    assert.equal(textOf(byTestId(sweptNative, 'agysub-overview-toggle-swept')[0]), '显示历史');
     assert.ok(!methods.includes('sessions.clearFinished'), 'Overview local sweep must never call DB archive RPC');
 
     store.state.settings = { global: { showHostNativeSubagents: false } };

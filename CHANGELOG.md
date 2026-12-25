@@ -5,6 +5,50 @@ Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/histo
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-25
+
+A faster and slimmer panel inside Claude and Codex with queued follow-ups, and stopping, switching accounts and connecting folders that can be relied on.
+
+### Changed
+- The worktree page of a session that Claude, Codex or Antigravity started is now called **改动** and is there to look at: the main agent checks and merges the changes. It says whether they are waiting, in conflict or merged, by whom, when and in which commit. Applying, merging or discarding by hand is behind **手动处理**. Merged changes can still be viewed after the worktree is gone. Sessions started in the workbench keep the old page.
+- A session opened in the panel inside Claude and Codex has one slim header instead of two bars. It is the row from the list, so opening a session looks like the row moving to the top. Diagnostics, fork, changes and the panel buttons are in its **⋯** menu.
+- The list in the panel inside Claude and Codex starts higher: one slim line with **本对话** and **全部**, a search icon and a **⋯** menu replaces two framed switches, two buttons and the search field. The list uses the full width.
+- The settings summary in the panel inside Claude and Codex fits on one screen: one list with two lines per backend instead of four cards, the same colours and Chinese effort names as everywhere else, and one place for the other ways to open the settings. The release notes no longer break version numbers and labels over two lines.
+- The tool that starts subagents is titled **派发或合并子智能体**, because merging a worktree goes through it too.
+- The panel inside Claude is called **Tensa** and has the logo, instead of a letter and “Tensa 工作台 会话与设置”.
+- The switch for cleared sessions reads **收起** and **显示历史** and no longer looks pressed. The broom is only there when it has something to clear.
+
+### Added
+- Follow-ups can be queued from the panel inside Claude and Codex while a task is running, as in the workbench. They are listed above the input, can be taken back for editing or dropped, and start when the current turn ends. The main agent can take one back too, with `operation: "enqueue_cancel"`. Stopping from the panel pauses what is queued, as in the workbench, until you press **继续**.
+- Switching accounts in Gemini Desktop ends the quota pause of the old account by itself, as it already does for Codex. The pause comes back if you switch back before it is over. Tensa only reads which of Gemini's account slots is active, never names or tokens.
+- The panel inside Claude and Codex has a broom on **需处理** too. It clears those sessions from the list like the one on the finished group, and a new run asks for attention again. The broom of the finished group no longer hides sessions that need attention.
+
+### Fixed
+- Stopping a session really stops it: a follow-up that was still on its way no longer starts afterwards, and the queue is paused in the same write that ends the task, so a restart cannot lose the pause. When a host still runs an older Tensa and the queue cannot be paused, the panel says so.
+- A follow-up whose receipt got lost is not sent a second time when you send the same text again.
+- Taking back or resuming a queued follow-up from the panel leaves it alone if it was edited elsewhere in the meantime. Taking one back returns exactly what you typed, not a copy with secrets blacked out.
+- A follow-up queued from the panel or the workbench runs with the permission shown when you sent it, even if another task changes that of the session before it starts.
+- When Tensa cannot see the full path in Gemini's folder window, it asks you to pick the folder instead of claiming that the right one is selected. A folder left behind by a failed task is only taken off in the same window. Quitting Gemini ends a waiting authorization at once.
+- After switching accounts in Gemini, the first task without a named backend already goes by the new account.
+- The panel in Claude no longer flashes sessions of other conversations while it opens. ⌘K and / open its search, and settings can be reached from an open session.
+- The changes page says when you changed the same files yourself, instead of telling you to wait for the main agent.
+- **静默** next to a running session counts from the last thing the task did. In the panel inside Claude and Codex it counted from the start of the task, so busy tasks looked stuck, and opening a session hid the label for two minutes. The built-in subagents of Antigravity had it too: Tensa went by a summary that only changes when a step ends, and also listed them as finished after five minutes. It now looks at when their conversation last wrote something.
+- Lists of sessions no longer wait for Antigravity CLI. Every list also asked `agy models` for the model names, which takes about eight seconds with 1.6.4, and was held up until Tensa gave up after four. That happened about once a minute, in the panel and in the workbench. Lists now use the names that are known and the command finishes behind them, so the models of Antigravity CLI are up to date again too.
+- The panel inside Claude and Codex opens faster. It no longer waits while Tensa checks the backends, which could take seconds, and gets its first list in one round trip through the host instead of two or three. It also reads that list when the host has not shown the panel yet, and no longer asks for it twice. Claude does not tell which conversation the panel belongs to, so there the panel picks its rows from the newest sessions.
+- Opening the workbench from the app icon no longer waits a fifth of a second for a service that is already running, and the panel for Claude and Codex is a sixth smaller. The daemon log notes how long each panel took to get ready (`panel_ready`).
+- Connecting a folder keeps Gemini in front for about a third of a second instead of one to one and a half. Every new task connects its folder through a menu, and Stage Manager moves the app of an open menu forward. Your window now comes back while the menu is still open.
+- Gemini asks before it changes files in a folder it cannot back up, for example a home folder with more than 100,000 files. Such a task now shows that it waits for you. It used to look as if it were still running.
+- The pulse around the dot of a running session is no longer cut off on the left in the session list.
+- On a busy Mac the check of the accessibility permission could run out of time and show as failed (`SIGKILL`). For the next seconds tasks also fell back to the other driver, which cannot connect folders, so Gemini read files through MCP. The check now has five seconds, and running out of time no longer counts as a missing permission.
+- After an upgrade, the panel inside Claude and Codex is replaced by the new one. Hosts kept showing the old panel until they were restarted.
+- Authorizing a folder works when Gemini does not show its request dialog. Tensa then opens Gemini's own folder window with the folder already selected where possible, and you confirm it there. The dialog is tried again after half an hour, a restart of Gemini or a change of account.
+- A stray space in Gemini's input box no longer makes every following task fail. It can land there when a menu opens while the user is typing in another app. Tensa removes blanks only.
+- A click anywhere closes a menu that Tensa has just opened in Gemini, which used to fail the task (`menu-unexpected`). Tensa now waits for a short pause in typing and clicking before it opens the folder or paste menu, and opens it again, up to three times, if it closed before anything was picked.
+- Pasting images no longer leaves Gemini in front of your work. With Stage Manager on, macOS moves the whole app forward for the paste menu. Tensa now puts your window back as soon as the menu closes, about a quarter of a second later, and leaves the order alone if you are using Gemini yourself.
+- A folder that Tensa connected for a task it could not send is taken off by the next task if the first attempt failed.
+- The header of an archived session names the app it came from instead of always saying Antigravity.
+- When the screen is locked and Gemini has no usable window, the failure says so.
+
 ## [1.1.0] - 2026-12-23
 
 A home page to start work from, rebuilt settings and usage, and Gemini Desktop that works in your folders with its own file tools.

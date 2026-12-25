@@ -403,3 +403,41 @@ test('owner runs unreferenced maintenance after two minutes and every fifteen mi
   assert.equal(calls.length, 2);
   t.mock.timers.reset();
 });
+
+test('who brought the changes in is kept, and a merge can be viewed after its worktree is gone', async t => {
+  const { repo, db, orch, seed, get, op } = await fixture(t);
+  write(await seed('merged'), 'file', 'changed\n');
+  assert.equal((await op('worktree_apply', 'merged', { worktreeMode: 'merge', cleanupAfter: true })).cleaned, true);
+  const session = await get('merged'), { landing } = await orch.inspectWorktree({ sessionId: 'merged' });
+  assert.equal(session.worktreeStatus, 'cleaned');
+  assert.deepEqual(session.worktreeLanding, landing);
+  assert.deepEqual([landing.mode, landing.by, landing.branch, landing.commit], ['merge', 'agent', 'main', git(repo, 'rev-parse', 'HEAD')]);
+  write(repo, 'later', 'x\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'later work');
+  const seen = await orch.inspectWorktree({ sessionId: 'merged' });
+  assert.deepEqual(seen.files, [{ status: 'M', path: 'file', additions: 1, deletions: 1 }], 'later commits are not part of it');
+  assert.match(seen.diffText, /-original\n\+changed/);
+  const first = await orch.inspectWorktree({ sessionId: 'merged', limit: 256 }), rest = first.nextOffset
+    ? (await orch.inspectWorktree({ sessionId: 'merged', offset: first.nextOffset, limit: 65536 })).diffText : '';
+  assert.equal(first.diffText + rest, seen.diffText);
+  const row = (await db.call('listSessions', { includeCleanedWorktree: true })).sessions.find(s => s.sessionId === 'merged');
+  assert.deepEqual(row.worktreeLanding, landing);
+
+  const orig = orch.worktrees.readMergedChanges;
+  orch.worktrees.readMergedChanges = async () => { throw new Error('gone'); };
+  assert.deepEqual((await orch.inspectWorktree({ sessionId: 'merged' })).files, [], 'a lost commit is not an error');
+  orch.worktrees.readMergedChanges = orig;
+
+  write(await seed('hand'), 'file', 'by hand\n');
+  const reviewed = await orch.inspectWorktree({ sessionId: 'hand' });
+  await orch.applyWorktree({ sessionId: 'hand', mode: 'apply', expectedSnapshotHash: reviewed.snapshotHash,
+    expectedTargetHead: reviewed.targetHead, expectedTargetRef: reviewed.targetRef, by: 'agent' });
+  const hand = await get('hand');
+  assert.deepEqual([hand.worktreeLanding.mode, hand.worktreeLanding.by, hand.worktreeLanding.commit], ['apply', 'user', '']);
+  assert.equal(hand.worktreeReview.files, 1, 'the review stays beside it');
+  // The next turn makes new changes that nobody has brought in yet.
+  await db.call('acceptRun', { session: { backend: 'codex', sessionId: 'hand', cwd: repo, permission: 'workspace-exec' },
+    run: { runId: 'run_hand2', status: 'running', permission: 'workspace-exec' }, isResume: true });
+  assert.equal((await get('hand')).worktreeLanding, null);
+});

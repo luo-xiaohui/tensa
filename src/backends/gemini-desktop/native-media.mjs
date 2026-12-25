@@ -15,6 +15,7 @@ import { parseSidebar, pickNewConversation } from './cua-ax-parsers.mjs';
 import { dispatchContext } from './desktop-runtime.mjs';
 import { abortError } from './native-helper.mjs';
 
+const LEFTOVER_MS = 30 * 60_000;
 export const PREPARE_TIMEOUT_MS = 35_000;
 export const PASTE_IMAGE_TIMEOUT_MS = 35_000;
 export const VISION_FOLDER_PROMPT_SUFFIX = ' 图片目录已连接。请直接用 Gemini 原生已连接文件夹看任务指定的图片，其他操作遵循任务书。';
@@ -181,14 +182,23 @@ export async function runNativeMediaTransaction({
     return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '目录与会话绑定路径不符。' } };
   }
 
+  // The page only shows a name, so what an earlier task left behind counts for the same window and for a while.
+  const windowKey = win => `${win?.pid}:${win?.windowId}`;
+  const leftoverIn = win => {
+    const old = runtime.leftoverFolders;
+    return old && old.window === windowKey(win) && Date.now() - old.at < LEFTOVER_MS ? old.folders : [];
+  };
+
   // Folders this task selected on the blank new-chat page. Left there, they would block every later task.
   // Filled only from the helper's receipt: without one the folder may be the user's own.
   let leftover = [], usedWindow = null;
   const dropLeftover = async err => {
     if (!leftover.length || tx.submitted || tx.submissionUnconfirmed || err?.submissionUnconfirmed || tx.pasteAttempted) return;
     // The helper only acts on an empty new-chat page whose folder matches.
-    await run('detach-folder', { ...windowTargetPayload(usedWindow), mode: 'new', folders: leftover, allowFocus: false },
-      { timeoutMs: 15_000, signal: null }).catch(() => {});
+    const res = await run('detach-folder', { ...windowTargetPayload(usedWindow), mode: 'new', folders: leftover, allowFocus: false },
+      { timeoutMs: 15_000, signal: null }).catch(() => null);
+    // If that failed too, the next new task takes the folder off once it is on the blank page.
+    runtime.leftoverFolders = res?.ok === true ? null : { folders: leftover, window: windowKey(usedWindow), at: Date.now() };
   };
 
   const transact = async st => {
@@ -232,6 +242,7 @@ export async function runNativeMediaTransaction({
         taskRoot: taskRoot || '',
         priorFolder: previous,
         connectFolder,
+        ...(mode === 'new' && leftoverIn(win).length ? { leftoverFolders: leftoverIn(win) } : {}),
         ...(candidates && !keepFolder ? { connectFolders: candidates, reselectFolder } : {}),
         requireFolder
         // Interrupting a folder selection would lose the receipt that tells whose folder is connected.
@@ -277,6 +288,7 @@ export async function runNativeMediaTransaction({
     }
 
     absorbTxState(tx, prep);
+    if (mode === 'new' && (prep?.ok || prep?.code === 'folder-not-authorized')) runtime.leftoverFolders = null;
     if (mode === 'new' && candidates && prep?.folderSelectionAttempted === true) {
       leftover = [prep.selectedFolder || prep.connectedFolder].filter(Boolean);
     }

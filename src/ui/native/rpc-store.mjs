@@ -173,6 +173,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   const detailSyncedAt = new Map(); // sessionId -> last full detail apply timestamp
   let rawBackendSessions = [];
   let localNativeSessions = [];
+  let summaryAgyModels; // the short list that comes with the sessions, to notice a new one
   const archivedNativeIds = new Set();
   let lastNativeSig = '';
   let nativeReportTimer = null;
@@ -527,6 +528,13 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   function markLive(runId) {
     if (runId) remember(runLiveAt, runId, Date.now(), LIVE_MEMO_MAX);
+  }
+
+  /** Reading old events is not activity: take the time of the newest one, not the time of reading. */
+  function markEvents(runId, events) {
+    const eventAt = Math.max(0, ...events.map(ev => Number(ev?.updatedAt || ev?.createdAt || 0) || 0));
+    if (eventAt > 0) remember(runLiveAt, runId, Math.max(runLiveAt.get(runId) || 0, eventAt), LIVE_MEMO_MAX);
+    return eventAt > 0;
   }
 
   function bumpRun(runId) {
@@ -977,7 +985,11 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
         const existingLiveAt = runLiveAt.get(nextRow.latestRunId) || 0;
         const rowUpdated = Number(nextRow.updatedAt || 0);
         const safeRowUpdated = Number.isFinite(rowUpdated) && rowUpdated > 0 ? rowUpdated : 0;
-        if (!prev || !existingLiveAt) {
+        const eventAt = Number(nextRow.latestEventAt || 0);
+        if (eventAt > 0) {
+          // The service knows when this run last did something. `updatedAt` stands still while it works.
+          remember(runLiveAt, nextRow.latestRunId, Math.max(existingLiveAt, eventAt), LIVE_MEMO_MAX);
+        } else if (!prev || !existingLiveAt) {
           const initialAt = Math.max(existingLiveAt, safeRowUpdated || now);
           remember(runLiveAt, nextRow.latestRunId, initialAt, LIVE_MEMO_MAX);
         } else {
@@ -1364,6 +1376,20 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     if (res?.capabilities && typeof res.capabilities === 'object' && !disposed && nonce === actionNonce) {
       state.capabilities = res.capabilities;
     }
+    // The models of Antigravity CLI arrive some seconds after the settings were read.
+    if (state.modelCatalog && res?.modelCatalog && !disposed && nonce === actionNonce
+        && JSON.stringify(res.modelCatalog.agy) !== JSON.stringify(summaryAgyModels)) {
+      const ids = list => JSON.stringify((list || []).map(model => model?.id));
+      const known = summaryAgyModels === undefined && ids(res.modelCatalog.agy) === ids(state.modelCatalog.agy);
+      summaryAgyModels = res.modelCatalog.agy;
+      // Only the names are taken over: settings that are being edited stay as they are.
+      if (!known) void request('settings.get', {}).then(next => {
+        if (disposed || nonce !== actionNonce || !next?.modelCatalog) return;
+        state.modelCatalog = next.modelCatalog;
+        touch('settings');
+        deliver();
+      }).catch(() => {});
+    }
     const newer = !Number.isInteger(res?.revision) || res.revision > summaryRevision;
     const sameConversation = !getConversationId || overview.conversationId === getConversationId();
     if (Array.isArray(res?.sessions) && newer && sameConversation
@@ -1423,7 +1449,9 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
         && res.session?.status !== 'cancel_unconfirmed'
       );
       if (isActiveLiveRun) {
-        if (hasNewerEvents) {
+        if (markEvents(latest.runId, latestEvents)) {
+          // The newest event says how long the run has been quiet.
+        } else if (hasNewerEvents) {
           markLive(latest.runId);
         } else if (!runLiveAt.has(latest.runId)) {
           const fallbackTs = Math.max(
@@ -1487,7 +1515,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       const isNativeRun = typeof runId === 'string' && runId.startsWith('nativerun:');
       const merged = isNativeRun ? res.events : mergeEventLists(freshEvents(runId), res.events);
       replaceRunEvents(runId, merged, { complete: true });
-      markLive(runId);
+      if (!markEvents(runId, merged) && merged.length) markLive(runId);
       pruneCaches();
       deliver();
       return merged;
@@ -1518,8 +1546,11 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       for (const ev of res.events) {
         if (mergeEvent(runId, ev)) changed += 1;
       }
-      markLive(runId);
-      if (changed) deliver();
+      // An empty answer is the sound of a run that does nothing.
+      if (changed) {
+        if (!markEvents(runId, res.events)) markLive(runId);
+        deliver();
+      }
       return changed;
     }).finally(() => {
       if (runSyncLoads.get(runId) === load) runSyncLoads.delete(runId);

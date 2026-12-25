@@ -23,6 +23,9 @@ import { statusPhaseForRunStatus } from '../../shared/status-phase.mjs';
 const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 4000;
 const MODEL_CATALOG_TTL_MS = 60_000;
+// `agy models` takes about eight seconds (1.6.4) and its answer rarely changes.
+const MODELS_TIMEOUT_MS = 20_000;
+const MODELS_FRESH_MS = 10 * 60_000;
 const STDOUT_DRAIN_MS = 250;
 const RECURSIVE_TOOL = /subagent_|tensa_core|agy-subagents(?:_core)?|^tensa(?:[:/_-]|$)/i;
 const MODEL_LIST_HEADERS = new Set(['default', 'id', 'model', 'model-id', 'model_id']);
@@ -612,11 +615,11 @@ function terminalOutcome(result, stderr, finalText, { openTools = [], waitingToo
   };
 }
 
-export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPluginRoot(), agyBin, acpReplayFactory } = {}) {
+export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPluginRoot(), agyBin, acpReplayFactory, modelsWaitMs = PROBE_TIMEOUT_MS } = {}) {
   const findBin = settings => detectAgyBin(agyBin ?? settings?.platforms?.agy?.bin ?? '');
-  const runQuery = (bin, args, settings) => execFileAsync(bin, args, {
+  const runQuery = (bin, args, settings, timeout = PROBE_TIMEOUT_MS) => execFileAsync(bin, args, {
     cwd: homedir(), env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy')), encoding: 'utf8',
-    timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 512 * 1024
+    timeout, killSignal: 'SIGKILL', maxBuffer: 512 * 1024
   });
   let modelsCache, acpCache;
   let snapshot;
@@ -660,7 +663,11 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
       };
     },
 
-    async getModels(settings, { force = false } = {}) {
+    /**
+     * `wait: false` answers at once with what is known and refreshes behind it. Otherwise a slow command
+     * is given a few seconds, and still runs to its end for the next caller.
+     */
+    async getModels(settings, { force = false, wait = true } = {}) {
       if (settings?.platforms?.agy?.enabled === false) return MODEL_CATALOG.agy;
       const bin = findBin(settings);
       if (!bin) {
@@ -668,16 +675,24 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         catalogStale = Boolean(snapshot);
         return snapshot?.models ?? MODEL_CATALOG.agy;
       }
+      const known = () => snapshot?.models ?? MODEL_CATALOG.agy;
+      const current = entry => {
+        if (!wait) return known();
+        let timer;
+        const late = new Promise(resolve => { timer = setTimeout(() => resolve(known()), modelsWaitMs); });
+        return Promise.race([entry.promise, late]).finally(() => clearTimeout(timer));
+      };
       if (modelsCache?.bin === bin && (!modelsCache.expiresAt || (!force && Date.now() < modelsCache.expiresAt))) {
-        return modelsCache.promise;
+        return current(modelsCache);
       }
       const entry = { bin, expiresAt: 0 };
       entry.promise = (async () => {
-        const result = await runQuery(bin, ['models'], settings).catch(() => null);
+        const result = await runQuery(bin, ['models'], settings, MODELS_TIMEOUT_MS).catch(() => null);
         entry.expiresAt = Date.now() + MODEL_CATALOG_TTL_MS;
         const entries = parseAgyModelsOutput(result?.stdout);
         if (entries.length) {
           const models = [AGY_DEFAULT_MODEL, ...entries];
+          entry.expiresAt = Date.now() + MODELS_FRESH_MS;
           if (modelsCache === entry) {
             snapshot = { models, updatedAt: Date.now() };
             catalogStale = false;
@@ -688,7 +703,7 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         return snapshot?.models ?? MODEL_CATALOG.agy;
       })();
       modelsCache = entry;
-      return entry.promise;
+      return current(entry);
     },
 
     async execute(ctx) {

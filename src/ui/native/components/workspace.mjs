@@ -16,13 +16,14 @@ import { useStoreSlices } from '../rpc-store.mjs';
 import { createLiveIdleBadge } from './live-idle-badge.mjs';
 import { createWorktreeInspector } from './worktree-inspector.mjs';
 import { createReceiptLedger, createWebReceiptLedger, sendWithReceipt } from '../../shared/receipt.mjs';
-import { CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore, describeHistoryStatus } from './workspace-helpers.mjs';
+import { mergingAgent, CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore, describeHistoryStatus } from './workspace-helpers.mjs';
 import { createTurnViews, turnRecoveryKind, useTurnState, useTurnRefs } from './workspace-turn.mjs';
 import { describeLiveStatus, useStreamTracking, useWorkspaceQuotes, useUsageSummary } from './workspace-stream.mjs';
 import { useQuotaRecovery, getQuotaState, isAccountResumeError } from './workspace-quota.mjs';
 import {
   createWorkspaceSidebar, groupHistory, useHistoryGroups, useHistoryKeyboard, useHistoryDrawerState, useHistoryDrawerEffects,
-  isEmbeddedSweepableRow, isEmbeddedSweptRow, readEmbeddedSweepCutoff, writeEmbeddedSweepCutoff
+  isEmbeddedSweepableRow, isEmbeddedSweptRow, readEmbeddedSweepCutoff, writeEmbeddedSweepCutoff,
+  readEmbeddedDismissed, writeEmbeddedDismissed
 } from './workspace-sidebar.mjs';
 import { createWorkspaceHeader, useDockedMenu } from './workspace-header.mjs';
 import { getBlockerQuestion } from './blocker-question-card.mjs';
@@ -72,7 +73,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
   }
 
   const { renderError, LiveElapsed, renderThinkingSeg, prepareTurns } = createTurnViews({ UI, Widgets, store });
-  const { renderHistoryToggle, renderSidebar } = createWorkspaceSidebar({ UI, store, adapter });
+  const { renderHistoryToggle, renderSidebar, renderSessionLines } = createWorkspaceSidebar({ UI, store, adapter });
   const { getSessionLabels, prepareHeader } = createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed });
   const { preparePopovers, getTurnPermission, renderComposer } = createWorkspaceComposer({
     UI, Widgets, store, adapter, LiveElapsed, renderError
@@ -160,7 +161,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     onClose,
     onToggleFullscreen,
     onOpenNewRunDraft,
-    onSelectionChange
+    onSelectionChange,
+    panelActions = [],
+    searchOpen,
+    onSearchOpen
   }) {
     const isDocked = mode === 'docked';
     const isEmbedded = Boolean(adapter?.embedded);
@@ -195,6 +199,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const embeddedSweepKey = isEmbedded ? `${embeddedHostKind || ''}:${effectiveScopeMode}:${activeConvId || ''}` : '';
     const [sweepCutoff, setSweepCutoff] = R.useState(() => (isEmbedded ? readEmbeddedSweepCutoff(embeddedSweepKey) : 0));
     const [showAllHistory, setShowAllHistory] = R.useState(false);
+    // In the workbench this covers the moment before refreshed rows carry the saved dismissal. The panel keeps it itself.
+    const [dismissed, setDismissed] = R.useState(() => (isEmbedded ? readEmbeddedDismissed() : {}));
     const prevSweepKeyRef = R.useRef(embeddedSweepKey);
     R.useEffect(() => {
       if (!isEmbedded || prevSweepKeyRef.current === embeddedSweepKey) return;
@@ -203,6 +209,11 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       setShowAllHistory(false);
     }, [isEmbedded, embeddedSweepKey]);
     const [search, setSearch] = R.useState('');
+    // The host panel folds the search field away. Folding it also ends the search, or the list would stay short for no visible reason.
+    R.useEffect(() => {
+      if (searchOpen) searchInputRef.current?.focus?.();
+      else if (searchOpen === false) setSearch('');
+    }, [searchOpen]);
     const [showArchived, setShowArchived] = R.useState(false);
     const [selectedId, setSelectedId] = R.useState(() => initialSessionId || '');
     const drawer = useHistoryDrawerState(R, { isDocked, containerWidth });
@@ -211,6 +222,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const [quotes, setQuotes] = R.useState(() => (initialSessionId ? draftStore.get(initialSessionId).quotes : []));
     const [selectionQuote, setSelectionQuote] = R.useState(null);
     const [sending, setSending] = R.useState(false);
+    const enqueueCommand = R.useRef(null);
+    const sentPrompts = R.useRef(new Map()); // item and revision -> what the user typed; the service only shows a redacted copy
     const steerCommands = R.useRef(new Map());
     const [aborting, setAborting] = R.useState(false);
     const [actionError, setActionError] = R.useState(null);
@@ -431,7 +444,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       let sweepableVisible = 0;
       const visible = [];
       for (const s of filteredSessions) {
-        const swept = isEmbeddedSweptRow(s, sweepCutoff);
+        const swept = isEmbeddedSweptRow(s, sweepCutoff, dismissed);
         if (swept) {
           sweptCount++;
           if (showAllHistory || query || showArchived) visible.push(s);
@@ -441,7 +454,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         }
       }
       return { visibleSessions: visible, canSweep: sweepableVisible > 0, sweptCount };
-    }, [isEmbedded, filteredSessions, sweepCutoff, showAllHistory, query, showArchived]);
+    }, [isEmbedded, filteredSessions, sweepCutoff, dismissed, showAllHistory, query, showArchived]);
 
     const rawSelectedRow = selectedId
       ? (allSessions.find(s => s.sessionId === selectedId) || store.state.details.get(selectedId)?.session || null)
@@ -546,6 +559,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const runs = Array.isArray(detail?.runs) ? detail.runs : [];
     const latestRun = runs[runs.length - 1] || null;
     const latestRunId = summaryRow?.latestRunId || latestRun?.runId || '';
+    // A new run may already be in the list while the detail still ends with the one before it.
+    const currentPermission = (latestRun?.runId === latestRunId && latestRun?.permission)
+      || summaryRow?.permission || session?.permission || '';
     const latestEvents = latestRun ? (store.state.runEvents.get(latestRun.runId) || detail?.latestRunEvents || []) : [];
     const currentEvents = latestRunId === latestRun?.runId
       ? latestEvents
@@ -598,12 +614,14 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     }, [selectedId, pollMs]);
     // listSessions exposes `worktreeStatus`; getSession exposes the raw `worktree` row (`status`).
     const wtStatus = summaryRow?.worktreeStatus || detail?.session?.worktree?.status || session?.worktreeStatus || '';
-    const hasWorktree = !isReadOnlyNative && Boolean(session?.worktreePath && wtStatus && wtStatus !== 'cleaned');
+    const wtLanding = (summaryRow || detail?.session || session)?.worktreeLanding || null;
+    const wtOwner = mergingAgent(session);
+    // A merge can still be looked at after its worktree is gone.
+    const hasWorktree = !isReadOnlyNative && Boolean(session?.worktreePath && wtStatus && (wtStatus !== 'cleaned' || wtLanding?.commit));
     const archived = (summaryRow || session)?.status === 'archived';
     const isCancelUnconfirmed = effectiveStatus === 'cancel_unconfirmed' || latestRun?.status === 'cancel_unconfirmed';
     const composerDisabledReason = isReadOnlyNative ? '宿主内置子智能体 · 只读观测'
       : adapter?.readOnly ? '当前宿主仅支持查看'
-      : adapter?.embedded && isRunning ? '请等待当前任务结束后再续聊'
       : wtStatus === 'cleaned' ? 'Worktree 已清理，无法续聊'
       : archived ? '该会话已归档，请先取消归档后再继续追问'
       : isCancelUnconfirmed ? '等待进程回收，暂不可发送追问' : '';
@@ -614,7 +632,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const queueTarget = item => ({ sessionId: selectedId, ...(item.itemId ? { itemId: item.itemId } : {}), expectedRevision: item.revision });
     const canEnqueueFollowUp = Boolean(store.canEnqueueFollowUp?.());
     const supportsSteer = typeof store.supportsMethod === 'function' ? store.supportsMethod('runs.steer') : true;
-    const view = { selectedId, session, latestRun, isDocked, isRunning, isReadOnlyNative, sending, composerDisabledReason };
+    const view = { selectedId, session, latestRun, currentPermission, isDocked, isRunning, isReadOnlyNative, sending, composerDisabledReason };
     const supportsClearCooldown = typeof store.supportsMethod === 'function' ? store.supportsMethod('backend.clearCooldown') : true;
     const sessionBackendHealth = session?.backend ? store.state.status?.backendHealth?.[session.backend] : null;
     const [quotaResume, setQuotaResume] = R.useState(null);
@@ -684,6 +702,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         if (!isCmdK && !isSlash) return;
         e.preventDefault();
         if (!sidebarOpen) setSidebarOpen(true);
+        onSearchOpen?.(true);
         setTimeout(() => { searchInputRef.current?.focus?.(); }, 0);
       };
       const target = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : globalThis;
@@ -789,21 +808,45 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const finalPrompt = explicitText !== undefined ? explicitText : composeWithQuotes(draft);
       if (!finalPrompt) return;
       const submittedRev = explicitText === undefined ? draftStore.getRev(targetSessionId) : undefined;
-      if (isRunning && explicitText === undefined) {
+      // The reply to a queued message can get lost. Sending the same text again asks about that very message,
+      // also after the run has ended, so it can never go out twice.
+      const signature = JSON.stringify([targetSessionId, finalPrompt]);
+      const unconfirmed = enqueueCommand.current?.signature === signature ? enqueueCommand.current : null;
+      if ((isRunning || unconfirmed) && explicitText === undefined) {
         if (canEnqueueFollowUp) {
           setSending(true);
           setActionError(null);
           try {
-            const permission = pendingPermBySession[targetSessionId];
-            const accepted = await store.enqueueFollowUp({
-              sessionId: targetSessionId, prompt: finalPrompt, commandId: globalThis.crypto.randomUUID(),
-              notifyOnComplete: effectiveWakeParent, ...(permission ? { permission } : {})
-            });
-            if (!accepted?.queued?.revision) throw new Error('守护进程未确认追问入队');
-            if (permission) clearPendingPermission(targetSessionId);
+            // The permission on screen goes along: something else may change that of the session before this starts.
+            const chosen = pendingPermBySession[targetSessionId];
+            const permission = chosen || currentPermission;
+            const command = unconfirmed || {
+              signature,
+              params: { sessionId: targetSessionId, prompt: finalPrompt, commandId: globalThis.crypto.randomUUID(),
+                notifyOnComplete: effectiveWakeParent, ...(permission ? { permission } : {}),
+                // What was meant to follow this run must not start after the user stopped it.
+                ...(latestRunId ? { expectedRunId: latestRunId } : {}) }
+            };
+            enqueueCommand.current = command;
+            const accepted = await store.enqueueFollowUp(command.params);
+            const queuedItem = accepted?.queued?.item || accepted?.queued;
+            if (!accepted?.queued?.revision && !queuedItem?.revision && !accepted?.runId) throw new Error('守护进程未确认追问入队');
+            enqueueCommand.current = null;
+            // After a lost reply this may be a version that was edited elsewhere, not what was typed here.
+            if (!unconfirmed && queuedItem?.itemId) sentPrompts.current.set(`${queuedItem.itemId}:${queuedItem.revision}`, finalPrompt);
+            if (chosen) clearPendingPermission(targetSessionId);
             clearSessionDraft(targetSessionId, submittedRev);
             return;
           } catch (err) {
+            if (err?.code === 'run-mismatch') {
+              // Only an answer that names it proves that nothing was queued.
+              enqueueCommand.current = null;
+              if (selectedIdRef.current === targetSessionId) {
+                setActionError({ code: err.code, message: '刚才那个任务已经结束，这条还没有发出。请看一下现在的进度，再发一次。' });
+              }
+              await Promise.allSettled([store.refreshSessions(), loadDetailSafe(targetSessionId)]);
+              return;
+            }
             // Fall back only when the bridge explicitly reports an unsupported endpoint.
             if (err?.code !== 'method-not-found' && !String(err?.message).startsWith('Unsupported RPC method: runs.enqueue')) {
               if (selectedIdRef.current === targetSessionId) setActionError(failAction(err, '追问入队失败'));
@@ -827,7 +870,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       setActionError(null);
       const submitting = queued && { ...queued, dispatching: true, error: null };
       if (submitting) setQueuedItem(targetSessionId, submitting);
-      const savedPerm = latestRun?.permission || session?.permission || '';
+      const savedPerm = currentPermission;
       const pendingPerm = pendingPermBySession[targetSessionId] || '';
       const passPermission = pendingPerm && pendingPerm !== savedPerm ? pendingPerm : '';
       try {
@@ -920,7 +963,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       if (!promoteQueued && !finalPrompt) return;
       if (promoteQueued && (!daemonQueue || item.dispatching)) return;
       const submittedRev = promoteQueued ? undefined : draftStore.getRev(targetSessionId);
-      const savedPerm = latestRun?.permission || session?.permission || '';
+      const savedPerm = currentPermission;
       const pendingPerm = pendingPermBySession[targetSessionId] || '';
       const passPermission = !promoteQueued && pendingPerm && pendingPerm !== savedPerm ? pendingPerm : '';
       setSending(true);
@@ -1004,7 +1047,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     async function cancelFollowUp(item, restoreToDraft = false) {
       if (queueCancelInFlightRef.current) return;
       const targetSessionId = selectedId;
-      const canceledText = String(item.text || '');
+      const canceledText = sentPrompts.current.get(`${item.itemId}:${item.revision}`) || String(item.text || '');
       if (!daemonQueue) {
         if (!localQueue || queuedBySession.get(targetSessionId) !== localQueue) return;
         setQueuedItem(targetSessionId, null);
@@ -1017,8 +1060,15 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         const res = await store.cancelQueuedFollowUp({
           ...queueTarget(item), ...(!item.itemId ? { revision: item.revision } : {})
         });
-        if (restoreToDraft && canceledText && res?.cancelled === true) {
-          restoreDraftForSession(targetSessionId, canceledText);
+        if (res?.cancelled === true) {
+          sentPrompts.current.delete(`${item.itemId}:${item.revision}`);
+          if (restoreToDraft && canceledText) restoreDraftForSession(targetSessionId, canceledText);
+          if (restoreToDraft && canceledText.includes('<redacted') && selectedIdRef.current === targetSessionId) {
+            setActionError({ code: 'prompt-redacted', message: '放回输入框的是脱敏后的内容，请补全再发。' });
+          }
+        } else if (selectedIdRef.current === targetSessionId) {
+          setActionError({ code: 'queue-changed', message: '这条追问已经发出或被改过，没有撤回。请核对最新内容。' });
+          void loadDetailSafe(targetSessionId);
         }
       } catch (err) {
         if (selectedIdRef.current === targetSessionId) setActionError(failAction(err, '取消排队追问失败'));
@@ -1038,7 +1088,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       setAborting(true);
       setActionError(null);
       try {
-        await store.request('runs.abort', { runId: latestRunId });
+        const stopped = await store.request('runs.abort', { runId: latestRunId });
+        if (stopped?.queueNotPaused) {
+          setActionError({ code: 'queue-not-paused', message: '任务已停止，但应用里连着的还是旧版 Tensa，停止时没能暂停排队的追问。如果有，可能已经开始。重启这个应用后恢复正常。' });
+        }
         await loadDetailSafe(selectedId);
         void store.refreshSessions().catch(() => {});
       } catch (err) {
@@ -1223,7 +1276,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
 
     const handleEmbeddedSweep = () => {
       if (!isEmbedded) return;
-      const candidates = filteredSessions.filter(s => isEmbeddedSweepableRow(s) && !isEmbeddedSweptRow(s, sweepCutoff));
+      const candidates = filteredSessions.filter(s => isEmbeddedSweepableRow(s, dismissed) && !isEmbeddedSweptRow(s, sweepCutoff, dismissed));
       if (!candidates.length) return;
       const maxUpdated = candidates.reduce((m, s) => Math.max(m, Number(s.updatedAt || 0)), 0);
       const nextCutoff = Math.max(sweepCutoff, maxUpdated || Date.now());
@@ -1231,12 +1284,15 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       writeEmbeddedSweepCutoff(embeddedSweepKey, nextCutoff);
       setShowAllHistory(false);
     };
-    // Covers the moment before refreshed rows carry the saved dismissal.
-    const [dismissed, setDismissed] = R.useState({});
     const groups = useHistoryGroups(R, { filteredSessions: embeddedSweepStats.visibleSessions, sessionScoped, inbox, dismissed, byDay: hasShell });
-    const canDismissAttention = !isEmbedded && !adapter?.readOnly && Boolean(store.supportsMethod?.('sessions.dismissAttention'));
+    const canDismissAttention = isEmbedded || (!adapter?.readOnly && Boolean(store.supportsMethod?.('sessions.dismissAttention')));
     async function handleDismissAttention(items) {
       setClearError('');
+      if (isEmbedded) {
+        setDismissed(writeEmbeddedDismissed(items));
+        setShowAllHistory(false);
+        return;
+      }
       const patch = Object.fromEntries(items.map(item => [item.sessionId, item.runId]));
       setDismissed(prev => ({ ...prev, ...patch }));
       try {
@@ -1287,14 +1343,18 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       size: 'sm',
       'data-testid': 'agysub-ws-worktree-btn',
       'aria-pressed': wtView,
-      title: wtView ? '返回子智能体对话流' : '在工作台内审阅 Worktree Diff / 应用 / 合并 / 清理',
+      title: wtView ? '返回子智能体对话流' : wtOwner ? '看子智能体改了什么' : '在工作台内审阅 Worktree Diff / 应用 / 合并 / 清理',
       onClick: () => setWtView(v => !v)
-    }, h(UI.Icon, { name: 'account_tree', size: 13 }), 'Worktree');
+    }, h(UI.Icon, { name: 'account_tree', size: 13 }), wtOwner ? '改动' : 'Worktree');
+    // Too narrow for the list beside it: the session keeps the look of its row and moves to the top.
+    const panelHead = isEmbedded && histOverlay && Boolean(activeSelectedId);
     const { renderHeader, renderSummary, renderDiagnostics } = prepareHeader({
+      panel: panelHead ? { actions: panelActions, lines: session
+        && renderSessionLines(summaryRow || { ...session, latestRunStatus: latestRun?.status }, { heading: true }) } : null,
       view, scroll, effectiveStatus, labels, resumeCwd, usageSummary, copyText, copiedKey,
       nativeTab, onClose, onToggleFullscreen, onSelectionChange, selectSession, loadDetailSafe,
       menu: { moreRef, moreBtnRef, moreOpen, setMoreOpen, moreArchiveArmed, setMoreArchiveArmed, dockedSwitchSessions },
-      worktree: { hasWorktree, wtView, setWtView, wtStatus, renderWorktreeButton },
+      worktree: { hasWorktree, wtView, setWtView, wtStatus, wtOwner, wtLanding, renderWorktreeButton },
       diagnostics: { diagOpen, setDiagOpen, diagTick },
       fork: { forkDisabledReason, forkArmed, composeWithQuotes, draft, handleFork },
       archive: { archived, archiving, archiveArmed, archiveKey, isCancelUnconfirmed, setArmedAction, handleArchiveToggle }
@@ -1302,7 +1362,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const composeHome = hasShell && !activeSelectedId;
     // With nothing to list and no filter that could explain it, the first-run hints below are more useful.
     const listHome = !isDocked && !hasShell && !activeSelectedId && Boolean(
-      filteredSessions.length || recent.pending || search || backendFilter || hostFilter || showArchived);
+      filteredSessions.length || recent.pending || search || searchOpen || backendFilter || hostFilter || showArchived);
     const home = composeHome || listHome;
     const goHome = () => {
       if (histOverlay) closeHistory();
@@ -1312,7 +1372,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       setHomeFocus(n => n + 1);
     };
     const historyToggle = !listHome && renderHistoryToggle({
-      isDocked, drawer, toggleHistory, onBack: isEmbedded && histOverlay && activeSelectedId ? goHome : null
+      isDocked, drawer, toggleHistory, onBack: panelHead ? goHome : null
     });
     const shell = hasShell ? {
       onHome: goHome, onNew: adapter?.readOnly ? null : goHome, onSettings: shellNav?.onSettings, status: shellNav?.status
@@ -1332,6 +1392,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       'data-mode': isDocked ? 'docked' : 'fullscreen',
       'data-home': listHome ? 'list' : composeHome ? 'compose' : undefined,
       'data-shell': hasShell ? 'true' : undefined,
+      'data-panel-head': panelHead ? 'true' : undefined,
       'data-history': isDocked || listHome ? undefined : (sidebarOpen ? 'open' : 'closed'),
       'data-history-overlay': !isDocked && histOverlay ? 'true' : undefined
     },
@@ -1349,7 +1410,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           try { globalThis.getSelection?.()?.removeAllRanges?.(); } catch {}
         }
       }, '“ 引用'),
-      !home && renderHeader(),
+      // The panel inside a host has its own line above, so an empty list needs no second one.
+      !home && !(isEmbedded && !activeSelectedId) && renderHeader(),
 
       // Main Body: [left history drawer] + main (+ wide worktree diff)
       h('div', { className: 'asub-ws-body' },
@@ -1364,7 +1426,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         !isDocked && (sidebarOpen || listHome) && renderSidebar({
           listHome, shell, filtersOpen, setFiltersOpen, drawer, closeHistory, selectedId, selectSession, setWtView, scroll, groups, keyboard, focusBody,
           filters: { backendFilter, setBackendFilter,
-            hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, showArchived, setShowArchived },
+            hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, searchHidden: searchOpen === false, onSearchOpen, showArchived, setShowArchived },
           pages: { filteredSessions: embeddedSweepStats.visibleSessions, needPage, recent, archive },
           archiveAction: { batch, clearing, sessionScoped, handleClearFinished, renderArchiveError },
           onDismissAttention: canDismissAttention ? handleDismissAttention : null,
@@ -1489,8 +1551,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                     showLiveBanner && h('div', { className: 'asub-live', 'data-tone': liveTone, role: 'status', 'aria-live': 'polite' },
                       h('span', { className: 'asub-live-dot', 'aria-hidden': true }),
                       h(LiveIdleBadge, { session: {
-                        backend: session.backend, latestRunId,
-                        latestStartedAt: selectedRow?.latestStartedAt || latestRun?.startedAt
+                        backend: session.backend, latestRunId, latestEventAt: selectedRow?.latestEventAt,
+                        latestStartedAt: selectedRow?.latestStartedAt || latestRun?.startedAt, nativeHost: session.nativeHost
                       } }),
                       h('span', { className: isPaused || isWaitingApprovalLive ? 'asub-live-text' : 'asub-live-text animate-shimmer-text', 'data-testid': 'agysub-ws-status-line', title: liveStatusLine || undefined }, liveStatusLine || '子智能体执行中…')
                     )
@@ -1515,7 +1577,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         ),
         wtView && hasWorktree && h('div', { className: 'asub-ws-main asub-diff-pane' },
           h(WorktreeInspector, {
-            key: selectedId, sessionId: selectedId, onBack: () => setWtView(false),
+            key: selectedId, sessionId: selectedId, owner: wtOwner, title: session?.title || '', onBack: () => setWtView(false),
+            onCopy: text => copyText(text, `wt-${selectedId}`), copied: copiedKey === `wt-${selectedId}`,
             onCleaned: msg => { setWtView(false); setWsNotice(msg || 'Worktree 已清理。'); },
             onQuoteLine: composerDisabledReason ? undefined : item => quoteDiffLine({ ...item, stay: wideScreen })
           }))

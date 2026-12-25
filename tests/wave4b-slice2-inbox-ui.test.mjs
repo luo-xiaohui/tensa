@@ -12,7 +12,7 @@ import { runMigrations } from '../src/db/schema.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { createDefaultSettings } from '../src/shared/profiles.mjs';
 import {
-  compareAttentionFirst, formatWorktreeReviewBadge, hasPendingWorktreeReview, isUnreadCompleted,
+  compareAttentionFirst, isUnreadCompleted,
   LAST_VIEWED_KEY, markSessionViewed, readLastViewed, summarizeByConversation, summarizeInboxCounts
 } from '../src/ui/shared/attention-inbox.mjs';
 import { setHostTabTitle } from '../src/ui/shared/api.mjs';
@@ -108,18 +108,6 @@ test('badge severity is exclusive, grouped by main conversation, and manual inte
   assert.deepEqual([...rows].sort((a,b) => compareAttentionFirst(a,b,{ lastViewedMap: { seen: now, err: now, d: now }, now })).map(s => s.title), expected);
   const history = groupHistory(rows, false, inbox);
   assert.deepEqual([...history.attentionSessions, ...history.activeSessions, ...history.finishedSessions].map(s => s.title), expected);
-});
-
-test('Worktree pending review supports partial apply, compact and full statistics, and zero-file suppression', () => {
-  const wt = row('wt', 'completed', { worktreePath: '/w', worktreeStatus: 'applied_partial' });
-  assert.equal(formatWorktreeReviewBadge(wt), '待审阅');
-  wt.worktreeReview = { files: 2, additions: 9, deletions: 3 };
-  assert.equal(formatWorktreeReviewBadge(wt), '待审阅 · 2 文件 +9 −3');
-  assert.equal(formatWorktreeReviewBadge(wt, { compact: true }), '待审阅 · 2 文件');
-  for (const patch of [{ worktreeReview: { files: 0 } }, { status: 'archived' }, { latestRunStatus: 'running' },
-    { worktreeStatus: 'merged' }, { worktreeStatus: 'cleaned' }, { worktreePath: '' }]) {
-    assert.equal(hasPendingWorktreeReview({ ...wt, ...patch }), false);
-  }
 });
 
 test('Overview shows only active cross-conversation runs and ignores finished rows from other conversations', t => {
@@ -328,7 +316,6 @@ test('real isolated Git snapshots after terminal, inspect and diff persist stats
   writeFileSync(join(wt, 'a'), 'old\n');
   const diff = await orch.read({ runId, section: 'diff' });
   assert.deepEqual((await list()).worktreeReview, { snapshotHash: diff.snapshotHash, files: 0, additions: 0, deletions: 0 });
-  assert.equal(hasPendingWorktreeReview(await list()), false);
   await db.call('updateWorktree', { sessionId, status: 'merged' });
   assert.equal((await get()).worktreeReview, null);
   await db.call('updateWorktreeReviewSummary', { sessionId, summary: saved.worktreeReview });

@@ -87,7 +87,7 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId, { fi
     case 'subagent_run':
     case 'subagent_fork':
       sessionId = String(p.sessionId || '').trim();
-      if (!sessionId && (method === 'subagent_fork' || p.operation === 'worktree_apply' || p.operation === 'worktree_cleanup')) deny();
+      if (!sessionId && (method === 'subagent_fork' || ['worktree_apply', 'worktree_cleanup', 'enqueue_cancel', 'enqueue_resume'].includes(p.operation))) deny();
       break;
     case 'subagent_wait':
       if (!Array.isArray(p.runIds) || !p.runIds.length || p.runIds.length > LIMITS.MAX_WAIT_RUN_IDS) deny();
@@ -140,7 +140,7 @@ export function hostResult(peer, method, result, scopedParams) {
       } } : {}) };
   }
   if (['subagent_run', 'subagent_fork', 'subagent_wait'].includes(method)) {
-    if (method === 'subagent_run' && ['worktree_apply', 'worktree_cleanup'].includes(scopedParams?.operation)) {
+    if (method === 'subagent_run' && ['worktree_apply', 'worktree_cleanup', 'enqueue_cancel', 'enqueue_resume'].includes(scopedParams?.operation)) {
       return { ...result, hostKind: peer.hostKind };
     }
     return { ...result, hostKind: peer.hostKind, wakeArmed: false, wakeMode: 'blocking_wait',
@@ -155,7 +155,10 @@ export async function scopePanel(db, peer, {method,params={}}, verifiedAttributi
   if (!['', 'claude', 'codex'].includes(peer?.ownerKey)) deny();
   const {sessionId,runId}=params;
   if (method === 'panel.preferences') {
-    return { method, params: {}, ...(verifiedAttribution?.verified ? { _verifiedAttribution: verifiedAttribution } : {}) };
+    const host = params.host && typeof params.host === 'object' ? { write: params.host.write === true, fullscreen: params.host.fullscreen === true,
+      ...Object.fromEntries(['readyMs', 'scriptMs', 'connectedMs', 'firstReadMs', 'listMs', 'hiddenListMs', 'listedMs', 'listThereMs', 'listServedMs'].filter(k => Number.isSafeInteger(params.host[k]) && params.host[k] >= 0)
+        .map(k => [k, params.host[k]])) } : null;
+    return { method, params: {}, ...(host ? { panelHost: host } : {}), ...(params.quick === true && { quick: true }), ...(params.start === true && { start: true }), ...(verifiedAttribution?.verified ? { _verifiedAttribution: verifiedAttribution } : {}) };
   }
   if(method==='sessions.list'){
     // Only the authenticated product can define ownership, even on later pages.

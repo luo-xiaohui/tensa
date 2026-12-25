@@ -53,11 +53,12 @@ test('suggestions prefer the first-level folder with the most recent work', t =>
   assert.deepEqual(plan(tempDir(t)).suggest, [], 'nothing outside home is offered');
 });
 
-function flow({ checks = [{ ok: true, authorized: false }, { ok: true, authorized: true }], inspect, convId = 'c1', sidebar = [], busy = false, driver = {} } = {}) {
+function flow({ checks = [{ ok: true, authorized: false }, { ok: true, authorized: true }], inspect, convId = 'c1', sidebar = [], busy = false, driver = {}, account, tick } = {}) {
   const calls = [];
   let clock = 1000, sample = 0;
+  if (tick) tick.by = ms => { clock += ms; };
   const auth = createFolderAuthorization({
-    isBusy: () => busy, validate: path => path ? { ok: true, path } : { ok: false, code: 'invalid-folder', message: 'no' },
+    ...(account && { account }), isBusy: () => busy, validate: path => path ? { ok: true, path } : { ok: false, code: 'invalid-folder', message: 'no' },
     now: () => clock, sleep: async ms => { clock += ms; await new Promise(setImmediate); },
     getDriver: () => ({
       async checkFolder({ path }) { calls.push('check'); assert.equal(path, '/h/Dev'); return checks.shift(); },
@@ -116,6 +117,48 @@ test('declining, ignoring and missing dialogs end clearly and leave no dialog be
     assert.equal(calls.includes('stop'), Boolean(options.inspect));
     if (code === 'unexpected-request') assert.ok(!calls.some(c => c.startsWith('activate')), 'the user is never sent to a different request');
   }
+});
+
+test('without a dialog the user gets the folder window of Gemini, and the dialog is tried again later', async () => {
+  const no = { ok: true, authorized: false }, yes = { ok: true, authorized: true };
+  let open = 3, who = 'acc', closed = false;
+  const seen = [], tick = {}, win = { pid: 1, expectedStartUs: 10 };
+  const { auth, calls, run } = flow({ inspect: () => idle, account: () => who, tick, driver: {
+    cachedWindow: win,
+    async checkFolder(args) { calls.push('check'); seen.push(args.dropFolder === true); return checks.shift(); },
+    async openFolderPanel({ path }) { calls.push('panel:' + path); return { ok: true, open: true, preselected: true }; },
+    async folderPanelOpen() { return closed ? { ok: false, code: 'gemini-window-not-found' } : { ok: true, open: open-- > 0 }; }
+  } });
+  const checks = [no, no, yes];
+  assert.equal((await run()).state.result, 'authorized');
+  assert.deepEqual(calls.filter(c => c !== 'inspect'), ['check', 'send', 'stop', 'check', 'panel:/h/Dev', 'activate:choosing', 'check']);
+  assert.deepEqual(seen, [false, false, true], 'only the last look may take off what the user chose');
+
+  calls.length = 0; open = 1; checks.push(no, no);
+  assert.equal((await run()).state.code, 'declined');
+  assert.deepEqual([...calls], ['check', 'panel:/h/Dev', 'activate:choosing', 'check']);
+
+  // A restart usually brings the dialog back. Another account and half an hour are reasons to ask again too.
+  for (const change of [() => { win.expectedStartUs = 20; }, () => { who = 'other'; }, () => tick.by(31 * 60_000)]) {
+    change();
+    calls.length = 0; open = 1; checks.push(no, no, no);
+    await run();
+    assert.equal(calls.filter(c => c === 'send').length, 1);
+    assert.ok(calls.includes('panel:/h/Dev'));
+  }
+
+  // Quitting Gemini ends it at once instead of holding every task back for three minutes.
+  calls.length = 0; open = Infinity; closed = true; checks.push(no);
+  assert.equal((await run()).state.code, 'gemini-closed');
+  assert.equal(auth.active, false);
+  closed = false;
+
+  calls.length = 0; open = Infinity; checks.push(no);
+  const { state } = await run();
+  assert.equal(state.code, 'declined');
+  assert.match(state.message, /Cancel/);
+  assert.match(folderAuthorizationText({ phase: 'choosing', path: '/Users/me', preselected: false }), /⇧⌘H.*重新打开 Gemini/);
+  assert.equal(auth.active, false);
 });
 
 test('an answer given unseen still counts after the full wait, and a dialog that could not be closed is mentioned', async () => {

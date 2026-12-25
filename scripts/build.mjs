@@ -379,6 +379,8 @@ if (existsSync(uiEntry)) {
     entryPoints:[uiEntry],define,bundle:true,platform:'browser',format:'iife',target:'es2022',minify:true,
     write:false,plugins:[{name:'isolated-panel-transport',setup(b){
       b.onResolve({filter:/^\.\/browser\.mjs$/},args=>args.importer===uiEntry?{path:resolve(ROOT,'src/ui/web/panel.mjs')}:undefined);
+      // The host passes the whole panel through several processes each time it opens. Error texts in 50 languages are dead weight.
+      b.onLoad({filter:/[\\/]zod[\\/]v4[\\/]locales[\\/][^\\/]+\.js$/},({path})=>/[\\/](en|index)\.js$/.test(path)?undefined:({contents:'export default () => ({ localeError: undefined });'}));
     }}]
   });
   const panel=readFileSync(htmlEntry,'utf8')

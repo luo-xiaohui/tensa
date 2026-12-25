@@ -3,6 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { createHostAdapter } from '../src/ui/native/host-adapter.mjs';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
+import { sessionIdleMs } from '../src/ui/native/components/live-idle-badge.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { createSharedWidgets } from '../src/ui/native/shared.mjs';
 import { createHostSurfaces } from '../src/ui/native/components/overview-and-aux.mjs';
@@ -241,11 +242,11 @@ test('Group 1.3: OverviewSubagents persists expandedAll/showSwept across unmount
   assert.equal(stopped, true, '显示其余 N 个子智能体 must call stopPropagation');
 
   tree = render1();
-  const sweptBtn = findAll(tree, n => n.type === 'button' && /全部历史/.test(textOf(n)))[0];
-  assert.ok(sweptBtn, 'should render 全部历史 button');
+  const sweptBtn = findAll(tree, n => n.type === 'button' && /显示历史/.test(textOf(n)))[0];
+  assert.ok(sweptBtn, 'should render 显示历史 button');
   let sweptStopped = false;
   sweptBtn.props.onClick({ stopPropagation: () => { sweptStopped = true; } });
-  assert.equal(sweptStopped, true, '全部历史 must call stopPropagation');
+  assert.equal(sweptStopped, true, '显示历史 must call stopPropagation');
   render1();
 
   assert.equal(store.state.overviewUiByConv.get('conv-p')?.expandedAll, true);
@@ -260,8 +261,8 @@ test('Group 1.3: OverviewSubagents persists expandedAll/showSwept across unmount
   const rowTitles2 = findAll(tree2, n => n.props?.className === 'asub-ov-row-title').map(textOf);
   assert.ok(rowTitles2.includes('R7'), 'remounted OverviewSubagents must restore expandedAll=true from overviewUiByConv');
   assert.ok(rowTitles2.includes('OldSwept'), 'remounted OverviewSubagents must restore showSwept=true from overviewUiByConv');
-  const activeOnlyBtn = findAll(tree2, n => n.type === 'button' && /收起历史/.test(textOf(n)))[0];
-  assert.ok(activeOnlyBtn, 'remounted OverviewSubagents must render 收起历史 when showSwept=true');
+  const activeOnlyBtn = findAll(tree2, n => n.type === 'button' && /^收起$/.test(textOf(n)))[0];
+  assert.ok(activeOnlyBtn, 'remounted OverviewSubagents must render 收起 when showSwept=true');
 });
 
 // ===========================================================================
@@ -694,4 +695,49 @@ test('Quota sync live update: snapshot.backendHealth updates status immediately 
   });
   assert.equal(store.state.status.backendHealth.codex.quotaSync.state, 'synced');
   assert.equal(store.state.status.backendHealth.codex.quota.windows[0].remainingPercent, 90);
+});
+
+test('静默 counts from the last event: not from the start, not from reopening the panel or the session', async t => {
+  const started = Date.now() - 14 * 60_000;
+  let eventAt = Date.now() - 5_000;
+  const session = () => ({
+    sessionId: 's-q', backend: 'gemini-desktop', status: 'running', latestRunId: 'r-q', latestRunStatus: 'running',
+    hasActiveRun: true, latestStartedAt: started, updatedAt: started, latestEventAt: eventAt
+  });
+  const events = () => [{ itemId: 'tool', seq: 1, updatedSeq: 1, type: 'tool_call_update', status: 'ok', payload: {}, createdAt: started, updatedAt: eventAt }];
+  const open = () => {
+    const { store } = makeMockStore(method => method === 'sessions.detail'
+      ? { session: session(), runs: [{ runId: 'r-q', status: 'running', startedAt: started }], latestRunEvents: events() }
+      : method === 'runs.events' ? { events: events() } : { sessions: [session()] });
+    t.after(() => store.dispose());
+    return store;
+  };
+  const minutes = store => Math.floor(store.liveIdleMs('r-q') / 60_000);
+
+  const busy = open();
+  await busy.refreshSessions();
+  assert.equal(minutes(busy), 0, 'started 14 minutes ago but active five seconds ago');
+
+  eventAt = Date.now() - 7 * 60_000;
+  const quiet = open();
+  await quiet.refreshSessions();
+  assert.equal(minutes(quiet), 7);
+  await quiet.loadSessionDetail('s-q');
+  assert.equal(minutes(quiet), 7, 'opening the session is not activity');
+  await quiet.loadRunEvents('r-q');
+  assert.equal(minutes(quiet), 7, 'reading the whole turn is not activity');
+
+  eventAt = Date.now();
+  await quiet.refreshSessions();
+  assert.equal(minutes(quiet), 0, 'a tool call counts even when the status line stays the same');
+});
+
+test('a built-in subagent of Antigravity shows no 静默 unless its real activity is known', () => {
+  const store = { liveIdleMs: () => Infinity }, now = Date.now();
+  const row = { origin: 'host-native', nativeHost: 'antigravity', latestRunId: 'nativerun:x', updatedAt: now - 46 * 60_000 };
+  assert.equal(sessionIdleMs(row, store), null);
+  assert.ok(sessionIdleMs({ ...row, latestEventAt: now - 5_000 }, store) < 10_000);
+  assert.ok(sessionIdleMs({ ...row, latestEventAt: now - 10 * 60_000 }, store) >= 10 * 60_000);
+  // The clock of an opened page does not outlive newer activity.
+  assert.ok(sessionIdleMs({ ...row, latestEventAt: now - 5_000 }, { liveIdleMs: () => 9 * 60_000 }) < 10_000);
 });

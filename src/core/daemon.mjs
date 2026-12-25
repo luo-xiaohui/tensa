@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile, spawn } from 'node:child_process';
 import { HostRegistry, SidecarLink } from './host-link.mjs';
-import { panelPreferences } from './host-scope.mjs';
+import { panelPreferences, scopePanel } from './host-scope.mjs';
 import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict } from './ui-router.mjs';
 import { createClaudeConversationLookup } from './claude-conversation.mjs';
 import { createHostNativeSubagents } from './host-native-subagents.mjs';
@@ -40,7 +40,7 @@ import { MODEL_CATALOG, SettingsStore } from '../shared/profiles.mjs';
 import { CdpHostBridge } from './cdp-bridge.mjs';
 import { EventBus, createWireDeltaEncoder } from './event-bus.mjs';
 import { createDesktopNotifier } from './notifications.mjs';
-import { dispatchFollowUp } from './orchestrator-steer.mjs';
+import { cancelOwnFollowUp, dispatchFollowUp, resumeOwnFollowUp } from './orchestrator-steer.mjs';
 import { dispatchWorktreeOperation } from './orchestrator-worktree.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { serviceLabel } from '../shared/service-client.mjs';
@@ -1724,6 +1724,15 @@ export class SubagentsDaemon {
     }
   }
 
+  /** Notes how fast each panel was ready, and once per start what its host lets it do. Without tool calls, stopping and follow-ups are off there. */
+  _notePanel(hostKind, { write, fullscreen, readyMs, ...marks }) {
+    if (readyMs !== undefined) this.logger?.info?.('panel_ready', { hostKind, ms: readyMs, ...marks });
+    const key = `${hostKind}:${write}:${fullscreen}`;
+    if ((this._panelsNoted ??= new Set()).has(key)) return;
+    this._panelsNoted.add(key);
+    this.logger?.info?.('panel_connected', { hostKind, canCallTools: write, fullscreen });
+  }
+
   getMaintenanceHealth() {
     return structuredClone(this.maintenanceHealth);
   }
@@ -2028,14 +2037,26 @@ export class SubagentsDaemon {
         case 'panel.read':
           if (!peer) throw new Error('Authenticated MCP host required.');
           if(params.method==='panel.preferences'){
-            const probes=await this.orchestrator.probeBackends().catch(()=>({}));
+            // Checking the backends can take seconds, and a panel that opens must not wait for that.
+            const probes=params.quick?this.orchestrator.knownProbes():await this.orchestrator.probeBackends().catch(()=>({}));
             result={...panelPreferences(this.settingsStore.get(),peer.hostKind,probes),
               macAgentHost:this.macAgentController?.snapshot() ?? null,consolePort:this.boundPort,version:PLUGIN_VERSION,buildId:BUILD_ID};
+            if(params.panelHost)this._notePanel(peer.hostKind,params.panelHost);
+            const own=params._verifiedAttribution;
+            if(params.start){
+              // Every read passes through the host, so the first list comes along with the answer.
+              // Claude does not say which conversation asks: then it is the newest sessions of all, and the panel picks its own.
+              const conversationId=own?.verified?own.conversationId:'';
+              const list=await scopePanel(this.db,peer,{method:'sessions.list',params:{conversationId}});
+              result.firstList={...await this.uiRouter.listSessions(list.params),hostKind:peer.hostKind,conversationId};
+            }
             break;
           }
-          result = params.method === 'sessions.list'
-            ? {...await this.uiRouter.listSessions(params.params),hostKind:peer.hostKind}
-            : await this.uiRouter.invoke(params);
+          if(params.method==='sessions.list'){
+            const at=Date.now();
+            result={...await this.uiRouter.listSessions(params.params),hostKind:peer.hostKind};
+            result.served={at,ms:Date.now()-at};
+          }else result=await this.uiRouter.invoke(params);
           break;
         case 'host.register':
         case 'host.heartbeat':
@@ -2167,6 +2188,14 @@ export class SubagentsDaemon {
         case 'subagent_run': {
           if (params.operation === 'worktree_apply' || params.operation === 'worktree_cleanup') {
             result = await dispatchWorktreeOperation(this.orchestrator, params);
+            break;
+          }
+          if (params.operation === 'enqueue_cancel') {
+            result = await cancelOwnFollowUp(this.orchestrator, params);
+            break;
+          }
+          if (params.operation === 'enqueue_resume') {
+            result = await resumeOwnFollowUp(this.orchestrator, params);
             break;
           }
           if (params.operation !== undefined && params.operation !== 'run') {

@@ -74,20 +74,6 @@ export function nextUnreadExpiry(sessions, lastViewedMap, now) {
   return next;
 }
 
-export function hasPendingWorktreeReview(session) {
-  return Boolean(session?.worktreePath && !isArchived(session) && !isInboxRunning(session)
-    && !['cleaned', 'merged'].includes(session.worktreeStatus || session.worktree?.status)
-    && session.worktreeReview?.files !== 0);
-}
-
-export function formatWorktreeReviewBadge(session, { compact = false } = {}) {
-  if (!hasPendingWorktreeReview(session)) return '';
-  const review = session.worktreeReview;
-  if (!(review?.files > 0)) return '待审阅';
-  const label = `待审阅 · ${review.files} 文件`;
-  return compact ? label : `${label} +${review.additions || 0} −${review.deletions || 0}`;
-}
-
 function priority(s) {
   if (isArchived(s)) return 3;
   if (needsIntervention(s)) return 0;

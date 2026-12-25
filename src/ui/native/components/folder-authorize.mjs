@@ -13,6 +13,11 @@ export function folderAuthorizationText(state) {
     case 'waiting': return state.shownAs !== undefined
       ? `${state.shownAs ? `Gemini 的弹框里写的是“${state.shownAs}”。` : '没读到 Gemini 弹框里的文件夹名。'}确认它就是 ${name}，再点 Allow；不是就点 Cancel。`
       : `请在 Gemini 里点 Allow，允许使用 ${name}。`;
+    case 'opening': return 'Gemini 这次没有弹出授权框，正在打开它的选文件夹窗口…';
+    case 'choosing': return (state.preselected
+      ? `请在 Gemini 弹出的窗口里点 Select Folder，已经选好了 ${name}。`
+      : `请在 Gemini 弹出的窗口里选中 ${name}${name === '主目录' ? '（按 ⇧⌘H）' : ''}，再点 Select Folder。`)
+      + '如果刚切换过 Gemini 账号，退出并重新打开 Gemini 后会恢复弹框。';
     case 'verifying': return '正在核实结果…';
     case 'done':
       if (state.result === 'authorized') return `已授权 ${name}，以后的任务会自动连接。`;

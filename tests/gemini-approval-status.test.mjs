@@ -336,3 +336,19 @@ test('late approval inspection cannot overwrite newer outbox progress', async t 
   assert.deepEqual(fx.statuses.at(-1), ['检查文件内容', 'running']);
   assert.equal(fx.notices.length, 1);
 });
+
+test('a question about a failed backup waits for the user', async () => {
+  const { parseBackupQuestion } = await import('../src/backends/gemini-desktop/cua-ax-parsers.mjs');
+  const card = (off = '') => ['- [133] AXGroup (Backup can’t be completed)', '- [134] AXHeading (Backup can’t be completed)',
+    '- [135] AXStaticText (“home” is over the 100,000-file backup limit To back up files, connect a smaller folder.)',
+    `- [137] AXButton (停止) [id=tab_stop_停止${off}]`, `- [138] AXButton (继续) [id=tab_stop_继续${off}]`].join('\n');
+  assert.equal(parseBackupQuestion(card()), 'home');
+  const state = parseConversationState(card());
+  assert.equal(state.popupCount, 1);
+  assert.match(state.action, /备份不了“home”.*继续.*停止/);
+  for (const other of [card(' disabled'), card().split('\n').slice(0, 4).join('\n'), '- [1] AXStaticText (Backup finished)\n- [2] AXButton (停止回答)',
+    '- [137] AXButton (停止) [id=tab_stop_停止]\n- [138] AXButton (继续) [id=tab_stop_继续]']) {
+    assert.equal(parseBackupQuestion(other), null);
+    assert.equal(parseConversationState(other).popupCount, 0);
+  }
+});

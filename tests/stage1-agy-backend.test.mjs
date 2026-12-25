@@ -495,7 +495,7 @@ test('agy model directory parses piped output, shares in-flight refreshes, expir
   assert.equal(traces().filter(e => e.kind === 'models').length, 1);
   setScenario({ exitCode: 1 });
   assert.equal(await backend.getModels(settings), first);
-  now += 60_001;
+  now += 10 * 60_000 + 1;
   assert.deepEqual(await backend.getModels(settings), first);
   assert.equal(backend.getCatalogMeta().catalogStale, true);
   assert.equal(traces().filter(e => e.kind === 'models').length, 2);

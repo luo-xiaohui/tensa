@@ -123,6 +123,16 @@ function parseWorktreeReview(raw) {
   } catch { return null; }
 }
 
+/** How the changes reached the source folder. Kept beside the review so that it outlives the worktree. */
+function parseWorktreeLanding(raw) {
+  try {
+    const { mode, by, at, branch = '', from = '', commit = '' } = JSON.parse(raw || '{}').landing || {};
+    if (!['apply', 'merge'].includes(mode) || !['agent', 'user'].includes(by) || !Number.isSafeInteger(at)) return null;
+    const sha = value => /^[0-9a-f]{40,64}$/.test(value) ? value : '';
+    return { mode, by, at, branch: String(branch), from: sha(from), commit: sha(commit) };
+  } catch { return null; }
+}
+
 function escapeLike(str) {
   return String(str).replace(/[\\%_]/g, ch => '\\' + ch);
 }
@@ -926,11 +936,12 @@ const handlers = {
       stmt('UPDATE queued_follow_up_items SET revision = ?, error_json = NULL, updated_at = ? WHERE item_id = ?')
         .run(revision, Date.now(), row.item_id);
       // One stop paused the whole queue, so one resume releases it.
-      if (row.error_json && JSON.parse(row.error_json).code === 'stopped-by-user') {
+      const resumedStop = Boolean(row.error_json) && JSON.parse(row.error_json).code === 'stopped-by-user';
+      if (resumedStop) {
         stmt(`UPDATE queued_follow_up_items SET error_json = NULL, updated_at = ?
           WHERE session_id = ? AND json_extract(error_json, '$.code') = 'stopped-by-user'`).run(Date.now(), sessionId);
       }
-      return queueResult(sessionId, row.item_id);
+      return { ...queueResult(sessionId, row.item_id), resumedStop };
     });
   },
 
@@ -1392,7 +1403,7 @@ const handlers = {
   },
 
   finalizeRun({ runId, sessionId, status, finalText = '', errorCode = null, errorMessage = null,
-    toolsMeta = '', preserveOutput = false, expectedStatus, expectedBackend = '', pauseFollowUps = false }) {
+    toolsMeta = '', preserveOutput = false, expectedStatus, expectedBackend = '', pauseFollowUps = false, stopQueue = false }) {
     const now = Date.now();
     const safeText = redactText(finalText || '');
     const byteLen = Buffer.byteLength(safeText, 'utf8');
@@ -1483,6 +1494,7 @@ const handlers = {
 
       let wakeHoldFromRunId = '';
       let releasedWakeFromRunId = '';
+      if (stopQueue) pauseStoppedFollowUps(sessionId, now);
       if (current.changes && (pauseFollowUps || TERMINAL_RUN_STATUSES.has(status))) {
         if (pauseFollowUps) {
           pauseIsolationFollowUps(sessionId, now);
@@ -1540,6 +1552,7 @@ const handlers = {
       worktreePath: row.worktree_path,
       worktreeStatus: worktree?.status || '',
       worktreeReview: parseWorktreeReview(worktree?.review_summary),
+      worktreeLanding: parseWorktreeLanding(worktree?.review_summary),
       status: row.status,
       latestStatusPhase: row.latest_status_phase,
       turnCount: row.turn_count,
@@ -1908,6 +1921,8 @@ const handlers = {
         a.session_id IS NOT NULL AS has_active_run,
         SUBSTR(COALESCE(NULLIF(r.final_text, ''), NULLIF(r.error_message, ''), r.prompt_summary, ''), 1, 240) AS latest_summary,
         r.started_at AS latest_started_at, r.ended_at AS latest_ended_at,
+        CASE WHEN r.status IN (${ACTIVE_RUN_STATUS_SQL})
+          THEN (SELECT MAX(ev.updated_at) FROM events ev WHERE ev.run_id = r.run_id) END AS latest_event_at,
         e.payload_json AS latest_status_line_json,
         w.status AS worktree_status, w.branch_name AS worktree_branch, w.review_summary AS worktree_review_summary,
         t.total_cache_read, t.total_cache_create, t.total_input, t.total_output,
@@ -1953,6 +1968,7 @@ const handlers = {
           worktreePath: r.worktree_path,
           worktreeStatus: r.worktree_status || '',
           worktreeReview: parseWorktreeReview(r.worktree_review_summary),
+          worktreeLanding: parseWorktreeLanding(r.worktree_review_summary),
           worktreeBranch: r.worktree_branch || '',
           status: r.status,
           turnCount: r.turn_count,
@@ -1966,6 +1982,7 @@ const handlers = {
           latestStatusLine: r.latest_status_line_json ? (JSON.parse(r.latest_status_line_json || '{}').text || '') : '',
           latestStartedAt: r.latest_started_at || null,
           latestEndedAt: r.latest_ended_at || null,
+          latestEventAt: r.latest_event_at || null,
           cacheHitRatio: denom > 0 ? Number(((r.total_cache_read || 0) / denom).toFixed(3)) : null,
           contextWindow: (() => {
             const used = Number(r.latest_context_tokens || 0);
@@ -2139,7 +2156,8 @@ const handlers = {
   },
 
   updateWorktreeReviewSummary({ sessionId, summary, turnCount = null }) {
-    const json = summary ? JSON.stringify(summary) : '';
+    const landing = parseWorktreeLanding(stmt('SELECT review_summary FROM worktrees WHERE session_id = ?').get(sessionId)?.review_summary);
+    const json = summary || landing ? JSON.stringify({ ...summary, ...(landing && { landing }) }) : '';
     // A slow seal must not resurrect a merged/cleaned worktree or overwrite a later turn.
     const { changes } = stmt(`
       UPDATE worktrees SET review_summary = ?
@@ -2150,19 +2168,23 @@ const handlers = {
     return { updated: changes > 0 };
   },
 
-  updateWorktree({ sessionId, status, snapshotRef = null, snapshotHash = null }) {
+  updateWorktree({ sessionId, status, snapshotRef = null, snapshotHash = null, landing = null }) {
     const now = Date.now();
     db.exec('BEGIN IMMEDIATE');
     try {
+      const before = stmt('SELECT review_summary FROM worktrees WHERE session_id = ?').get(sessionId)?.review_summary;
+      const review = ['cleaned', 'merged'].includes(status) ? null : parseWorktreeReview(before);
+      const landed = landing || parseWorktreeLanding(before);
+      const summary = review || landed ? JSON.stringify({ ...review, ...(landed && { landing: landed }) }) : '';
       db.prepare(`
         UPDATE worktrees
         SET status = ?,
             snapshot_ref = COALESCE(?, snapshot_ref),
             snapshot_hash = COALESCE(?, snapshot_hash),
-            review_summary = CASE WHEN ? IN ('cleaned','merged') THEN '' ELSE review_summary END,
+            review_summary = ?,
             updated_at = ?
         WHERE session_id = ?
-      `).run(status, snapshotRef, snapshotHash, status, now, sessionId);
+      `).run(status, snapshotRef, snapshotHash, summary, now, sessionId);
       if (status === 'cleaned') {
         db.prepare("UPDATE sessions SET status = 'archived', updated_at = ? WHERE session_id = ?")
           .run(now, sessionId);

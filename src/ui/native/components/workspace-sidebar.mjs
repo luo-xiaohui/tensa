@@ -1,6 +1,6 @@
 import { isPlainEscape } from '../../web/dispatch-form.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
-import { createLiveIdleBadge } from './live-idle-badge.mjs';
+import { createLiveIdleBadge, sessionIdleMs } from './live-idle-badge.mjs';
 import { STATUS_META, fmtRelTime, formatModelLabel, isClearableSession, isWaitingApproval } from '../shared.mjs';
 import {
   HISTORY_HOST_NAMES, HISTORY_OVERLAY_MAX, describeSessionOrigin, describeHistoryStatus
@@ -12,18 +12,24 @@ let historyPanelSeq = 0;
 const EMBEDDED_SWEEP_STORAGE_KEY = 'agysub:embedded-sweep-v1';
 const EMBEDDED_SWEEP_ACTIVE_STATUSES = new Set(['queued', 'starting', 'running', 'cancelling', 'cancel_unconfirmed', 'archived']);
 const embeddedSweepMemory = new Map();
+const EMBEDDED_DISMISSED_STORAGE_KEY = 'agysub:embedded-attention-v1';
+let embeddedDismissed = null;
 
-export function isEmbeddedSweepableRow(s) {
+export function isEmbeddedSweepableRow(s, dismissed) {
   if (!s) return false;
   if (s.hasActiveRun === true) return false;
   if (EMBEDDED_SWEEP_ACTIVE_STATUSES.has(s.status) || EMBEDDED_SWEEP_ACTIVE_STATUSES.has(s.latestRunStatus)) return false;
   if (isInboxRunning(s)) return false;
   if (isWaitingApproval(s)) return false;
+  // The attention group has a broom of its own.
+  if (needsUser(s, dismissed)) return false;
   return true;
 }
 
-export function isEmbeddedSweptRow(s, sweepCutoff) {
-  if (!sweepCutoff || !isEmbeddedSweepableRow(s)) return false;
+export function isEmbeddedSweptRow(s, sweepCutoff, dismissed) {
+  if (!isEmbeddedSweepableRow(s, dismissed)) return false;
+  if (s.latestRunId && dismissed?.[s.sessionId] === s.latestRunId) return true;
+  if (!sweepCutoff) return false;
   const ts = Number(s.updatedAt || 0);
   return ts <= sweepCutoff;
 }
@@ -57,8 +63,27 @@ export function writeEmbeddedSweepCutoff(key, cutoff) {
   } catch {}
 }
 
+/** The panel can only read from the daemon, so it keeps the runs it swept out of the attention group itself. */
+export function readEmbeddedDismissed() {
+  if (embeddedDismissed) return embeddedDismissed;
+  try {
+    const parsed = JSON.parse(globalThis.localStorage?.getItem(EMBEDDED_DISMISSED_STORAGE_KEY) || '{}');
+    embeddedDismissed = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { embeddedDismissed = {}; }
+  return embeddedDismissed;
+}
+
+export function writeEmbeddedDismissed(items) {
+  const added = Object.fromEntries(items.map(item => [item.sessionId, item.runId]));
+  const kept = Object.entries(readEmbeddedDismissed()).filter(([id]) => !Object.hasOwn(added, id));
+  embeddedDismissed = Object.fromEntries([...kept, ...Object.entries(added)].slice(-500));
+  try { globalThis.localStorage?.setItem(EMBEDDED_DISMISSED_STORAGE_KEY, JSON.stringify(embeddedDismissed)); } catch {}
+  return embeddedDismissed;
+}
+
 export function _resetEmbeddedSweepMemoryForTest() {
   embeddedSweepMemory.clear();
+  embeddedDismissed = null;
 }
 
 export function useHistoryDrawerState(R, { isDocked, containerWidth }) {
@@ -202,6 +227,47 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
     }
   };
 
+  /** Model only adds what the executor name does not already say ("Claude Opus 5.5" → "Opus 5.5"). */
+  function sessionNames(s, hideHost) {
+    const origin = describeSessionOrigin(s, { hideHost: hideHost || Boolean(adapter?.embedded) });
+    const modelLabel = formatModelLabel(s.backend, s.model);
+    const modelText = !modelLabel || modelLabel === origin.exec ? ''
+      : (modelLabel.startsWith(`${origin.exec} `) ? modelLabel.slice(origin.exec.length + 1) : modelLabel);
+    return { origin, modelText };
+  }
+
+  /** Title, then executor · model … status. The list and the head of the host panel show a session the same way. */
+  function renderSessionLines(s, { hideHost = false, timed = false, heading = false } = {}) {
+    const isHostNative = s.origin === 'host-native';
+    // The embedded panel only ever lists one host's sessions, so naming it on every row says nothing.
+    const { origin, modelText } = sessionNames(s, hideHost);
+    const status = describeHistoryStatus(s);
+    const running = isInboxRunning(s);
+    return h('div', { className: 'asub-ov-row-copy asub-hist-copy' },
+      // Line 1: title owns the full row width.
+      h(heading ? 'h2' : 'span', { className: 'asub-ov-row-title' }, s.title || s.role || s.sessionId),
+      // [executor dot] Host → Executor · model ……… status
+      h('span', { className: 'asub-hist-meta', 'aria-hidden': heading ? undefined : true },
+        h('span', { className: 'asub-backend-dot', 'aria-hidden': true, 'data-backend': s.backend, 'data-running': running ? 'true' : undefined }),
+        h('span', { className: 'asub-hist-origin' },
+          origin.showHost && h('span', { className: 'asub-hist-host' }, origin.host),
+          origin.showHost && h('span', { className: 'asub-hist-arrow' }, '→'),
+          h('span', { className: 'asub-hist-exec' }, origin.exec)
+        ),
+        s.forkedFromSessionId && h('span', {
+          className: 'asub-fork-badge',
+          'data-testid': 'agysub-hist-fork-badge',
+          title: `分叉自：${s.forkedFromTitle || s.forkedFromSessionId}`
+        }, '分叉'),
+        isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-hist-native-badge' }, '内置'),
+        modelText && h('span', { className: 'asub-hist-model' }, modelText),
+        running && h(LiveIdleBadge, { session: s }),
+        status.label && h('span', { className: 'asub-hist-status', 'data-tone': status.tone || undefined }, status.label),
+        (adapter?.embedded || timed) && !running && h('span', { className: 'asub-hist-time' }, fmtRelTime(s.updatedAt))
+      )
+    );
+  }
+
   function renderHistoryToggle({ isDocked, drawer, toggleHistory, onBack }) {
     // The host panel is too narrow for list and session side by side, so a session leads back to the list.
     if (onBack) return h('button', {
@@ -267,7 +333,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
   function renderSidebar({
     listHome = false, shell = null, filtersOpen = false, setFiltersOpen, drawer, closeHistory, selectedId, selectSession, setWtView, scroll, keyboard, focusBody,
     filters: { backendFilter, setBackendFilter,
-      hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, showArchived, setShowArchived },
+      hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, searchHidden, onSearchOpen, showArchived, setShowArchived },
     pages: { filteredSessions, needPage, recent, archive },
     groups: { clearableCount, dismissible = [] },
     onDismissAttention,
@@ -312,6 +378,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         e.preventDefault();
         setKbdNav(false);
         if (search) setSearch('');
+        else if (onSearchOpen) onSearchOpen(false);
         else {
           searchInputRef.current?.blur?.();
           if (histOverlay) closeHistory();
@@ -339,17 +406,16 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         type: 'button',
         className: 'asub-ov-swept',
         'data-testid': 'agysub-embedded-history-toggle',
-        'aria-pressed': embeddedSweep.showAllHistory,
-        title: embeddedSweep.showAllHistory ? '收起已清扫的历史子智能体' : `查看已清扫的 ${embeddedSweep.sweptCount} 条历史子智能体`,
+        'aria-expanded': embeddedSweep.showAllHistory,
+        title: embeddedSweep.showAllHistory ? '收起历史会话' : `显示收起的 ${embeddedSweep.sweptCount} 个历史会话`,
         onClick: embeddedSweep.onToggleHistory
-      }, embeddedSweep.showAllHistory ? '收起已清扫' : '显示已清扫'),
-      hasFinished && h('button', {
+      }, embeddedSweep.showAllHistory ? '收起' : '显示历史'),
+      hasFinished && embeddedSweep.canSweep && h('button', {
         type: 'button',
         className: 'asub-ov-icon-act asub-ov-clear',
         'data-testid': 'agysub-embedded-sweep',
-        disabled: !embeddedSweep.canSweep,
-        title: '清扫所有已结束的子智能体对话',
-        'aria-label': '清扫所有已结束的子智能体对话',
+        title: '收起所有已结束的会话，不会删除',
+        'aria-label': '收起所有已结束的会话',
         onClick: embeddedSweep.onSweep
       }, h(UI.Icon, { name: 'cleaning_services', size: 14 }))
     );
@@ -361,11 +427,14 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         h('span', { className: 'asub-ov-group-head', 'aria-hidden': true }, shell ? title : `${title} (${list.length})`),
         title === '需处理' && onDismissAttention && dismissible.length > 0 && h('button', {
           type: 'button',
-          className: 'asub-ws-side-clear',
+          className: 'asub-ov-icon-act asub-ov-clear',
           'data-testid': 'agysub-ws-dismiss-attention',
-          title: `把这 ${dismissible.length} 个会话移到「已结束」。不会删除，之后有新的运行才会再提醒`,
+          title: adapter?.embedded
+            ? `收起这 ${dismissible.length} 个需处理的会话。不会删除，之后有新的运行才会再提醒`
+            : `把这 ${dismissible.length} 个会话移到「已结束」。不会删除，之后有新的运行才会再提醒`,
+          'aria-label': `清理需处理的 ${dismissible.length} 个会话`,
           onClick: () => { void onDismissAttention(dismissible); }
-        }, '全部清除'),
+        }, h(UI.Icon, { name: 'cleaning_services', size: 14 })),
         title === '已结束' && renderSweepTools()
       ),
       list.map(renderSidebarRow)
@@ -375,21 +444,11 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       const isActive = s.sessionId === selectedId;
       const isHostNative = s.origin === 'host-native';
       const title = s.title || s.role || s.sessionId;
-      // The embedded panel only ever lists one host's sessions, so naming it on every row says nothing.
-      const origin = describeSessionOrigin(s, { hideHost: Boolean(hostFilter) || Boolean(adapter?.embedded || shell) });
+      const { origin, modelText } = sessionNames(s, Boolean(hostFilter || shell));
       const status = describeHistoryStatus(s);
-      const modelLabel = formatModelLabel(s.backend, s.model);
-      // Model only adds what the executor name does not already say ("Claude Opus 5.5" → "Opus 5.5").
-      const modelText = !modelLabel || modelLabel === origin.exec ? ''
-        : (modelLabel.startsWith(`${origin.exec} `) ? modelLabel.slice(origin.exec.length + 1) : modelLabel);
       const cacheStr = s.cacheHitRatio != null ? `缓存命中 ${Math.round(s.cacheHitRatio * 100)}%` : '';
       const running = isInboxRunning(s);
-      const liveIdle = running ? store.liveIdleMs?.(s.latestRunId) : null;
-      const startedAt = Number(s.latestStartedAt);
-      const idleMs = running
-        ? (Number.isFinite(liveIdle) ? liveIdle : Number.isFinite(startedAt) && startedAt > 0 ? Math.max(0, Date.now() - startedAt) : null)
-        : null;
-      const idleBadge = running ? formatIdleBadge(idleMs, s.backend) : null;
+      const idleBadge = running ? formatIdleBadge(sessionIdleMs(s, store), s.backend) : null;
       const prefetchNow = () => {
         cancelHoverPrefetch();
         if (!store.state.details.has(s.sessionId) && !store.isDetailLoading?.(s.sessionId)) {
@@ -433,29 +492,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
           onPointerDown: prefetchNow,
           onClick: () => pick(s.sessionId)
         },
-          h('div', { className: 'asub-ov-row-copy asub-hist-copy' },
-            // Line 1: title owns the full row width.
-            h('span', { className: 'asub-ov-row-title' }, title),
-            // [executor dot] Host → Executor · model ……… status
-            h('span', { className: 'asub-hist-meta', 'aria-hidden': true },
-              h('span', { className: 'asub-backend-dot', 'aria-hidden': true, 'data-backend': s.backend, 'data-running': running ? 'true' : undefined }),
-              h('span', { className: 'asub-hist-origin' },
-                origin.showHost && h('span', { className: 'asub-hist-host' }, origin.host),
-                origin.showHost && h('span', { className: 'asub-hist-arrow' }, '→'),
-                h('span', { className: 'asub-hist-exec' }, origin.exec)
-              ),
-              s.forkedFromSessionId && h('span', {
-                className: 'asub-fork-badge',
-                'data-testid': 'agysub-hist-fork-badge',
-                title: `分叉自：${s.forkedFromTitle || s.forkedFromSessionId}`
-              }, '分叉'),
-              isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-hist-native-badge' }, '内置'),
-              modelText && h('span', { className: 'asub-hist-model' }, modelText),
-              running && h(LiveIdleBadge, { session: s }),
-              status.label && h('span', { className: 'asub-hist-status', 'data-tone': status.tone || undefined }, status.label),
-              (adapter?.embedded || listHome || (shell && !status.label)) && !running && h('span', { className: 'asub-hist-time' }, fmtRelTime(s.updatedAt))
-            )
-          )
+          renderSessionLines(s, { hideHost: Boolean(hostFilter || shell), timed: listHome || (shell && !status.label) })
         )
       );
     };
@@ -520,7 +557,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
     },
       store.state.reconnecting && h('div', { role: 'status', className:'asub-scope' }, '正在重新连接后台…'),
       shell ? renderShellTop() : hostFilterBar(),
-      h('div', { className: 'asub-search' },
+      h('div', { className: 'asub-search', hidden: searchHidden || undefined },
         h(UI.Icon, { name: 'search', size: 14, className: 'asub-search-ico' }),
         h('input', {
           ref: searchInputRef,
@@ -545,18 +582,20 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       shell ? renderFilterPanel() : backendFilterBar(),
       h('div', { className: 'asub-hist-scroll' },
         h('div', { id: listId, role: 'listbox', 'aria-label': '会话搜索结果', className: 'asub-hist-results' },
-          ...sections.map(renderGroup)
+          ...sections.map(renderGroup),
+          // The same row as a group heading, so the switch does not move when the history opens.
+          !hasFinished && adapter?.embedded && (embeddedSweep?.sweptCount > 0 || embeddedSweep?.showAllHistory) && h('div', { className: 'asub-ws-side-group', role: 'presentation' },
+            h('div', { className: 'asub-ws-side-head' }, h('span', { className: 'asub-ov-group-head', 'aria-hidden': true }, '\u00a0'), renderSweepTools()))
         ),
-        !hasFinished && renderSweepTools(),
         renderArchiveError(),
         needPage && !allSwept && renderMore(recent, '会话'),
         showArchived && renderMore(archive, '归档'),
         !recent.pending && !archive.pending && !(needPage && recent.error) && !(showArchived && archive.error) && filteredSessions.length === 0 && h('div', { style: { padding: '16px 8px', fontSize: 12, color: 'var(--muted-foreground)', textAlign: 'center' } },
-          search ? '没有匹配的会话' : allSwept ? '已结束的会话都清扫了' : '还没有会话')
+          search ? '没有匹配的会话' : allSwept ? '没有新的会话' : '还没有会话')
       ),
       shell ? renderShellFoot() : historyFooter()
     );
   }
 
-  return { renderHistoryToggle, renderSidebar };
+  return { renderHistoryToggle, renderSidebar, renderSessionLines };
 }

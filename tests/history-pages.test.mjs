@@ -77,3 +77,19 @@ test('a definitive denial clears only a fresh receipt, never a previous lost ack
   code='unsupported-permission';await assert.rejects(submit(draft));
   assert.equal(submit.needsReceipt(draft),true);
 });
+
+test('the session list says when a running task last did something, and nothing for a finished one',async t=>{
+  const {db,seed}=await fixture(t);
+  await seed(0,true);await seed(1);
+  const row=async id=>(await db.call('listSessions',{})).sessions.find(s=>s.sessionId===id);
+  const event=(runId,seq)=>db.call('upsertEventsBatch',{items:[{runId,itemId:'tool',seq,type:'tool_call',status:'running',payload:{}}]});
+  await event('r0',1);
+  const first=await row('s0');
+  assert.ok(first.latestEventAt>=first.latestStartedAt);
+  await new Promise(r=>setTimeout(r,15));
+  await event('r0',2);
+  const second=await row('s0');
+  assert.ok(second.latestEventAt>first.latestEventAt);
+  assert.equal(second.updatedAt,first.updatedAt,'the session itself does not move while it works');
+  assert.equal((await row('s1')).latestEventAt,null);
+});

@@ -15,7 +15,7 @@
 
 /* ---------- Drawer ---------- */
 #app .asub-ws-side.asub-hist-side{border-left:0;border-right:1px solid var(--border)}
-#app .asub-ws[data-home=list] .asub-ws-side.asub-hist-side{position:static;width:auto;max-width:760px;margin:0 auto;padding:12px 12px 8px;border:0;background:transparent;box-shadow:none}
+#app .asub-ws[data-home=list] .asub-ws-side.asub-hist-side{position:static;width:auto;max-width:760px;margin:0 auto;padding:var(--asub-list-top,12px) 12px 8px;border:0;background:transparent;box-shadow:none}
 #app .asub-hist-side[data-overlay=true]{left:0;right:auto;width:min(320px,86vw);padding-top:14px;background:var(--rail);box-shadow:8px 0 28px rgb(0 0 0 / .14);border-right:1px solid var(--border)}
 #app .asub-hist-scrim{background:rgb(15 18 24 / .22)}
 
@@ -56,3 +56,14 @@
 /* ---------- Narrow degradations (drawer width, not viewport) ---------- */
 @container asub-hist (max-width:240px){#app .asub-hist-row .asub-ov-row{padding:7px 9px 7px 11px}#app .asub-hist-meta{font-size:11.5px}}
 @container asub-hist (max-width:190px){#app .asub-hist-row .asub-ov-row-title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}}
+
+/* ---------- Host panel, one session open: its list row, moved to the top. The bar with the tabs belongs to the list. ---------- */
+.bar[data-embedded=true]:not([data-alert]):has(~ .view:not([hidden]) .asub-ws[data-panel-head]){display:none}
+#app .asub-ws[data-panel-head]{--asub-ws-head-h:52px}
+#app .asub-ws[data-panel-head][data-history] .asub-ws-header{display:block;padding:7px 12px 7px 40px}
+#app .asub-ws[data-panel-head] .asub-hist-toggle{left:7px}
+#app .asub-ws[data-panel-head] .asub-ws-header .asub-ov-row-title{margin:0;padding-right:28px;font-size:13px}
+/* Only as tall as the title line, so that its hover box stays clear of the status below. */
+#app .asub-ws[data-panel-head] .asub-ws-header .asub-more-wrap{position:absolute;top:6px;right:8px}
+#app .asub-ws[data-panel-head] .asub-ws-header .asub-more-btn{width:24px;height:18px;border-radius:5px}
+#app .asub-ws[data-panel-head] .asub-ws-scroll{padding-top:6px}

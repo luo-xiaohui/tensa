@@ -2,6 +2,7 @@ import React,{createElement as h} from 'react';
 import {renderReleaseInfo} from '../shared/release-info.mjs';
 import {settingsDestination} from './panel-api.mjs';
 import {formatModelLabel} from '../native/shared.mjs';
+import {effortLabel} from '../../shared/model-catalog.mjs';
 import {createSettingsIndex} from '../shared/settings-index.mjs';
 
 const paths={
@@ -20,6 +21,7 @@ const paths={
  check_circle:'M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0m5 0 3 3 5-6',
  check:'M5 12l4 4L19 6', close:'M6 6l12 12M6 18 18 6',
  content_copy:'M9 9h11v12H9zM5 15H4V3h11v2',
+ search:'M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14M20 20l-4-4', back:'M15 6l-6 6 6 6',
  chevron_right:'M9 6l6 6-6 6', expand_more:'M6 9l6 6 6-6'
 };
 export function icon(name,size=15,props={}){
@@ -100,6 +102,26 @@ export function geminiPanelHealth(p){
   return {ready:false,text:reason?`不可用 · ${reason}`:'不可用'};
 }
 
+/** The ⋯ menu of the host panel. It looks like the one of an open session. */
+export function PanelMenu({items}){
+  const [open,setOpen]=React.useState(false);
+  const root=React.useRef(null);
+  React.useEffect(()=>{
+    if(!open)return undefined;
+    const outside=e=>{if(!root.current?.contains(e.target))setOpen(false);};
+    const key=e=>{if(e.key==='Escape'&&!e.isComposing){e.preventDefault();setOpen(false);root.current?.querySelector('button')?.focus();}};
+    document.addEventListener('mousedown',outside);
+    document.addEventListener('keydown',key);
+    return ()=>{document.removeEventListener('mousedown',outside);document.removeEventListener('keydown',key);};
+  },[open]);
+  return h('div',{ref:root,className:'asub-more-wrap'},
+    h('button',{type:'button',className:'bar-icon',title:'更多','aria-label':'更多','aria-haspopup':'menu','aria-expanded':open,'data-testid':'agysub-panel-more',
+      onClick:()=>setOpen(!open)},h('span',{className:'asub-more-dots','aria-hidden':true},'⋯')),
+    open&&h('div',{className:'asub-more-menu',role:'menu','aria-label':'面板操作'},items.map(({id,label,onClick})=>h('button',{
+      key:id,type:'button',role:'menuitem',className:'asub-more-item','data-testid':`agysub-panel-more-${id}`,onClick:()=>{setOpen(false);onClick();}
+    },h('span',{className:'asub-more-item-label'},label)))));
+}
+
 export function PanelSettings({send,openSettings,mark}){
   const [config,set]=React.useState(null);
   const [launchState,report]=React.useState('idle');
@@ -122,44 +144,48 @@ export function PanelSettings({send,openSettings,mark}){
     return send('clipboard.copy',{text});
   };
   const address=settingsDestination(config?.consolePort);
-  const terminalSettingsCmd='tensa settings';
   const g=config?.global;
+  const canOpen=address&&openSettings&&launchState!=='manual';
+  const backendRow=([id,label])=>{
+    const p=config.platforms[id];
+    if(!p)return null;
+    // "Gemini Neon (High)" already names the effort that follows.
+    const model=(formatModelLabel(id,p.defaultModel)||p.defaultModel||'').replace(/ \((?:low|medium|high|xhigh|max)\)$/i,'');
+    const health=!p.enabled?null:id==='gemini-desktop'?geminiPanelHealth(p):(p.available!=null?{ready:p.available,text:p.available?'就绪':'检测没通过'}:null);
+    return h('li',{key:id,'data-off':p.enabled?undefined:'true'},
+      h('i',{className:'asub-backend-dot','data-backend':id,'aria-hidden':true}),
+      h('strong',null,label),
+      h('span',{className:'pref-state','data-ready':health?.ready},!p.enabled?'已停用':health&&h(React.Fragment,null,
+        h('i',{className:'asub-status-dot','data-tone':health.ready?'ok':'warn','aria-hidden':true}),health.text)),
+      p.enabled&&h('small',null,[model,p.defaultEffort&&effortLabel(p.defaultEffort),permLabel(p.defaultPermission),
+        p.permissionCeiling!==g.permissionCeiling&&`上限 ${permLabel(p.permissionCeiling)}`].filter(Boolean).map((part,i)=>h('span',{key:i},part))));
+  };
   return h('section',{className:'panel-settings view', 'aria-label':'Tensa 设置'},
     h('div',{className:'preferences'},
-      h('div',{className:'pref-head'},h('h2',null,mark,'Tensa 设置'),
-        h('button',{type:'button',onClick:()=>reload(x=>x+1),className:'utility'},icon('refresh'),'刷新')),
-      renderReleaseInfo(h,config),
-      h('div',{className:'launcher-row'},
-        h('span',null,h('kbd',null,'⌘'),h('kbd',null,'空格'),' 搜索「Tensa」后点「设置」'),
-        address&&openSettings&&launchState!=='manual'&&h('button',{type:'button',className:'primary utility',disabled:launchState==='opening',onClick:launch},icon('external'),launchState==='opening'?'正在打开…':'打开完整设置')),
-      launchState==='sent'&&h('div',{role:'status'},'已向宿主发送请求。请在浏览器点「启动 Tensa 设置」。'),
-      launchState==='manual'&&h('div',{role:'status'},'宿主未打开页面。请用上方快捷键，或展开下方「浏览器打开方式」。'),
-      h('p',null,'此处仅供查看。在本机工作台修改设置后，所有宿主都会生效。'),
-      config===null?h('p',{role:'status'},'正在读取设置…'):!g?h('p',{role:'status'},'当前无法读取设置摘要。'):h(React.Fragment,null,
-        h('div',{className:'pref-grid'},...Object.entries(BACKEND_LABELS).map(([id,label])=>{
-          const p=config.platforms[id];
-          const health=p&&p.enabled?(id==='gemini-desktop'?geminiPanelHealth(p):(p.available!=null?{ready:p.available,text:p.available?'就绪':'探测未通过'}:null)):null;
-          return p&&h('article',{key:id,'data-backend':id},
-            h('strong',null,h('i',{className:'asub-backend-dot','data-backend':id}),label),
-            h('span',null,p.enabled?[formatModelLabel(id,p.defaultModel)||p.defaultModel,p.defaultEffort].filter(Boolean).join(' · '):'已停用'),
-            p.enabled&&h('small',null,permLabel(p.defaultPermission),' · 上限 ',permLabel(p.permissionCeiling)),
-            health&&h('small',{className:'health-label','data-ready':health.ready},
-              h('i',{className:'asub-status-dot','data-tone':health.ready?'ok':'warn','aria-hidden':true}),
-              health.text));
-        })),
-        h('dl',null,...[
-          ['默认执行后端',backendLabel(g.defaultBackend)],
-          ['默认权限',permLabel(g.defaultPermission)],
-          ['全局权限上限',permLabel(g.permissionCeiling)],
-          ['最大并发',g.maxConcurrent??'未设置']
+      h('div',{className:'pref-open'},
+        h('span',null,'这里只能看，修改要到工作台'),
+        canOpen&&h('button',{type:'button',className:'primary utility',disabled:launchState==='opening',onClick:launch},icon('external',13),launchState==='opening'?'正在打开…':'去修改')),
+      launchState==='sent'&&h('p',{role:'status'},'已经请求打开。请在浏览器里点「启动 Tensa 设置」。'),
+      launchState==='manual'&&h('p',{role:'status'},'没能打开页面，请用下面的其他办法。'),
+      config===null?h('p',{role:'status'},'正在读取设置…'):!g?h('p',{role:'status'},'暂时读不到设置。',h('button',{type:'button',className:'utility',onClick:()=>reload(x=>x+1)},'重试')):h(React.Fragment,null,
+        h('div',{className:'pref-title'},h('h2',null,'后端'),
+          h('button',{type:'button',className:'pref-refresh',title:'重新检测','aria-label':'重新检测后端',onClick:()=>reload(x=>x+1)},icon('refresh',13))),
+        h('ul',{className:'pref-card pref-backends'},...Object.entries(BACKEND_LABELS).map(backendRow)),
+        h('div',{className:'pref-title'},h('h2',null,'默认')),
+        h('dl',{className:'pref-card'},...[
+          ['后端',backendLabel(g.defaultBackend)],
+          ['权限',permLabel(g.defaultPermission)],
+          ['权限上限',permLabel(g.permissionCeiling)],
+          ['最多同时运行',g.maxConcurrent??'未设置']
         ].map(([k,v])=>h('div',{key:k},h('dt',null,k),h('dd',null,v))))),
-      address&&h('details',{className:'web-details'},
-        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'浏览器打开方式'),
-        h('p',null,'复制本机地址到浏览器，然后点「启动 Tensa 设置」。'),
-        h(CopyableCommand,{text:address,onCopy:copyText,label:'复制地址'})),
-      terminalSettingsCmd&&h('details',{className:'web-details'},
-        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'终端打开方式'),
-        h(CopyableCommand,{text:terminalSettingsCmd,onCopy:copyText,label:'复制命令'}))));
+      h('details',{className:'web-details',open:launchState==='manual'||undefined},
+        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'打开设置的其他办法'),
+        h('p',null,'按 ⌘ 空格搜索「Tensa」，打开后点「设置」。'),
+        address&&h('p',null,'或者把地址复制到浏览器，再点「启动 Tensa 设置」：'),
+        address&&h(CopyableCommand,{text:address,onCopy:copyText,label:'复制'}),
+        h('p',null,'或者在终端执行：'),
+        h(CopyableCommand,{text:'tensa settings',onCopy:copyText,label:'复制'})),
+      h('div',{className:'pref-version'},mark,renderReleaseInfo(h,config))));
 }
 
 export const SettingsIndex = createSettingsIndex(React);

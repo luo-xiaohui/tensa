@@ -1,3 +1,4 @@
+import { geminiChecks } from '../src/ui/shared/diagnostics-model.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
@@ -236,7 +237,7 @@ test('deep probe coalesces, caches for 15s, refreshes and reports independent la
       verifyHelper: () => ({ ok: binaryOk, reason: binaryOk ? 'stamp-verified' : 'missing' }),
       runProbe: async (path, command, args, options) => {
         probes++;
-        assert.deepEqual([path, command, args, options.timeoutMs], [helper, 'probe', {}, 550]);
+        assert.deepEqual([path, command, args, options.timeoutMs], [helper, 'probe', {}, 5000]);
         return { ok: true, axTrusted: true, appRunning: false };
       }
     }
@@ -412,6 +413,36 @@ test('an installed app with unreadable version and an AX timeout still allows CU
   const autoResult = await backend.probe(settings('auto'));
   assert.equal(autoResult.activeDriver, 'cua');
   assert.deepEqual(autoResult.driverRouting, { read: 'cua', stop: 'cua', write: 'cua', writeText: 'cua', writeMedia: 'cua', fallback: null });
+});
+
+test('a check that runs out of time on a busy Mac does not take the native driver out of use', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const root = temporary(t);
+  let answer = 'slow';
+  const backend = createGeminiDesktopBackend({
+    paths: getDataPaths(root), driver: fakeCua([]), nativeDriver: { isNativeAvailable: () => true }, adminClient: { async health() { return { ok: true }; } },
+    probeServices: {
+      desktopVersion: async () => '1.23', cuaInstalled: () => true, guardOptions: fakeGuards(root), probeCuaDaemon: async () => ({ windows: [] }),
+      verifyHelper: () => ({ ok: true, reason: 'stamp-verified' }),
+      runProbe: async () => {
+        if (answer === 'slow') throw Object.assign(new Error('native helper probe failed: SIGKILL'), { timedOut: true });
+        if (answer === 'broken') throw new Error('native helper probe failed: 1');
+        return { ok: true, axTrusted: true, appRunning: false };
+      }
+    }
+  });
+  const next = async value => { answer = value; t.mock.timers.tick(20_000); return backend.probe(); };
+  const row = probe => geminiChecks(probe).items.find(item => item.key === 'accessibility');
+  let probe = await next('slow');
+  assert.equal(probe.activeDriver, 'hybrid');
+  assert.doesNotMatch(probe.warnings.join(), /SIGKILL/);
+  assert.match(row(probe).detail, /电脑太忙/);
+  assert.equal(row(probe).tone, 'warn');
+  assert.equal((await next('fine')).checks.accessibility.ok, true);
+  probe = await next('slow');
+  assert.equal(probe.checks.accessibility.axTrusted, true, 'the last real answer still holds');
+  assert.equal(probe.activeDriver, 'hybrid');
+  assert.equal((await next('broken')).activeDriver, 'cua', 'a real failure still counts');
 });
 
 test('observe with invalid window exits cleanly with structured error (no SIGILL on suspended timer)', mac, async () => {

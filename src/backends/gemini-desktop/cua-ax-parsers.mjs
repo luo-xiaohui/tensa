@@ -206,6 +206,20 @@ export function parseFolderDialog(treeMarkdown) {
   return { name: names.at(-1) ?? '' };
 }
 
+/**
+ * Gemini backs folders up before it changes something in them. Without a backup it stops and offers Stop and Continue.
+ * Returns the folder it names, '' when it names none, or null when no such question is open.
+ */
+export function parseBackupQuestion(treeMarkdown) {
+  const lines = String(treeMarkdown || '').split('\n');
+  const live = names => lines.some(line => new RegExp(`^\\s*(?:-\\s*)?\\[\\d+\\]\\s+AXButton\\b(?!.*\\bid=sidebar\\.).*\\bid=tab_stop_(?:${names})(?=[,\\s\\]]|$)`).test(line)
+    && !INACTIVE_LINE.test(line));
+  if (!live('Stop|停止') || !live('Continue|继续')) return null;
+  const about = lines.filter(line => /\bAX(?:StaticText|Heading|Group)\b/.test(line) && /back(?:ed)?[ -]?up|备份/i.test(line));
+  if (!about.length) return null;
+  return about.map(line => /[“"\u2068]([^”"\u2069“]{1,100})[”"\u2069] (?:is over|超)/.exec(line)?.[1]).find(Boolean) ?? '';
+}
+
 export function parseConversationState(treeMarkdown) {
   const md = String(treeMarkdown || '');
   const lines = md.split('\n');
@@ -231,7 +245,9 @@ export function parseConversationState(treeMarkdown) {
       .concat([...lines[i].matchAll(CONNECTOR_REQUEST)].map(m => m[1]));
     if (req.length) { action = req.at(-1).trim(); break; }
   }
-  const popupCount = lastActive >= 0 ? 1 : 0;
+  const backup = lastActive >= 0 ? null : parseBackupQuestion(md);
+  if (backup !== null) action = `备份不了${backup ? `“${backup}”` : '连接的文件夹'}，请选“继续”或“停止”`;
+  const popupCount = lastActive >= 0 || backup !== null ? 1 : 0;
   // Ignore disabled transcript controls, without relaxing the send-time busy guard.
   const activeLines = lines.filter(line => !INACTIVE_LINE.test(line)).join('\n');
   const hasStop = STOP_CONTROL.test(activeLines);

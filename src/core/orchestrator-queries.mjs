@@ -37,7 +37,8 @@ async function pendingWorktrees(orch, ownerKey = '', conversationId = '') {
 export async function list(orch, params) {
   const [res, catalog, probes, pending] = await Promise.all([
     orch.db.call('listSessions', params),
-    orch.getModelCatalog(),
+    // Only a caller that checks the backends waits for them. A page that shows sessions must not.
+    orch.getModelCatalog({ wait: params.probe === true }),
     params.probe ? orch.probeBackends() : null,
     pendingWorktrees(orch, params.ownerKey, params.conversationId)
   ]);
@@ -117,11 +118,11 @@ export async function getBackendCapabilities(orch, catalog) {
   }));
 }
 
-export async function getModelCatalog(orch) {
+export async function getModelCatalog(orch, { wait = true } = {}) {
   const settings = orch.settingsStore.get();
   const [codex, agy] = await Promise.all([
     orch.backends.codex?.getModels?.(settings),
-    orch.backends.agy?.getModels?.(settings)
+    orch.backends.agy?.getModels?.(settings, { wait })
   ]);
   return {
     ...MODEL_CATALOG,
@@ -319,6 +320,7 @@ export function publicBackendHealth({ lastRunId, lastSessionId, account, quotaSy
 export function getBackendHealth(orch) {
   // Health reads double as the auth.json switch check (throttled to once per second).
   orch.checkBackendAccount?.('codex', { reason: 'health' });
+  orch.checkBackendAccount?.('gemini-desktop', { reason: 'health' });
   return orch.quotaGuard.getSnapshot(ACTIVE_BACKENDS);
 }
 
@@ -352,6 +354,12 @@ export function clearBackendCooldown(orch, backend) {
     orch.logger?.info('quota_cooldown_cleared', { backend: backend || 'all' });
   }
   return { ok: true, cleared, backendHealth: orch.getBackendHealth() };
+}
+
+/** What the last check found, however old, or nothing yet. Never waits: a check that is due runs on its own. */
+export function knownProbes(orch) {
+  void orch.probeBackends().catch(() => {});
+  return orch.probeCache.value || {};
 }
 
 export async function probeBackends(orch, { force = false }) {

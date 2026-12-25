@@ -3,6 +3,7 @@ import { CODEX_AUTH_MESSAGE, redactCodexDiagnostic, redactText } from '../shared
 import { Admission } from './admission.mjs';
 import { lookupRunAfterAcceptError } from '../db/client.mjs';
 import { AccountQuotaSync, QuotaGuard, parseQuotaError } from './quota-guard.mjs';
+import { createGeminiAccountReader } from '../backends/gemini-desktop/account.mjs';
 import { codexAuthPath, createCodexAccountFingerprinter, watchCodexAuth } from '../backends/codex/account-fingerprint.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
@@ -27,7 +28,7 @@ import * as worktree from './orchestrator-worktree.mjs';
 // would delay callers waiting on a slot, a reservation or a steer barrier.
 export class Orchestrator {
   constructor({ db, eventBus, settingsStore, desktopNotifier = null, wakeupManager = null, backends = {}, paths = getDataPaths(), logger = null,
-    persistQuotaState = false, onQuotaStateChange = null, codexAccountSync }) {
+    persistQuotaState = false, onQuotaStateChange = null, codexAccountSync, geminiAccount }) {
     this.db = db;
     this.eventBus = eventBus;
     this.settingsStore = settingsStore;
@@ -106,6 +107,9 @@ export class Orchestrator {
     this.codexAuthWatch = null;
     const accountSync = codexAccountSync === undefined ? (persistQuotaState ? {} : null) : codexAccountSync || null;
     if (accountSync) this._startCodexAccountSync(accountSync);
+    // Gemini reports no quota to sync, only which account is signed in.
+    this.geminiAccount = geminiAccount === undefined
+      ? (persistQuotaState && codexAccountSync === undefined ? createGeminiAccountReader() : null) : geminiAccount || null;
   }
 
   _startIsolatedSlotReaper() { return slotOps._startIsolatedSlotReaper(this); }
@@ -152,13 +156,18 @@ export class Orchestrator {
   }
 
   checkBackendAccount(backend, opts = {}) {
-    return backend === 'codex' ? this.codexQuotaSync?.check(opts) ?? null : null;
+    if (backend === 'codex') return this.codexQuotaSync?.check(opts) ?? null;
+    if (backend !== 'gemini-desktop') return null;
+    const reading = this.geminiAccount?.read() ?? null;
+    if (reading) this.quotaGuard.switchAccount(backend, reading.fp, { mode: reading.mode });
+    return reading;
   }
 
   _commitCooldownBypass(backend, bypass) {
     if (!bypass) return;
     const reading = this.checkBackendAccount(backend, { force: true, reason: 'commit' });
-    if (reading && (reading.state !== 'known' || reading.fp !== bypass.accountFp || this.codexQuotaSync.accountEpoch !== bypass.accountEpoch)) return;
+    if (reading && (reading.state !== 'known' || reading.fp !== bypass.accountFp
+        || (backend === 'codex' && this.codexQuotaSync.accountEpoch !== bypass.accountEpoch))) return;
     this.quotaGuard.clearIfAtMost(backend, bypass.hitAt, bypass.lastRunId, {
       clearRateLimits: true, accountFp: bypass.accountFp
     });
@@ -208,7 +217,9 @@ export class Orchestrator {
     if (entry.finalizing || !entry.pendingFinalization) return;
     entry.finalizing = true;
     const payload = entry.pendingFinalization;
-    const persisted = await this._writeFinalRun(payload);
+    // A follow-up that arrived while the run was being stopped belongs to what the user stopped.
+    const stopQueue = entry.holdQueue === true;
+    const persisted = await this._writeFinalRun(stopQueue ? { ...payload, stopQueue } : payload);
     entry.finalizing = false;
     if (!persisted) return;
 
@@ -269,6 +280,7 @@ export class Orchestrator {
       void this.refreshWorktreeReviewSummary(entry.sessionId).catch(() => {});
     }
     if (entry.cleanupConfirmed) this.reclaimIsolatedSlot(runId);
+    if (stopQueue) this.eventBus.notifyFollowUpChange(entry.sessionId);
     if (payload.status !== 'paused_quota') this._scheduleFollowUp(entry.sessionId);
     if (entry.backend === 'codex') this.codexQuotaSync?.onBackendIdle();
   }
@@ -334,7 +346,7 @@ export class Orchestrator {
   list(params = {}) { return queries.list(this, params); }
   getPlatformSummary() { return queries.getPlatformSummary(this); }
   getBackendCapabilities(catalog) { return queries.getBackendCapabilities(this, catalog); }
-  getModelCatalog() { return queries.getModelCatalog(this); }
+  getModelCatalog(options) { return queries.getModelCatalog(this, options); }
   getSessionDetail(params) { return queries.getSessionDetail(this, params); }
   getRunPrompt(params = {}) { return queries.getRunPrompt(this, params); }
   getRunEvents(params) { return queries.getRunEvents(this, params); }
@@ -344,6 +356,7 @@ export class Orchestrator {
   getBackendHealth() { return queries.getBackendHealth(this); }
   getUsageInsights(params = {}) { return queries.getUsageInsights(this, params); }
   clearBackendCooldown(backend = '') { return queries.clearBackendCooldown(this, backend); }
+  knownProbes() { return queries.knownProbes(this); }
   probeBackends(params = {}) { return queries.probeBackends(this, params); }
   _probeBackends(forceRefresh = false) { return queries._probeBackends(this, forceRefresh); }
   archiveSession(params) { return queries.archiveSession(this, params); }
@@ -1206,13 +1219,14 @@ export class Orchestrator {
   refreshWorktreeReviewSummary(sessionId) { return worktree.refreshWorktreeReviewSummary(this, sessionId); }
   inspectWorktree(params) { return worktree.inspectWorktree(this, params); }
   _assertSessionHasNoLiveRuns(sessionId) { return worktree._assertSessionHasNoLiveRuns(this, sessionId); }
-  applyWorktree(params) { return worktree.applyWorktree(this, params); }
+  applyWorktree(params, options) { return worktree.applyWorktree(this, params, options); }
   cleanupWorktree(params, guard = null) { return worktree.cleanupWorktree(this, params, guard); }
 
   async abort({ runId, statusMessage = '', pauseQueue = false }) {
     if (pauseQueue && this.activeRuns.has(runId)) {
-      // Persist first: finishing the run schedules the next queued follow-up.
-      const { sessionId } = this.activeRuns.get(runId);
+      // Shown as paused at once. What this misses is paused in the same write that ends the run.
+      const stopped = this.activeRuns.get(runId), { sessionId } = stopped;
+      stopped.holdQueue = true;
       try {
         const { paused, releasedWakeFromRunId } = await this.db.call('pauseFollowUpsOnStop', { sessionId });
         this._releaseWakeTransfer(releasedWakeFromRunId);

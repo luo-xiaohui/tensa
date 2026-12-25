@@ -280,22 +280,32 @@ test('only the managed plugin link and service count as this installation', t =>
 test('acceptance judges recorded runs and never puts an answer in a prompt', async t => {
   const workspace = mkdtempSync(join(tmpdir(), 'tensa-accept-'));
   const pictures = mkdtempSync(join(tmpdir(), 'tensa-accept-'));
-  t.after(() => { for (const dir of [workspace, pictures]) rmSync(dir, { recursive: true, force: true }); });
-  const { expected, tasks } = createChallenge(workspace, pictures);
+  const connected = mkdtempSync(join(tmpdir(), 'tensa-accept-'));
+  t.after(() => { for (const dir of [workspace, pictures, connected]) rmSync(dir, { recursive: true, force: true }); });
+  const { expected, tasks } = createChallenge(workspace, pictures, connected);
   assert.deepEqual([tasks.new.cwd, tasks.image.cwd, existsSync(join(pictures, 'digits.png'))], [workspace, pictures, true]);
   assert.equal(readFileSync(join(workspace, 'note.txt'), 'utf8').trim(), expected.new);
+  assert.deepEqual([tasks.folder.cwd, tasks.folder.permission], [connected, 'workspace-write']);
+  assert.equal(readFileSync(join(connected, 'note.txt'), 'utf8').trim(), expected.folder);
   assert.ok(!/\d{6}/.test(JSON.stringify(Object.values(tasks).map(x => x.prompt))));
 
   const run = (session_id, turn, has_images, status, final_text = '', error_code = null) =>
     ({ run_id: `${session_id}${turn}`, session_id, turn, has_images, status, final_text, error_code, created_at: 0, ended_at: 1000 });
   const first = run('A', 1, 0, 'completed', expected.new), resume = run('A', 2, 0, 'completed', `${expected.resume}\n`);
-  const image = run('B', 1, 1, 'completed', expected.image), good = [first, resume, image];
+  const image = run('B', 1, 1, 'completed', expected.image), 
+    folder = { ...run('F', 1, 0, 'completed', expected.folder), permission: 'workspace-write', cwd: '/h/me/dev/x', folder_access: '{"mode":"connected","folder":"/h/me"}' },
+    good = [first, resume, image, folder];
   const states = rows => judge(rows, expected).map(s => s.state);
-  assert.deepEqual(states([]), ['pending', 'pending', 'pending']);
-  assert.deepEqual(states([run('A', 1, 0, 'running')]), ['pending', 'pending', 'pending']);
-  assert.deepEqual(states(good), ['passed', 'passed', 'passed']);
+  assert.deepEqual(states([]), ['pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(states([run('A', 1, 0, 'running')]), ['pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(states(good), ['passed', 'passed', 'passed', 'passed']);
+  // The right answer without the connection came through Tensa's own host.
+  for (const folder_access of [null, '{"mode":"host"}', '{"mode":"connected","folder":"/h/me/other"}']) {
+    assert.equal(judge([first, resume, image, { ...folder, folder_access }], expected)[3].errorCode, 'folder-not-connected');
+  }
+  assert.deepEqual(states([folder]), ['pending', 'pending', 'pending', 'passed']);
   // A resume of another session proves nothing, and a corrected answer is not an answer.
-  assert.deepEqual(states([first, image, run('B', 2, 0, 'completed', expected.resume)]), ['passed', 'pending', 'passed']);
+  assert.deepEqual(states([first, image, run('B', 2, 0, 'completed', expected.resume)]), ['passed', 'pending', 'passed', 'pending']);
   assert.equal(judge([first, run('A', 2, 0, 'completed', `${expected.resume}，改正为 222222`)], expected)[1].errorCode, 'wrong-answer');
   assert.equal(judge([first, resume, run('B', 1, 1, 'completed', '看不到')], expected)[2].errorCode, 'wrong-answer');
   assert.equal(judge([run('A', 1, 0, 'failed', '', 'new-chat-failed')], expected)[0].errorCode, 'new-chat-failed');
@@ -322,18 +332,23 @@ test('acceptance reads the installed database, survives a lock and keeps the fil
   const db = new DatabaseSync(stateDb);
   t.after(() => db.close());
   db.exec(`CREATE TABLE sessions (session_id TEXT, cwd TEXT, backend TEXT);
-    CREATE TABLE runs (run_id TEXT, session_id TEXT, turn INTEGER, status TEXT, error_code TEXT, final_text TEXT, has_images INTEGER, created_at INTEGER, ended_at INTEGER)`);
+    CREATE TABLE runs (run_id TEXT, session_id TEXT, turn INTEGER, status TEXT, error_code TEXT, final_text TEXT, has_images INTEGER, created_at INTEGER, ended_at INTEGER, permission TEXT);
+    CREATE TABLE events (run_id TEXT, updated_seq INTEGER, payload_json TEXT)`);
   const said = [];
-  let workspace, pictures;
-  const result = await acceptInstalled({ stateDb, limitMs: 0, announce(text) {
+  let workspace, pictures, connected;
+  const result = await acceptInstalled({ stateDb, parent: dir, limitMs: 0, announce(text) {
     said.push(text);
-    [workspace, pictures] = workspace ? [workspace, pictures] : text.split('\n').flatMap(line => /"cwd":"([^"]+)"/.exec(line)?.[1] ?? []);
+    [workspace, pictures, connected] = workspace ? [workspace, pictures, connected] : text.split('\n').flatMap(line => /"cwd":"([^"]+)"/.exec(line)?.[1] ?? []);
     if (said.length === 1) {
       db.prepare('INSERT INTO sessions VALUES (?,?,?)').run('A', workspace, 'gemini-desktop');
-      db.prepare('INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?)').run('run_A', 'A', 1, 'running', null, '', 0, 1, null);
+      db.prepare('INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)').run('run_A', 'A', 1, 'running', null, '', 0, 1, null, 'read-only');
+      for (const [seq, payload] of ['{"folderAccess":{"mode":"host"}}', '{"folderAccess":{"mode":"connected","folder":"/h"}}', '{}'].entries()) {
+        db.prepare('INSERT INTO events VALUES (?,?,?)').run('run_A', seq, payload);
+      }
     }
   } });
   t.after(() => { for (const dir of [workspace, pictures]) rmSync(dir, { recursive: true, force: true }); });
+  assert.ok(existsSync(join(connected, 'note.txt')));
   // Folders Gemini may open on its own would turn the picture task into a file read.
   assert.match(pictures, /^\/Users\/Shared\//);
   assert.equal(result.timedOut, true);
@@ -342,6 +357,7 @@ test('acceptance reads the installed database, survives a lock and keeps the fil
 
   const read = runReader(stateDb, [workspace, pictures], { timeout: 0 });
   assert.equal(read().length, 1);
+  assert.deepEqual([read()[0].cwd, JSON.parse(read()[0].folder_access)], [workspace, { mode: 'connected', folder: '/h' }]);
   db.exec('BEGIN EXCLUSIVE');
   assert.equal(read().length, 1);
   db.exec('ROLLBACK');

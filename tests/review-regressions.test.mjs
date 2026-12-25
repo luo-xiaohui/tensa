@@ -680,7 +680,7 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   assert.ok(!headerIcons.includes('view_kanban') && !headerIcons.includes('tune'));
   const clearBtn = findAll(ov, n => n.props?.['data-testid'] === 'agysub-overview-clear')[0];
   assert.ok(clearBtn, 'clear button rendered when current conversation has finished sessions');
-  assert.equal(clearBtn.props.title, '清扫全部未在运行的对话（不归档，历史记录仍保留）');
+  assert.equal(clearBtn.props.title, '收起所有不在运行的会话，不会删除');
   assert.equal(findAll(clearBtn, n => n.type === UI.Icon)[0].props.name, 'cleaning_services');
   // 1-click instant local sweep: hides finished row in Overview without archiving in DB
   clearBtn.props.onClick({ stopPropagation() {} });

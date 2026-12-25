@@ -135,6 +135,14 @@ export function describeSessionOrigin(session, { hideHost = false } = {}) {
   };
 }
 
+/** The main agent that merges the changes of this session, or '' when only the user can. */
+export function mergingAgent(session) {
+  const host = session?.hostKind;
+  // Rows without an owner count as Antigravity. Without a conversation there may be no agent behind them.
+  if (host === 'claude' || host === 'codex' || (host === 'antigravity' && session.conversationId)) return HISTORY_HOST_NAMES[host];
+  return '';
+}
+
 /** Row status chip: silent for calm states, explicit for running / attention / failures. */
 export function describeHistoryStatus(session) {
   const st = getEffectiveStatus(session);

@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// Checks three small real Gemini Desktop tasks on the installed service: a new task, a resume and an
-// image. Every expected answer is random and never appears in a prompt.
+// Checks four small real Gemini Desktop tasks on the installed service: a new task, a resume, an image
+// and a task in a connected folder. Every expected answer is random and never appears in a prompt.
 import { randomInt } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { crc32, deflateSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import { isInsideFolder } from '../src/backends/gemini-desktop/folder-access.mjs';
 import { getDataPaths, getDefaultPluginDataDir } from '../src/shared/constants.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'interrupted', 'input_required', 'auth_required', 'cancel_unconfirmed', 'paused_quota']);
@@ -48,49 +50,63 @@ export function digitsPng(text) {
     chunk('IHDR', header), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 
-const NAMES = { new: '新任务', resume: '续聊', image: '贴图' };
+const NAMES = { new: '新任务', resume: '续聊', image: '贴图', folder: '连接文件夹' };
+const FOLDER_PERMISSION = 'workspace-write';
 
-/** Three small tasks. The service only accepts verified hosts, so the main agent dispatches them.
-    The picture needs a folder of its own that Gemini cannot open, or it reads the file and nothing is pasted. */
-export function createChallenge(workspace, pictures) {
-  const code = randomDigits(), image = randomDigits();
+/** Four small tasks. The service only accepts verified hosts, so the main agent dispatches them.
+    The picture needs a folder of its own that Gemini cannot open, or it reads the file and nothing is pasted.
+    The last one runs below home, where Gemini only reads what the user has authorised and Tensa connects. */
+export function createChallenge(workspace, pictures, connected) {
+  const code = randomDigits(), image = randomDigits(), folder = randomDigits();
   writeFileSync(join(workspace, 'note.txt'), `${code}\n`);
   writeFileSync(join(pictures, 'digits.png'), digitsPng(image));
+  writeFileSync(join(connected, 'note.txt'), `${folder}\n`);
   const base = { backend: 'gemini-desktop', cwd: workspace, permission: 'read-only' };
   return {
-    expected: { new: code, resume: [...code].reverse().join(''), image },
+    expected: { new: code, resume: [...code].reverse().join(''), image, folder },
     tasks: {
       new: { ...base, title: 'Tensa 部署验收：新任务', prompt: '请读取工作目录里的 note.txt，只回复里面的六位数字。不要修改文件。' },
       resume: { sessionId: '<新任务返回的 sessionId>', prompt: '不要再读文件。把你上一轮回复的六位数字按相反顺序写出来，只回复数字。' },
       image: { ...base, cwd: pictures, title: 'Tensa 部署验收：贴图', images: ['digits.png'],
-        prompt: '请看随消息附上的图片，只回复图中的六位数字。看不到图片就回复“看不到”，不要猜。' }
+        prompt: '请看随消息附上的图片，只回复图中的六位数字。看不到图片就回复“看不到”，不要猜。' },
+      folder: { ...base, cwd: connected, permission: FOLDER_PERMISSION, title: 'Tensa 部署验收：连接文件夹',
+        prompt: '请读取工作目录里的 note.txt，只回复里面的六位数字。不要修改文件。' }
     }
   };
 }
 
 export function describeTasks({ tasks }) {
-  return ['请主代理现在用 subagent_run 依次派发下面三个任务，每个等上一个完成。不要改动参数，不要重试：',
+  return ['请主代理现在用 subagent_run 依次派发下面四个任务，每个等上一个完成。不要改动参数，不要重试：',
     ...Object.entries(tasks).map(([name, args], i) => `${i + 1}. ${NAMES[name]}  ${JSON.stringify(args)}`)].join('\n');
+}
+
+/** The answer alone proves nothing here: without a connection Tensa reads the file through its own host. */
+function wasConnected(run) {
+  let access;
+  try { access = JSON.parse(run.folder_access || 'null'); } catch { return false; }
+  return access?.mode === 'connected' && typeof access.folder === 'string' && isInsideFolder(run.cwd, access.folder);
 }
 
 /** Judges the recorded runs only. A missing answer stays pending, a wrong or failed one is final. */
 export function judge(rows, expected) {
-  const first = rows.find(r => r.turn === 1 && !r.has_images);
+  const first = rows.find(r => r.turn === 1 && !r.has_images && r.permission !== FOLDER_PERMISSION);
   const pick = {
     new: first,
     resume: first && rows.find(r => r.session_id === first.session_id && r.turn === 2),
-    image: rows.find(r => r.turn === 1 && r.has_images && r.session_id !== first?.session_id)
+    image: rows.find(r => r.turn === 1 && r.has_images && r.session_id !== first?.session_id),
+    folder: rows.find(r => r.turn === 1 && r.permission === FOLDER_PERMISSION)
   };
   return Object.entries(expected).map(([name, answer]) => {
     const run = pick[name];
     if (!run || !TERMINAL.has(run.status)) return { name, state: 'pending', ...(run && { runId: run.run_id }) };
-    const ok = run.status === 'completed' && String(run.final_text || '').trim() === answer;
+    const answered = run.status === 'completed' && String(run.final_text || '').trim() === answer;
+    const ok = answered && (name !== 'folder' || wasConnected(run));
     return { name, state: ok ? 'passed' : 'failed', runId: run.run_id, ms: (run.ended_at ?? 0) - run.created_at,
-      ...(ok ? {} : { errorCode: run.error_code || (run.status === 'completed' ? 'wrong-answer' : run.status) }) };
+      ...(ok ? {} : { errorCode: run.error_code || (answered ? 'folder-not-connected' : run.status === 'completed' ? 'wrong-answer' : run.status) }) };
   });
 }
 
-export async function waitForAcceptance({ rows, expected, log = () => {}, limitMs = 15 * 60_000, pollMs = 2000,
+export async function waitForAcceptance({ rows, expected, log = () => {}, limitMs = 20 * 60_000, pollMs = 2000,
   now = Date.now, sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
   const deadline = now() + limitMs, reported = new Set();
   while (true) {
@@ -113,7 +129,9 @@ export function runReader(stateDb, folders, { timeout = 5000 } = {}) {
     let db;
     try {
       db = new DatabaseSync(stateDb, { readOnly: true, timeout });
-      last = db.prepare(`SELECT r.run_id, r.session_id, r.turn, r.status, r.error_code, r.final_text, r.has_images, r.created_at, r.ended_at
+      last = db.prepare(`SELECT r.run_id, r.session_id, r.turn, r.status, r.error_code, r.final_text, r.has_images, r.permission, r.created_at, r.ended_at, s.cwd,
+        (SELECT json_extract(e.payload_json, '$.folderAccess') FROM events e WHERE e.run_id = r.run_id
+          AND json_extract(e.payload_json, '$.folderAccess') IS NOT NULL ORDER BY e.updated_seq DESC LIMIT 1) AS folder_access
         FROM runs r JOIN sessions s USING (session_id) WHERE s.cwd IN (${folders.map(() => '?').join()}) AND s.backend = 'gemini-desktop' ORDER BY r.created_at`).all(...folders);
     } catch (err) {
       // The service may hold the file for a moment. The deadline still bounds the wait.
@@ -128,9 +146,10 @@ export function installedStateDb(home = homedir()) {
   return getDataPaths(getDefaultPluginDataDir(home), { home }).stateDb;
 }
 
-export async function acceptInstalled({ stateDb = installedStateDb(), log, announce = text => console.log(text), ...timing } = {}) {
+export async function acceptInstalled({ stateDb = installedStateDb(), parent = dirname(dirname(dirname(fileURLToPath(import.meta.url)))), log, announce = text => console.log(text), ...timing } = {}) {
   // /Users/Shared is outside the home folder and the temporary folder, so the picture has to be pasted.
-  const folders = ['/tmp', '/Users/Shared'].map(parent => realpathSync(mkdtempSync(`${parent}/tensa-acceptance-`)));
+  // Next to this repository lies in the part of home that Gemini has been authorised for.
+  const folders = ['/tmp', '/Users/Shared', parent].map(at => realpathSync(mkdtempSync(`${at}/tensa-acceptance-`)));
   let result;
   try {
     const challenge = createChallenge(...folders);

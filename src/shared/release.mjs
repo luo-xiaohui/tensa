@@ -1,8 +1,51 @@
-export const PLUGIN_VERSION = '1.1.0';
+export const PLUGIN_VERSION = '1.1.1';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.1.1",
+    "date": "2026-12-25",
+    "summary": "Claude 和 Codex 里的侧栏打开更快、更省地方，任务运行时也能排队追问；停止、换号和连接文件夹更可靠。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "Claude 和 Codex 侧栏里，任务运行时也能排队追问，可以撤回修改；停止任务会一并暂停排队，点「继续」再恢复。"
+      },
+      {
+        "type": "feat",
+        "text": "在 Gemini 桌面端切换账号后，旧账号的限额暂停自动解除，切回去会恢复。"
+      },
+      {
+        "type": "feat",
+        "text": "侧栏改成一行顶部，列表位置更靠上；会话里的诊断、分叉、改动等收进「⋯」菜单，「需处理」也能一键清除。"
+      },
+      {
+        "type": "fix",
+        "text": "会话列表不再等 Antigravity CLI 查询模型，侧栏和工作台打开明显变快。"
+      },
+      {
+        "type": "fix",
+        "text": "「静默」从任务最后一次活动算起，正常运行的任务和 Antigravity 内置子代理不再误报。"
+      },
+      {
+        "type": "fix",
+        "text": "停止后，还在路上的追问不会再自己发出去；回执丢失后重发不会发两次；追问按你当时看到的权限执行。"
+      },
+      {
+        "type": "fix",
+        "text": "Gemini 没有弹出授权框时，改用它自己的文件夹窗口完成授权；只有确认是同一个文件夹才会说已经选好。"
+      },
+      {
+        "type": "fix",
+        "text": "连接文件夹和贴图时，Gemini 停在前面的时间更短，你点一下别处把菜单关掉也不会让任务失败。"
+      },
+      {
+        "type": "fix",
+        "text": "Gemini 等你确认时会显示为等待，不再看起来像还在运行。"
+      }
+    ]
+  },
   {
     "version": "1.1.0",
     "date": "2026-12-23",

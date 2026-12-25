@@ -787,10 +787,10 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         (sweptConvSessions.length > 0 || showSwept) && h('button', {
           type: 'button', className: 'asub-ov-swept',
           'data-testid': 'agysub-overview-toggle-swept',
-          'aria-pressed': showSwept,
-          title: showSwept ? '收起已清扫的历史子智能体' : `显示本主对话全部历史子智能体（含已清扫的 ${sweptConvSessions.length} 条）`,
+          'aria-expanded': showSwept,
+          title: showSwept ? '收起历史会话' : `显示本对话的全部会话，包括收起的 ${sweptConvSessions.length} 个`,
           onClick: toggleSwept
-        }, showSwept ? '收起历史' : '全部历史'),
+        }, showSwept ? '收起' : '显示历史'),
         canBroomClear && h('button', {
           type: 'button',
           className: broomArmed ? 'asub-ov-icon-act asub-ov-clear asub-ov-clear-armed' : 'asub-ov-icon-act asub-ov-clear',
@@ -798,11 +798,11 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           'aria-busy': broomBusy ? 'true' : undefined,
           disabled: broomBusy,
           title: broomArmed
-            ? '再次点击清扫所有未在运行的对话并清理未响应任务（保留历史记录）'
+            ? '再点一次，收起所有不在运行的会话，并清理没有响应的任务（记录保留）'
             : (hasUnresponsive && canReleaseIsolated
-              ? '清扫全部未在运行的对话（含清理未响应任务，保留历史记录）'
-              : '清扫全部未在运行的对话（不归档，历史记录仍保留）'),
-          'aria-label': broomArmed ? '确认清扫并清理未响应任务' : '清扫全部未在运行的对话',
+              ? '收起所有不在运行的会话，并清理没有响应的任务（记录保留）'
+              : '收起所有不在运行的会话，不会删除'),
+          'aria-label': broomArmed ? '确认收起并清理未响应任务' : '收起所有不在运行的会话',
           onClick: e => { handleClear(e); }
         }, broomBusy ? '清理中…' : broomArmed ? '确认清理?' : h(UI.Icon, { name: 'cleaning_services', size: 14 }))
       ),

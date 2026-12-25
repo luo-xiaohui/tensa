@@ -1456,6 +1456,19 @@ export class WorktreeManager {
     };
   }
 
+  /** What a merge brought in, read from the commits. It still works after the worktree is gone. */
+  async readMergedChanges(sourceCwd, from, to) {
+    const { repoRoot: cwd } = await this.inspectRepoIdentity(sourceCwd);
+    const [names, counts, diff] = await Promise.all([
+      gitExec(['diff', '--name-status', '-z', from, to, '--'], { cwd }),
+      gitExec(['diff', '--no-ext-diff', '--no-textconv', '--numstat', '-z', from, to, '--'], { cwd }),
+      gitExec(['diff', '--no-ext-diff', '--no-color', '--no-textconv', from, to, '--'], { cwd })
+    ]);
+    const files = parseNameStatusZ(names.stdout);
+    if (files.length) attachLineCounts(files, counts.stdout);
+    return { files, diffText: diff.stdout };
+  }
+
   async inspectMergePreflight(worktreeRecord, snap, source) {
     if ((worktreeRecord.base_mode || worktreeRecord.baseMode) === 'snapshot') {
       return uncheckedPreflight('snapshot-base');
@@ -1751,6 +1764,8 @@ export class WorktreeManager {
           snapshotHash: snap.snapshotHash,
           commitSha,
           mergeHead: newHeadOut.stdout.trim(),
+          targetHead: src.targetHead,
+          targetBranch: src.targetBranch,
           branchName,
           files: snap.files
         };

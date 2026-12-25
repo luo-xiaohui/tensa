@@ -99,7 +99,7 @@ test('#09 six MCP tools, scoped enqueue, idempotency, stale guard and legacy run
   const tools = (await client.listTools()).tools;
   assert.equal(tools.length, 6);
   const schema = tools.find(tool => tool.name === 'subagent_run').inputSchema;
-  assert.deepEqual(schema.properties.operation.enum, ['run', 'enqueue', 'steer', 'worktree_apply', 'worktree_cleanup']);
+  assert.deepEqual(schema.properties.operation.enum, ['run', 'enqueue', 'enqueue_cancel', 'enqueue_resume', 'steer', 'worktree_apply', 'worktree_cleanup']);
   assert.equal(schema.properties.expectedRunId.maxLength, 128);
   assert.deepEqual(schema.properties.fallback.enum, ['queue', 'reject', 'interrupt']);
   const { sessionId, runId } = await start({ operation: 'run' });
@@ -118,6 +118,46 @@ test('#09 six MCP tools, scoped enqueue, idempotency, stale guard and legacy run
     await assert.rejects(rpc(daemon, 'codex')('subagent_run', { ...args, operation, ownerKey: '' }), { code: 'host-scope-denied' });
   }
   assert.equal((await orch.getQueuedFollowUp({ sessionId })).queuedFollowUps.length, 1);
+});
+
+test('a queued follow-up can be taken back by its own host only, one at a time', async t => {
+  const { call, start, daemon, orch } = await fixture(t);
+  const client = await mcp(t, call);
+  const { sessionId } = await start({ operation: 'run' });
+  const queue = async prompt => (await call('subagent_run', { sessionId, operation: 'enqueue', prompt })).queued.item.itemId;
+  const first = await queue('one'), second = await queue('two');
+  const back = args => call('subagent_run', { operation: 'enqueue_cancel', sessionId, ...args });
+  await assert.rejects(back({}), { code: 'invalid-follow-up' }, 'never empties the whole queue');
+  await assert.rejects(back({ sessionId: undefined, queueItemId: first }), { code: 'host-scope-denied' });
+  await assert.rejects(rpc(daemon, 'codex')('subagent_run', { operation: 'enqueue_cancel', sessionId, queueItemId: first, ownerKey: '' }), { code: 'host-scope-denied' });
+  const res = JSON.parse((await client.callTool({ name: 'subagent_run', arguments: { operation: 'enqueue_cancel', sessionId, queueItemId: first } })).content[0].text);
+  assert.equal(res.cancelled, true);
+  assert.equal(res.remainingCount, 1);
+  assert.deepEqual((await orch.getQueuedFollowUp({ sessionId })).queuedFollowUps.map(item => item.itemId), [second]);
+  assert.equal((await back({ queueItemId: first })).cancelled, false, 'already gone');
+});
+
+test('a stop can hold the queue until its own host resumes it', async t => {
+  const { call, start, daemon, orch, runs } = await fixture(t);
+  const client = await mcp(t, call);
+  const { sessionId, runId } = await start({ operation: 'run' });
+  const queue = async prompt => (await call('subagent_run', { sessionId, operation: 'enqueue', prompt })).queued.item.itemId;
+  const first = await queue('one');
+  await queue('two');
+  await client.callTool({ name: 'subagent_abort', arguments: { runId, pauseQueue: true } });
+  await t.waitFor(async () => assert.equal((await orch.db.call('getRun', { runId })).status, 'interrupted'));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const held = (await orch.getQueuedFollowUp({ sessionId })).queuedFollowUps;
+  assert.deepEqual(held.map(item => item.error?.code), ['stopped-by-user', 'stopped-by-user']);
+  assert.equal(runs.length, 1);
+  const resume = args => call('subagent_run', { operation: 'enqueue_resume', sessionId, ...args });
+  await assert.rejects(resume({}), { code: 'invalid-follow-up' });
+  await assert.rejects(rpc(daemon, 'codex')('subagent_run', { operation: 'enqueue_resume', sessionId, queueItemId: first, ownerKey: '' }), { code: 'host-scope-denied' });
+  const reply = await client.callTool({ name: 'subagent_run', arguments: { operation: 'enqueue_resume', sessionId, queueItemId: first } });
+  assert.equal(JSON.parse(reply.content[0].text).resumed, true);
+  await t.waitFor(() => assert.equal(runs.length, 2));
+  const left = (await orch.getQueuedFollowUp({ sessionId })).queuedFollowUps;
+  assert.ok(left.every(item => !item.error), 'one resume releases the whole queue');
 });
 
 test('#09 non-native follow-up runs only after the current turn, with scoped notification policy', async t => {

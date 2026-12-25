@@ -946,7 +946,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }
     ctl('kickstart',service);
     for(let i=0;i<50;i++){
-      await new Promise(r=>setTimeout(r,200));
+      // A service that already runs is ready right away.
+      if(i)await new Promise(r=>setTimeout(r,200));
       const d=JSON.parse(read(paths.daemonJson)||'{}');
       if(d.standalone && d.pid>1 && d.startUs && d.startUs===kernelProcessInfo(d.pid)?.startUs
         && new RegExp('pid = '+d.pid+'\\b').test(ctl('print',service).toString())){

@@ -108,8 +108,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
   }
 
   function getTurnPermission({ view, pendingPermBySession }) {
-    const { session, latestRun, selectedId } = view;
-    const savedPermission = latestRun?.permission || session?.permission || '';
+    const { session, currentPermission: savedPermission, selectedId } = view;
     const effectivePermission = (selectedId && pendingPermBySession[selectedId]) || savedPermission;
     const permCeiling = minPermission(
       store.state.settings?.platforms?.[session?.backend]?.permissionCeiling,
@@ -190,10 +189,10 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           }
         }) : h('span', { className: 'asub-queued-text', title: item.text },
           daemonQueue ? item.text : `${failed ? '追问待重试' : '已排队追问'}：${item.text}`),
-        !isReadOnlyNative && !adapter?.readOnly && !adapter?.embedded && h(R.Fragment, null,
+        !isReadOnlyNative && !adapter?.readOnly && h(R.Fragment, null,
           !editing && isRunning && supportsSteer && nativeSid && daemonQueue && !failed
             && typeof store.steerFollowUp === 'function' && action('steer', '立即切入', () => steerPrompt(item), '立即切入', Boolean(composerDisabledReason)),
-          !editing && failed && !unknown && action('retry', daemonQueue ? retryLabel : '重试发送', () => daemonQueue
+          !editing && failed && !unknown && (daemonQueue || !adapter?.embedded) && action('retry', daemonQueue ? retryLabel : '重试发送', () => daemonQueue
             ? retryFollowUp(item) : sendPrompt(item.text, { targetSessionId: selectedId, queued: item }),
             daemonQueue ? retryLabel : '重试发送', Boolean(composerDisabledReason) || (!daemonQueue && isRunning)),
           !unknown && (canEdit ? editing

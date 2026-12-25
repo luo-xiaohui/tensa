@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -75,6 +75,25 @@ test('agy keeps the last successful snapshot across failed and empty refreshes, 
   script('echo gemini-4-next');
   assert.equal((await refresh()).at(-1).id, 'gemini-4-next');
   assert.equal(adapter.getCatalogMeta().catalogStale, false);
+});
+
+test('a slow agy models command never holds up a session list, and its answer is there for the next one', async context => {
+  const dir = tempDir(context), agyBin = join(dir, 'agy');
+  writeFileSync(agyBin, `#!/bin/sh\necho x >> '${dir}/calls'\nsleep 1.5\necho gemini-4-new\n`, { mode: 0o700 });
+  const agy = createAgyBackend({ agyBin, modelsWaitMs: 100 });
+  const { host } = await fixture(context, { agy: { getModels: agy.getModels, getCatalogMeta: agy.getCatalogMeta } });
+  const known = MODEL_CATALOG.agy.map(m => m.id);
+  const ids = async params => (await host.list(params)).modelCatalog.agy.map(m => m.id);
+  const from = performance.now();
+  assert.deepEqual(await ids({}), known);
+  // A check of the backends waits a little, but gives up without killing the command.
+  const checked = performance.now();
+  assert.deepEqual(await ids({ probe: true }), known);
+  assert.ok(performance.now() - checked >= 95);
+  assert.ok(performance.now() - from < 1200, 'neither waited for the command');
+  while (!agy.getCatalogMeta().catalogUpdatedAt) await new Promise(r => setTimeout(r, 20));
+  assert.equal((await ids({})).at(-1), 'gemini-4-new');
+  assert.equal(readFileSync(join(dir, 'calls'), 'utf8'), 'x\n', 'one command served all of them');
 });
 
 test('agy web opt-in is restricted to read-only and preserves write and command restrictions', context => {

@@ -99,7 +99,11 @@ export function prepareRun(orch, { params, settings, requestedSessionId, isResum
       p?.available === false && p.implemented !== false && p.disabled !== true);
     const age = Date.now() - cache?.ts;
     const probes = age >= 0 && age < (failed ? 10_000 : 60_000) ? cache.value : null;
-    const cooling = key => Boolean(orch.quotaGuard.getActive(key));
+    const cooling = key => {
+      // A pause belongs to an account, so the one in use now has to be known first.
+      orch.checkBackendAccount?.(key, { force: true, reason: 'admission' });
+      return Boolean(orch.quotaGuard.getActive(key));
+    };
     const limited = !params.bypassCooldown && cooling(backend);
     const choice = pickBackend({
       saved: backend, platforms: settings.platforms, requireKnownEnabled: true,

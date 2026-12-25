@@ -3,6 +3,7 @@ import {
   BACKEND_FULL_LABEL, BACKEND_LABEL, STATUS_META, fmtCompactNum, fmtPct, formatModelLabel, getEffectiveStatus, isRunningStatus, statusTone
 } from '../shared.mjs';
 import { buildRunDiagnostics, CONFIRM_WINDOW_MS, describeSessionOrigin } from './workspace-helpers.mjs';
+import { ownedWorktreeState } from './worktree-inspector.mjs';
 
 export function useDockedMenu(R, { moreOpen, setMoreOpen, setMoreArchiveArmed, moreBtnRef, moreRef }) {
   R.useEffect(() => {
@@ -50,7 +51,7 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
   const { R, h } = UI;
 
   function getSessionLabels({ session, summaryRow, effectiveStatus }) {
-    const headOrigin = session ? describeSessionOrigin({ hostKind: summaryRow?.hostKind, backend: session.backend }) : null;
+    const headOrigin = session ? describeSessionOrigin({ hostKind: summaryRow?.hostKind || session.hostKind, backend: session.backend }) : null;
     const titleText = session?.title || session?.role || (session ? `${BACKEND_LABEL[session.backend] || session.backend}` : 'Tensa 工作台');
     const sessionModelLabel = formatModelLabel(session?.backend, session?.model);
     const stMeta = STATUS_META[effectiveStatus] || { label: effectiveStatus };
@@ -58,11 +59,12 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
   }
 
   function prepareHeader({
+    panel,
     view, scroll, effectiveStatus, resumeCwd, usageSummary, copyText, copiedKey,
     labels: { headOrigin, titleText, sessionModelLabel, stMeta },
     nativeTab, onClose, onToggleFullscreen, onSelectionChange, selectSession, loadDetailSafe,
     menu: { moreRef, moreBtnRef, moreOpen, setMoreOpen, moreArchiveArmed, setMoreArchiveArmed, dockedSwitchSessions },
-    worktree: { hasWorktree, wtView, setWtView, wtStatus, renderWorktreeButton },
+    worktree: { hasWorktree, wtView, setWtView, wtStatus, wtOwner, wtLanding, renderWorktreeButton },
     diagnostics: { diagOpen, setDiagOpen, diagTick },
     fork: { forkDisabledReason, forkArmed, composeWithQuotes, draft, handleFork },
     archive: { archived, archiving, archiveArmed, archiveKey, isCancelUnconfirmed, setArmedAction, handleArchiveToggle }
@@ -70,7 +72,7 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
     const { session, latestRun, selectedId, isDocked, isReadOnlyNative, isRunning, sending } = view;
     const { stickRef, setStickToBottom, setUnseenCount } = scroll;
 
-    const dockedMoreMenu = isDocked && selectedId && h('div', { ref: moreRef, className: 'asub-more-wrap' },
+    const dockedMoreMenu = (isDocked || panel) && selectedId && h('div', { ref: moreRef, className: 'asub-more-wrap' },
       h('button', {
         ref: moreBtnRef,
         type: 'button',
@@ -98,8 +100,11 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
             setMoreOpen(false);
           }
         },
-          h('span', { className: 'asub-more-item-label' }, wtView ? '返回对话流' : '审阅 Worktree'),
-          h('span', { className: 'asub-more-item-sub' }, wtStatus === 'active' ? '待审阅' : wtStatus === 'applied' ? '已应用' : wtStatus === 'merged' ? '已合并' : wtStatus)
+          h('span', { className: 'asub-more-item-label' }, wtView ? '返回对话流' : wtOwner ? '看改动' : '审阅 Worktree'),
+          h('span', { className: 'asub-more-item-sub' }, wtOwner
+            ? ownedWorktreeState({ owner: wtOwner, status: wtStatus, landing: wtLanding, files: session?.worktreeReview?.files,
+              current: Boolean(wtLanding), running: isRunning }).label
+            : wtStatus === 'active' ? '待审阅' : wtStatus === 'applied' ? '已应用' : wtStatus === 'merged' ? '已合并' : wtStatus)
         ),
         h('button', {
           type: 'button',
@@ -153,7 +158,11 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
                 : (archived ? '取消归档' : '归档会话')
           )
         ),
-        dockedSwitchSessions.length > 0 && h(R.Fragment, null,
+        panel?.actions.map(({ id, label, onClick }) => h('button', {
+          key: id, type: 'button', role: 'menuitem', className: 'asub-more-item', 'data-testid': `agysub-ws-more-${id}`,
+          onClick: () => { setMoreOpen(false); onClick(); }
+        }, h('span', { className: 'asub-more-item-label' }, label))),
+        isDocked && dockedSwitchSessions.length > 0 && h(R.Fragment, null,
           h('div', { className: 'asub-more-divider', role: 'separator' }),
           h('div', { className: 'asub-more-sec-title' }, '切换会话'),
           h('div', { className: 'asub-more-sessions' },
@@ -208,7 +217,9 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
     // Header — docked (Aux Pane): title + status on the left, only [Worktree pill] on the right when
     // active (Antigravity's native Aux Pane header already provides a fullscreen maximize button).
     const showHeaderOrigin = Boolean(adapter?.web && session && headOrigin);
-    const renderHeader = () => h('header', {
+    const renderHeader = () => panel ? h('header', { className: 'asub-ws-header', 'data-testid': 'agysub-ws-header' },
+      panel.lines, dockedMoreMenu
+    ) : h('header', {
       className: 'asub-ws-header',
       'data-testid': 'agysub-ws-header',
       'data-has-origin': showHeaderOrigin ? 'true' : undefined

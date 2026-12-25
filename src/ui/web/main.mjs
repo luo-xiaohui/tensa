@@ -2,7 +2,7 @@ import {PLUGIN_VERSION} from '../../shared/release.mjs';
 import {setHostTabTitle} from '../shared/api.mjs';
 import {describeRecoverableError} from '../shared/diagnostics-model.mjs';
 import {createSelection,subscribeInboxTitle} from './selection.mjs';
-import {icon,PanelSettings,SettingsIndex,CopyableCommand,backendLabel} from './navigation.mjs';
+import {icon,PanelMenu,PanelSettings,SettingsIndex,CopyableCommand,backendLabel} from './navigation.mjs';
 import {createSubmission} from './dispatch.mjs';
 import {createNewRunDialog} from '../shared/new-run-dialog.mjs';
 import {createHomeComposer} from '../shared/home-composer.mjs';
@@ -118,6 +118,7 @@ function Workbench(){
   const [display,setDisplay]=React.useState({});
   const [canList,setCanList]=React.useState(!embedded);
   const [help,showHelp]=React.useState(false);
+  const [searchOpen,openSearch]=React.useState(false);
   const [settings,show]=React.useState(!embedded && qs.get('tab')==='settings');
   const [status,setStatus]=React.useState('正在连接');
   const [authError,setAuthError]=React.useState(0);
@@ -224,7 +225,7 @@ function Workbench(){
         if (!embedded) {
           void store.loadSettings().catch(()=>{});
         } else {
-          void call('panel.preferences', {}).then(pref=>{
+          void call('panel.preferences', {ready:true,quick:true}).then(pref=>{
             if (generation!==token || !pref || typeof pref!=='object') return;
             if ('hostConversationId' in pref || 'bound' in pref || 'hostKind' in pref) {
               applyHostBindingHint({
@@ -291,19 +292,31 @@ function Workbench(){
     if(path && (!path.startsWith('/') || /[\r\n]/.test(path))) throw Error('无法使用该路径，请另选文件夹。');
     return path||'';
   };
+  const panelActions=embedded?[
+    ...(display.fullscreen?[{id:'expand',label:display.expanded?'收起面板':'展开面板',onClick:()=>expand().catch(()=>showHelp(true))}]:[]),
+    {id:'web',label:'在网页版打开',onClick:()=>showHelp(true)}
+  ]:undefined;
+  const openSettingsAction={id:'settings',label:'设置',onClick:()=>changeTab(true)};
+  const unreachable=['无访问权限','读取失败','请重新打开工作台','正在重连'].includes(status);
   return h(React.Fragment,null,
-    (embedded||!canList)&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':embedded},
+    embedded&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':true,'data-alert':unreachable?'true':undefined},
+      settings
+        ? h('button',{type:'button',className:'bar-back','aria-label':'返回会话',onClick:returnToSessions},icon('back',16),'设置')
+        : hostBinding.bound && !unreachable
+          ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':'会话范围','data-testid':'agysub-embedded-scope'},
+              h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},'本对话'),
+              h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'全部'))
+          : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},status),
+      h('span',{className:'bar-gap'}),
+      !settings&&canList&&h('button',{type:'button',className:'bar-icon',title:'搜索会话','aria-label':'搜索会话','aria-expanded':searchOpen,'data-testid':'agysub-panel-search',
+        onClick:()=>openSearch(!searchOpen)},icon('search',15)),
+      h(PanelMenu,{items:[...(settings?[]:[openSettingsAction]),...panelActions]})),
+    !embedded&&!canList&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':false},
       h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa')),
       h('div',{className:'tabs',role:'tablist','aria-label':'主视图切换'},
         h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?'返回会话':'会话',title:settings?undefined:'会话列表',onClick:returnToSessions},icon('chat',14),'会话'),
         h('button',{type:'button',role:'tab','aria-selected':settings,onClick:()=>changeTab(true)},icon('settings',14),'设置')),
-      embedded && hostBinding.bound && !['无访问权限','读取失败','请重新打开工作台','正在重连'].includes(status)
-        ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':'会话范围','data-testid':'agysub-embedded-scope'},
-            h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},'本对话'),
-            h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'全部'))
-        : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},status),
-      embedded && display.fullscreen && h('button',{type:'button',className:'compact',title:display.expanded?'收起':'展开','aria-label':display.expanded?'收起':'展开',onClick:()=>expand().catch(()=>showHelp(true))},icon(display.expanded?'close_fullscreen':'open_in_full',15)),
-      embedded&&h('button',{type:'button',className:'compact',title:'网页版','aria-label':'网页版','aria-expanded':help,onClick:()=>showHelp(!help)},icon('external',15))),
+      h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},status)),
     !embedded&&(authError>0||streamDisconnected)&&(()=>{
       const errCard=describeRecoverableError(
         authError===403
@@ -364,7 +377,10 @@ function Workbench(){
       embeddedBound:embedded?hostBinding.bound:false,
       embeddedHostKind:embedded?hostBinding.hostKind:'',
       onEmbeddedScopeChange:embedded?handleEmbeddedScopeChange:undefined,
-      dialogOpen:Boolean(!embedded&&newRun&&canList)
+      dialogOpen:Boolean(!embedded&&newRun&&canList),
+      // An open session hides the bar above, so its menu has the same buttons.
+      panelActions:panelActions&&[openSettingsAction,...panelActions],
+      ...(embedded&&{searchOpen,onSearchOpen:openSearch})
     })),
     settings&&(embedded?h(PanelSettings,{mark:h(UI.Icon,{name:'subagents',size:19}),send,openSettings:canOpenSettings()?openSettings:null}):
       h('section',{className:'view asub-page settings-page'},

@@ -240,7 +240,7 @@ test('Web panel 401/403 split, no hardcoded plugin path, and copy fallback', () 
 
   const navSrc = readSrc('src/ui/web/navigation.mjs');
   assert.ok(!navSrc.includes('config/plugins/agy-subagents'));
-  assert.ok(navSrc.includes("terminalSettingsCmd='tensa settings'"));
+  assert.ok(navSrc.includes("text:'tensa settings'"));
 });
 
 test('workspace empty state trial run, native example copy, liveEventsVersion, and settings folding wiring', () => {

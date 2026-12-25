@@ -37,3 +37,19 @@ test('a late probe cannot overwrite a new settings generation',async()=>{
   assert.equal((await old).agy.available,false);
   assert.equal((await host.probeBackends()).agy.available,true);
 });
+
+test('a panel takes what is known about the backends and never waits for a check',async()=>{
+  let finish,calls=0;
+  const host=fixture(()=>{calls++;return new Promise(resolve=>{finish=resolve;});});
+  assert.deepEqual(host.knownProbes(),{});
+  await new Promise(setImmediate);
+  assert.equal(calls,1,'the check runs on its own');
+  finish({available:true});
+  await host.probeBackends();
+  host.probeCache.ts-=120_000;
+  assert.equal(host.knownProbes().agy.available,true,'an old result is better than none');
+  await new Promise(setImmediate);
+  assert.equal(calls,2);
+  finish({available:false});
+  assert.equal((await host.probeBackends()).agy.available,false);
+});

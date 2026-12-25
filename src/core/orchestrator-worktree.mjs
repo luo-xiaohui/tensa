@@ -209,27 +209,33 @@ export async function inspectWorktree(orch, {
   }
   const wt = session.worktree;
   const activeRunInSession = orch.activeSessionRuns.has(sessionId);
+  const landing = session.worktreeLanding || null;
+  const cap = Math.min(maxLimit, Math.max(256, Number(limit) || 32_768));
+  const off = Math.max(0, Number(offset) || 0);
   if (wt.status === 'cleaned') {
+    // The commits may be gone too, for example after a rebase and a garbage collection.
+    const { files, diffText } = (landing?.commit && landing.from
+      && await orch.worktrees.readMergedChanges(wt.source_cwd, landing.from, landing.commit).catch(() => null)) || { files: [], diffText: '' };
+    const slice = diffText.slice(off, off + cap);
     return {
       sessionId,
       worktree: wt,
+      landing,
       cleaned: true,
       activeRunInSession,
-      files: [],
-      diffText: '',
-      totalChars: 0,
-      nextOffset: null
+      files,
+      diffText: slice,
+      totalChars: diffText.length,
+      nextOffset: off + slice.length < diffText.length ? off + slice.length : null
     };
   }
-
-  const cap = Math.min(maxLimit, Math.max(256, Number(limit) || 32_768));
-  const off = Math.max(0, Number(offset) || 0);
   const page = (review, diffText, targetRoot, repoCommonDir) => {
     const slice = diffText.slice(off, off + cap);
     return {
       ...review,
       sessionId,
       worktree: wt,
+      landing,
       activeRunInSession: orch.activeSessionRuns.has(sessionId),
       hasConcurrentSourceWriter: orch._hasConcurrentSourceWriter(repoCommonDir, targetRoot),
       diffText: slice,
@@ -306,7 +312,7 @@ export async function applyWorktree(orch, {
   expectedTargetRef = '',
   commitMessage = '',
   allowDirtyNonOverlapping = false
-}) {
+}, { by = 'user' } = {}) {
   if (orch.activeSessionRuns.has(sessionId) || orch.startingSessionRuns.has(sessionId) || orch.worktreeOpsInFlight.has(sessionId)) {
     const err = new Error('Cannot apply or merge worktree while the session has an active run or another worktree operation.');
     err.code = 'session-busy';
@@ -344,7 +350,9 @@ export async function applyWorktree(orch, {
         await orch.db.call('updateWorktree', {
           sessionId,
           status: res.outcome === 'merged' ? 'merged' : 'applied',
-          snapshotHash: res.snapshotHash
+          snapshotHash: res.snapshotHash,
+          landing: { mode: res.mode, by, at: Date.now(),
+            ...(res.outcome === 'merged' && { branch: res.targetBranch, from: res.targetHead, commit: res.mergeHead }) }
         });
         orch.eventBus.notifyRunStatus(`wt_${sessionId}`, res.outcome, sessionId);
       }
@@ -479,7 +487,7 @@ export async function dispatchWorktreeOperation(orch, params = {}) {
     expectedTargetRef: params.expectedTargetRef ?? inspected.targetRef,
     commitMessage: typeof params.commitMessage === 'string' ? params.commitMessage : '',
     allowDirtyNonOverlapping: params.allowDirtyNonOverlapping !== false
-  });
+  }, { by: 'agent' });
   const result = { operation: op, ...applyRes };
   if (params.cleanupAfter === true && applyRes.ok && ['applied', 'merged'].includes(applyRes.outcome)) {
     try {

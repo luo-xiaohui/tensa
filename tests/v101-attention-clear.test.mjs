@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isMutation, SUPPORTED_UI_RPC_METHODS, UiRpcRouter } from '../src/core/ui-router.mjs';
-import { dismissibleAttention, groupHistory } from '../src/ui/native/components/workspace-sidebar.mjs';
+import { dismissibleAttention, groupHistory, isEmbeddedSweptRow } from '../src/ui/native/components/workspace-sidebar.mjs';
 
 const row = (sessionId, status, extra = {}) => ({ sessionId, status, latestRunId: 'run_' + sessionId, conversationId: '', updatedAt: Date.now(), ...extra });
 
@@ -57,4 +57,14 @@ test('invalid requests change nothing and a damaged record is ignored', async t 
   assert.equal(groupHistory(await f.list(r), false).attentionSessions.length, 1);
   assert.ok(SUPPORTED_UI_RPC_METHODS.includes('sessions.dismissAttention'));
   assert.equal(isMutation('sessions.dismissAttention'), true);
+});
+
+test('the broom of the finished group leaves sessions that need attention alone', () => {
+  const now = Date.now();
+  assert.equal(isEmbeddedSweptRow(row('done', 'completed'), now + 1000), true);
+  assert.equal(isEmbeddedSweptRow(row('quota', 'paused_quota'), now + 1000), false);
+  assert.equal(isEmbeddedSweptRow(row('quota', 'paused_quota', { attentionDismissedRunId: 'run_quota' }), now + 1000), true);
+  // Swept in the panel: gone for this run only.
+  assert.equal(isEmbeddedSweptRow(row('quota', 'paused_quota'), 0, { quota: 'run_quota' }), true);
+  assert.equal(isEmbeddedSweptRow(row('quota', 'paused_quota', { latestRunId: 'run_2' }), 0, { quota: 'run_quota' }), false);
 });

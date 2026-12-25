@@ -171,6 +171,26 @@ test('daemon and MCP put binding only in list _meta and panel.preferences, inclu
   }
 });
 
+test('the first list of a panel is that of its verified conversation, or of its own host when that is unknown', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'panel-first-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const daemon = new SubagentsDaemon({ dataDir }), asked = [];
+  daemon.settingsStore = { get: createDefaultSettings };
+  daemon.orchestrator = { knownProbes: () => ({}), probeBackends: () => assert.fail('an opening panel never waits for a check') };
+  daemon.uiRouter = { listSessions: async params => { asked.push(params); return { sessions: [] }; } };
+  const query = Buffer.from(JSON.stringify({ method: 'panel.preferences',
+    params: { quick: true, start: true, conversationId: 'other', _verifiedAttribution: forged } })).toString('base64url');
+  const client = await connect(t, rpc(daemon, 'codex'));
+  const open = async _meta => JSON.parse((await client.readResource({ uri: 'agy-view://local/' + query, _meta })).contents[0].text);
+  assert.deepEqual((await open({ sessionId: 'mine' })).firstList, { sessions: [], hostKind: 'codex', conversationId: 'mine' });
+  assert.equal(asked[0].conversationId, 'mine');
+  assert.equal(asked[0].ownerKey, 'codex');
+  // Never the conversation the caller names, and never another host.
+  assert.equal((await open({})).firstList.conversationId, '');
+  assert.equal(asked[1].conversationId, undefined);
+  assert.equal(asked[1].ownerKey, 'codex');
+});
+
 async function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'attribution-'));
   const daemon = new SubagentsDaemon({ dataDir: join(cwd, 'data'), allowTestPeers: true });

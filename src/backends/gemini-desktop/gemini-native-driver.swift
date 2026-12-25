@@ -181,6 +181,11 @@ func draftText(_ n: NodeInfo) -> String {
     let v = n.value.trimmingCharacters(in: .whitespacesAndNewlines)
     return norm(v) == norm(n.label) ? "" : v
 }
+/// Only blanks, such as a space that landed in Gemini while the user was typing in another app.
+func isStrayBlank(_ value: String?) -> Bool {
+    guard let value, !value.isEmpty else { return false }
+    return value.allSatisfy(\.isWhitespace)
+}
 func folderBaseName(_ s: String) -> String {
     let path = s.trimmingCharacters(in: .whitespacesAndNewlines)
     return path.split(separator: "/").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
@@ -195,6 +200,12 @@ func folderNames(_ path: String, home: String = NSHomeDirectory()) -> Set<String
                      "Movies": ["影片"], "Music": ["音乐"], "Public": ["公共"]][name] ?? [])
     return names
 }
+/// The panel shows only the last part of a path. That name is proof for the folders the system itself put in the
+/// sidebar, the home folder and those right below it, and for no other.
+func isSidebarFolder(_ path: String, home: String = NSHomeDirectory()) -> Bool {
+    path == home || ["Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music"].contains { path == home + "/" + $0 }
+}
+
 func normalizedFolderPath(_ raw: String) -> String {
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.isEmpty { return "" }
@@ -536,6 +547,9 @@ func newTaskGate(_ nodes: [NodeInfo], wantModel: String, selection: SelectionSta
     guard nodes.contains(where: { isComposer($0, mode: "new") }) else { return "task-mode-lost" }
     return modelMatches(currentModel(nodes), wantModel) ? nil : "model-mismatch"
 }
+/// Failures of the folder menu that say nothing was selected yet.
+let pasteMenuRetryCodes: Set<String> = ["menu-unexpected", "paste-menu-missing", "paste-item-missing", "paste-context-drifted"]
+let folderMenuRetryCodes: Set<String> = ["menu-unexpected", "folder-menu-ambiguous", "folder-menu-missing", "composer-unverified"]
 let protectionCodes: Set<String> = ["composer-ambiguous", "composer-draft-or-unknown", "composer-unverified", "draft-present", "attachment-present", "folder-present",
                                     "folder-mismatch", "folder-remove-disabled", "attachment-uploading", "attachment-error"]
 
@@ -565,13 +579,21 @@ func folderDialogCancel(_ nodes: [NodeInfo]) -> Int? {
     return cancel.count == 1 && live("tab_stop_Allow").count == 1 ? cancel[0] : nil
 }
 
+/// Gemini could not back a folder up and asks whether to go on without.
+func asksAboutBackup(_ nodes: [NodeInfo]) -> Bool {
+    func live(_ names: [String]) -> Bool {
+        nodes.contains { n in n.role == "AXButton" && n.enabled && !n.inSidebar && names.contains { n.ident == "tab_stop_" + $0 } }
+    }
+    return live(["Stop", "停止"]) && live(["Continue", "继续"])
+}
+
 let refusalLabels: Set<String> = ["deny", "reject", "decline", "cancel", "don't allow", "don’t allow", "拒绝", "取消", "不允许"]
 
 /// A dialog that waits for the user: a live allow control together with a live way to refuse. An allow button
 /// alone can belong to anything on the page, and a false alarm would hold back a reply that could go out.
 /// The sidebar cannot tell: it says "Needs attention" for a plain question too.
 func awaitsApproval(_ nodes: [NodeInfo]) -> Bool {
-    if folderDialogCancel(nodes) != nil { return true }
+    if folderDialogCancel(nodes) != nil || asksAboutBackup(nodes) { return true }
     return hasPendingApproval(nodes) && nodes.contains {
         $0.role == "AXButton" && $0.enabled && !$0.inSidebar && refusalLabels.contains(norm($0.label))
     }
@@ -1398,6 +1420,7 @@ final class OperationContext {
     var folderSelectionAttempted = false
     var selectedFolder = ""
     var folderMenuRows = -1 // authorised folders seen in the menu, -1 when it was not opened
+    var userWindow: UserWindow?
     var folderMutationAttempted = false
     var pasteAttempted = false
     var pasteState: String?
@@ -1420,7 +1443,7 @@ final class OperationContext {
         let seconds: TimeInterval
         switch command {
         case "send": seconds = 45
-        case "prepare": seconds = 28
+        case "prepare", "choose-folder": seconds = 28
         case "paste-image": seconds = 32.0
         case "discover": seconds = 9
         case "observe": seconds = Double(min(max(durationMs, 0), 600_000)) / 1000
@@ -1999,7 +2022,7 @@ struct MediaTarget {
         }
         if t.first(isStopButton) != nil { throw DriverError.code("conversation-busy", "Target is busy") }
         if mode == "reply" && awaitsApproval(t.nodes) { throw DriverError.code("approval-pending", "A dialog waits for the user") }
-        guard t.menus.count == (menuOpen ? 1 : 0) else { throw DriverError.code("menu-unexpected", "Unexpected menu state") }
+        guard t.menus.count == (menuOpen ? 1 : 0) else { throw DriverError.code("menu-unexpected", "Unexpected menu state: \(t.menus.count) open, expected \(menuOpen ? 1 : 0)") }
         if let code = resolveComposer(t, mode: mode) { throw DriverError.code(code, "无法确认唯一的空输入框") }
         guard canNavigate(t, deadline: end) else { throw DriverError.code("composer-unverified", "Cannot verify empty composer") }
     }
@@ -2011,7 +2034,57 @@ extension DriverWindow {
     }
 }
 
+/// The window the user is looking at, unless that is Gemini itself.
+struct UserWindow { let pid: pid_t; let number: Int; let element: AXUIElement }
+
+func topWindow() -> (pid: pid_t, number: Int)? {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for w in list where w[kCGWindowLayer as String] as? Int == 0 && w[kCGWindowOwnerName as String] as? String != "WindowManager" {
+        guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let number = w[kCGWindowNumber as String] as? Int else { return nil }
+        return (pid, number)
+    }
+    return nil
+}
+
 extension OperationContext {
+    /// Gemini works in the background, but an open menu makes Stage Manager bring its whole window forward.
+    func rememberUserWindow(besides gemini: pid_t) {
+        userWindow = nil
+        guard let top = topWindow(), top.pid != gemini else { return }
+        let app = AXUIElementCreateApplication(top.pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.4) == .success,
+              let window = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute),
+              CFGetTypeID(window) == AXUIElementGetTypeID() else { return }
+        userWindow = UserWindow(pid: top.pid, number: top.number, element: window as! AXUIElement)
+    }
+
+    /// The menu keeps working behind other windows, so the user's window can come back while it is still open.
+    func raiseUserWindow(over gemini: pid_t) {
+        guard let user = userWindow, let top = topWindow(), top.number != user.number,
+              top.pid == gemini, NSRunningApplication(processIdentifier: gemini)?.isActive != true else { return }
+        _ = AXUIElementSetMessagingTimeout(user.element, 0.4)
+        _ = AXUIElementPerformAction(user.element, kAXRaiseAction as CFString)
+    }
+
+    /// Puts the user's window back in front once the menu is closed. Does nothing if the user went to Gemini.
+    func giveFrontBack(from gemini: pid_t) {
+        guard let user = userWindow else { return }
+        userWindow = nil
+        let end = min(deadline, Date().addingTimeInterval(0.6)), quiet = Date().addingTimeInterval(0.25)
+        var raised = false
+        while Date() < end {
+            guard let top = topWindow() else { return }
+            if top.number == user.number { if raised || Date() >= quiet { return } }
+            else {
+                guard top.pid == gemini, NSRunningApplication(processIdentifier: gemini)?.isActive != true else { return }
+                _ = AXUIElementSetMessagingTimeout(user.element, 0.4)
+                _ = AXUIElementPerformAction(user.element, kAXRaiseAction as CFString)
+                raised = true
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
     func recordMedia(_ t: LiveTree) {
         guard t.complete else { return }
         let f = t.folder
@@ -2036,6 +2109,35 @@ extension OperationContext {
         if attachmentCount != 0 { throw DriverError.code("attachment-present", "Unexpected attachment") }
     }
 
+    /// Empties a composer that holds nothing but blanks. It looks empty to the user, yet every task would
+    /// be refused until somebody deletes them. Anything visible stays.
+    @discardableResult
+    func clearStrayBlank(_ w: DriverWindow, tree t: inout LiveTree) -> Bool {
+        let inputs = t.nodes.indices.filter { isComposer(t.nodes[$0], mode: "reply") }
+        guard resolveComposer(t, mode: "reply") == nil, inputs.count == 1 else { return false }
+        let composer = t.elements[inputs[0]]
+        func blank() -> Bool { prepareAX(composer, until: deadline) && isStrayBlank(attr(composer, kAXValueAttribute) as? String) }
+        guard blank() else { return false }
+        // Somebody may be typing right now, then more than blanks follows.
+        Thread.sleep(forTimeInterval: min(0.35, max(0, deadline.timeIntervalSinceNow)))
+        // The last look comes right before the write, with nothing in between that takes time.
+        guard w.sameWindow(), prepareAX(composer, until: deadline), blank() else { return false }
+        uiMutated = true
+        _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+        t = w.read()
+        return true
+    }
+
+    /// A click or a key anywhere can close an open menu, or land in it, so wait for a short pause. Never waits long.
+    func waitForInputPause() {
+        let end = min(deadline.addingTimeInterval(-12), Date().addingTimeInterval(5))
+        while Date() < end, [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].contains(where: {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.8
+        }) {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
     // Only cancel an unambiguous menu on this window. Absence requires a complete re-read.
     @discardableResult
     func closeMenu(_ w: DriverWindow, known: LiveTree? = nil) -> Bool {
@@ -2048,7 +2150,7 @@ extension OperationContext {
             scan = nil
             if tree.complete {
                 let menus = tree.menus
-                if menus.isEmpty { menuClosed = true; return true }
+                if menus.isEmpty { menuClosed = true; giveFrontBack(from: w.pid); return true }
                 if !cancelled, menus.count == 1, let i = menus.first, prepareAX(tree.elements[i], until: end) {
                     cancelled = true
                     _ = AXUIElementPerformAction(tree.elements[i], kAXCancelAction as CFString)
@@ -2062,6 +2164,8 @@ extension OperationContext {
 
     func openMenu(_ w: DriverWindow, control: AXUIElement, folder: Bool) throws -> LiveTree {
         let kind = folder ? "folder" : "paste"
+        waitForInputPause()
+        rememberUserWindow(besides: w.pid)
         guard prepareAX(control, until: min(deadline, Date().addingTimeInterval(0.35))) else {
             throw DriverError.code(kind + "-menu-missing", "Menu control unavailable")
         }
@@ -2110,6 +2214,7 @@ extension OperationContext {
         guard poll(4.0, { end in
             t = w.read(until: end)
             guard t.complete else { return false }
+            clearStrayBlank(w, tree: &t)
             recordMedia(t)
             return t.folder.state == "absent" && (try? target.check(t, until: end)) != nil
         }) else { throw DriverError.code("folder-detach-unconfirmed", "Folder removal not confirmed") }
@@ -2124,6 +2229,7 @@ extension OperationContext {
         let target = try MediaTarget(a, tree: t, mode: mode)
         if mode == "reply", let error = focusConversation(w, tree: &t, target: target.focus,
                                                           allowFocus: a["allowFocus"] as? Bool ?? true, ctx: self) { return error }
+        clearStrayBlank(w, tree: &t)
         if mode == "new" { try checkEmpty(t, target: target, until: deadline) }
         try target.check(t, until: deadline)
         recordMedia(t)
@@ -2208,6 +2314,7 @@ extension OperationContext {
                                    "Folder menu item unavailable")
         case .found(let i):
             do {
+                raiseUserWindow(over: w.pid)
                 // SwiftUI NSMenu rows expose AXPress slightly before the menu action handler settles.
                 Thread.sleep(forTimeInterval: min(0.45, max(0, deadline.timeIntervalSinceNow)))
                 t = w.read()
@@ -2226,6 +2333,7 @@ extension OperationContext {
                 uiMutated = true
                 folderState = "unknown"
                 _ = press(fresh.elements[j])
+                giveFrontBack(from: w.pid)
             } catch {
                 closeMenu(w)
                 throw error
@@ -2234,6 +2342,7 @@ extension OperationContext {
         guard poll(4.0, { end in
             t = w.read(until: end)
             guard t.complete else { return false }
+            clearStrayBlank(w, tree: &t)
             recordMedia(t)
             return t.folder.refusal(expecting: folder) == nil && (try? target.check(t, until: end)) != nil
         }) else {
@@ -2249,6 +2358,7 @@ extension OperationContext {
         var t = w.read()
         guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
         openSidebar(w, tree: &t)
+        clearStrayBlank(w, tree: &t)
         sidebarBefore = t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) }
         let mode = a["mode"] as? String ?? ""
         let model = (a["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2274,6 +2384,7 @@ extension OperationContext {
             }
         } else if let error = focusConversation(w, tree: &t, target: initial.focus,
                                                  allowFocus: a["allowFocus"] as? Bool ?? true, ctx: self) { return error }
+        clearStrayBlank(w, tree: &t)
         try checkEmpty(t, target: initial, until: deadline)
         if mode == "new" && !modelMatches(currentModel(t.nodes), want) {
             guard a["allowModelSwitch"] as? Bool ?? true else {
@@ -2290,20 +2401,43 @@ extension OperationContext {
         baselineAttachmentKeys = attachmentKeys
         var folder = ""
         if t.folder.count > 0 || t.folder.hasDisabledRemove {
-            // A chip only exposes a label. Its path must come from this verified conversation.
-            guard mode == "reply", prior.hasPrefix("/"), t.folder.refusal(expecting: prior) == nil else {
-                throw DriverError.code("folder-mismatch", "Existing folder has no verified binding")
-            }
-            if candidates.contains(prior) && a["reselectFolder"] as? Bool != true {
-                folder = prior
-            } else {
-                try removeFolder(w, tree: &t, target: target, folder: prior)
+            // A chip only exposes a label. Its path must come from this verified conversation, or be one that an
+            // earlier task of ours selected on this blank page and could not take off again.
+            // After the user chose a folder in Gemini's own window, whatever they chose is on the page.
+            let leftovers = mode != "new" ? [] : a["dropFolder"] as? Bool == true ? [t.folder.chipLabel] : a["leftoverFolders"] as? [String] ?? []
+            if let own = leftovers.first(where: { t.folder.refusal(expecting: $0) == nil }) {
+                try removeFolder(w, tree: &t, target: target, folder: own)
                 try checkEmpty(t, target: target, until: deadline)
+            } else {
+                guard mode == "reply", prior.hasPrefix("/"), t.folder.refusal(expecting: prior) == nil else {
+                    throw DriverError.code("folder-mismatch", "Existing folder has no verified binding")
+                }
+                if candidates.contains(prior) && a["reselectFolder"] as? Bool != true {
+                    folder = prior
+                } else {
+                    try removeFolder(w, tree: &t, target: target, folder: prior)
+                    try checkEmpty(t, target: target, until: deadline)
+                }
             }
         }
         if !candidates.isEmpty && t.folder.count == 0 {
-            folder = try connect(w, tree: &t, target: target, candidates: candidates,
-                                 optional: a["connectFolders"] != nil)
+            let optional = a["connectFolders"] != nil
+            for attempt in 1... {
+                do {
+                    folder = try connect(w, tree: &t, target: target, candidates: candidates, optional: optional)
+                    break
+                } catch DriverError.code(let code, let message) {
+                    // The menu closed or changed before anything was picked, usually because the user clicked or typed.
+                    guard attempt < 3, !folderSelectionAttempted, folderMenuRetryCodes.contains(code), closeMenu(w) else {
+                        throw DriverError.code(code, message)
+                    }
+                    Thread.sleep(forTimeInterval: min(0.6, max(0, deadline.timeIntervalSinceNow)))
+                    t = w.read()
+                    clearStrayBlank(w, tree: &t)
+                    try checkEmpty(t, target: target, until: deadline)
+                    guard t.folder.state == "absent" else { throw DriverError.code(code, message) }
+                }
+            }
             try checkEmpty(t, target: target, until: deadline)
         }
         if let code = t.folder.refusal(expecting: folder) { throw DriverError.code(code, "Folder mismatch") }
@@ -2313,10 +2447,77 @@ extension OperationContext {
         return success(["phase": "prepared"])
     }
 
+    /// Gemini's window for choosing a folder, a standard macOS open panel.
+    func openPanel(_ pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        guard prepareAX(app, until: deadline) else { return nil }
+        return (attr(app, kAXWindowsAttribute) as? [AXUIElement])?.first { attr($0, kAXIdentifierAttribute) as? String == "open-panel" }
+    }
+
+    /// Opens that window for the user, who chooses and confirms. With `check` it only tells whether it is still open.
+    func chooseFolder(_ a: [String: Any]) throws -> [String: Any] {
+        let w = try DriverWindow(a, ctx: self)
+        if a["check"] as? Bool == true { return success(["open": openPanel(w.pid) != nil]) }
+        try w.requireInteractive()
+        if openPanel(w.pid) == nil {
+            var t = w.read()
+            guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+            clearStrayBlank(w, tree: &t)
+            if let error = prepareNewTask(w, tree: &t) { return error }
+            let target = try MediaTarget(a, tree: t, mode: "new")
+            try checkEmpty(t, target: target, until: deadline)
+            guard let picker = t.folder.pickerIndex else { throw DriverError.code("folder-picker-missing", "Folders unavailable") }
+            var menu = try openMenu(w, control: t.elements[picker], folder: true)
+            func addRow() -> Int? {
+                let rows = menu.nodes.indices.filter { menu.nodes[$0].role == "AXMenuItem" && menu.nodes[$0].ident == "performAction" && menu.nodes[$0].enabled }
+                return rows.count == 1 ? rows[0] : nil
+            }
+            _ = poll(1.5, every: 0.12) { end in
+                let scan = w.menuTree(until: end)
+                if scan.complete && scan.menus.count == 1 { menu = scan }
+                return addRow() != nil
+            }
+            Thread.sleep(forTimeInterval: 0.45)
+            guard let i = addRow(), prepareAX(menu.elements[i], until: deadline) else {
+                closeMenu(w, known: menu)
+                throw DriverError.code("folder-picker-missing", "No way to add a folder")
+            }
+            // The user is about to work in Gemini, so it may stay in front.
+            userWindow = nil
+            uiMutated = true
+            _ = press(menu.elements[i])
+            guard poll(5, { _ in openPanel(w.pid) != nil }) else { throw DriverError.code("folder-panel-missing", "The folder window did not open") }
+        }
+        return success(["open": true, "preselected": preselectFolder(a["path"] as? String ?? "", pid: w.pid)])
+    }
+
+    /// Shows the wanted folder in the panel if its sidebar lists it. Confirming stays with the user.
+    func preselectFolder(_ path: String, pid: pid_t) -> Bool {
+        let folder = normalizedFolderPath(path)
+        let names = folderNames(folder)
+        guard isSidebarFolder(folder), let panel = openPanel(pid) else { return false }
+        func find(_ e: AXUIElement, _ depth: Int, _ ok: (AXUIElement) -> Bool) -> AXUIElement? {
+            guard depth >= 0, Date() < deadline else { return nil }
+            if ok(e) { return e }
+            for c in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] { if let hit = find(c, depth - 1, ok) { return hit } }
+            return nil
+        }
+        func role(_ e: AXUIElement) -> String { attr(e, kAXRoleAttribute) as? String ?? "" }
+        func named(_ e: AXUIElement) -> Bool { names.contains((attr(e, kAXValueAttribute) as? String ?? "").trimmingCharacters(in: .whitespaces)) }
+        func shown() -> Bool {
+            find(panel, 4) { attr($0, kAXIdentifierAttribute) as? String == "where popup" }.map(named) ?? false
+        }
+        // The panel names only the last part, so a folder it happens to show may be another one of that name.
+        guard let sidebar = find(panel, 5, { role($0) == "AXOutline" }) else { return false }
+        let rows = (attr(sidebar, kAXRowsAttribute) as? [AXUIElement] ?? []).filter { find($0, 4) { role($0) == "AXStaticText" && named($0) } != nil }
+        guard rows.count == 1, AXUIElementSetAttributeValue(rows[0], kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success else { return false }
+        return poll(1.5) { _ in shown() }
+    }
+
     func pasteImage(_ a: [String: Any]) throws -> [String: Any] {
         let w = try DriverWindow(a, ctx: self)
         try w.requireInteractive()
-        let t = w.read()
+        var t = w.read()
         let target = try MediaTarget(a, tree: t, mode: a["mode"] as? String ?? "")
         let folder = a["expectFolder"] as? String ?? ""
         guard let baseline = a["baselineAttachments"] as? Int, baseline >= 0 else {
@@ -2338,9 +2539,6 @@ extension OperationContext {
         try checkBaseline(t, menuOpen: false)
         let originalKeys = attachmentKeys ?? []
         baselineAttachmentKeys = originalKeys
-        guard let ci = t.first({ isComposer($0, mode: target.mode) }) else {
-            throw DriverError.code("no-textarea", "Input unavailable")
-        }
         let expected = a["expectedPasteboardChangeCount"] as? Int
         let name = a["pasteboardName"] as? String ?? ""
         func verifyClipboard() throws {
@@ -2351,43 +2549,60 @@ extension OperationContext {
             }
         }
         try verifyClipboard()
-        let menu = try openMenu(w, control: t.elements[ci], folder: false)
-        do {
-            let item: AXUIElement
-            switch findContextPasteItem(in: menu.nodes) {
-            case .notFound: throw DriverError.code("paste-item-missing", "Paste unavailable")
-            case .ambiguous: throw DriverError.code("paste-item-ambiguous", "Multiple Paste items")
-            case .disabled: throw DriverError.code("paste-item-disabled", "Paste disabled")
-            case .found(let i): item = menu.elements[i]
+        func pasteOnce() throws {
+            guard let ci = t.first({ isComposer($0, mode: target.mode) }) else {
+                throw DriverError.code("no-textarea", "Input unavailable")
             }
-            let fresh = w.read()
-            try checkBaseline(fresh, menuOpen: true)
-            guard let input = fresh.first({ isComposer($0, mode: target.mode) }),
-                  CFEqual(t.elements[ci], fresh.elements[input]),
-                  let originalMenu = menu.menus.first, let currentMenu = fresh.menus.first,
-                  CFEqual(menu.elements[originalMenu], fresh.elements[currentMenu]),
-                  let currentItem = fresh.elements.firstIndex(where: { CFEqual($0, item) }),
-                  fresh.nodes[currentItem].inMenu, fresh.nodes[currentItem].enabled,
-                  isPasteTitle(fresh.nodes[currentItem]), prepareAX(item, until: deadline) else {
-                throw DriverError.code("paste-context-drifted", "Paste target changed")
+            let menu = try openMenu(w, control: t.elements[ci], folder: false)
+            do {
+                let item: AXUIElement
+                switch findContextPasteItem(in: menu.nodes) {
+                case .notFound: throw DriverError.code("paste-item-missing", "Paste unavailable")
+                case .ambiguous: throw DriverError.code("paste-item-ambiguous", "Multiple Paste items")
+                case .disabled: throw DriverError.code("paste-item-disabled", "Paste disabled")
+                case .found(let i): item = menu.elements[i]
+                }
+                let fresh = w.read()
+                try checkBaseline(fresh, menuOpen: true)
+                guard let input = fresh.first({ isComposer($0, mode: target.mode) }),
+                      CFEqual(t.elements[ci], fresh.elements[input]),
+                      let originalMenu = menu.menus.first, let currentMenu = fresh.menus.first,
+                      CFEqual(menu.elements[originalMenu], fresh.elements[currentMenu]),
+                      let currentItem = fresh.elements.firstIndex(where: { CFEqual($0, item) }),
+                      fresh.nodes[currentItem].inMenu, fresh.nodes[currentItem].enabled,
+                      isPasteTitle(fresh.nodes[currentItem]), prepareAX(item, until: deadline) else {
+                    throw DriverError.code("paste-context-drifted", "Paste target changed")
+                }
+                // Window scans omit actions. Recheck the same item with explicit AXEnabled and AXPress.
+                let finalMenu = w.menuTree(until: min(deadline, Date().addingTimeInterval(1.5)))
+                guard finalMenu.complete, finalMenu.menus.count == 1, let menuIndex = finalMenu.menus.first,
+                      CFEqual(menu.elements[originalMenu], finalMenu.elements[menuIndex]),
+                      case .found(let j) = findContextPasteItem(in: finalMenu.nodes),
+                      CFEqual(item, finalMenu.elements[j]), prepareAX(finalMenu.elements[j], until: deadline) else {
+                    throw DriverError.code("paste-context-drifted", "Paste action changed or disabled")
+                }
+                try verifyClipboard()
+                try w.requireInteractive()
+                pasteAttempted = true
+                pasteState = "unknown"
+                uiMutated = true
+                _ = press(finalMenu.elements[j])
+                giveFrontBack(from: w.pid)
+            } catch {
+                closeMenu(w, known: menu)
+                throw error
             }
-            // Window scans omit actions. Recheck the same item with explicit AXEnabled and AXPress.
-            let finalMenu = w.menuTree(until: min(deadline, Date().addingTimeInterval(1.5)))
-            guard finalMenu.complete, finalMenu.menus.count == 1, let menuIndex = finalMenu.menus.first,
-                  CFEqual(menu.elements[originalMenu], finalMenu.elements[menuIndex]),
-                  case .found(let j) = findContextPasteItem(in: finalMenu.nodes),
-                  CFEqual(item, finalMenu.elements[j]), prepareAX(finalMenu.elements[j], until: deadline) else {
-                throw DriverError.code("paste-context-drifted", "Paste action changed or disabled")
+        }
+        for attempt in 1... {
+            do { try pasteOnce(); break } catch DriverError.code(let code, let message) {
+                // A click anywhere closes an open menu. Nothing was picked yet, so start over with a fresh read.
+                guard attempt < 3, !pasteAttempted, pasteMenuRetryCodes.contains(code), closeMenu(w) else {
+                    throw DriverError.code(code, message)
+                }
+                Thread.sleep(forTimeInterval: min(0.6, max(0, deadline.timeIntervalSinceNow)))
+                t = w.read()
+                try checkBaseline(t, menuOpen: false)
             }
-            try verifyClipboard()
-            try w.requireInteractive()
-            pasteAttempted = true
-            pasteState = "unknown"
-            uiMutated = true
-            _ = press(finalMenu.elements[j])
-        } catch {
-            closeMenu(w, known: menu)
-            throw error
         }
 
         // An AX timeout is still an attempt. Only observe from here, even on an unchanged count.
@@ -2450,6 +2665,7 @@ extension OperationContext {
             }
             return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
         }
+        clearStrayBlank(w, tree: &t)
         let target = skipPrep ? try MediaTarget(a, tree: t, mode: a["mode"] as? String ?? "").focus : FocusTarget(a)
         if skipPrep {
             recordMedia(t)
@@ -2666,6 +2882,7 @@ extension OperationContext {
                 }
             }
             guard opened else { return failure("new-chat-failed", "New chat window did not appear") }
+            clearStrayBlank(w, tree: &t)
         }
         func hasTask(_ tree: LiveTree) -> Bool {
             tree.complete && tree.first { isComposer($0, mode: "new") } != nil
@@ -3160,6 +3377,9 @@ func selfTest() -> [String: Any] {
     let outline = OutlineSelection(rows: 1, ids: ["c1"])
     let both = resolveSelection(nodes, outline: outline)
     check(both == .selected(id: "c1", source: .both), "selection-both")
+    check(isSidebarFolder("/h/me", home: "/h/me") && isSidebarFolder("/h/me/Documents", home: "/h/me"), "sidebar-folder")
+    check(!isSidebarFolder("/h/me/work/Documents", home: "/h/me") && !isSidebarFolder("/h/me/Dev", home: "/h/me") && !isSidebarFolder("", home: "/h/me"),
+          "sidebar-folder-same-name")
     check(resolveSelection(nodes) == .selected(id: "c1", source: .button), "selection-empty-outline")
     var unselected = nodes
     unselected[0].selected = false
@@ -3469,6 +3689,7 @@ func selfTest() -> [String: Any] {
           && !mayClear("", owned, true, true) && !mayClear("", nil)
           && !ownsDraft(original: "", written: "[GD:]", current: "[GD:]", verified: true, sendAttempted: false),
           "rollback-ownership")
+    check(isStrayBlank(" ") && isStrayBlank("\u{3000}\n") && !isStrayBlank("") && !isStrayBlank(nil) && !isStrayBlank(" a"), "stray-blank")
     check(interactiveWindow(241, 241, false) && !interactiveWindow(240, 600, false)
           && !interactiveWindow(800, 240, false) && !interactiveWindow(800, 500, true)
           && !interactiveWindow(800, 500, nil), "thumbnail-guard")
@@ -3656,6 +3877,8 @@ func selfTest() -> [String: Any] {
           && !awaitsApproval([card]) && !awaitsApproval([deny]) && !awaitsApproval([usedCard, deny]) && !awaitsApproval(answered)
           && !awaitsApproval([NodeInfo(role: "AXStaticText", label: "Allow Gemini to do this?"), deny]),
           "awaits-approval")
+    let halt = NodeInfo(role: "AXButton", label: "停止", ident: "tab_stop_停止"), goOn = NodeInfo(role: "AXButton", label: "继续", ident: "tab_stop_继续")
+    check(awaitsApproval([halt, goOn]) && !awaitsApproval([halt]) && !awaitsApproval([goOn]), "asks-about-backup")
     // Stop decision
     check(stopDecision(nodes, complete: false, selection: resolveSelection(nodes), convId: "c1") == "incomplete", "stop-incomplete")
     check(stopDecision(nodes, complete: true, selection: resolveSelection(nodes), convId: "c2") == "not-selected", "stop-not-selected")
@@ -3840,6 +4063,7 @@ do {
     case "prepare": out(try ctx.prepare(a))
     case "paste-image": out(try ctx.pasteImage(a))
     case "detach-folder": out(try ctx.detachFolder(a))
+    case "choose-folder": out(try ctx.chooseFolder(a))
     case "send": out(try ctx.send(a))
     case "stop": out(try ctx.stop(a))
     case "observe": try ConversationObserver(a, ctx: ctx).run(synthetic: args.dropFirst(2).first == "--synthetic")

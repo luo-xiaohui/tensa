@@ -427,6 +427,7 @@ function translateCheckDetail(key, c, ok, extra = {}) {
   }
   if (key === 'accessibility') {
     if (ok) return '已授权';
+    if (c?.timedOut) return '电脑太忙，这次没来得及检测';
     if (c?.axTrusted === false) return '未授予系统辅助功能权限';
     return raw || (c ? '窗口监听异常' : '待检测');
   }
@@ -444,6 +445,7 @@ function checkActionHint(key, c, ok) {
   if (key === 'launcher') return '请确认目标应用已安装并可正常启动';
   if (key === 'nativeBinary') return '请重新安装或修复原生桌面辅助组件';
   if (key === 'accessibility') {
+    if (c.timedOut) return '不影响派任务，过一会儿重新探测即可';
     return c.axTrusted === false
       ? '请在「系统设置 → 隐私与安全性 → 辅助功能」中打开 node（Tensa 的后台进程）的开关'
       : '请确认目标应用窗口已打开并重新探测';
@@ -472,7 +474,7 @@ export function geminiChecks(probe) {
     const c = checks[key];
     const ok = !!c?.ok && !(key === 'accessibility' && (c.axTrusted === false || c.windowTimedOut ||
       (c.appRunning !== false && (c.windowReachable === false || c.observerCapable === false))));
-    const tone = ok ? 'ok' : (c ? 'danger' : 'muted');
+    const tone = ok ? 'ok' : c?.timedOut ? 'warn' : (c ? 'danger' : 'muted');
     return {
       key,
       label,

@@ -20,6 +20,7 @@ import { dispatchJournal, unresolved, uncertainSubmission as uncertainReceipt } 
 import { relaySession } from './relay-session.mjs';
 import { canViewInPlace, planFolderAccess } from './folder-access.mjs';
 import { checkAuthorizableFolder, createFolderAuthorization } from './folder-authorization.mjs';
+import { createGeminiAccountReader } from './account.mjs';
 import { chooseVisionRoute } from './vision-folder.mjs';
 import { diffWorkspace, snapshotWorkspace } from './workspace-changes.mjs';
 import { imagePath, snapshotImagesForUpload } from './native-attach.mjs';
@@ -267,6 +268,8 @@ export function gcExpiredGeminiTurns(geminiDir, {
 // AX sidebar recheck cadence: the regular slow cadence, and a short one only while a native
 // approval is pending so a granted approval is confirmed within seconds (never a busy loop).
 export const AX_RECHECK_MS = 18_000;
+// The check takes 50 ms on an idle Mac. Half a second was not enough under load.
+export const NATIVE_PROBE_TIMEOUT_MS = 5000;
 export const APPROVAL_AX_RECHECK_MS = 4_000;
 // While waiting, a sticky "Needs attention" row is re-inspected at this cadence so a granted
 // approval (target conversation running, no live approval control) is recovered promptly.
@@ -1304,7 +1307,8 @@ export function createGeminiDesktopBackend({
       };
     }
     const nativeEnabled = checks?.nativeBinary?.ok !== false && nativeDriver?.isNativeAvailable();
-    const axFailed = checks?.accessibility?.ok === false || checks?.accessibility?.axTrusted === false;
+    const ax = checks?.accessibility;
+    const axFailed = (ax?.ok === false && !ax.timedOut) || ax?.axTrusted === false;
     const nativeHealthy = Boolean(nativeEnabled && !axFailed);
     let effectiveHasCua;
     if (hasCua !== undefined) {
@@ -1347,14 +1351,18 @@ export function createGeminiDesktopBackend({
     return getCuaDriver();
   }
 
+  let lastAccessibility = null;
   async function probeNative() {
     const nativeBinary = verifyHelper(DEFAULT_NATIVE_HELPER);
     let accessibility;
     if (nativeBinary.ok) {
       try {
-        accessibility = await runProbe(DEFAULT_NATIVE_HELPER, 'probe', {}, { timeoutMs: 550 });
+        accessibility = await runProbe(DEFAULT_NATIVE_HELPER, 'probe', {}, { timeoutMs: NATIVE_PROBE_TIMEOUT_MS });
+        lastAccessibility = accessibility;
       } catch (error) {
-        accessibility = { ok: false, error: error.message };
+        // Too slow is not a refusal: on a busy Mac the last real answer still holds.
+        accessibility = !error.timedOut ? { ok: false, error: error.message }
+          : lastAccessibility ?? { ok: false, timedOut: true, error: 'timed out' };
       }
     } else {
       accessibility = { ok: false, skipped: true, reason: nativeBinary.reason };
@@ -1465,7 +1473,8 @@ export function createGeminiDesktopBackend({
     const warnings = Object.values(guards).filter(g => !g.ok).map(g => g.error);
     const configuredDriver = configuredDesktopDriver(settings);
     const { nativeBinary, accessibility: ax } = native;
-    const nativeHealthy = nativeBinary.ok === true && ax.ok === true && ax.axTrusted === true;
+    // Without an answer the native driver stays the first choice. It reports for itself what does not work.
+    const nativeHealthy = nativeBinary.ok === true && (ax.timedOut === true || (ax.ok === true && ax.axTrusted === true));
     const initialCaps = resolveDesktopCapabilities({
       configuredDriver,
       nativeHealthy,
@@ -1506,6 +1515,8 @@ export function createGeminiDesktopBackend({
       const reason = `Native helper: ${nativeBinary.reason}`;
       warnings.push(reason);
       if (configuredDriver === 'native') missing.push(reason);
+    } else if (ax.timedOut) {
+      warnings.push('电脑太忙，这次没来得及检测辅助功能权限');
     } else if (!ax.ok) {
       const reason = `Native AX probe: ${ax.error || 'failed'}`;
       warnings.push(reason);
@@ -1622,6 +1633,7 @@ export function createGeminiDesktopBackend({
   const activeTags = new Set();
   const folderAuthorization = createFolderAuthorization({
     getDriver: () => driverFor(liveSettings),
+    account: () => createGeminiAccountReader().read()?.fp || '',
     autoLaunch: () => liveSettings?.platforms?.['gemini-desktop']?.autoLaunch !== false,
     isBusy: () => activeSlots > 0 || slotWaiters.length > 0 || isolatedRuns.size > 0,
     validate: path => checkAuthorizableFolder(path, {
@@ -2548,6 +2560,9 @@ export function createGeminiDesktopBackend({
             }
           }
         } catch (err) {
+          // Behind the lock screen Gemini has no usable window, which used to look like a failed launch.
+          if (['gemini-launch-timeout', 'gemini-window-not-found'].includes(err?.code)
+              && await isScreenLocked(settings ?? liveSettings).catch(() => false)) err.code = 'screen-locked';
           const errorMessage = err?.message || String(err);
           // A refused reply arrives as a receipt; the error made from it keeps only the code.
           const failure = { ...failureFields(trail.last), ...failureFields(err), ...(err?.code && { code: String(err.code) }) };

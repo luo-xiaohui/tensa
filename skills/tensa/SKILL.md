@@ -84,7 +84,7 @@ List sessions with keyset pagination, CJK hybrid search, prompt-cache hit ratios
 
 ### `subagent_run`
 Launch a new subagent session or continue an existing `sessionId`.
-- `operation` defaults to `run`. Use `enqueue` for a follow-up or `steer` for native input during a run (both require an owned `sessionId` and a prompt; set `expectedRunId` to guard against a changed run). Use `worktree_apply` or `worktree_cleanup` with an owned `sessionId` (omit `prompt`) to integrate or remove an isolated worktree once verified.
+- `operation` defaults to `run`. Use `enqueue` for a follow-up or `steer` for native input during a run (both require an owned `sessionId` and a prompt; set `expectedRunId` to guard against a changed run). `enqueue_cancel` with `queueItemId` (from `queued.item.itemId`) takes one queued follow-up back before it is sent. `expectedRevision` (from `queued.item.revision`) limits it, and `enqueue_resume`, to that version. A queue paused by the user's stop continues with `enqueue_resume` and one of its `queueItemId`s; only do that when the user asks. Use `worktree_apply` or `worktree_cleanup` with an owned `sessionId` (omit `prompt`) to integrate or remove an isolated worktree once verified.
 - Steer defaults to `fallback: "queue"` and reports `mode: "queued"` with `fallbackReason` when native delivery is unavailable. Use `reject` to fail instead. Only explicit `interrupt` permits cancellation. A stale `expectedRunId` queues only for steer with queue fallback. All other mismatches fail with `run-mismatch`. Check uncertain delivery before retrying.
 - Required: `prompt` (1–200,000 chars, omitted for `worktree_apply`/`worktree_cleanup`); `cwd` (absolute path) is required for new sessions and omitted on resume.
 - Optional:
@@ -112,11 +112,11 @@ Paginated retrieval of large run artifacts without bloating main conversation co
 - Parameters: `{ runId, section: "output"|"steps"|"tool"|"diff"|"prompt", itemId?, offset?, limit? }`
 - `section: "prompt"` pages through the redacted task. Follow `nextOffset` until null. Check `storedChars`, `totalChars`, `truncated` and `legacy` before relying on completeness.
 - `section: "diff"` reads the sealed worktree unified diff (tracked + untracked deltas).
-- `subagent_read` with `section: "diff"` includes read-only Worktree preflight for HEAD drift, dirty and overlapping paths, merge conflicts, ignored and staged files, and active writers. Check `mergePreflight.checked` before trusting its result. Cleaned worktrees return an empty diff with `cleaned: true`. The main agent applies or cleans up via `subagent_run(operation:…)`; the local UI stays available for manual inspection.
+- `subagent_read` with `section: "diff"` includes read-only Worktree preflight for HEAD drift, dirty and overlapping paths, merge conflicts, ignored and staged files, and active writers. Check `mergePreflight.checked` before trusting its result. Cleaned worktrees return `cleaned: true` with the merged changes, or an empty diff when nothing was merged. The main agent applies or cleans up via `subagent_run(operation:…)`; the local UI stays available for manual inspection.
 
 ### `subagent_abort`
 Idempotently cancel an active run by `runId`.
-- Parameters: `{ runId }`
+- Parameters: `{ runId, pauseQueue? }`. `pauseQueue: true` also holds queued follow-ups until `enqueue_resume`; by default the next one starts.
 - Returns truthful cancellation state: `cancelling`, `interrupted` (confirmed dead/drained), or `cancel_unconfirmed` (process exit unconfirmed — concurrency slot stays isolated until confirmed dead).
 
 Claude and Codex hosts use subagent_wait (any or all, default 240000 ms) for asynchronous runs. Keep host approvals in effect. The following native wakeup procedure applies only to Antigravity.

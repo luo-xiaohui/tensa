@@ -37,6 +37,7 @@ export function buildId(root) {
     'scripts/run-node.sh',
     'scripts/run-pre-tool-hook.sh',
     'assets/Tensa.icns',
+    'assets/logo.png',
     'hooks.json',
     'mcp_config.json',
     'rules/AGENTS.md',

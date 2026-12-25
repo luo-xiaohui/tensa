@@ -104,7 +104,7 @@ function nativeDriver(helper, opts = {}) {
       return helper(cmd, args, extra) ?? { ok: true, detached: true };
     }
   });
-  return { driver, calls, names: () => calls.map(c => c[0]).filter(c => c !== 'snapshot') };
+  return { driver, rt, calls, names: () => calls.map(c => c[0]).filter(c => c !== 'snapshot') };
 }
 const connectedAt = folder => ({ ok: true, folderConnected: true, connectedFolder: folder, folderSelectionAttempted: true,
   baselineAttachments: 0, baselineAttachmentKeys: [] });
@@ -208,6 +208,22 @@ test('a task that stops between connecting and sending takes its folder off the 
       resolveDelivery: async () => ({ text: 't', images: [] }) });
     assert.ok(!reply.names().includes('detach-folder'));
   });
+});
+
+test('a folder that could not be taken off is handed to the next new task, once', async () => {
+  let stuck = true;
+  const { driver, calls } = nativeDriver(cmd => {
+    if (cmd === 'prepare') return stuck
+      ? { ok: false, code: 'folder-connect-unconfirmed', uiMutated: true, folderSelectionAttempted: true, selectedFolder: '/w' } : connectedAt('/w');
+    if (cmd === 'detach-folder') return { ok: false, code: 'composer-unverified' };
+    if (cmd === 'send') return sent;
+  });
+  const task = () => driver.dispatchNewTask({ text: 't', connectFolders: folders, resolveDelivery: async () => ({ text: 't', images: [] }) });
+  await assert.rejects(task(), { code: 'folder-connect-unconfirmed' });
+  stuck = false;
+  await task();
+  await task();
+  assert.deepEqual(calls.filter(c => c[0] === 'prepare').map(c => c[1].leftoverFolders), [undefined, ['/w'], undefined]);
 });
 
 test('a failed paste names the image and the cause', async () => {
@@ -492,4 +508,20 @@ test('folder access settings default to the workspace and reject other values', 
   for (const folderAccess of ['workspace', 'home', 'off']) assert.doesNotMatch(errors({ folderAccess }), /folderAccess/);
   assert.match(errors({ folderAccess: '/' }), /folderAccess must be/);
   assert.match(errors({ folderAccessReadOnly: 'yes' }), /folderAccessReadOnly must be/);
+});
+
+test('a folder left behind in another window is not taken off: there it may be the one the user chose', async () => {
+  let stuck = true;
+  const { driver, rt, calls } = nativeDriver(cmd => {
+    if (cmd === 'prepare') return stuck
+      ? { ok: false, code: 'folder-connect-unconfirmed', uiMutated: true, folderSelectionAttempted: true, selectedFolder: '/w' } : connectedAt('/w');
+    if (cmd === 'detach-folder') return { ok: false, code: 'composer-unverified' };
+    if (cmd === 'send') return sent;
+  });
+  const task = () => driver.dispatchNewTask({ text: 't', connectFolders: folders, resolveDelivery: async () => ({ text: 't', images: [] }) });
+  await assert.rejects(task(), { code: 'folder-connect-unconfirmed' });
+  stuck = false;
+  rt.cachedWindow = { pid: 7700, windowId: 12, expectedStartUs: 2 };
+  await task();
+  assert.deepEqual(calls.filter(c => c[0] === 'prepare').map(c => c[1].leftoverFolders), [undefined, undefined]);
 });

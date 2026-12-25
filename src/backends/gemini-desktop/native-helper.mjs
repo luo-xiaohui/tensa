@@ -126,7 +126,7 @@ export function execHelper(helperPath, command, args = {}, { timeoutMs = 20_000,
         if (parsed && typeof parsed === 'object') return resolveRun(parsed);
         // Never echo prompt text; report only the failure class.
         rejectRun(Object.assign(new Error(`native helper ${command} failed: ${err?.code || err?.signal || 'no output'}`),
-          { code: err?.name === 'AbortError' ? 'ABORT_ERR' : 'native-helper-failed' }));
+          { code: err?.name === 'AbortError' ? 'ABORT_ERR' : 'native-helper-failed', timedOut: err?.killed === true && Boolean(err.signal) }));
       });
     // A helper that dies before reading stdin raises EPIPE on the pipe; the callback reports it.
     child.stdin.on('error', () => {});

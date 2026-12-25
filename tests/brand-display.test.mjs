@@ -51,19 +51,26 @@ test('MCP metadata: Chinese titles, unchanged server name, tool IDs and resource
     assert.deepEqual(tools.map(t => t.name).sort(), [...TOOL_IDS].sort());
     for (const tool of tools) {
       assert.equal(tool.title, TOOL_TITLES[tool.name]);
-      assert.match(tool.title, HAN, `${tool.name} title is Chinese`);
+      if (tool.name !== 'subagent_list') assert.match(tool.title, HAN, `${tool.name} title is Chinese`);
+      assert.deepEqual(tool.icons.map(icon => icon.src), ['data:image/png;base64,' + readFileSync(join(root, 'assets/logo.png')).toString('base64')]);
       assert.doesNotMatch(tool.title, /agy|subagent/i, `${tool.name} title has no internal name`);
       assert.ok(tool.title.length <= 20, `${tool.name} title is short`);
     }
     const list = tools.find(t => t.name === 'subagent_list');
-    assert.match(list.title, /会话与设置/);
-    assert.equal(list._meta.ui.resourceUri, 'ui://tensa/workbench.html');
+    assert.equal(list.title, 'Tensa', 'hosts name the panel after it');
+    assert.match(list._meta.ui.resourceUri, /^ui:\/\/tensa\/[0-9a-f]{12}\/workbench\.html$/, 'names the content, so a host cannot show an old panel');
+    for (const uri of [list._meta.ui.resourceUri, 'ui://tensa/000000000000/workbench.html', panelUri]) {
+      const { contents: [page] } = await client.readResource({ uri });
+      assert.equal(page.uri, uri);
+      assert.equal(page.mimeType, 'text/html;profile=mcp-app');
+      assert.equal(page.text, read('dist/ui/panel.html'));
+    }
 
     const { resources } = await client.listResources();
     const workbench = resources.find(r => r.uri === panelUri);
     assert.equal(panelUri, 'ui://tensa/workbench.html');
     assert.equal(workbench.name, 'Tensa workbench');
-    assert.equal(workbench.title, 'Tensa 工作台');
+    assert.equal(workbench.title, 'Tensa');
     const { resourceTemplates } = await client.listResourceTemplates();
     const view = resourceTemplates.find(r => r.uriTemplate === 'agy-view://local/{query}');
     assert.ok(view, 'host-scoped view template URI unchanged');

@@ -9,7 +9,7 @@ import { createWorkspaceView, sameTurnProps } from '../src/ui/native/components/
 import { turnRecoveryKind } from '../src/ui/native/components/workspace-turn.mjs';
 import { groupHistory } from '../src/ui/native/components/workspace-sidebar.mjs';
 import { createBlockerQuestionCard } from '../src/ui/native/components/blocker-question-card.mjs';
-import { createWorktreeInspector } from '../src/ui/native/components/worktree-inspector.mjs';
+import { createWorktreeInspector, landingSentence, ownedWorktreeState } from '../src/ui/native/components/worktree-inspector.mjs';
 import { isTraceToolError as isTraceToolErrorFromTrace } from '../src/ui/native/activity-trace.mjs';
 import { BACKEND_FULL_LABEL, isTraceToolError, resolveStepDisplay } from '../src/ui/shared/status-meta.mjs';
 import { BACKEND_LABELS, backendProfile, initialPermission } from '../src/ui/web/dispatch-form.mjs';
@@ -404,6 +404,76 @@ test('5b. WorktreeInspector: snapshot commit input hidden, blockedCommon title, 
   tree = renderWt();
   await button(byId(tree, 'agysub-wt-confirm'), '确认合并').props.onClick();
   assert.ok(diffCalls >= prevCalls + 2, 'conflict branch triggers load({ keepNotice: true })');
+});
+
+test('with a main agent the worktree page only shows the changes, and acting by hand is one step away', async t => {
+  const harness = createMiniReact(), store = createRpcStore();
+  t.after(() => store.dispose());
+  const at = new Date(2026, 11, 23, 14, 32).getTime(), sent = [], copied = [];
+  const base = { worktree: { status: 'active', base_mode: 'head', snapshot_hash: 'h1' }, snapshotHash: 'h1', targetBranch: 'main', targetDirtyCount: 0,
+    ignoredFiles: [], ignoredFileCount: 0, files: [{ path: 'a.js', status: 'M' }], diffText: 'diff --git a/a.js b/a.js\n@@ -1 +1 @@\n-a\n+b' };
+  let info = base;
+  store.request = async (method, params) => {
+    if (method === 'worktree.inspect') return info;
+    sent.push([method, params]);
+    return { ok: true, outcome: 'applied' };
+  };
+  const { WorktreeInspector } = createWorktreeInspector({ UI: createUiKit({ React: harness.R }), store });
+  const draw = (props = {}) => {
+    const out = harness.expand(harness.R.createElement(WorktreeInspector, { sessionId: 's1', owner: 'Claude', title: '分页', onCopy: text => copied.push(text), ...props }));
+    harness.flushEffects();
+    return out;
+  };
+  const settle = () => new Promise(r => setTimeout(r, 10));
+  const show = async (next, props) => {
+    info = next;
+    draw(props); await settle();
+    await findAll(draw(props), n => n.type === 'button' && n.props['aria-label'] === '刷新快照')[0].props.onClick();
+    return draw(props);
+  };
+  const text = (tree, id) => textOf(byId(tree, id));
+
+  let tree = await show(base);
+  assert.equal(text(tree, 'agysub-wt-state'), '等 Claude 合并');
+  assert.match(text(tree, 'agysub-wt-say'), /你不用操作/);
+  assert.ok(!byId(tree, 'agysub-wt-apply') && !byId(tree, 'agysub-wt-merge') && !byId(tree, 'agysub-wt-cleanup'));
+  byId(tree, 'agysub-wt-manual').props.onClick();
+  tree = draw();
+  assert.ok(['apply', 'merge', 'cleanup'].every(id => byId(tree, `agysub-wt-${id}`)));
+  assert.match(text(tree, 'agysub-wt-cleanup'), /丢弃这些改动.*不能恢复/);
+
+  // Uncommitted work of the user is named before anything is applied beside it, and it rules a merge out.
+  tree = await show({ ...base, targetDirtyCount: 2, targetApplyDirtyCount: 2 });
+  assert.equal(byId(tree, 'agysub-wt-merge').props.disabled, true);
+  assert.match(text(tree, 'agysub-wt-merge'), /要先提交/);
+  byId(tree, 'agysub-wt-apply').props.onClick();
+  tree = draw();
+  assert.match(text(tree, 'agysub-wt-confirm'), /另外 2 个没提交的文件不会动/);
+  await button(byId(tree, 'agysub-wt-confirm'), '应用').props.onClick();
+  assert.equal(sent[0][1].allowDirtyNonOverlapping, true);
+
+  tree = await show({ ...base, mergePreflight: { checked: true, clean: false, conflictFiles: ['a.js'] } });
+  assert.equal(text(tree, 'agysub-wt-state'), '有冲突，需要你看');
+  assert.match(text(tree, 'agysub-wt-file-chip'), /冲突/);
+  byId(tree, 'agysub-wt-copy').props.onClick();
+  assert.match(copied[0], /s1（分页）.*main.*a\.js/);
+
+  const landing = { mode: 'merge', by: 'agent', at, branch: 'main', commit: '3f9c1ab' + '0'.repeat(33) };
+  tree = await show({ ...base, cleaned: true, landing, worktree: { status: 'cleaned' } });
+  assert.equal(text(tree, 'agysub-wt-state'), '已合并到 main');
+  assert.match(text(tree, 'agysub-wt-say'), /Claude 在 .*14:32 合并，提交 3f9c1ab。临时文件夹已清理。/);
+  assert.ok(byId(tree, 'agysub-wt-diff') && !byId(tree, 'agysub-wt-manual'));
+
+  // Inside another app the page is read-only.
+  store.hostScoped = true;
+  tree = await show(base);
+  assert.ok(!byId(tree, 'agysub-wt-manual'));
+
+  assert.match(landingSentence(landing, 'Claude', new Date(2026, 11, 23, 20)), /^Claude 在 14:32 合并/);
+  assert.match(landingSentence({ ...landing, by: 'user', mode: 'apply' }, 'Claude', new Date(2026, 11, 24)), /^你在 12 月 23 日 14:32 把改动放进/);
+  const state = over => ownedWorktreeState({ owner: 'Codex', status: 'applied', files: 1, ...over }).label;
+  assert.deepEqual([state(), state({ current: false }), state({ status: 'active', running: true }), state({ status: 'active', files: 0 })],
+    ['已放进你的文件夹', '等 Codex 合并', '还在改', '没有改动']);
 });
 
 test('5c. Header: effort label prefers latestRun.effort, archive re-entrancy lock, docked switch deduplicated', async t => {

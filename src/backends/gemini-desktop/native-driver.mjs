@@ -1129,14 +1129,14 @@ export function createNativeDriver(fallback, opts = {}) {
     },
 
     /** Whether the user has already authorised this exact folder. Leaves a blank new-chat page behind. */
-    async checkFolder({ path, autoLaunch = fallback.autoLaunch, signal = null }) {
+    async checkFolder({ path, dropFolder = false, autoLaunch = fallback.autoLaunch, signal = null }) {
       if (!available()) return { ok: false, code: 'native-unavailable', error: '原生桌面驱动不可用。' };
       const outcome = await locked(signal, async () => {
         await fallback.ensureIpPreflight();
         return withFreshWindowRetry({ launchIfMissing: true, autoLaunch, signal }, async win => {
           const target = windowTargetPayload(win);
           const prep = await run('prepare', { ...target, mode: 'new', model: '', allowFocus: true, allowModelSwitch: false,
-            priorFolder: '', connectFolder: '', connectFolders: [path], requireFolder: false },
+            priorFolder: '', connectFolder: '', connectFolders: [path], requireFolder: false, ...(dropFolder && { dropFolder: true }) },
           { timeoutMs: PREPARE_TIMEOUT_MS, signal: null });
           if (prep?.folderSelectionAttempted && prep.selectedFolder) {
             const detach = () => run('detach-folder', { ...target, mode: 'new', folders: [prep.selectedFolder], allowFocus: false },
@@ -1151,6 +1151,25 @@ export function createNativeDriver(fallback, opts = {}) {
         });
       });
       return outcome.res ?? { ok: false, code: 'gemini-window-not-found', error: '没有找到 Gemini 窗口。' };
+    },
+
+    /** Opens Gemini's own window for choosing a folder. The user chooses and confirms there. */
+    async openFolderPanel({ path, autoLaunch = fallback.autoLaunch, signal = null }) {
+      if (!available()) return { ok: false, code: 'native-unavailable', error: '原生桌面驱动不可用。' };
+      const outcome = await locked(signal, () => withFreshWindowRetry({ launchIfMissing: true, autoLaunch, signal }, async win => {
+        const res = await run('choose-folder', { ...windowTargetPayload(win), mode: 'new', model: '', path }, { timeoutMs: PREPARE_TIMEOUT_MS, signal: null });
+        return { res, errRes: res?.ok ? null : res };
+      }));
+      return outcome.res ?? { ok: false, code: 'gemini-window-not-found', error: '没有找到 Gemini 窗口。' };
+    },
+
+    /** Whether that window is still open. Only looks. */
+    async folderPanelOpen({ signal = null } = {}) {
+      const outcome = await locked(signal, () => withFreshWindowRetry({ signal }, async win => {
+        const res = await run('choose-folder', { ...windowTargetPayload(win), check: true }, { timeoutMs: 10_000, signal });
+        return { res, errRes: res?.ok ? null : res };
+      }));
+      return outcome.res ?? { ok: false, code: 'gemini-window-not-found' };
     },
 
     async getSidebar(args = {}) {
@@ -1587,6 +1606,9 @@ export function createHybridDriver(cua, native, { isCuaAvailable = () => true, e
     detachVisionFolder: args => routeReadOrStop('detachVisionFolder', args),
     observeConversation: args => native.observeConversation(args),
     ...(typeof native?.checkFolder === 'function' && { checkFolder: args => native.checkFolder(args) }),
+    ...(typeof native?.openFolderPanel === 'function' && {
+      openFolderPanel: args => native.openFolderPanel(args), folderPanelOpen: args => native.folderPanelOpen(args)
+    }),
     ...(typeof native?.checkInterface === 'function' && { checkInterface: args => native.checkInterface(args) })
   };
 
