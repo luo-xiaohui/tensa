@@ -5,6 +5,15 @@ import { createConversationIdentity } from './conversation-identity.mjs';
 import { watchProcessIdentity } from './process-liveness.mjs';
 import { processFields, stopped } from './cancellation-proof.mjs';
 import { createCancellationReconciler, desktopStop } from './cancellation-reconciler.mjs';
+import {
+  createSubmissionSignalTracker,
+  DEFAULT_AX_PROBE_TIMEOUT_MS,
+  DEFAULT_LIVE_VERIFY_MS,
+  DEFAULT_TOTAL_VERIFY_MS,
+  exactSidebarHit,
+  recordForeignSidebarRows,
+  verifySubmissionAttempt
+} from './submission-verifier.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { verifyCuaWriteWindow } from './cua-recovery.mjs';
 import { compatReport, probeCuaContract, probeCuaRuntime } from './cua-compat.mjs';
@@ -70,6 +79,7 @@ import {
   readGeminiAppVersionAsync,
   resolveModelUiLabel
 } from './cua-driver.mjs';
+import { verifyPaneSubmission } from './cua-ax-parsers.mjs';
 import {
   JsonlEventDecoder,
   MacAgentAdminClient,
@@ -1173,32 +1183,6 @@ export class GuardedCuaDriver extends CuaGeminiDriver {
 const uncertainSubmission = receipt => receipt?.code === 'send-unknown' || uncertainReceipt(receipt);
 const RUN_LEASE_SECONDS = 1800;
 
-async function verifySubmission(driver, tag, expectedId, signal, hasDelivery, foreignIds) {
-  if (!driver.getSidebar || signal.aborted) return null;
-  const started = Date.now();
-  const budget = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  for (let attempt = 0; attempt < 3 && !budget.aborted; attempt++) {
-    if (attempt) await sleepAbortable(Math.max(0, started + attempt * 4000 - Date.now()), budget);
-    if (budget.aborted || (attempt && hasDelivery())) break;
-    // Bound even a stalled GUI queue or a driver that ignores cancellation.
-    const probe = AbortSignal.any([budget, AbortSignal.timeout(3000)]);
-    const finished = new AbortController();
-    try {
-      const rows = await Promise.race([
-        driver.getSidebar({ signal: probe, queueSignal: probe }),
-        sleepAbortable(3000, probe, finished.signal)
-      ]);
-      if (probe.aborted || !Array.isArray(rows)) continue;
-      if (!expectedId) pickNewConversation(rows, new Set(), tag, false, foreignIds);
-      const hits = rows.filter(row => row.convId && !foreignIds.has(row.convId) && row.title?.includes(`[GD:${tag}]`));
-      if (hits.length === 1 && (!expectedId || expectedId === hits[0].convId) &&
-          rows.filter(row => row.convId === hits[0].convId).length === 1) return hits[0];
-    } catch { /* A failed read is inconclusive. Never retry Send. */ }
-    finally { finished.abort(); }
-  }
-  return null;
-}
-
 export function createGeminiDesktopBackend({
   paths = getDataPaths(),
   adminClient = new MacAgentAdminClient(),
@@ -1209,8 +1193,15 @@ export function createGeminiDesktopBackend({
   watchOutbox = watch,
   isScreenLocked = isScreenLockedMacAsync,
   thinkingReader = createGeminiThinkingReader(),
-  notify = sendMacNotification
+  notify = sendMacNotification,
+  submissionVerify = {}
 } = {}) {
+  const liveVerifyMs = Number.isFinite(submissionVerify?.liveVerifyMs)
+    ? submissionVerify.liveVerifyMs : DEFAULT_LIVE_VERIFY_MS;
+  const totalVerifyMs = Number.isFinite(submissionVerify?.totalVerifyMs)
+    ? submissionVerify.totalVerifyMs : DEFAULT_TOTAL_VERIFY_MS;
+  const axProbeTimeoutMs = Number.isFinite(submissionVerify?.axProbeTimeoutMs)
+    ? submissionVerify.axProbeTimeoutMs : DEFAULT_AX_PROBE_TIMEOUT_MS;
   const host = hostController || adminClient;
   let lastHostSettingsKey = '';
   let activeSlots = 0;
@@ -1775,9 +1766,13 @@ export function createGeminiDesktopBackend({
       const code = error?.code || result?.errorCode;
       if ((error || (code && !['completed', 'interrupted'].includes(result.status))) && !(error && ctx.signal?.aborted)) {
         const geminiVersion = await readRunningGeminiVersion().catch(() => '');
+        const fields = { ...failureFields(trail.last), ...failureFields(error) };
+        if (fields.folderForegroundMs == null && Number.isInteger(trail.folderForegroundMs) && trail.folderForegroundMs >= 0) {
+          fields.folderForegroundMs = trail.folderForegroundMs;
+        }
         ctx.onEvent({
           itemId: FAILURE_EVIDENCE, type: 'delivery_warning', status: 'warning',
-          payload: { code: FAILURE_EVIDENCE, sent: messageState(trail, code), ...failureFields(trail.last), ...failureFields(error),
+          payload: { code: FAILURE_EVIDENCE, sent: messageState(trail, code), ...fields,
             ...(geminiVersion && { geminiVersion }) }
         });
       }
@@ -1903,12 +1898,18 @@ export function createGeminiDesktopBackend({
       let dispatchedWindowId = null;
       let observedPid = 0;
       let submission;
+      let sendInFlight = null;
+      let verificationAbort = null;
+      let submitEpoch = 0;
+      let currentDeliveryRevision = 1;
+      const submissionSignals = createSubmissionSignalTracker();
       let submissionMayHaveRun = false;
       let hardDeadlineAt = Infinity;
       trail.mayHaveRun = () => submissionMayHaveRun;
       let abortPromise = null;
-      const key = () => ({ runId, generation, hostMode: effectiveHostMode, shortTag: locateTag,
-        convId: identityPending ? '' : convId, foreignIds: [...foreignIds], appIdentity });
+      let runAbortOnce = null;
+      const key = () => ({ runId, generation, hostMode: effectiveHostMode, shortTag: locateTag, runTag: shortTag,
+        allowNewChatRollback: turn === 1, convId: identityPending ? '' : convId, foreignIds: [...foreignIds], appIdentity });
       const onSubmitted = info => {
         if (outboxClosed || exit.signal.aborted) return;
         submissionMayHaveRun = true;
@@ -2121,6 +2122,7 @@ export function createGeminiDesktopBackend({
 
         const onVerifiedEvent = ev => {
           writeProof.observe(ev);
+          submissionSignals.recordHostEvent(ev);
           if (Object.hasOwn(ev, 'delivery_kind')) return;
           if (!outboxClosed) {
             if (book && ev.phase === 'end' && ev.tool === 'run_shell' && ev.status === 'ok' &&
@@ -2208,7 +2210,8 @@ export function createGeminiDesktopBackend({
           return target;
         };
         const confirmAxStop = async () => {
-          await submission?.catch(() => {});
+          verificationAbort?.abort();
+          await sendInFlight?.catch(() => {});
           const current = key();
           let desktopStopProof;
           if (!submissionMayHaveRun && trail.attempt !== 'unknown') desktopStopProof = { kind: 'not-submitted' };
@@ -2224,7 +2227,7 @@ export function createGeminiDesktopBackend({
           return { ...key(), desktopStopProof };
         };
 
-        const runAbortOnce = () => {
+        runAbortOnce = () => {
           if (abortPromise) return abortPromise;
           if (exit.signal.aborted || outboxClosed) return Promise.resolve({ status: 'interrupted' });
           stopThinking();
@@ -2297,11 +2300,13 @@ export function createGeminiDesktopBackend({
         const noteFolderAccess = () => {
           journal.metrics.folderAccess = { mode: fileAccess, ...(workspaceFolder && { folder: workspaceFolder }),
             ...(fileAccess === 'host' && { reason: hostReason }), ...(menuRows >= 0 && { menuRows }),
+            ...(folderForegroundMs >= 0 && { foregroundMs: folderForegroundMs }),
             // What the user could authorise: the folder below home, or just this workspace.
             ...(fileAccess === 'host' && hostReason === 'not-authorized' && { suggest: access.suggest }) };
           return journal.metrics.folderAccess;
         };
         let menuRows = -1;
+        let folderForegroundMs = -1;
         // Called with the folder that is really connected, or '' to continue through the host.
         // Nothing has been typed or sent yet, so the brief can still be rewritten.
         const resolveDelivery = (folder, reason) => {
@@ -2318,7 +2323,14 @@ export function createGeminiDesktopBackend({
         const initial = access.mode === 'scratch' ? resolveDelivery('') : { text: startMessage(), images: stagedImages };
         const workspaceArgs = access.mode === 'connect' ? { connectFolders: access.candidates, resolveDelivery, reselectFolder,
           // The page already shows this folder, whether or not the message gets sent.
-          onFolder: (folder, seen) => { menuRows = seen?.menuRows ?? -1; if (isResume) recordFolder(folder); } } : {};
+          onFolder: (folder, seen) => {
+            menuRows = seen?.menuRows ?? -1;
+            if (Number.isInteger(seen?.foregroundMs) && seen.foregroundMs >= 0) {
+              folderForegroundMs = seen.foregroundMs;
+              trail.folderForegroundMs = seen.foregroundMs;
+            }
+            if (isResume) recordFolder(folder);
+          } } : {};
         const keepWorkspace = () => workspaceFolder && !relay.folder ? { keepFolder: workspaceFolder, connectFolders: [workspaceFolder] } : {};
         const keptFolder = () => connected ? relay.folder || visionFolder || workspaceFolder : '';
 
@@ -2369,8 +2381,50 @@ export function createGeminiDesktopBackend({
         };
         let queuedProbe;
         const wakeForDelivery = () => {
+          submissionSignals.notifyOutbox();
           signalWake();
           if (queuedProbe && !queuedProbe.signal.aborted && hasPendingDelivery()) queuedProbe.abort();
+        };
+        let onOutboxStreamEvent = null;
+        const probeCompletionFiles = () => [donePath, resultPath].map(path => {
+          try {
+            const st = lstatSync(path);
+            return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+          } catch {
+            return '';
+          }
+        }).join('|');
+        const enableCompletionPoll = () => {
+          if (outboxClosed || completionPoll !== null) return;
+          let lastStamp = probeCompletionFiles();
+          completionPoll = setInterval(() => {
+            const stamp = probeCompletionFiles();
+            if (stamp !== lastStamp) {
+              lastStamp = stamp;
+              wakeForDelivery();
+            }
+          }, 50);
+          completionPoll.unref();
+          wakeForDelivery();
+        };
+        // Start watching outbox lazily on recovery or right after submit() so DONE.json / RESULT.md wake verification immediately.
+        const ensureOutboxWatcher = () => {
+          if (outboxClosed || outboxWatcher || completionPoll !== null) return;
+          try {
+            outboxWatcher = watchOutbox(outboxDir, (_event, filename) => {
+              if (outboxClosed) return;
+              if (filename == null || filename === 'DONE.json' || filename === 'RESULT.md') wakeForDelivery();
+              if (onOutboxStreamEvent) {
+                outboxDebounce ??= setTimeout(() => {
+                  outboxDebounce = null;
+                  onOutboxStreamEvent?.();
+                }, 50);
+              }
+            });
+            outboxWatcher.on('error', enableCompletionPoll);
+          } catch {
+            enableCompletionPoll();
+          }
         };
         // Only one optional action is awaited per run. Withdraw its place in the
         // GUI queue, never the operation already holding the lock or the task itself.
@@ -2444,6 +2498,10 @@ export function createGeminiDesktopBackend({
           // Unknown until a receipt says otherwise, whatever interrupts this attempt.
           trail.attempt = 'unknown';
           trail.last = null;
+          const myEpoch = ++submitEpoch;
+          const eventSeqBaseline = submissionSignals.getEventSeq();
+          const attemptRevision = currentDeliveryRevision;
+          const isFollowupRound = tag !== turnTag;
           const refused = res => {
             trail.last = res;
             if (!stoppedBeforeSend(res)) return;
@@ -2454,26 +2512,101 @@ export function createGeminiDesktopBackend({
           const context = { relay, onSubmitted };
           const recover = async failure => {
             if (!uncertainSubmission(failure)) { refused(failure); throw failure; }
+            trail.last = failure;
+            if (folderForegroundMs < 0 && Number.isInteger(failure?.folderForegroundMs) && failure.folderForegroundMs >= 0) {
+              folderForegroundMs = failure.folderForegroundMs;
+              trail.folderForegroundMs = failure.folderForegroundMs;
+            }
+            if (Array.isArray(failure?.sidebarBefore)) {
+              for (const id of failure.sidebarBefore) if (typeof id === 'string' && id) beforeSet.add(id);
+              hasSidebarBaseline = true;
+            }
             submissionMayHaveRun = true;
+            ensureOutboxWatcher();
             for (const id of failure?.foreignIds || []) foreignIds.add(id);
             if (failure?.appIdentity) onSubmitted(failure.appIdentity);
-            onStatusLine('正在侧栏核实本次投递，期间不会重发…', 'running');
-            const expectedId = turn > 1 || tag !== turnTag ? convId : '';
-            const row = await verifySubmission(driver, tag, expectedId, signal, hasPendingDelivery, foreignIds);
-            if (!row) throw Object.assign(new Error('Gemini submission uncertain'), { submissionUnconfirmed: true });
-            convId = row.convId;
-            identityPending = false;
-            return { ok: true, submitted: true, convId, visionConnected: failure?.visionConnected === true || Boolean(workspaceFolder) };
+            const expectedConvId = (turn > 1 || isFollowupRound) ? convId : '';
+            const remainingBudget = Number.isFinite(hardDeadlineAt) ? Math.max(0, hardDeadlineAt - Date.now()) : totalVerifyMs;
+            const effectiveTotal = Math.min(totalVerifyMs, remainingBudget);
+            const effectiveLive = Math.min(liveVerifyMs, effectiveTotal);
+            const verAc = new AbortController();
+            verificationAbort = verAc;
+            const verifySignal = signal ? AbortSignal.any([signal, verAc.signal]) : verAc.signal;
+            let verified;
+            try {
+              verified = await verifySubmissionAttempt({
+                attempt: {
+                  epoch: myEpoch,
+                  tag,
+                  sessionTag,
+                  expectedConvId,
+                  isFollowupRound,
+                  nonce: activeNonce,
+                  eventSeqBaseline,
+                  deliveryRevision: attemptRevision
+                },
+                driver,
+                tracker: submissionSignals,
+                hasDelivery: hasPendingDelivery,
+                pollHostEvents: () => eventsTailer?.poll?.(),
+                verifyPane: verifyPaneSubmission,
+                foreignIds,
+                expectedAppIdentity: appIdentity || context.window || null,
+                signal: verifySignal,
+                liveVerifyMs: effectiveLive,
+                totalVerifyMs: effectiveTotal,
+                axProbeTimeoutMs,
+                onPhaseChange: phase => {
+                  if (signal?.aborted || abortPromise) return;
+                  onStatusLine(
+                    phase === 'late-listening'
+                      ? '投递结果待核实，持续监听交付中（不会重发，可随时停止）…'
+                      : '正在核实 Gemini 桌面端投递状态，期间不会重发…',
+                    'running'
+                  );
+                }
+              });
+            } finally {
+              if (verificationAbort === verAc) verificationAbort = null;
+            }
+            if (!verified?.confirmed) {
+              if (signal?.aborted || abortPromise) {
+                throw Object.assign(new Error('Gemini submission verification aborted'), { code: 'ABORT_ERR', submissionUnconfirmed: true });
+              }
+              throw Object.assign(new Error('Gemini submission uncertain'), { submissionUnconfirmed: true });
+            }
+            if (verified.convId && !foreignIds.has(verified.convId)) {
+              convId = verified.convId;
+              identityPending = false;
+            } else {
+              identityPending = !convId;
+            }
+            return {
+              ok: true,
+              submitted: true,
+              convId,
+              identityPending,
+              confirmedBy: verified.source,
+              visionConnected: failure?.visionConnected === true || Boolean(workspaceFolder)
+            };
           };
-          submission = journal.run(() => dispatchContext.run(context, start))
+          const rawSend = journal.run(() => dispatchContext.run(context, start));
+          sendInFlight = rawSend;
+          rawSend.finally(() => { if (sendInFlight === rawSend) sendInFlight = null; }).catch(() => {});
+          submission = rawSend
             .then(res => uncertainSubmission(res) ? recover(res) : res, recover)
             .then(res => {
+              if (Number.isInteger(res?.folderForegroundMs) && res.folderForegroundMs >= 0) {
+                folderForegroundMs = res.folderForegroundMs;
+                trail.folderForegroundMs = res.folderForegroundMs;
+              }
               for (const id of res?.foreignIds || []) foreignIds.add(id);
               if (!res?.ok) refused(res);
               if (res?.ok && res?.submitted) {
                 submissionMayHaveRun = true;
                 trail.attempt = 'sent';
                 trail.confirmed = true;
+                trail.last = null;
                 connected = res.visionConnected === true;
                 const target = context.window ?? runtime.cachedWindow ?? (ownsWindowCache(driver) ? driver.cachedWindow : null);
                 if (outboxClosed || exit.signal.aborted) return res;
@@ -2566,8 +2699,14 @@ export function createGeminiDesktopBackend({
           const errorMessage = err?.message || String(err);
           // A refused reply arrives as a receipt; the error made from it keeps only the code.
           const failure = { ...failureFields(trail.last), ...failureFields(err), ...(err?.code && { code: String(err.code) }) };
+          if (folderForegroundMs < 0 && Number.isInteger(failure.folderForegroundMs) && failure.folderForegroundMs >= 0) {
+            folderForegroundMs = failure.folderForegroundMs;
+            trail.folderForegroundMs = failure.folderForegroundMs;
+          } else if (failure.folderForegroundMs == null && folderForegroundMs >= 0) {
+            failure.folderForegroundMs = folderForegroundMs;
+          }
           journal.metrics.failure = failure;
-          const folderAccess = journal.metrics.folderAccess || noteFolderAccess();
+          const folderAccess = noteFolderAccess();
           settleDispatch('error', {
             target: convId || '(failed)', failure, folderAccess,
             error: errorMessage,
@@ -2656,40 +2795,68 @@ export function createGeminiDesktopBackend({
           }
         };
 
-        const probeCompletionFiles = () => [donePath, resultPath].map(path => {
+        onOutboxStreamEvent = consumeOutboxStreams;
+        ensureOutboxWatcher();
+
+        const tryRebindIdentity = async ({ allowSummaryFallback = false, timeoutMs = 2500 } = {}) => {
+          if (!identityPending || convId || signal?.aborted || abortPromise || exit.signal.aborted) return false;
+          const probeAc = new AbortController();
+          const probeSignal = signal ? AbortSignal.any([signal, probeAc.signal]) : probeAc.signal;
+          const timer = setTimeout(() => probeAc.abort(), Math.max(100, timeoutMs));
+          timer.unref?.();
           try {
-            const st = lstatSync(path);
-            return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-          } catch {
-            return '';
-          }
-        }).join('|');
-        const enableCompletionPoll = () => {
-          if (outboxClosed || completionPoll !== null) return;
-          let lastStamp = probeCompletionFiles();
-          completionPoll = setInterval(() => {
-            const stamp = probeCompletionFiles();
-            if (stamp !== lastStamp) {
-              lastStamp = stamp;
-              wakeForDelivery();
+            let target = null;
+            if (typeof driver.getSubmissionSnapshot === 'function') {
+              const snap = await driver.getSubmissionSnapshot({
+                signal: probeSignal,
+                queueSignal: probeSignal,
+                expectedAppIdentity: appIdentity || null
+              }).catch(() => null);
+              if (exit.signal.aborted || probeSignal.aborted) return false;
+              if (snap?.ok) {
+                deadAppProbes = 0;
+                axFailures = 0;
+                const rows = Array.isArray(snap.rows) ? snap.rows : [];
+                recordForeignSidebarRows(rows, { exactTag: turnTag, sessionTag, expectedConvId: '', foreignIds });
+                target = verifyPaneSubmission(snap, rows, {
+                  exactTag: turnTag,
+                  sessionTag,
+                  expectedConvId: '',
+                  foreign: foreignIds
+                });
+                if (!target) {
+                  target = hasSidebarBaseline
+                    ? findNewConversation(rows, allowSummaryFallback)
+                    : exactSidebarHit(rows, { exactTag: turnTag, sessionTag, expectedConvId: '', foreignIds });
+                }
+              }
+            } else if (typeof driver.getSidebar === 'function') {
+              const rows = await driver.getSidebar({ signal: probeSignal, queueSignal: probeSignal });
+              if (exit.signal.aborted || probeSignal.aborted) return false;
+              deadAppProbes = 0;
+              axFailures = 0;
+              if (Array.isArray(rows)) {
+                recordForeignSidebarRows(rows, { exactTag: turnTag, sessionTag, expectedConvId: '', foreignIds });
+                target = hasSidebarBaseline
+                  ? findNewConversation(rows, allowSummaryFallback)
+                  : exactSidebarHit(rows, { exactTag: turnTag, sessionTag, expectedConvId: '', foreignIds });
+              }
             }
-          }, 50);
-          completionPoll.unref();
-          wakeForDelivery();
+            if (target?.convId && !foreignIds.has(target.convId)) {
+              convId = target.convId;
+              identityPending = false;
+              startObservation();
+              recordFolder();
+              journal.mark('bound', key());
+              journal.mark('running');
+              await onBackendSessionId(convId, normalizeModelId('gemini-desktop', model)).catch(() => {});
+              return true;
+            }
+            return false;
+          } finally {
+            clearTimeout(timer);
+          }
         };
-        try {
-          outboxWatcher = watchOutbox(outboxDir, (_event, filename) => {
-            if (outboxClosed) return;
-            if (filename == null || filename === 'DONE.json' || filename === 'RESULT.md') wakeForDelivery();
-            outboxDebounce ??= setTimeout(() => {
-              outboxDebounce = null;
-              consumeOutboxStreams();
-            }, 50);
-          });
-          outboxWatcher.on('error', enableCompletionPoll);
-        } catch {
-          enableCompletionPoll();
-        }
 
         let inspectAlert = false;
         let lastAxAt = 0;
@@ -2799,20 +2966,10 @@ export function createGeminiDesktopBackend({
             }
             const request = done.status === 'input_required' ? done.requestedImages :
               done.status === 'completed' ? pending[0] : null;
-            if (book && request && identityPending && hasSidebarBaseline && driver.getSidebar) {
-              for (let i=0; i<3 && !signal?.aborted && !abortPromise; i++) {
-                const rows = await driver.getSidebar({signal}).catch(()=>[]);
-                const match = findNewConversation(rows,false);
-                if (match) {
-                  convId = match.convId;
-                  identityPending = false;
-                  startObservation();
-                  recordFolder();
-                  journal.mark('bound', key());
-                  await onBackendSessionId(convId,normalizeModelId('gemini-desktop',model));
-                  break;
-                }
-                await sleepAbortable(500,signal);
+            if (book && request && identityPending && (driver.getSubmissionSnapshot || driver.getSidebar)) {
+              for (let i = 0; i < 3 && !signal?.aborted && !abortPromise; i++) {
+                if (await tryRebindIdentity({ allowSummaryFallback: false, timeoutMs: 1500 }).catch(() => false)) break;
+                await sleepAbortable(500, signal);
               }
             }
             if (book && request && convId && !identityPending && !signal?.aborted && !abortPromise &&
@@ -2821,6 +2978,7 @@ export function createGeminiDesktopBackend({
               // From here on the pictures are owed, even if preparing them already fails.
               trail.followup = true;
               trail.attempt = '';
+              trail.last = null;
               let extra;
               try {
                 const approved = book.claim(pending[0] || request,{preview:true});
@@ -2875,16 +3033,20 @@ export function createGeminiDesktopBackend({
                       });
                       if (rot?.rotated === true) {
                         rotatedInPlace = true;
+                        currentDeliveryRevision += 1;
                       } else if (receiptBound) {
                         await host.renewRun(runId, RUN_LEASE_SECONDS, delivery());
+                        currentDeliveryRevision += 1;
                       }
                     } catch {
                       return {status:'input_required', errorCode:'delivery-rotation-failed',
                         finalText:[partial,'无法登记下一轮交付，已保留当前结果，未发送补图。'].filter(Boolean).join('\n\n')};
                     }
                   } else if (receiptBound) {
-                    try { await host.renewRun(runId, RUN_LEASE_SECONDS, delivery()); }
-                    catch {
+                    try {
+                      await host.renewRun(runId, RUN_LEASE_SECONDS, delivery());
+                      currentDeliveryRevision += 1;
+                    } catch {
                       return {status:'input_required', errorCode:'delivery-rotation-failed',
                         finalText:[partial,'无法登记下一轮交付，已保留当前结果，未发送补图。'].filter(Boolean).join('\n\n')};
                     }
@@ -2930,6 +3092,18 @@ export function createGeminiDesktopBackend({
             if (done.status === 'completed' && pending.length) {
               return { status: 'input_required', finalText: '图集尚未发送完毕，请核对图片及原对话。' };
             }
+            if (identityPending && !signal?.aborted && !abortPromise) {
+              const pendingLock = lockCheck;
+              lockCheck = null;
+              let isLocked = locked;
+              try {
+                isLocked = await (pendingLock ?? checkLock());
+                locked = isLocked;
+              } catch {}
+              if (!isLocked && !signal?.aborted && !abortPromise) {
+                await tryRebindIdentity({ allowSummaryFallback: false, timeoutMs: 1500 }).catch(() => {});
+              }
+            }
             await thinkingPoller?.captureFinal();
             await eventsTailer?.poll?.();
             stopThinking();
@@ -2959,20 +3133,10 @@ export function createGeminiDesktopBackend({
           if (!locked && identityPending && now - lastAxAt >= 12_000) {
             lastAxAt = now;
             try {
-              const rows = await driver.getSidebar({ signal });
-              if (exit.signal.aborted) return;
-              deadAppProbes = 0;
-              const target = hasSidebarBaseline && findNewConversation(rows, now - dispatchCompletedAt < 12_000);
-              axFailures = 0;
-              if (target) {
-                convId = target.convId;
-                identityPending = false;
-                startObservation();
-                recordFolder();
-                journal.mark('bound', key());
-                journal.mark('running');
-                await onBackendSessionId(convId, normalizeModelId('gemini-desktop', model));
-              }
+              await tryRebindIdentity({
+                allowSummaryFallback: hasSidebarBaseline && (now - dispatchCompletedAt < 12_000),
+                timeoutMs: 2500
+              });
             } catch (err) {
               axError = err;
             }
@@ -3260,11 +3424,21 @@ export function createGeminiDesktopBackend({
       } catch (err) {
         executionError = err;
         if (err?.submissionUnconfirmed && !deadline.signal.aborted) {
-          const confirmed = reconcileReceipt && await reconcileReceipt().catch(()=>null);
-          if (!confirmed) onStatusLine('投递结果待核实，已停止自动重发', 'running');
-          result = confirmed || {status:'failed', errorCode:'submission-unknown',
-            finalText:partial+'\n投递结果待核实。请查看 Gemini 原对话，确认任务状态后再操作。'};
-          executionError = null;
+          if (signal?.aborted || abortPromise) {
+            const abortRes = runAbortOnce ? await runAbortOnce() : null;
+            if (abortRes?.status === 'cancel_unconfirmed') {
+              result = { status: 'cancel_unconfirmed', errorCode: 'cancel-unconfirmed', cancellationProof };
+            } else {
+              result = { status: 'interrupted', finalText: '', cancellationProof };
+            }
+            executionError = null;
+          } else {
+            const confirmed = reconcileReceipt && await reconcileReceipt(true).catch(() => null);
+            if (!confirmed) onStatusLine('投递结果待核实，已停止自动重发', 'error');
+            result = confirmed || {status:'failed', errorCode:'submission-unknown',
+              finalText:partial+'\n没能确认这条消息是否已发到 Gemini 桌面端，已停止自动重发。请先打开 Gemini 桌面端，查看左侧最新对话与实际执行记录（输入框残留文字不能单独证明未发出）：若已在运行或已回复，本次派发已结束，结果不会自动回传给主代理，请在那边查看（需要时手动带回结论），不要重复发送；若已明确确认确实未发出（对话里没有该消息且未触发执行），清空残留草稿后再新开任务重发。'};
+            executionError = null;
+          }
         } else if (err?.code === 'cua-daemon-unavailable' && !err.submissionUnconfirmed) {
           result = {status:'failed', errorCode:err.code, errorMessage:err.message, finalText:partial};
           executionError = null;
@@ -3303,7 +3477,7 @@ export function createGeminiDesktopBackend({
         // End events may be appended after the write becomes visible. Finish
         // draining the subscription after revocation, without a fixed grace delay.
         try {
-          if (runIssued && !abortPromise && result?.errorCode !== 'submission-unknown') {
+          if (runIssued && !abortPromise) {
             try {
               const revoked = await revokeOnce();
               keepSlotIsolated = (generation && (host.getDrainProof || host.reconcileDrain))
@@ -3320,25 +3494,15 @@ export function createGeminiDesktopBackend({
         } finally {
           await eventsTailer?.stop();
         }
-        // An unacknowledged turn may still need TASK.md. Stop renewal and let
-        // the existing 30-minute lease expire, then scrub this token only.
+        // Scrub the run token from TASK.md once the run (or its 180s late-delivery window) ends.
         if (runToken && taskMdPath) {
-          if (!abortPromise && result?.errorCode === 'submission-unknown') {
+          if (keepSlotIsolated && result?.errorCode === 'submission-unknown') {
             setTimeout(() => {
               scrubTaskRunToken(taskMdPath, runToken, true);
-              // Left registered, the expired run would hold back every later change of the connector settings.
-              // The host may be offline just now, or a last call may still be ending. Then once a minute for two hours.
-              const settle = async left => {
-                const res = await host.revokeRun(runId).catch(() => null);
-                // Older external hosts know no generation and answer with the state alone.
-                const isDone = generation ? await cancellations.drain(key(), true).catch(() => null)
-                  : res?.state ? res.state === 'drained' : res?.status === 'revoked';
-                if (isDone) { if (generation) host.acknowledgeDrain?.({ runId, generation }); }
-                else if (left > 0) setTimeout(() => void settle(left - 1).catch(() => {}), 60_000).unref();
-              };
-              void settle(120).catch(() => {});
             }, RUN_LEASE_SECONDS * 1000).unref();
-          } else scrubTaskRunToken(taskMdPath, runToken);
+          } else {
+            scrubTaskRunToken(taskMdPath, runToken);
+          }
         }
         if (relay?.folder) {
           try {

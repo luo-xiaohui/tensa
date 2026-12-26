@@ -1,6 +1,10 @@
 // UI-only static release-manifest update check service (zero GitHub API rate limits).
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { classifyNetworkError, isNetworkError, toSafeNetworkPayload } from '../shared/network-error.mjs';
+import { createNetworkFetch } from '../shared/network-transport.mjs';
+import { redactManifestAssets } from '../shared/redact.mjs';
+import { createSystemProxyCache } from '../shared/proxy-policy.mjs';
 import {
   DEFAULT_RELEASE_REPO,
   PLUGIN_VERSION,
@@ -19,6 +23,7 @@ export const MAX_MANIFEST_BYTES = 65_536;
 export const MAX_REDIRECT_HOPS = 5;
 export const UPDATE_FETCH_TIMEOUT_MS = 15_000;
 
+const AUTO_FAILURE_BACKOFF_MS = 60_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const STRIPPED_HEADERS = Object.freeze(['authorization', 'cookie', 'proxy-authorization', 'host']);
 const SAFE_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -180,13 +185,15 @@ async function readBoundedBytes(response, maxBytes) {
 
 export async function fetchManifestSafely(url, {
   headers = {},
-  fetchImpl = globalThis.fetch,
+  fetchImpl,
   allowLoopback = false,
   maxBytes = MAX_MANIFEST_BYTES,
   maxRedirects = MAX_REDIRECT_HOPS,
   timeoutMs = UPDATE_FETCH_TIMEOUT_MS,
-  env = process.env
+  env = process.env,
+  systemProxyCache = null
 } = {}) {
+  fetchImpl ??= createNetworkFetch({ env, resource: 'manifest', systemProxyCache });
   if (typeof fetchImpl !== 'function') {
     throw Object.assign(new Error('fetch is unavailable'), { code: 'fetch-unavailable' });
   }
@@ -266,7 +273,7 @@ function readCacheFile(filePath) {
       etag: typeof parsed.etag === 'string' ? parsed.etag : '',
       checkedAt: Number.isFinite(parsed.checkedAt) && parsed.checkedAt > 0 ? parsed.checkedAt : 0,
       lastManualCheckAt: Number.isFinite(parsed.lastManualCheckAt) && parsed.lastManualCheckAt > 0 ? parsed.lastManualCheckAt : 0,
-      latest: parsed.latest && typeof parsed.latest === 'object' ? parsed.latest : null,
+      latest: parsed.latest && typeof parsed.latest === 'object' ? redactManifestAssets(parsed.latest) : null,
       dismissedVersion: typeof parsed.dismissedVersion === 'string' ? parsed.dismissedVersion : '',
       autoCheckDaily: parsed.autoCheckDaily !== false
     };
@@ -320,7 +327,8 @@ export class UpdateCheckService {
     this.cachePath = options.cachePath || this.paths?.updateCacheJson || '';
     this.orchestrator = options.orchestrator || null;
     this.macAgentController = options.macAgentController || null;
-    this.fetchImpl = options.fetchImpl || globalThis.fetch;
+    this.fetchImpl = options.fetchImpl ?? null;
+    this.systemProxyCache = options.systemProxyCache || createSystemProxyCache({ ttlMs: 30000 });
     this.repo = options.repo || '';
     this.baseUrl = options.baseUrl || '';
     this.allowLoopback = options.allowLoopback === true;
@@ -330,6 +338,9 @@ export class UpdateCheckService {
     this.cacheTtlMs = Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs > 0 ? options.cacheTtlMs : UPDATE_CACHE_TTL_MS;
     this.cooldownMs = Number.isFinite(options.cooldownMs) && options.cooldownMs >= 0 ? options.cooldownMs : MANUAL_CHECK_COOLDOWN_MS;
     this._cache = readCacheFile(this.cachePath);
+    this._generation = 0;
+    this._pending = null;
+    this._retryAt = 0;
   }
 
   _hasUpdate(latest) {
@@ -412,6 +423,9 @@ export class UpdateCheckService {
     const force = params?.force === true;
     this._applyPreferences(params);
 
+    // A manual check can supersede an automatic one. All other callers share the active request.
+    if (this._pending && (!manual || this._pending.manual)) return this._pending.promise;
+
     if (manual && !force && this.cooldownMs > 0 && this._cache.lastManualCheckAt > 0) {
       const elapsed = now - this._cache.lastManualCheckAt;
       if (elapsed >= 0 && elapsed < this.cooldownMs) {
@@ -427,23 +441,47 @@ export class UpdateCheckService {
       return this._buildPayload({ cached: true });
     }
 
+    if (!manual && !force && now < this._retryAt) {
+      return this._buildPayload({
+        ok: false, offline: true, cached: Boolean(this._cache.latest),
+        throttled: true, retryAfterMs: this._retryAt - now
+      });
+    }
+
+    const generation = ++this._generation;
+    const promise = this._checkManifest({ now, manual, generation }).finally(() => {
+      if (generation === this._generation) this._pending = null;
+    });
+    this._pending = { manual, promise };
+    return promise;
+  }
+
+  async _checkManifest({ now, manual, generation }) {
     const url = resolveManifestUrl({ repo: this.repo, baseUrl: this.baseUrl, env: this.env });
     const headers = {};
-    if (this._cache.etag) headers['if-none-match'] = this._cache.etag;
+    if (this._cache.latest && this._cache.etag) headers['if-none-match'] = this._cache.etag;
 
     if (manual) {
       this._cache.lastManualCheckAt = now;
     }
 
+    let fetching = true;
     try {
       const res = await fetchManifestSafely(url, {
         headers,
         fetchImpl: this.fetchImpl,
+        systemProxyCache: this.systemProxyCache,
         allowLoopback: this.allowLoopback,
         env: this.env
       });
+      fetching = false;
+      if (generation !== this._generation) return this._buildPayload({ cached: Boolean(this._cache.latest) });
 
       if (res.status === 304) {
+        if (!this._cache.latest || !headers['if-none-match']) {
+          throw Object.assign(new Error('Unexpected HTTP 304'), { code: 'unexpected-304', status: 304 });
+        }
+        this._retryAt = 0;
         this._cache.checkedAt = now;
         const nextEtag = res.headers?.get?.('etag');
         if (nextEtag) this._cache.etag = nextEtag;
@@ -457,19 +495,29 @@ export class UpdateCheckService {
         repo: this.repo,
         env: this.env
       });
-      this._cache.latest = latest;
+      this._retryAt = 0;
+      this._cache.latest = redactManifestAssets(latest);
       this._cache.checkedAt = now;
       const nextEtag = res.headers?.get?.('etag');
       this._cache.etag = nextEtag || '';
       this._persist();
       return this._buildPayload({ cached: false, notModified: false });
     } catch (err) {
+      if (generation !== this._generation) return this._buildPayload({ cached: Boolean(this._cache.latest) });
+      this._retryAt = now + AUTO_FAILURE_BACKOFF_MS;
       if (manual) this._persist();
+      const localFailure = ['unsafe-url', 'unsafe-redirect', 'size-limit', 'invalid-redirect',
+        'too-many-redirects', 'ERR_INVALID_URL', 'fetch-unavailable', 'http-error', 'unexpected-304', 'invalid-manifest'].includes(err?.code);
+      const network = fetching && (isNetworkError(err) || (!localFailure && !err?.status))
+        ? toSafeNetworkPayload(classifyNetworkError(err, { resource: 'manifest' })) : null;
+      const safeErrorCode = localFailure ? err.code
+        : (network?.code || 'network-error');
       return this._buildPayload({
         ok: false,
         offline: true,
+        ...(network ? { network } : {}),
         cached: this._cache.checkedAt > 0,
-        errorCode: typeof err?.code === 'string' && err.code ? err.code : 'network-error',
+        errorCode: safeErrorCode,
         ...(Number.isFinite(err?.status) && err.status > 0 ? { status: err.status } : {})
       });
     }

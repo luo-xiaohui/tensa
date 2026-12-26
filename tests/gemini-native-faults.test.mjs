@@ -83,13 +83,30 @@ test('post-send identity faults (sleep throws, snapshots fail, abort) never turn
   let res = await createNativeDriver(fakeFallback(), opts(h, { sleep: async () => { throw new Error('timer'); } })).dispatchNewTask({ text: 'x' });
   assert.equal(res.submitted, true);
   assert.equal(res.identityPending, true);
-  // Caller cancels right after Send: stop polling identity, keep the confirmed result.
+  // Caller cancels right after Send: take at most one bounded post-abort snapshot (never keep polling), keep the confirmed result.
   const ac = new AbortController();
   h = helper({ snapshot: [snap(SIDEBAR), snap(SIDEBAR)], send: () => { ac.abort(); return OK_SEND; } });
   res = await createNativeDriver(fakeFallback(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', signal: ac.signal });
   assert.equal(res.submitted, true);
   assert.equal(res.identityPending, true);
-  assert.equal(h.log.filter(c => c === 'snapshot').length, 1);
+  assert.equal(h.log.filter(c => c === 'snapshot').length, 2);
+  // If that single post-abort snapshot sees the new row with our exact tag, convId binds so cancellation can target it.
+  const ac2 = new AbortController();
+  h = helper({ snapshot: [snap(SIDEBAR), snap(AFTER)], send: () => { ac2.abort(); return OK_SEND; } });
+  res = await createNativeDriver(fakeFallback(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', shortTag: 't1', signal: ac2.signal });
+  assert.equal(res.submitted, true);
+  assert.equal(res.identityPending, false);
+  assert.equal(res.convId, 'new1');
+  assert.equal(h.log.filter(c => c === 'snapshot').length, 2);
+  // An unrelated unmarked new row during post-abort probe must NEVER bind (exact tag only).
+  const ac3 = new AbortController();
+  const UNRELATED = '- [0] AXButton (Unrelated chat) [id=sidebar.conversation.unrelated]\n- [1] AXButton (Old task) [id=sidebar.conversation.old]\n';
+  h = helper({ snapshot: [snap(SIDEBAR), snap(UNRELATED)], send: () => { ac3.abort(); return OK_SEND; } });
+  res = await createNativeDriver(fakeFallback(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', shortTag: 't1', signal: ac3.signal });
+  assert.equal(res.submitted, true);
+  assert.equal(res.identityPending, true);
+  assert.equal(res.convId, '');
+  assert.equal(h.log.filter(c => c === 'snapshot').length, 2);
 });
 
 test('clean helper refusal + later lock error is not misreported as send-unknown', async () => {

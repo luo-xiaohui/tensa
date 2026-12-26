@@ -28,7 +28,8 @@ export function bindDelivery(meta, outboxDir, identity) {
   const turn = meta?.turn;
   if (!outboxDir || !hasVisibleText(taskId) || !Number.isSafeInteger(turn) || turn < 1 ||
       typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce)) throw Error('Invalid delivery registration.');
-  return Object.seal({ taskId, turn, nonce, outboxDir, identity, accepted: null,
+  const revision = Number.isInteger(meta.revision) && meta.revision >= 1 ? meta.revision : 1;
+  return Object.seal({ taskId, turn, revision, nonce, outboxDir, identity, accepted: null,
     resultDigest: null, directorySynced: false, emitted: false });
 }
 
@@ -164,6 +165,7 @@ export async function commitDelivery(runs, row, { actor, tool, callId, started =
     }
     runs.emitRunEvent(row, {
       call_id: callId, phase: 'end', tool, status: 'ok',
+      auth_source: actor ? 'run-token' : 'handoff', delivery_revision: slot.revision || 1, nonce_verified: true,
       ...(isProgress ? { message: progress, target_hint: 'progress.json' } : {
         receipt_sha256: digest, delivery_kind: actor ? 'run' : 'handoff', target_hint: 'DONE.json'
       }),

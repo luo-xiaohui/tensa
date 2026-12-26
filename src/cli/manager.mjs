@@ -1,4 +1,5 @@
 import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createDirectFetch } from '../shared/network-transport.mjs';
 import { recentOutcomes } from './failure-stats.mjs';
 import { GEMINI_VERSION_FILE, parseVersionCheck, versionCheckText } from '../shared/gemini-version.mjs';
 import { execFileSync, spawn } from 'node:child_process';
@@ -190,9 +191,21 @@ function stripLegacyTomlEntries(src) {
   return out.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n');
 }
 
+function parseClientConfig(src, toml) {
+  try {
+    return toml ? parse(src || '') : JSON.parse(src || '{}');
+  } catch (err) {
+    // Parser messages can contain entire lines from the user's config.
+    const { line, column } = err;
+    const location = Number.isSafeInteger(line) && line > 0
+      ? `（第 ${line} 行${Number.isSafeInteger(column) && column > 0 ? `，第 ${column} 列` : ''}）` : '';
+    throw Error(`${toml ? 'TOML' : 'JSON'} 配置文件格式无效${location}，请检查语法。`);
+  }
+}
+
 function merge(text,kind,prior,remove,pluginRoot=root,force=false) {
   const toml=kind==='codex', field=toml?'mcp_servers':'mcpServers';
-  const parseConfig=src=>toml?parse(src||''):JSON.parse(src||'{}');
+  const parseConfig=src=>parseClientConfig(src,toml);
   const doc=parseConfig(text);
   if(!doc||typeof doc!=='object'||Array.isArray(doc)) throw Error('Invalid '+kind+' config');
   const existing=doc[field]?.[key];
@@ -425,7 +438,10 @@ function matchesOwner(owner,pid,pidInfo=kernelProcessInfo){
     pidInfo(pid)?.startUs===owner.startUs;
 }
 
-async function ownerHealth(owner,timeout=2000,fetchImpl=globalThis.fetch){
+const NATIVE_FETCH = globalThis.fetch;
+const defaultOwnerFetch = () => (globalThis.fetch !== NATIVE_FETCH ? globalThis.fetch : createDirectFetch({ resource: 'owner-health' }));
+
+export async function ownerHealth(owner,timeout=2000,fetchImpl=defaultOwnerFetch()){
   if(!Number.isSafeInteger(owner.webPort)||owner.webPort<1||owner.webPort>65535)return null;
   const response=await fetchImpl('http://127.0.0.1:'+owner.webPort+'/health',
     {redirect:'error',signal:AbortSignal.timeout(timeout)});
@@ -444,7 +460,7 @@ export async function probeOwnerHealth({
   expectedBuildId = null,
   owner = undefined,
   pidInfo = kernelProcessInfo,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = defaultOwnerFetch(),
   timeout = 2000
 } = {}) {
   if (!installed && !serviceLoaded) {
@@ -534,6 +550,7 @@ export async function probeOwnerHealth({
   }
 
   if (!response?.ok) {
+    await response?.body?.cancel?.().catch(() => {});
     return {
       status: 'invalid-response',
       pid,
@@ -545,7 +562,20 @@ export async function probeOwnerHealth({
 
   let h;
   try {
-    h = await response.json();
+    const limit = 64 * 1024;
+    if (Number(response.headers?.get?.('content-length')) > limit) {
+      await response.body?.cancel?.().catch(() => {});
+      throw Error('Oversized health response');
+    }
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      // Exiting the async iterator cancels the fetch body.
+      if (size > limit) throw Error('Oversized health response');
+      chunks.push(chunk);
+    }
+    h = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
   } catch {
     return {
       status: 'invalid-response',
@@ -647,7 +677,7 @@ async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
 export async function manage(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
   pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,
   drainTimeout=5000,readyTimeout=12000,bootstrapRetryDelayMs=400,getuid=process.getuid,
-  probeAbi=probeHostsysAbi,cuaBin='',pidInfo=kernelProcessInfo,fetchImpl=globalThis.fetch,
+  probeAbi=probeHostsysAbi,cuaBin='',pidInfo=kernelProcessInfo,fetchImpl,
   legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined}={}) {
   const [action,...flags]=args;
   dryRun ||= action==='--dry-run';
@@ -806,9 +836,11 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }
     if(text===null)return [k,{exists:false,registered:false}];
     try{
-      return [k,{exists:true,registered:!!(k==='codex'?parse(text||'').mcp_servers:JSON.parse(text||'{}').mcpServers)?.[key]}];
+      const toml=k==='codex';
+      const config=parseClientConfig(text,toml);
+      return [k,{exists:true,registered:!!config?.[toml?'mcp_servers':'mcpServers']?.[key]}];
     }catch(err){
-      return [k,{exists:true,registered:false,corrupted:true,error:err?.message||String(err)}];
+      return [k,{exists:true,registered:false,corrupted:true,error:err.message}];
     }
   }));
   const selectionRequired=(action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&

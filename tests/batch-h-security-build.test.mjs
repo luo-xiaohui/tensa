@@ -317,13 +317,13 @@ const CONNECTION_URIS = [
   ['AMQPS', 'queue.example:5671/vhost']
 ];
 
-test('H6: database and queue URIs redact passwords and preserve passwordless URIs', () => {
+test('H6: database and queue URIs redact userinfo secrets and preserve credential-free URIs', () => {
   for (const [scheme, destination] of CONNECTION_URIS) {
     assert.equal(redactText(`${scheme}://demo:p%40ss@${destination}`), `${scheme}://demo:<redacted>@${destination}`);
     const noCredentials = `${scheme}://${destination}`;
     const usernameOnly = `${scheme}://demo@${destination}`;
     assert.equal(redactText(noCredentials), noCredentials);
-    assert.equal(redactText(usernameOnly), usernameOnly);
+    assert.equal(redactText(usernameOnly), `${scheme}://<redacted>@${destination}`);
   }
   assert.equal(redactText('redis://:mysecret@127.0.0.1:6379/0'), 'redis://:<redacted>@127.0.0.1:6379/0');
   assert.equal(redactText('postgres://demo:pa:ss@word@localhost:5432/mydb'),
@@ -338,7 +338,7 @@ test('H6: negative samples are left untouched', () => {
     'https://example.com:8080\\share@corp',
     'https://example.com\\u:p@evil',
     'see https://example.com:8080 then mail foo@bar.com',
-    'ssh git@github.com and https://user@host.example/path',
+    'ssh git@github.com',
     'http://localhost:3000/a:b@c',
     'https://@host:1/x',
     '/Users/me/project/src/shared/redact.mjs',

@@ -26,12 +26,12 @@ const GUIDE = [
   ['approval-pending', 'yours', USER, 'Gemini 在等你确认一个操作，所以没有发送。', '在 Gemini 里处理弹框，再重试。'],
   ['gemini-active-no-focus', 'yours', WAIT, '你正在用 Gemini，所以没有切换对话。', '用完后重试。'],
   ['gemini-not-on-chat-page', 'yours', USER, 'Gemini 没有停在聊天页面。', '在 Gemini 里回到聊天页面，再重试。'],
-  ['gemini-window-not-found window-thumbnail', 'yours', USER, '看不到 Gemini 的主窗口。', '打开或还原 Gemini 的主窗口，再重试。'],
-  ['composer-unverified', 'yours', USER, 'Gemini 的输入框不是空的，所以没有发送。', '看一下输入框里有没有残留的文字或空格，清掉后重试。'],
   ['screen-locked', 'yours', USER, '电脑锁屏了，操作不了 Gemini。', '解锁后重试。'],
   ['folder-not-authorized', 'yours', USER, 'Gemini 还没有这个文件夹的权限。', '在设置的“可以访问的文件夹”里授权，再重试。'],
 
   // Gemini's window did not behave as expected
+  ['gemini-window-not-found window-thumbnail', 'interface', USER, '看不到 Gemini 的主窗口。', '打开或还原 Gemini 的主窗口，再重试。'],
+  ['composer-unverified', 'interface', USER, 'Gemini 的输入框不是空的，所以没有发送。', '看一下输入框里有没有残留的文字或空格，清掉后重试。'],
   ['composer-not-mounted no-textarea new-chat-failed no-new-chat task-mode-missing', 'interface', RETRY,
     'Gemini 的输入框没有及时出现。', '重试一次。反复出现时，重启 Gemini。'],
   ['tree-incomplete inspect-failed native-error pre-send-ax-error context-unstable', 'interface', RETRY,
@@ -47,33 +47,41 @@ const GUIDE = [
   ['model-not-found model-option-ambiguous model-option-disabled', 'interface', USER,
     'Gemini 的模型菜单里没有可用的目标模型。', '换一个模型，或改成“保持当前模型”，再重试。'],
   ['gemini-launch-timeout gemini-not-running', 'interface', RETRY, 'Gemini 没有及时启动。', '确认 Gemini 已打开，再重试。'],
-  ['gemini-ui-error', 'interface', RETRY, 'Gemini 自己报错，没有完成回答。', '在 Gemini 原对话里看一下报错，再重试。'],
+  ['gemini-ui-error', 'interface', RETRY, 'Gemini 桌面端报错，没有完成回答。', '请打开 Gemini 桌面端查看对应对话里的报错信息，处理后再重试。'],
 
   // Conversations
   ['selection-unconfirmed selection-drifted vision-selection-drifted conversation-not-selected conversation-not-visible conversation-not-found conversation-ambiguous conversation-changed title-changed window-changed window-identity-mismatch task-marker-unconfirmed', 'conversation', USER,
-    '没能确认切到了正确的对话，为免发错地方已经停下。', '在 Gemini 里打开原对话，再重试。对话已删除时，新开一个任务。'],
+    '没能确认切到了正确的 Gemini 对话，为免发错位置已停止操作。', '请打开 Gemini 桌面端切回对应对话后再重试；如果该对话已被删除，请新开一个任务。'],
   ['conversation-busy conversation-busy-after-attach', 'conversation', WAIT, 'Gemini 还在回答这个对话的上一条。', '等它答完再重试。'],
   ['conversation-too-long', 'conversation', USER, '对话太长，没法可靠地读取界面。', '新开一个任务继续。'],
   ['missing-conv-id', 'conversation', USER, '没有记录到原来的对话，不能续聊。', '新开一个任务。'],
-  ['submission-unknown send-unknown click-send-ax-error delivery-unknown', 'conversation', USER, '没能确认消息有没有发出去。', '先看原对话。确实没有发出，再重试。'],
+  ['submission-unknown send-unknown click-send-ax-error delivery-unknown', 'conversation', USER,
+    '没能确认这条消息是否已发到 Gemini 桌面端。',
+    '请先打开 Gemini 桌面端，查看左侧最新对话与实际执行记录（输入框残留文字不能单独证明未发出）：\n1. 若已在运行或已回复：本次派发已结束，结果不会自动回传给主代理；请在 Gemini 桌面端查看（需要时手动带回结论），不要重复发送。\n2. 若已明确确认确实未发出（对话里没有该消息且未触发执行）：清空残留草稿后，再新开任务重发。'],
 
   // Pictures and folders
   ['attachment-not-detected attachment-rejected attachment-upload-stuck attachment-uploading attachment-error attachment-changed attachment-removed attachments-changed attachment-count-mismatch attachment-ambiguous-no-retry composer-cleanup-required image-not-submitted clipboard-changed clipboard-guard-unavailable pasteboard-unavailable paste-inserted-text paste-context-drifted paste-item-ambiguous paste-item-disabled paste-item-missing paste-unconfirmed paste-count-unexpected paste-timeout paste-failed paste-no-effect paste-ambiguous paste-rejected pasteboard-changed pasteboard-stale pasteboard-restore-failed clipboard-restore-failed', 'image', USER,
     '图片没有全部贴好。', '在 Gemini 的输入框里删掉残留的图片，再重试。'],
   ['invalid-image invalid-images symlink', 'image', USER, '有图片不能用。', '确认图片在项目文件夹里，格式是 png、jpg 或 webp。'],
   ['relay-prepare-failed relay-not-connected vision-unconfirmed vision-folder-changed', 'image', USER, '图片文件夹没有准备好。', '把图片放在项目文件夹里，再重试。'],
-  ['folder-mismatch folder-present folder-cleanup-required folder-connect-unconfirmed folder-detach-unconfirmed folder-connect-failed folder-detach-failed folder-not-found folder-unconfirmed folder-ambiguous folder-menu-not-closed folder-missing folder-item-ambiguous folder-item-disabled disabled-remove folder-menu-ambiguous folder-menu-not-dismissed folder-picker-missing folder-panel-missing folder-remove-disabled dialog-not-closed', 'interface', RETRY,
+  ['folder-present', 'yours', USER,
+    'Gemini 输入框里有已选中的文件夹，Tensa 没有动它。', '请先核对已选文件夹，处理后再试。'],
+  ['folder-mismatch folder-cleanup-required disabled-remove folder-remove-disabled folder-detach-unconfirmed folder-detach-failed folder-menu-not-dismissed folder-menu-not-closed dialog-not-closed', 'interface', USER,
+    'Gemini 输入框里有无法安全移除的文件夹或未关闭的菜单。', '请先核对已选文件夹和菜单状态，处理后再试。'],
+  ['folder-connect-unconfirmed folder-unconfirmed', 'interface', USER,
+    '无法确认 Gemini 是否已连上文件夹。', '请先在 Gemini 里检查文件夹标签，再决定是否重试。'],
+  ['folder-connect-failed folder-not-found folder-ambiguous folder-missing folder-item-ambiguous folder-item-disabled folder-menu-ambiguous folder-picker-missing folder-panel-missing', 'interface', RETRY,
     'Gemini 的文件夹没有连好。', '重试一次。反复出现时，在 Gemini 里新建一个空对话，去掉已选的文件夹。'],
 
   // While working
-  ['stall-timeout codex-idle-timeout', 'stuck', USER, '任务很久没有进展，已经停下。', '看一下原对话里有没有等待确认的提示，再重试。'],
+  ['stall-timeout codex-idle-timeout', 'stuck', USER, '任务长时间没有进展，已自动停止。', '请先检查客户端里是否有等待确认的弹窗或卡住的步骤，处理后再重试。'],
   ['gemini-hard-timeout', 'stuck', USER, '任务超过了时间上限。', '把任务拆小一些，再重试。'],
-  ['gemini-app-exited', 'stuck', USER, 'Gemini 退出了，任务没有完成。', '重新打开 Gemini，看原对话做到哪一步，再决定是否重试。'],
+  ['gemini-app-exited', 'stuck', USER, 'Gemini 桌面端已退出，任务未能完成。', '请重新打开 Gemini 桌面端查看对应对话做到哪一步，再决定续聊还是新开任务。'],
   ['gemini-deadlock-detected', 'stuck', USER, 'Gemini 卡住了。', '重启 Gemini，再重试。'],
-  ['gemini-idle-no-delivery', 'task', USER, 'Gemini 停下了，但没有交回结果。', '看原对话里的回答，再决定是否重试。'],
+  ['gemini-idle-no-delivery', 'task', USER, 'Gemini 桌面端已停止生成，但没有交回结果。', '请打开 Gemini 桌面端查看该对话里的实际回复，再决定继续追问还是新开任务。'],
   ['worker-reported-failure', 'task', USER, '子代理说它没法完成这个任务。', '按下面的原因调整任务，再重试。'],
   ['invalid-blocker', 'task', USER, '子代理在等你补充信息。', '看它的问题，直接回复。'],
-  ['delivery-conflict delivery-rotation-failed', 'task', USER, '交回的结果不完整或互相矛盾。', '看原对话里的回答，核对后再决定是否重试。'],
+  ['delivery-conflict delivery-rotation-failed', 'task', USER, '收回的结果不完整或存在冲突。', '请打开 Gemini 桌面端核对该对话里的实际回复，确认后再决定是否重试。'],
   ['agy-incomplete-tools agy-missing-result agy-empty-output claude-missing-result claude-empty-result codex-missing-result', 'task', RETRY, '子代理结束了，但没有给出完整的结果。', '重试一次。'],
   ['cancel-unconfirmed orphan-kill-unconfirmed probe-cleanup-unconfirmed', 'stuck', USER, '没能确认任务已经停下。', '先别在同一个文件夹里派新的写任务。等 Tensa 确认，或在工作台里清理。'],
 
@@ -104,6 +112,13 @@ export const knownFailureCodes = () => [...BY_CODE.keys()];
 export const EXTERNAL_KINDS = new Set(['quota', 'login', 'yours']);
 export const failureKind = code => BY_CODE.get(code)?.kind || 'other';
 
+/** Legitimate refusals span several kinds, each of which also contains faults. */
+export const REFUSAL_CODES = new Set([
+  'invalid-image', 'invalid-images', 'symlink', 'cwd-blocked-by-guardrail', 'cwd-write-conflict',
+  'backend-disabled', 'backend-not-enabled', 'worker-reported-failure', 'invalid-blocker'
+]);
+export const isRefusalCode = code => REFUSAL_CODES.has(code);
+
 const SENT_TEXT = {
   'not-sent': '消息没有发出。',
   sent: '消息已经发出。',
@@ -129,7 +144,15 @@ export function failureEvidence(events) {
   const payload = (events || []).findLast?.(ev => ev?.type === 'delivery_warning' && ev.payload?.code === FAILURE_EVIDENCE)?.payload;
   if (!payload) return null;
   const { sent, stage, phase, causeCode, reason, geminiVersion } = payload;
-  return { sent: Object.hasOwn(SENT_TEXT, sent) ? sent : 'unknown', stage, phase, causeCode, reason, geminiVersion };
+  const evidence = { sent: Object.hasOwn(SENT_TEXT, sent) ? sent : 'unknown', stage, phase, causeCode, reason, geminiVersion };
+  for (const key of ['attachmentCount', 'baselineAttachments', 'folderForegroundMs']) {
+    const value = payload[key];
+    if (Number.isInteger(value) && value >= 0) evidence[key] = value;
+  }
+  for (const key of ['readComplete', 'stillUploading', 'textWritten', 'rollbackVerified']) {
+    if (typeof payload[key] === 'boolean') evidence[key] = payload[key];
+  }
+  return evidence;
 }
 
 /**
@@ -156,16 +179,23 @@ export function explainFailure(run, events = null) {
   if (sent === 'unknown') {
     const known = out.action === USER ? out.next : '';
     out.action = USER;
-    out.next = known.includes('原对话') ? known : `先看 Gemini 的原对话有没有收到消息。${known ? `没收到的话：${known}` : '没收到再重试。'}`;
+    out.next = known.includes('Gemini 桌面端')
+      ? known
+      : `请先打开 Gemini 桌面端，查看左侧最新对话：\n1. 若已收到并在运行或已回复：直接在那边查看，不要重复发送。\n2. 若确实未收到：${known || '再重试或新开任务。'}`;
   } else if (sent === 'followup-not-sent') {
     out.action = USER;
-    out.next = '看 Gemini 的原对话。它还在等图片时，续聊并重新附上图片。';
+    out.next = '请打开 Gemini 桌面端查看对应对话；若仍在等待图片，请在此续聊并重新附上图片。';
   } else if (sent === 'sent' && [RETRY, REPORT].includes(out.action)) {
     out.action = USER;
-    out.next = '先看 Gemini 的原对话做到了哪一步，再决定续聊还是重来。';
+    out.next = '请先打开 Gemini 桌面端查看对应对话已执行到哪一步，再决定续聊还是新开任务。';
+  }
+  const unverifiedDraftLeft = evidence?.textWritten === true && evidence?.rollbackVerified !== true;
+  if (unverifiedDraftLeft && sent === 'not-sent') {
+    out.action = USER;
+    out.next = '文字已写入 Gemini 输入框且未确认清空，请先检查并清空输入框再重试。';
   }
   // A main agent may re-dispatch on this flag alone. Only Gemini proves that nothing started: the other
   // backends can stop after editing files, whatever the code says.
-  out.retrySafe = sent === 'not-sent' && BY_CODE.get(run.errorCode)?.action === RETRY;
+  out.retrySafe = sent === 'not-sent' && !unverifiedDraftLeft && BY_CODE.get(run.errorCode)?.action === RETRY;
   return out;
 }

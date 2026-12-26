@@ -43,7 +43,7 @@ export function processFields(info) {
 // Build a fresh allowlist at every write. Host errors, AX output and issued credentials
 // must never be serialized, including when upgrading an old cancellation record.
 export function cancellationProof(input) {
-  const { runId, generation, hostMode, shortTag, convId, foreignIds, appIdentity,
+  const { runId, generation, hostMode, shortTag, runTag, allowNewChatRollback, convId, foreignIds, appIdentity,
     drainProof: d, desktopStopProof: s, manualOverride } = input;
   const key = { runId, generation: typeof generation === 'string' ? generation : null,
     hostMode: ['builtin', 'external'].includes(hostMode) ? hostMode : null };
@@ -54,6 +54,8 @@ export function cancellationProof(input) {
     ...(s.kind === 'already-idle' && { intervalMs: Number(s.intervalMs), hasPendingApproval: false }),
     ...(s.kind === 'conversation-absent' && { intervalMs: Number(s.intervalMs), complete: true }) } : null;
   return { version: 2, ...key, shortTag: typeof shortTag === 'string' ? shortTag : '',
+    runTag: typeof runTag === 'string' ? runTag : '',
+    allowNewChatRollback: allowNewChatRollback === true,
     convId: typeof convId === 'string' ? convId : '',
     foreignIds: [...new Set(foreignIds || [])].filter(id => typeof id === 'string'),
     appIdentity: processFields(appIdentity), drainProof, desktopStopProof,

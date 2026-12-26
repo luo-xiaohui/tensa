@@ -1,3 +1,4 @@
+import { extractEnvProxySecrets } from '../shared/network-transport.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -22,7 +23,7 @@ import {
 import { homedir, release as osRelease, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DEFAULT_LAUNCH_LABEL, getDataPaths, getPluginRoot } from '../shared/constants.mjs';
-import { isSensitiveEntry, redactText } from '../shared/redact.mjs';
+import { isSensitiveEntry, redactText, redactUrlSecrets } from '../shared/redact.mjs';
 import { createUstarTarGz } from '../shared/ustar.mjs';
 
 const SENSITIVE_KEY_RE = /^(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|AccountKey|authorization|proxy-authorization|cookie|set-cookie|password|secret|token|codex[-_]?account[-_]?salt|codexAccountSalt)$/i;
@@ -35,12 +36,12 @@ const EXTRA_SECRET_PATTERNS = [
   { key: 'authHeaderJsonArrayFallback', re: /((?:\\?["'])\b(?:authorization|proxy-authorization|set-cookie|cookie)\b(?:\\?["'])\s*:\s*)\[[^\r\n]*/gi, rep: '$1["[REDACTED]"]' },
   { key: 'authHeaderLine', re: /((?<!["'])\b(?:authorization|proxy-authorization|set-cookie|cookie)\b\s*[:=]\s*)([^\r\n]+)/gi, rep: '$1[REDACTED]' },
   { key: 'bearerToken', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, rep: 'Bearer [REDACTED]' },
-  { key: 'basicAuth', re: /\bBasic\s+[A-Za-z0-9+/=]{6,}/gi, rep: 'Basic [REDACTED]' },
+  { key: 'basicAuth', re: /\bBasic\s+[A-Za-z0-9+/=_-]+/gi, rep: 'Basic [REDACTED]' },
   { key: 'apiKey', re: /\b(?:sk-[A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[0-9A-Za-z_-]{20,}|hf_[A-Za-z0-9]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|ya29\.[0-9A-Za-z._-]{20,}|xox[baprs]-[0-9]{6,}-[0-9A-Za-z-]{4,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|npm_[0-9A-Za-z]{20,})\b/g, rep: '[REDACTED]' },
   { key: 'runToken', re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret)\b["']?\s*[:=]\s*["']?)([^"'\s,}]{4,})(["']?)/gi, rep: '$1[REDACTED]$3' },
   { key: 'codexSalt', re: /(["']?\b(?:codex[-_]?account[-_]?salt|codexAccountSalt)\b["']?\s*[:=]\s*["']?)([^"'\s,}]{4,})(["']?)/gi, rep: '$1[REDACTED]$3' },
   { key: 'codexSalt', re: /\bcodex-account-salt\b/gi, rep: '[REDACTED]' },
-  { key: 'genericSecret', re: /(["']?\b(?:authorization|x-sidecar-token|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|admin[-_]?token|auth[-_]?token|password|passwd|secret|token|cookie)\b["']?\s*[:=]\s*["']?)([^\s"',;}{]{4,})(["']?)/gi, rep: '$1[REDACTED]$3' },
+  { key: 'genericSecret', re: /(?<![?&]X-Amz-Security-)(["']?\b(?:authorization|x-sidecar-token|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|admin[-_]?token|auth[-_]?token|password|passwd|secret|token|cookie)\b["']?\s*[:=]\s*["']?)([^\s"',;}{]{4,})(["']?)/gi, rep: '$1[REDACTED]$3' },
   { key: 'email', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, rep: '[REDACTED_EMAIL]' }
 ];
 
@@ -97,9 +98,10 @@ function sanitizeString(raw, ctx, depth = 0) {
     }).join('\n');
   }
 
-  // 0. Replace explicit custom paths/values collected from settings/doctor before generic patterns
+  // 0. Replace explicit custom paths/values (excluding proxyCredential, which runs last so short
+  // credentials like "pass" or "token" never corrupt field names before generic secret patterns).
   for (const item of extraSecrets) {
-    if (!item?.value || item.value.length < 2) continue;
+    if (!item?.value || item.countKey === 'proxyCredential' || item.value.length < 2) continue;
     const re = new RegExp(escapeRegExp(item.value), 'g');
     out = replaceWithCount(out, re, item.replacement || '[REDACTED]', counts, item.countKey || 'settingsField');
   }
@@ -122,6 +124,12 @@ function sanitizeString(raw, ctx, depth = 0) {
   // 3. Replace worktrees/<id>
   out = replaceWithCount(out, WORKTREE_PATH_RE, '<WORKTREE>', counts, 'worktree');
 
+  // Mask userinfo before email matching can consume the end of a proxy password.
+  const safeUrls = redactUrlSecrets(out);
+  if (safeUrls !== out) {
+    out = replaceWithCount(safeUrls, SHARED_REDACT_MARKERS_RE, '[REDACTED]', counts, 'sharedSecret');
+  }
+
   // 4. Bundle-specific secret patterns -> [REDACTED]
   for (const { key, re, rep } of EXTRA_SECRET_PATTERNS) {
     out = replaceWithCount(out, re, rep, counts, key);
@@ -136,6 +144,15 @@ function sanitizeString(raw, ctx, depth = 0) {
       return '[REDACTED]';
     });
     bump(counts, 'sharedSecret', Math.max(1, sharedHits));
+  }
+
+  // 6. Replace proxy credentials last so they never corrupt password=/token=/api_key= key names above.
+  for (const item of extraSecrets) {
+    if (!item?.value || item.countKey !== 'proxyCredential') continue;
+    const literal = escapeRegExp(item.value);
+    const shortProxy = item.value.length < 3;
+    const re = new RegExp(shortProxy ? `(?<![A-Za-z0-9_])${literal}(?![A-Za-z0-9_])` : literal, 'g');
+    out = replaceWithCount(out, re, item.replacement || '[REDACTED]', counts, 'proxyCredential');
   }
 
   return out;
@@ -398,6 +415,7 @@ function formatTimestamp(date = new Date()) {
 export function createDoctorBundle({
   outputPath,
   doctorReport = {},
+  env = process.env,
   pluginRoot = getPluginRoot(),
   dataPaths,
   home = homedir(),
@@ -414,6 +432,19 @@ export function createDoctorBundle({
 
   const counts = {};
   const extraSecrets = [];
+  const pushProxySecrets = sourceObj => {
+    if (!sourceObj || typeof sourceObj !== 'object') return;
+    for (const secret of extractEnvProxySecrets(sourceObj)) {
+      const isFullUrl = /^(?:https?|socks5h?):\/\//i.test(secret);
+      const item = isFullUrl
+        ? { value: secret, replacement: '<PROXY_URL>', countKey: 'proxyUrl' }
+        : { value: secret, replacement: '<redacted>', countKey: 'proxyCredential' };
+      if (!extraSecrets.some(x => x.value === item.value && x.countKey === item.countKey)) {
+        extraSecrets.push(item);
+      }
+    }
+  };
+  pushProxySecrets(env);
   const addExtraSecret = (value, replacement, countKey = 'settingsField') => {
     if (typeof value !== 'string') return;
     const trimmed = value.trim();
@@ -435,9 +466,13 @@ export function createDoctorBundle({
       if (gdGuards?.timezoneFile) addExtraSecret(gdGuards.timezoneFile, '<TIMEZONE_FILE>');
       const proxyEnv = parsedSettingsPre?.global?.serviceProxyEnv;
       if (proxyEnv && typeof proxyEnv === 'object') {
-        for (const v of Object.values(proxyEnv)) {
-          if (typeof v === 'string' && v.trim()) addExtraSecret(v, '<PROXY_URL>');
+        for (const [k, v] of Object.entries(proxyEnv)) {
+          if (/^no_proxy$/i.test(k)) continue;
+          if (typeof v === 'string' && /^(?:https?|socks5h?):\/\//i.test(v.trim())) {
+            addExtraSecret(v, '<PROXY_URL>', 'proxyUrl');
+          }
         }
+        pushProxySecrets(proxyEnv);
       }
     } catch {}
   }

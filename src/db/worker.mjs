@@ -12,6 +12,26 @@ import { CURRENT_SCHEMA_VERSION, PROMPT_FULL_MAX_CHARS, runMigrations } from './
 
 const LIVE_RUN_STATUS_SQL = "'queued', 'starting', 'running', 'cancelling'";
 const ACTIVE_RUN_STATUS_SQL = `${LIVE_RUN_STATUS_SQL}, 'cancel_unconfirmed'`;
+const STALE_TERMINAL_STATUS_RE = /^(?:正在中止|正在停止|等待并发|正在启动)/;
+
+function resolveStoredStatusLine(payloadJson, runStatus) {
+  let text = '', phase = '';
+  if (payloadJson) {
+    try {
+      const parsed = JSON.parse(payloadJson);
+      text = typeof parsed?.text === 'string' ? parsed.text : '';
+      phase = typeof parsed?.phase === 'string' ? parsed.phase : '';
+    } catch {}
+  }
+  if (runStatus === 'interrupted') {
+    if (!text || phase === 'cancelling' || phase === 'running' || phase === 'queued' || STALE_TERMINAL_STATUS_RE.test(text)) {
+      return '已停止';
+    }
+  } else if (TERMINAL_RUN_STATUSES.has(runStatus) && (phase === 'cancelling' || STALE_TERMINAL_STATUS_RE.test(text))) {
+    return runStatus === 'completed' ? '已完成' : '';
+  }
+  return text;
+}
 
 function enforcePrivateMode(basePath) {
   if (basePath === ':memory:') return;
@@ -1273,16 +1293,20 @@ const handlers = {
     return { ok: true };
   },
 
-  updateSessionBackendId({ sessionId, backendSessionId, model, freezeModel = false }) {
+  updateSessionBackendId({ sessionId, backendSessionId, model, freezeModel = false, expectedRunId = '' }) {
     stmt(`
       UPDATE sessions
-      SET backend_session_id = COALESCE(NULLIF(?, ''), backend_session_id),
+      SET backend_session_id = CASE
+            WHEN COALESCE(backend_session_id, '') = '' OR backend_session_id = ?
+            THEN COALESCE(NULLIF(?, ''), backend_session_id) ELSE backend_session_id END,
           model = COALESCE(NULLIF(?, ''), model),
           start_fingerprint_json = CASE WHEN ? AND backend = 'agy' AND turn_count = 1
             THEN json_set(start_fingerprint_json, '$.model', ?) ELSE start_fingerprint_json END,
           updated_at = ?
       WHERE session_id = ?
-    `).run(backendSessionId || '', model || '', Number(Boolean(freezeModel && model)), model || '', Date.now(), sessionId);
+      AND (? = '' OR turn_count = (SELECT turn FROM runs WHERE run_id = ? AND session_id = sessions.session_id))
+    `).run(backendSessionId || '', backendSessionId || '', model || '', Number(Boolean(freezeModel && model)),
+      model || '', Date.now(), sessionId, expectedRunId, expectedRunId);
     return { ok: true };
   },
 
@@ -1625,7 +1649,7 @@ const handlers = {
       errorCode: row.error_code,
       errorMessage: row.error_message,
       lastSeq: row.last_seq,
-      statusLine: statusLineRow ? (JSON.parse(statusLineRow.payload_json || '{}').text || '') : '',
+      statusLine: resolveStoredStatusLine(statusLineRow?.payload_json, row.status),
       toolCount: Number(toolCountRow?.c || 0),
       createdAt: row.created_at,
       startedAt: row.started_at,
@@ -1979,7 +2003,7 @@ const handlers = {
           hasActiveRun: Boolean(r.has_active_run),
           latestStatusPhase: r.latest_status_phase,
           latestSummary: r.latest_summary || '',
-          latestStatusLine: r.latest_status_line_json ? (JSON.parse(r.latest_status_line_json || '{}').text || '') : '',
+          latestStatusLine: resolveStoredStatusLine(r.latest_status_line_json, r.latest_run_status),
           latestStartedAt: r.latest_started_at || null,
           latestEndedAt: r.latest_ended_at || null,
           latestEventAt: r.latest_event_at || null,

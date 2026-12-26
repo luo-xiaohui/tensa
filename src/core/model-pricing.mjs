@@ -6,6 +6,9 @@
  */
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { classifyNetworkError, formatNetworkErrorBrief } from '../shared/network-error.mjs';
+import { createNetworkFetch } from '../shared/network-transport.mjs';
+import { createSystemProxyCache } from '../shared/proxy-policy.mjs';
 import { MODEL_PRICES, MODEL_PRICES_DATE } from '../shared/model-prices.mjs';
 
 export const PRICE_SOURCE = 'models.dev';
@@ -16,6 +19,7 @@ const TIMEOUT_MS = 45_000;
 const STALE_MS = 24 * 3_600_000;
 const SHIPPED_AT = Date.parse(MODEL_PRICES_DATE);
 const EFFORT_RE = /-(?:minimal|low|medium|high|xhigh|max|ultra)$/;
+class PricingError extends Error {}
 
 const price = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 100_000 ? value : null);
 
@@ -31,7 +35,7 @@ export function parsePrices(json) {
     }
   }
   // A page that parses but lost our providers must not wipe good prices.
-  if (Object.keys(out).length < 10) throw Object.assign(new Error('价目表内容不完整。'), { code: 'invalid-prices' });
+  if (Object.keys(out).length < 10) throw Object.assign(new PricingError('价目表内容不完整。'), { code: 'invalid-prices' });
   return out;
 }
 
@@ -57,8 +61,10 @@ export function estimateCost([input, output, cacheRead, cacheWrite], t) {
 }
 
 export class ModelPricingService {
-  constructor({ cachePath = '', fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
-    Object.assign(this, { cachePath, fetchImpl, now, pending: null });
+  constructor({ cachePath = '', fetchImpl, env = process.env, systemProxyCache = null, now = () => Date.now() } = {}) {
+    Object.assign(this, { cachePath, env, now, pending: null });
+    this.fetchImpl = fetchImpl ?? null;
+    this.systemProxyCache = systemProxyCache || createSystemProxyCache({ ttlMs: 30000 });
     this.cache = { etag: '', updatedAt: 0, checkedAt: 0, auto: true, error: '', prices: null };
     try {
       const saved = JSON.parse(readFileSync(cachePath, 'utf8'));
@@ -106,22 +112,33 @@ export class ModelPricingService {
 
   async download() {
     try {
-      const response = await this.fetchImpl(PRICE_URL, {
-        redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(TIMEOUT_MS),
-        headers: { accept: 'application/json', ...(this.cache.etag && this.cache.prices ? { 'if-none-match': this.cache.etag } : {}) }
+      const fetchImpl = this.fetchImpl ?? createNetworkFetch({
+        env: this.env, resource: 'pricing', systemProxyCache: this.systemProxyCache
+      });
+      const headers = { accept: 'application/json' };
+      if (this.cache.etag && this.cache.prices) headers['if-none-match'] = this.cache.etag;
+      const response = await fetchImpl(PRICE_URL, {
+        redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(TIMEOUT_MS), headers
       });
       if (response.status === 304) {
+        if (!this.cache.prices || !headers['if-none-match']) throw new PricingError('意外收到 HTTP 304。');
         this.cache.updatedAt = this.now();
       } else {
-        if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+        if (response.status !== 200) {
+          await response.body?.cancel?.().catch(() => {});
+          throw new PricingError(`HTTP ${Number(response.status)}`);
+        }
         const chunks = [];
         let size = 0;
         for await (const chunk of response.body) {
           size += chunk.length;
-          if (size > MAX_BYTES) throw new Error('价目表过大。');
+          if (size > MAX_BYTES) throw new PricingError('价目表过大。');
           chunks.push(chunk);
         }
-        this.cache.prices = parsePrices(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        let catalog;
+        try { catalog = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+        catch { throw new PricingError('价目表格式无效。'); }
+        this.cache.prices = parsePrices(catalog);
         this.cache.etag = response.headers.get('etag') || '';
         this.cache.updatedAt = this.now();
       }
@@ -129,7 +146,9 @@ export class ModelPricingService {
       this.cache.error = '';
       this.save();
     } catch (error) {
-      this.cache.error = error?.name === 'TimeoutError' ? '连接 models.dev 超时。' : `没能更新单价：${error?.cause?.code || error?.message || error}`;
+      const reason = error instanceof PricingError ? error.message
+        : formatNetworkErrorBrief(classifyNetworkError(error, { targetHost: PRICE_SOURCE, resource: 'pricing' }));
+      this.cache.error = `没能更新单价：${reason}`;
     }
     return this.status();
   }

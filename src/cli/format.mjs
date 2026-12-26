@@ -149,13 +149,24 @@ const BACKEND_NAMES = { 'gemini-desktop': 'Gemini', codex: 'Codex', claude: 'Cla
 
 function recentOutcomeLines(recent, p) {
   const rows = Object.entries(recent?.backends || {}).sort((a, b) => b[1].runs - a[1].runs);
+  if (recent?.acceptance?.runs > 0) rows.push(['部署验收', recent.acceptance]);
   if (!rows.length) return [];
   return ['', p.bold(`近 ${recent.days} 天的任务:`), ...rows.flatMap(([backend, r]) => {
-    const rest = [r.stopped && `已停止 ${r.stopped}`, r.external && `额度、登录或等你处理 ${r.external}`].filter(Boolean);
+    const rest = [
+      r.stopped && `已停止 ${r.stopped}`,
+      r.external && `额度、登录或等你处理 ${r.external}`,
+      r.refused > 0 && `正确拒绝 ${r.refused}`
+    ].filter(Boolean);
+    const warnings = [
+      r.manualIsolationReleases > 0 && `手动解除隔离 ${r.manualIsolationReleases} 次`,
+      r.unconfirmedStops > 0 && `停止未确认 ${r.unconfirmedStops} 次`,
+      r.completedWithoutBinding > 0 && `完成但未绑定 ${r.completedWithoutBinding} 个会话`
+    ].filter(Boolean);
     const codes = Object.entries(r.codes).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([code, n]) => `${code} ${n}`);
     return [
       `  ${BACKEND_NAMES[backend] || backend}: ${r.runs} 次，完成 ${r.completed}，${r.faults ? p.yellow(`失败 ${r.faults}`) : '失败 0'}${rest.length ? `（另有${rest.join('，')}）` : ''}`,
-      ...(codes.length ? [p.dim(`      ${codes.join(' · ')}`)] : [])
+      ...(codes.length ? [p.dim(`      ${codes.join(' · ')}`)] : []),
+      ...(warnings.length ? [p.yellow(`      注意：${warnings.join('，')}`)] : [])
     ];
   })];
 }
@@ -270,7 +281,11 @@ export function formatUpdateCheckResult(result = {}, opts = {}) {
     if (result.errorCode === 'invalid-manifest') return '发布清单无效，请检查版本和资源信息。';
     lines.push(p.yellow(p.bold('Tensa 更新检查未完成（离线或网络受限）')));
     if (result.rateLimited) {
-      lines.push(`  ${p.yellow('GitHub Releases API 触发限流，请稍后重试。')}`);
+      lines.push(`  ${p.yellow('GitHub 发布资源访问受限，请稍后重试。')}`);
+    } else if (result.network?.summary) {
+      const { summary, causeCode, hint } = result.network;
+      lines.push(`  ${summary}${causeCode && !summary.includes(causeCode) ? `（${causeCode}）` : ''}`);
+      if (hint) lines.push(`  ${p.dim(hint)}`);
     } else {
       lines.push(`  ${p.dim('无法连接发布源，请检查网络或 TENSA_RELEASE_BASE_URL 配置。')}`);
     }

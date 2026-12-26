@@ -644,6 +644,10 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       const modelLabel = formatModelLabel(s.backend, s.model);
       const waitingApproval = isWaitingApproval(s);
       const attention = ATTENTION_LABELS.get(s.latestStatusPhase) || ATTENTION_LABELS.get(st);
+      const rawStatusLine = String(s.latestStatusLine || '');
+      const tooltipStatusLine = st === 'interrupted' && (!rawStatusLine || /^(?:正在中止|正在停止)/.test(rawStatusLine))
+        ? '已停止'
+        : rawStatusLine;
       const cachePct = s.cacheHitRatio != null ? `${Math.round(s.cacheHitRatio * 100)}%` : '';
       const cancelPrefetch = () => {
         if (prefetchTimerRef.current) {
@@ -684,7 +688,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           type: 'button',
           className: 'asub-ov-row',
           'aria-label': [title, s.forkedFromSessionId ? `分叉自 ${s.forkedFromTitle || s.forkedFromSessionId.slice(-8)}` : '', cancelUnconfirmed ? '未响应' : attention].filter(Boolean).join('，'),
-          title: `${title}${s.forkedFromSessionId ? `\n分叉自：${s.forkedFromTitle || s.forkedFromSessionId}` : ''}\n${BACKEND_LABEL[s.backend] || s.backend}${modelLabel ? ` · ${modelLabel}` : ''}${isHostNative ? ' · 宿主内置（只读）' : ''}${s.latestStatusLine ? `\n${s.latestStatusLine}` : ''}${attention && !String(s.latestStatusLine || '').includes(attention) ? `\n${attention}` : ''}`,
+          title: `${title}${s.forkedFromSessionId ? `\n分叉自：${s.forkedFromTitle || s.forkedFromSessionId}` : ''}\n${BACKEND_LABEL[s.backend] || s.backend}${modelLabel ? ` · ${modelLabel}` : ''}${isHostNative ? ' · 宿主内置（只读）' : ''}${tooltipStatusLine ? `\n${tooltipStatusLine}` : ''}${attention && !tooltipStatusLine.includes(attention) ? `\n${attention}` : ''}`,
           onPointerEnter: schedulePrefetchDetail,
           onPointerLeave: cancelPrefetch,
           onPointerDown: prefetchDetailNow,

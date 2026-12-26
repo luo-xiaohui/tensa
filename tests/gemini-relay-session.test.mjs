@@ -47,6 +47,7 @@ for (const mode of ['album','generated','busy','unconfirmed','disabled','occupie
       }
     }
     const backend=createGeminiDesktopBackend({paths,thinkingReader:null,isScreenLocked:async()=>false,notify(){},
+      submissionVerify:{liveVerifyMs:25,totalVerifyMs:80,axProbeTimeoutMs:30},
       driver:{
         async dispatchNewTask(args){
           if(mode==='missing'){

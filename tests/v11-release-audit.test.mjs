@@ -132,6 +132,7 @@ function backend(t, { sidebar = () => 'Ready', reply, dispatch, onOutbox, settin
   };
   const backend = createGeminiDesktopBackend({
     paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    submissionVerify: { liveVerifyMs: 25, totalVerifyMs: 80, axProbeTimeoutMs: 30 },
     adminClient: { paths: { eventsJsonl: join(root, 'log') }, issueRun: async () => ({ run_token: 'abc', run_secret: 'def' }), renewRun: async () => {},
       revokeRun: async () => revoke() },
     watchOutbox(dir) { out = dir; onOutbox?.(deliver); return Object.assign(new EventEmitter(), { close() {} }); },
@@ -207,29 +208,27 @@ test('a run interrupted before it had credentials frees its slot after a restart
   assert.equal(await check('other', ''), false);
 });
 
-test('a run whose delivery stayed uncertain is signed off once its time is up, however often that takes', async t => {
-  const late = [], real = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
-    if (ms < 60_000) return real(fn, ms, ...args);
-    late.push([ms, fn, args]);
-    return { unref() {}, ref() {} };
-  });
+test('a run whose delivery stayed uncertain revokes cleanly after its bounded window, or isolates if host is offline', async t => {
   let revoked = 0;
-  const { run } = backend(t, { dispatch: () => { throw Object.assign(new Error('lost'), { submissionUnconfirmed: true }); }, sidebar: () => 'Ready',
-    revoke: () => { if (++revoked < 3) throw new Error('offline'); return { state: 'drained', still_alive: [], in_flight_calls: 0 }; } });
-  assert.equal((await run(1)).errorCode, 'submission-unknown');
-  assert.equal(revoked, 0, 'a late answer may still arrive');
-  const [ms, expire] = late.find(([delay]) => delay === 1_800_000);
-  late.length = 0;
-  expire();
-  for (let i = 0; i < 2; i++) {
-    while (!late.length) await new Promise(setImmediate);
-    assert.equal(late[0][0], 60_000);
-    late.shift()[1]();
-  }
-  while (revoked < 3) await new Promise(setImmediate);
-  await new Promise(setImmediate);
-  assert.deepEqual([ms, revoked, late.length], [1_800_000, 3, 0]);
+  const clean = backend(t, {
+    dispatch: () => { throw Object.assign(new Error('lost'), { submissionUnconfirmed: true }); },
+    sidebar: () => 'Ready',
+    revoke: () => { revoked++; return { state: 'drained', still_alive: [], in_flight_calls: 0 }; }
+  });
+  const resClean = await clean.run(1);
+  assert.equal(resClean.status, 'failed');
+  assert.equal(resClean.errorCode, 'submission-unknown');
+  assert.equal(revoked, 1, 'clean timeout revokes immediately without leaving a 30-minute ghost lease');
+
+  let failedRevokes = 0;
+  const offline = backend(t, {
+    dispatch: () => { throw Object.assign(new Error('lost'), { submissionUnconfirmed: true }); },
+    sidebar: () => 'Ready',
+    revoke: () => { failedRevokes++; throw new Error('offline'); }
+  });
+  const resOffline = await offline.run(1);
+  assert.equal(resOffline.status, 'cancel_unconfirmed', 'failed revoke after uncertain window isolates the slot');
+  assert.equal(failedRevokes, 1);
 });
 
 test('stopping while Gemini waits for pictures still stops Gemini', async t => {

@@ -75,12 +75,33 @@ export function relaySession({permission, settings, cwd, stateDir, runId, driver
         attachedInUi = true;
       if (!canFallbackRelay(result)) return result;
       attachedInUi = false;
-      await this.close('');
-      if (args.signal?.aborted) return {ok:false,code:'aborted'};
-      notify('未找到已连接的中转目录，改用原生附件');
-      rewrite();
-      Object.assign(args,{images:original,visionFolder:'',priorFolder:'',requireVisionFolder:false});
-      const again = await method(args);
+      const firstFgMs = Number.isInteger(result?.folderForegroundMs) && result.folderForegroundMs >= 0
+        ? result.folderForegroundMs
+        : null;
+      const attachFg = target => {
+        if (firstFgMs === null || !target || typeof target !== 'object') return;
+        const secondFgMs = Number.isInteger(target.folderForegroundMs) && target.folderForegroundMs >= 0
+          ? target.folderForegroundMs
+          : 0;
+        try { target.folderForegroundMs = firstFgMs + secondFgMs; } catch {}
+      };
+      let again;
+      try {
+        await this.close('');
+        if (args.signal?.aborted) {
+          const aborted = { ok: false, code: 'aborted' };
+          attachFg(aborted);
+          return aborted;
+        }
+        notify('未找到已连接的中转目录，改用原生附件');
+        rewrite();
+        Object.assign(args,{images:original,visionFolder:'',priorFolder:'',requireVisionFolder:false});
+        again = await method(args);
+      } catch (err) {
+        attachFg(err);
+        throw err;
+      }
+      attachFg(again);
       if (again && !again.ok && result.folderMutationAttempted) again.folderMutationAttempted = true;
       return again;
     },

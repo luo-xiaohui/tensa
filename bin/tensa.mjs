@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { classifyNetworkError, formatNetworkErrorCliLines, isNetworkError, toSafeNetworkPayload } from '../src/shared/network-error.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -376,6 +377,7 @@ export async function runCli(argv = [], deps = {}) {
 
       case 'update-check': {
         const result = await checkForUpdates({
+          env,
           force: Boolean(opts.force),
           cachePath: dataPaths.cliUpdateCacheJson,
           currentVersion: version,
@@ -395,6 +397,7 @@ export async function runCli(argv = [], deps = {}) {
           const pluginDir = join(home, '.gemini', 'config', 'plugins', 'tensa');
           const pluginLinkPath = lstatSync(pluginDir, { throwIfNoEntry: false })?.isSymbolicLink() ? pluginDir : undefined;
           result = await upgradeRelease({
+            env,
             version: opts.version,
             fromTarball: opts.from,
             force: Boolean(opts.force),
@@ -449,6 +452,7 @@ export async function runCli(argv = [], deps = {}) {
         if (opts.bundle) {
           try {
             const bundle = await createDoctorBundle({
+              env,
               outputPath: opts.bundlePath,
               doctorReport: report,
               pluginRoot,
@@ -516,16 +520,24 @@ export async function runCli(argv = [], deps = {}) {
     }
   } catch (err) {
     const exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 1;
-    const message = err?.message ? String(err.message).split('\n')[0] : String(err);
+    let netErr = null;
+    if (isNetworkError(err)) netErr = err;
+    else if (isNetworkError(err?.cause)) netErr = err.cause;
+    else if (err?.cause && err.message === 'fetch failed') netErr = classifyNetworkError(err);
+    const message = netErr ? netErr.summary : String(err?.message || err).split('\n')[0];
     if (asJson) {
       emitJson({
         ok: false,
         command,
         error: message,
         ...(err?.rollback ? { rollback: err.rollback } : {}),
-        ...(err?.code ? { code: err.code } : {}),
+        ...(netErr ? { code: netErr.code, network: toSafeNetworkPayload(netErr) }
+          : err?.code ? { code: err.code } : {}),
         exitCode
       });
+    } else if (netErr) {
+      for (const line of formatNetworkErrorCliLines(netErr, { command })) writeLine(stderr, line);
+      if (err.rollback) writeLine(stderr, '回滚结果：' + JSON.stringify(err.rollback));
     } else if (exitCode === UNSUPPORTED_PLATFORM_EXIT_CODE) {
       writeLine(stderr, formatUnsupportedPlatform({ action: command, platform, message }, fmtOpts));
     } else {

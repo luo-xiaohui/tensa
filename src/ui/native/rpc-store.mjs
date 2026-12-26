@@ -942,10 +942,13 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   function terminalFields(status, row) {
     const latestStatusPhase = statusPhaseForRunStatus(status);
+    const staleCancelling = /^(?:正在中止|正在停止)/.test(String(row?.latestStatusLine || ''));
+    let latestStatusLine = row?.latestStatusPhase === latestStatusPhase && !staleCancelling ? (row.latestStatusLine || '') : '';
+    if (status === 'interrupted' && !latestStatusLine) latestStatusLine = '已停止';
     return {
       latestRunStatus: status,
       latestStatusPhase,
-      latestStatusLine: row?.latestStatusPhase === latestStatusPhase ? row.latestStatusLine : ''
+      latestStatusLine
     };
   }
 

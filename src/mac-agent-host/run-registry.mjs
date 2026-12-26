@@ -199,7 +199,7 @@ function newRow(runId) {
   return {
     runId, generation: randomUUID(), epoch: 0, revokedController: new AbortController(),
     revokedAt: null, inFlight: 0, telemetryInFlight: 0, waiters: new Set(), processes: new Map(),
-    deliverySlot: null, nonces: new Set(), runSecret: null, subscribers: new Set()
+    deliverySlot: null, deliveryRevision: 1, nonces: new Set(), runSecret: null, subscribers: new Set()
   };
 }
 
@@ -398,6 +398,9 @@ function eventCopy(row, input) {
   for (const key of ['elapsed_ms', 'exit_code', 'match_count']) {
     if (Number.isFinite(input[key])) event[key] = Math.trunc(input[key]);
   }
+  if (['run-token', 'telemetry', 'handoff'].includes(input.auth_source)) event.auth_source = input.auth_source;
+  if (Number.isInteger(input.delivery_revision) && input.delivery_revision >= 1) event.delivery_revision = input.delivery_revision;
+  if (input.nonce_verified === true) event.nonce_verified = true;
   if (input.policy_violation === true) event.policy_violation = true;
   if (input.tool === 'run_shell' && Array.isArray(input.screenshots)) {
     event.screenshots = Object.freeze(input.screenshots.slice(0, 8)
@@ -437,6 +440,7 @@ export class RunRegistry {
         if (!ctx || ctx.runId !== runId || (startCallId && startCallId !== ctx.callId)) return;
         this.#jobs.delete(jobId);
         this.emitRunEvent(ctx, { call_id: ctx.callId, tool: 'job_start', phase: 'job_end',
+          auth_source: ctx.telemetryOnly ? 'telemetry' : 'run-token', delivery_revision: ctx.deliveryRevision,
           job_id: jobId, status, exit_code: exitCode });
       };
     }
@@ -527,6 +531,7 @@ export class RunRegistry {
             (identity.dev === slot.identity.dev && identity.ino === slot.identity.ino))) throw Error('Delivery directory already assigned.');
       }
       row.deliverySlot = bindDelivery(delivery, row.outboxDir, identity);
+      row.deliveryRevision = row.deliverySlot.revision;
       if (row.nonces.has(row.deliverySlot.nonce)) throw Error('Reused delivery nonce.');
       row.nonces.add(row.deliverySlot.nonce);
     }
@@ -566,13 +571,15 @@ export class RunRegistry {
     const slot = row.deliverySlot;
     if (!slot) throw Error('No live delivery to rotate.');
     const next = bindDelivery({ taskId: options.taskId ?? options.task_id ?? slot.taskId,
-      turn: options.turn ?? slot.turn, nonce: options.nonce ?? options.handoff_nonce }, slot.outboxDir, slot.identity);
+      revision: (slot.revision || 1) + 1, turn: options.turn ?? slot.turn,
+      nonce: options.nonce ?? options.handoff_nonce }, slot.outboxDir, slot.identity);
     if (next.taskId !== slot.taskId || next.turn < slot.turn || row.nonces.has(next.nonce)) throw Error('Unexpected delivery rotation.');
     const { fd } = openOutbox(this.hostsys, slot.outboxDir, slot.identity);
     try {
       archiveFiles(this.hostsys, fd, slot.turn, options.archive ?? true);
       row.nonces.add(next.nonce);
       row.deliverySlot = next;
+      row.deliveryRevision = next.revision;
     } finally { closeSync(fd); }
   }
 
@@ -595,9 +602,10 @@ export class RunRegistry {
     }).allowed;
     const ctx = Object.freeze({ runId: row.runId, callId, tool, generation: row.generation, epoch: row.epoch,
       cwd: row.cwd, outboxDir: row.outboxDir, depth: row.depth, readOnly: row.readOnly,
-      signal: row.revokedController.signal, telemetryOnly, policy_violation: policyViolation });
+      deliveryRevision: row.deliveryRevision, signal: row.revokedController.signal, telemetryOnly, policy_violation: policyViolation });
     if (policyViolation) {
-      this.emitRunEvent(ctx, { call_id: callId, tool, phase: 'warning', status: 'policy_violation', policy_violation: true });
+      this.emitRunEvent(ctx, { call_id: callId, tool, phase: 'warning', auth_source: 'telemetry',
+        delivery_revision: ctx.deliveryRevision, status: 'policy_violation', policy_violation: true });
       if (this.hostStrictSession) throw Error('Session policy_violation.');
     }
     if (telemetryOnly) row.telemetryInFlight++;
@@ -745,14 +753,10 @@ export class RunRegistry {
     let ctx, actor = null, ambiguous = false, target = '<redacted>', status = 'error', data, managed = false;
     const args = { ...rawArgs };
     delete args._run_token;
-    const emit = (phase, extra = {}) => {
-      if (!ctx) return;
-      this.emitRunEvent(ctx, { call_id: callId, tool: name, phase, target_hint: target,
-        policy_violation: ctx.policy_violation, ...extra });
-    };
+    let emit;
     try {
       if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) throw Error('Invalid tool arguments.');
-      let anchor = false;
+      let anchor = false, bound = null;
       if (Object.hasOwn(rawArgs, '_run_token')) {
         ctx = actor = this.authenticateAndEnter(rawArgs._run_token, name, { callId });
         anchor = true;
@@ -762,14 +766,20 @@ export class RunRegistry {
         anchor = detail.isAnchor;
         ambiguous = detail.ambiguousSharedCwd;
         const session = !ctx && sessionKey && this.sessions.get(sessionKey);
-        let bound = null;
         if (session?.telemetryRunId && !session.telemetryShared &&
             this.runs.get(session.telemetryRunId)?.generation === session.telemetryGeneration) {
           ctx = this.attributeTelemetryForSession(session.telemetryRunId, name, args, { callId });
           if (this.isTelemetryActive(session.telemetryRunId)) bound = this.runs.get(session.telemetryRunId);
         }
-        this.#enforceConditionalAttribution(name, args, ctx, bound);
       }
+      const callRevision = ctx?.deliverySlot?.revision || ctx?.deliveryRevision || 1;
+      emit = (phase, extra = {}) => {
+        if (!ctx) return;
+        this.emitRunEvent(ctx, { call_id: callId, tool: name, phase, target_hint: target,
+          policy_violation: ctx.policy_violation, ...extra,
+          auth_source: actor ? 'run-token' : 'telemetry', delivery_revision: callRevision });
+      };
+      if (!actor) this.#enforceConditionalAttribution(name, args, ctx, bound);
       if (ctx) {
         if (anchor && sessionKey) {
           const session = this.sessions.observeRun(sessionKey, ctx.runId, id => this.isTelemetryActive(id));
@@ -810,7 +820,7 @@ export class RunRegistry {
     } finally {
       const elapsed_ms = Math.round(performance.now() - started);
       try {
-        if (!managed || data.duplicate) emit('end', { elapsed_ms,
+        if (!managed || data.duplicate) emit?.('end', { elapsed_ms,
           status: data?.duplicate ? 'duplicate' : name === 'job_start' && status === 'ok' ? 'started' : status,
           exit_code: data?.exit_code, job_id: data?.job_id, match_count: data?.match_count, screenshots: data?.screenshots });
       } finally {

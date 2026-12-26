@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { probeProcessIdentity } from './process-liveness.mjs';
-import { pickNewConversation } from './cua-ax-parsers.mjs';
+import { verifyPaneSubmission } from './cua-ax-parsers.mjs';
+import { exactSidebarHit, recordForeignSidebarRows } from './submission-verifier.mjs';
 import { cancellationProof, drained, stopped, proofStore } from './cancellation-proof.mjs';
 import { findDispatch, neverStarted } from './dispatch-journal.mjs';
 
@@ -20,14 +21,43 @@ export async function desktopStop(driver, key, taskRoot = '') {
   const state = probeProcessIdentity(key.appIdentity);
   if (state === 'exited' || state === 'replaced') return { kind: 'process-' + state };
   if (!key.shortTag) return null;
-  if (!key.convId && driver.getSidebar) {
+  if (!key.convId && (driver.getSubmissionSnapshot || driver.getSidebar)) {
     const foreign = new Set(key.foreignIds);
-    const match = pickNewConversation(await driver.getSidebar(), new Set(), key.shortTag, false, foreign);
+    let rows = null;
+    if (typeof driver.getSubmissionSnapshot === 'function') {
+      const snap = await driver.getSubmissionSnapshot({ expectedAppIdentity: key.appIdentity }).catch(() => null);
+      if (snap?.ok) {
+        rows = Array.isArray(snap.rows) ? snap.rows : [];
+        recordForeignSidebarRows(rows, {
+          exactTag: key.runTag || key.shortTag,
+          sessionTag: key.shortTag,
+          expectedConvId: '',
+          foreignIds: foreign
+        });
+        const paneHit = verifyPaneSubmission(snap, rows, {
+          exactTag: key.runTag || key.shortTag,
+          sessionTag: key.shortTag,
+          expectedConvId: '',
+          foreign
+        });
+        if (paneHit?.convId) key.convId = paneHit.convId;
+      }
+    }
+    if (!key.convId) {
+      const sidebarRows = rows ?? (typeof driver.getSidebar === 'function' ? await driver.getSidebar().catch(() => []) : []);
+      const match = exactSidebarHit(sidebarRows, {
+        exactTag: key.runTag || key.shortTag,
+        sessionTag: key.shortTag,
+        expectedConvId: '',
+        foreignIds: foreign
+      });
+      if (match) key.convId = match.convId;
+    }
     key.foreignIds = [...foreign];
-    if (match) key.convId = match.convId;
   }
   if (!key.convId || key.foreignIds.includes(key.convId)) return null;
-  const args = { convId: key.convId, shortTag: key.shortTag, taskRoot, foreignIds: key.foreignIds,
+  const args = { convId: key.convId, shortTag: key.shortTag, runTag: key.runTag || '',
+    allowNewChatRollback: key.allowNewChatRollback === true, taskRoot, foreignIds: key.foreignIds,
     appIdentity: key.appIdentity, generation: key.generation };
   const stop = () => driver.stopConversation(args);
   let first;
@@ -41,7 +71,12 @@ export async function desktopStop(driver, key, taskRoot = '') {
     const intervalMs = Date.now() - start;
     return intervalMs >= 300 && absent(b, key) ? { kind: 'conversation-absent', complete: true, intervalMs } : null;
   }
+  const isClearedRollback = sample => sample?.ok === true && sample.stopped === true
+    && sample.rolledBackToNewChat === true && sample.restoredPromptCleared === true;
   if (!first?.ok || first.stopped !== true) return null;
+  if (isClearedRollback(first)) {
+    return { kind: 'ax-stopped' };
+  }
   if (!first.alreadyStopped && !first.alreadyIdle) {
     return first.clickedStop === false ? null : { kind: 'ax-stopped' };
   }
@@ -57,6 +92,7 @@ export async function desktopStop(driver, key, taskRoot = '') {
   const start = Date.now();
   await sleep(805);
   const second = await stop();
+  if (isClearedRollback(second)) return { kind: 'ax-stopped' };
   if (second?.ok && second.stopped && second.clickedStop) return { kind: 'ax-stopped' };
   if (!await idle(second)) return null;
   return { kind: 'already-idle', intervalMs: Date.now() - start, hasPendingApproval: false };
@@ -74,6 +110,8 @@ export function createCancellationReconciler({ root, host, driver, write }) {
     if (saved && dispatch) {
       if (saved.convId && dispatch.convId && saved.convId !== dispatch.convId) return null;
       saved.convId ||= dispatch.convId;
+      saved.runTag ||= dispatch.runTag || '';
+      if (dispatch.allowNewChatRollback === true) saved.allowNewChatRollback = true;
       saved.appIdentity ||= dispatch.appIdentity;
       saved.foreignIds = [...new Set([...saved.foreignIds, ...(dispatch.foreignIds || [])])];
     }

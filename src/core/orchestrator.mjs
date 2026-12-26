@@ -1100,6 +1100,7 @@ export class Orchestrator {
               );
             }
             await this.db.call('updateSessionBackendId', {
+              expectedRunId: ctx.runId,
               sessionId: ctx.sessionId,
               backendSessionId: newBackendId,
               model: observedModel || '',
@@ -1160,6 +1161,11 @@ export class Orchestrator {
       const staleAbort = ctx.backend === 'gemini-desktop' && result?.status && result.status !== 'cancel_unconfirmed' &&
         TERMINAL_RUN_STATUSES.has(result.status);
       const unconfirmed = result?.status === 'cancel_unconfirmed' || (!staleAbort && abortResult?.status === 'cancel_unconfirmed');
+      const quotaExceeded = result?.status === 'failed' && result.errorCode === 'quota-exceeded';
+      const finalStatus = unconfirmed ? 'cancel_unconfirmed' : quotaExceeded ? 'paused_quota' : result?.status || 'completed';
+      if (finalStatus === 'interrupted') {
+        this.eventBus.emitStatusLine(ctx.runId, '已停止', 'error');
+      }
       // Store cancellation before potentially slow event writes when the backend is still alive.
       if (!unconfirmed) {
         const flushPromise = typeof this.eventBus.flushThrough === 'function'
@@ -1174,7 +1180,6 @@ export class Orchestrator {
           });
         });
       }
-      const quotaExceeded = result?.status === 'failed' && result.errorCode === 'quota-exceeded';
       // Include thrown adapter errors and cancellation failures in the same privacy boundary.
       let errorMessage = result?.errorMessage || (!staleAbort && abortResult?.error) || null;
       if (ctx.backend === 'codex' && errorMessage) {
@@ -1183,7 +1188,7 @@ export class Orchestrator {
       runEntry.pendingFinalization = {
         runId: ctx.runId,
         sessionId: ctx.sessionId,
-        status: unconfirmed ? 'cancel_unconfirmed' : quotaExceeded ? 'paused_quota' : result?.status || 'completed',
+        status: finalStatus,
         finalText: result?.finalText || '',
         errorCode: unconfirmed ? 'cancel-unconfirmed' : result?.errorCode || null,
         errorMessage,

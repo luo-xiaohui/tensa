@@ -382,6 +382,7 @@ async function turn(t, { unconfirmed, extra, failSend, permission = 'workspace-e
   };
   const backend = createGeminiDesktopBackend({
     paths, thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    submissionVerify: { liveVerifyMs: 25, totalVerifyMs: 80, axProbeTimeoutMs: 30 },
     driver: { dispatchNewTask: submit('new'), replyToConversation: submit('reply'),
       async getSidebar() { return [{ convId: 'conv', title: calls[0]?.text.match(/\[GD:[^\]]+\]/)?.[0] ?? '', status: 'Ready' }]; } },
     adminClient: { paths: { eventsJsonl: join(root, 'log') }, async issueRun() { return { run_token: 'abc', run_secret: 'def' }; },

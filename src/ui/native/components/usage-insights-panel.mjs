@@ -168,7 +168,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
       pricesAsked.current = true;
       setPricingBusy(true);
       try {
-        const { pricing } = await store.request(USAGE_PRICES_METHOD, params);
+        const { pricing } = await store.request(USAGE_PRICES_METHOD, params, { timeoutMs: params.refresh ? 50_000 : 20_000 });
         setData(prev => (prev?.pricing ? { ...prev, pricing: { ...prev.pricing, ...pricing } } : prev));
         if (params.refresh && !pricing.error) await load(forDays);
       } catch (err) {

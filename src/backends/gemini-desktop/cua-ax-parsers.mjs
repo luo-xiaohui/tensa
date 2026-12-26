@@ -175,13 +175,139 @@ export function pickNewConversation(rows, beforeIds, tag, started, foreign = new
   // Preserve duplicate sidebar row evidence instead of silently collapsing duplicates via Map.
   const candidates = rows.filter(row => row.convId && !beforeIds.has(row.convId) && !foreign.has(row.convId));
   const tagHits = tag
-    ? candidates.filter(row => row.title.includes(`[GD:${tag}]`) || row.title.includes(`[GD:${tag}:`))
+    ? candidates.filter(row => {
+        const title = String(row.title || '');
+        if (/\[GD:[^\]]*$/.test(title)) return false;
+        if (!title.includes(`[GD:${tag}]`)) return false;
+        for (const [, id] of title.matchAll(/\[GD:([^\]]*)\]/g)) {
+          if (id !== tag) return false;
+        }
+        return true;
+      })
     : [];
   if (tagHits.length === 1 && idCounts.get(tagHits[0].convId) === 1) return tagHits[0];
   if (tagHits.length === 0 && candidates.length === 1 && started && idCounts.get(candidates[0].convId) === 1) {
-    return candidates[0];
+    if (!/\[GD:/.test(String(candidates[0].title || ''))) return candidates[0];
   }
   return null;
+}
+
+const sessionPrefixOf = tag => String(tag || '').trim().split(/[-:]/)[0];
+
+/** A selected row alone cannot prove that this exact message appeared in the pane. */
+export function verifyPaneSubmission(snap, rows, { exactTag, sessionTag = '', expectedConvId = '', foreign = new Set() } = {}) {
+  if (typeof exactTag !== 'string' || !exactTag.trim() || !snap || snap.ok === false ||
+      snap.complete !== true || snap.newChat === true || snap.selectionState !== 'selected') return null;
+  const convId = String(snap.selectedConvId || '');
+  if (!convId || foreign.has(convId) || (expectedConvId && convId !== expectedConvId)) return null;
+  const matched = rows.filter(row => row.convId === convId);
+  if (matched.length !== 1) return null;
+  const rowTitle = String(matched[0].title || '').trim();
+  if (!rowTitle) return null;
+
+  const headings = [];
+  let winTitle = '';
+  for (const line of String(snap.md || '').split('\n')) {
+    if (/\bid=sidebar\./.test(line)) continue;
+    const node = /^\s*(?:-\s*)?(?:\[\d+\]\s+)?AX(Window|Heading)\s+(?:\((.*)\)|"(.*)")(?:\s+\[[^\]]*\])?\s*$/.exec(line);
+    if (!node) continue;
+    const label = (node[2] ?? node[3]).trim();
+    if (node[1] === 'Heading') headings.push(label);
+    else winTitle = stripGeminiWindowPrefix(label);
+  }
+  if (winTitle !== rowTitle) return null;
+
+  const ownPrefix = sessionPrefixOf(sessionTag || exactTag);
+  for (const text of [...headings, rowTitle, winTitle]) {
+    for (const [, found] of text.matchAll(/\[GD:([^\]]*)\]/g)) {
+      if (expectedConvId ? sessionPrefixOf(found) !== ownPrefix : found !== exactTag) {
+        foreign.add(convId);
+        return null;
+      }
+    }
+  }
+  if (headings.some(text => /\[GD:[^\]]*$/.test(text))) return null;
+  const escaped = exactTag.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&');
+  const leading = new RegExp('^\\[GD:' + escaped + '\\](?:\\s|$)');
+  return headings.some(text => leading.test(text)) ? { convId, title: rowTitle, source: 'ax-heading' } : null;
+}
+
+/**
+ * Fallback when Gemini Desktop reuses a previously rolled-back empty conversation ID that was
+ * already present in `beforeIds`. Binds ONLY when the snapshot is complete, the window title
+ * matches the unique selected sidebar row title, a non-sidebar AXHeading starts with this turn's
+ * complete closed `[GD:<tag>]` (or `[GD:<tag>:T<n>]`) marker, and no foreign/malformed tag exists.
+ */
+export function pickTaggedSelectedConversation(snap, rows, tag, foreign = new Set()) {
+  if (!tag || !snap || snap.ok === false || snap.complete !== true || snap.newChat !== false) return null;
+  const convId = String(snap.selectedConvId || '');
+  if (!convId || snap.selectionState !== 'selected' || foreign.has(convId)) return null;
+  const matched = rows.filter(row => row.convId === convId);
+  if (matched.length !== 1) return null;
+  const rowTitle = String(matched[0].title || '').trim();
+  if (!rowTitle) return null;
+  const md = String(snap.md || '');
+  const winLine = md.split('\n').find(line => /^\s*(?:-\s*)?\[\d+\]\s+AXWindow\s+\(/.test(line));
+  const winMatch = winLine ? /^\s*(?:-\s*)?\[\d+\]\s+AXWindow\s+\((.+)\)(?:\s+\[[^\]]*\])?$/.exec(winLine) : null;
+  const winTitle = winMatch ? stripGeminiWindowPrefix(winMatch[1]) : '';
+  if (!winTitle || winTitle !== rowTitle) return null;
+
+  const escapedTag = String(tag).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const ownLeadingRe = new RegExp(`^\\[GD:${escapedTag}(?::T\\d+)?\\](?:\\s|$)`);
+  const headings = [];
+  for (const line of md.split('\n')) {
+    if (/\bid=sidebar\./.test(line)) continue;
+    const hm = /^\s*(?:-\s*)?\[\d+\]\s+AXHeading\s+\((.+)\)(?:\s+\[[^\]]*\])?$/.exec(line);
+    if (hm) headings.push(hm[1].trim());
+  }
+  for (const [, found] of `${rowTitle}\n${winTitle}`.matchAll(/\[GD:([^\]]+)\]/g)) {
+    if (found !== tag && !new RegExp(`^${escapedTag}:T\\d+$`).test(found)) {
+      foreign.add(convId);
+      return null;
+    }
+  }
+  if (!headings.some(text => ownLeadingRe.test(text))) return null;
+  for (const text of headings) {
+    if (/\[GD:[^\]]*$/.test(text)) return null;
+    for (const [, found] of text.matchAll(/\[GD:([^\]]+)\]/g)) {
+      if (found !== tag && !new RegExp(`^${escapedTag}:T\\d+$`).test(found)) {
+        foreign.add(convId);
+        return null;
+      }
+    }
+  }
+  return matched[0];
+}
+
+/** True when the live pane already renders a leading `[GD:<tag>]` non-sidebar AXHeading (even if title is still settling). */
+function paneShowsOwnLeadingMarker(snap, tag) {
+  if (!tag || !snap || snap.ok === false) return false;
+  const escapedTag = String(tag).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const ownLeadingRe = new RegExp(`^\\[GD:${escapedTag}(?::T\\d+)?\\](?:\\s|$)`);
+  for (const line of String(snap.md || '').split('\n')) {
+    if (/\bid=sidebar\./.test(line)) continue;
+    const hm = /^\s*(?:-\s*)?\[\d+\]\s+AXHeading\s+\((.+)\)(?:\s+\[[^\]]*\])?$/.exec(line);
+    if (hm && ownLeadingRe.test(hm[1].trim())) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves a newly dispatched conversation with exact tag precedence:
+ * 1) Collect foreign IDs & check exact sidebar-tag match (no untagged fallback yet).
+ * 2) Check exact live selected-pane heading match (handles reused empty convId from beforeIds).
+ * 3) Reject conflicting exact identities; if the pane already shows our leading marker while
+ *    settling (e.g. stale window title), suppress untagged fallback instead of binding an unrelated row.
+ * 4) Permit untagged single-new-row fallback only when no exact match or settling pane marker exists.
+ */
+export function resolveNewConversation(snap, rows, beforeIds, tag, started, foreign = new Set()) {
+  const sidebarTagHit = pickNewConversation(rows, beforeIds, tag, false, foreign);
+  const paneTagHit = pickTaggedSelectedConversation(snap, rows, tag, foreign);
+  if (sidebarTagHit && paneTagHit && sidebarTagHit.convId !== paneTagHit.convId) return null;
+  if (sidebarTagHit) return sidebarTagHit;
+  if (paneTagHit) return paneTagHit;
+  if (paneShowsOwnLeadingMarker(snap, tag)) return null;
+  return pickNewConversation(rows, beforeIds, tag, started, foreign);
 }
 
 const APPROVAL_REQUEST = /Allow Gemini to run (.+?) on your machine[?？]|(?:是否)?允许\s*Gemini\s*(?:在(?:你[的这台]*|此|本)(?:设备|机器|电脑|计算机)上)?\s*(?:运行|执行)\s*(.+?)[?？]/gi;

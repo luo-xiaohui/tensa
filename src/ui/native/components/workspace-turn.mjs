@@ -16,7 +16,7 @@ const EMPTY_MAP = Object.freeze({});
 const ACTION_LABELS = {
   reply: '回复补充输入', elevate: '提权重试（预填）', fill: '填入输入框重试', reopen: '新开预填重跑'
 };
-const FILL_AFTER_LOOKING = '看过原对话后，填入输入框';
+const FILL_AFTER_LOOKING = '确认 Gemini 桌面端未收到后，填入输入框';
 
 export function turnRecoveryKind(run, permission, canOpen) {
   if (!run || run.status === 'paused_quota' || isRunningStatus(run.status) || run.status === 'starting'
@@ -66,12 +66,22 @@ export function createTurnViews({ UI, Widgets, store }) {
     const errObj = typeof error === 'string' ? { message: error } : error;
     const failure = errObj.failure || null;
     const hint = failure ? failure.what : failureHint(errObj.code, errObj.message);
+    const hideRedundantSent = Boolean(
+      failure?.sent === 'unknown'
+      && /没能确认.*发[出到]|不确定.*发[出到]/.test(String(failure?.what || ''))
+    );
+    const failureGuidance = failure
+      ? [hideRedundantSent ? '' : failure.sentText, failure.next].filter(Boolean).join('')
+      : '';
+    const detailText = errObj.message && errObj.code && errObj.message === errObj.code
+      ? `错误码：${errObj.code}`
+      : errObj.message;
     // A new run would repeat work Gemini may already be doing.
     const buttons = mayHaveSent && recovery !== 'reply' ? ['fill'] : recovery === 'retry' ? ['fill', 'reopen'] : [recovery];
     return h('div', { className: 'asub-alert', 'data-tone': quotaPaused || errObj.code === 'paused_quota' || /-auth-required$/.test(errObj.code || '') || recovery === 'reply' ? 'warn' : 'err' },
       h('div', { role: 'alert' }, hint || errObj.message,
-        failure && h('div', { className: 'asub-error-next', 'data-testid': 'agysub-failure-next' }, [failure.sentText, failure.next].filter(Boolean).join('')),
-        hint && errObj.message && h('small', { className: 'asub-error-detail' }, errObj.message)
+        failureGuidance && h('div', { className: 'asub-error-next', 'data-testid': 'agysub-failure-next' }, failureGuidance),
+        hint && detailText && h('small', { className: 'asub-error-detail' }, detailText)
       ),
       recovery && h('div', { className: 'asub-error-actions' },
         ...buttons.map(action => h('button', {
@@ -665,7 +675,11 @@ export function createTurnViews({ UI, Widgets, store }) {
         || t.endsWith(`\n${finalText}`)
         || t.includes(`\n${finalText}\n`);
     }));
-    const showFinal = Boolean(finalText && !hasFinalInStream);
+    const isSubmissionUnknownBoilerplate = Boolean(
+      run.errorCode === 'submission-unknown'
+      && /^(?:投递结果待核实|没能确认这条消息是否已发到 Gemini 桌面端)/.test(finalText)
+    );
+    const showFinal = Boolean(finalText && !hasFinalInStream && !isSubmissionUnknownBoilerplate);
     const showGeminiResultSource = shouldShowGeminiResultSource({ backend, run, showFinal });
     const turnDur = run.endedAt && run.startedAt ? fmtDuration(run.endedAt - run.startedAt) : '';
     const stMeta = STATUS_META[run.status] || { label: run.status };

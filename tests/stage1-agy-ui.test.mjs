@@ -16,6 +16,7 @@ import {
   BACKEND_KEYS,
   createSettingsView
 } from '../src/ui/native/components/settings-view.mjs';
+import { createHostSurfaces } from '../src/ui/native/components/overview-and-aux.mjs';
 import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import {
   checkResumePermissionTransition,
@@ -607,4 +608,119 @@ test('resolveStepDisplay retroactively infers readable targets from stored args 
     }
   });
   assert.equal(readDisp.target, '/repo/src/index.mjs:12-45');
+});
+
+test('Overview tooltip normalizes stale cancelling text on interrupted sessions and submission-unknown card avoids duplicate copy', () => {
+  const { R, expand } = createMiniReact();
+  const UI = createUiKit({
+    React: R,
+    components: {
+      Button: ({ children, ...p }) => R.createElement('button', p, children),
+      Icon: ({ name }) => R.createElement('i', { 'data-icon': name })
+    }
+  });
+  const Widgets = createSharedWidgets(UI);
+
+  // 1) OverviewSubagents tooltip on interrupted row with stale "正在中止运行…" must render "已停止".
+  const interruptedSession = {
+    sessionId: 'gd_stopped_1',
+    conversationId: 'conv_main',
+    backend: 'gemini-desktop',
+    model: 'neon',
+    title: 'F03 早停回滚',
+    status: 'interrupted',
+    latestRunId: 'run_stopped_1',
+    latestRunStatus: 'interrupted',
+    latestStatusPhase: 'error',
+    latestStatusLine: '正在中止运行…',
+    updatedAt: Date.now()
+  };
+  const makeStore = (sessions, details = new Map()) => ({
+    state: {
+      sessions,
+      status: { backendHealth: {} },
+      details,
+      runEvents: new Map(),
+      runPrompts: new Map(),
+      queuedBySession: new Map(),
+      activeRuns: 0,
+      unviewedCompletedIds: new Set(),
+      pendingWorktrees: [],
+      settings: null
+    },
+    subscribe: () => () => {},
+    subscribeSlices: () => () => {},
+    getRevision: () => 0,
+    getSliceVersion: () => 0,
+    getRunVersion: () => 0,
+    getRunEventsGeneration: () => 0,
+    isDetailLoading: () => false,
+    markSessionViewed() {},
+    loadSessionDetail: async () => null,
+    loadSettings: async () => null
+  });
+  const { OverviewSubagents } = createHostSurfaces({
+    UI,
+    Widgets,
+    store: makeStore([interruptedSession]),
+    adapter: { currentConversationId: () => 'conv_main' },
+    SubagentWorkspaceView: () => null,
+    actions: { openInAuxPane() {}, navigateSubagents() {} }
+  });
+  const ovTree = expand(R.createElement(OverviewSubagents, { key: 'ov-stopped' }));
+  const rowBtn = findAll(ovTree, n => n.props?.className === 'asub-ov-row')[0];
+  assert.ok(rowBtn, 'interrupted overview row rendered');
+  assert.match(rowBtn.props.title, /\n已停止$/);
+  assert.doesNotMatch(rowBtn.props.title, /正在中止运行/);
+
+  // 2) Workspace submission-unknown card: clear Gemini Desktop branching steps, no redundant sentText, labeled error code.
+  const unknownSession = {
+    sessionId: 'gd_unknown_1',
+    backend: 'gemini-desktop',
+    model: 'neon',
+    permission: 'read-only',
+    title: '投递待核实任务',
+    status: 'failed',
+    latestRunId: 'run_unknown_1',
+    latestRunStatus: 'failed',
+    updatedAt: Date.now()
+  };
+  const unknownDetails = new Map([['gd_unknown_1', {
+    session: unknownSession,
+    runs: [{
+      runId: 'run_unknown_1',
+      turn: 1,
+      backend: 'gemini-desktop',
+      model: 'neon',
+      permission: 'read-only',
+      status: 'failed',
+      errorCode: 'submission-unknown',
+      errorMessage: null,
+      finalText: '没能确认这条消息是否已发到 Gemini 桌面端，已停止自动重发。请打开 Gemini 桌面端查看左侧最新对话。',
+      promptSummary: '读取 code.txt'
+    }],
+    latestRunEvents: [{
+      itemId: 'ev_1',
+      type: 'delivery_warning',
+      payload: { code: 'failure-evidence', sent: 'unknown', stage: 'send', phase: 'after-send' }
+    }]
+  }]]);
+  const { SubagentWorkspaceView } = createWorkspaceView({
+    UI,
+    Widgets,
+    store: makeStore([unknownSession], unknownDetails),
+    adapter: { currentConversationId: () => '' },
+    WorktreeInspector: () => null
+  });
+  const wsTree = expand(R.createElement(SubagentWorkspaceView, { key: 'ws-unknown', initialSessionId: 'gd_unknown_1', mode: 'docked' }));
+  const alertNode = findAll(wsTree, n => n.props?.role === 'alert')[0];
+  assert.ok(alertNode, 'failure alert rendered');
+  const alertText = textOf(alertNode);
+  assert.match(alertText, /没能确认这条消息是否已发到 Gemini 桌面端/);
+  assert.doesNotMatch(alertText, /不确定消息有没有发出/);
+  assert.match(alertText, /请先打开 Gemini 桌面端，查看左侧最新对话/);
+  assert.match(alertText, /1\..*不要重复发送/);
+  assert.match(alertText, /2\..*新开任务重发/);
+  assert.match(alertText, /错误码：submission-unknown/);
+  assert.doesNotMatch(textOf(wsTree), /已停止自动重发/, 'boilerplate finalText must not duplicate alert card');
 });

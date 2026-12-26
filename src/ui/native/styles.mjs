@@ -773,7 +773,7 @@ interpolate-size:allow-keywords;
 .asub-field:focus{border-color:color-mix(in srgb,var(--foreground) 28%,var(--border));box-shadow:0 0 0 2px color-mix(in srgb,var(--foreground) 12%,transparent);background:var(--card,var(--background))}
 .asub-alert{padding:9px 12px;border-radius:10px;font-size:12.5px;line-height:1.5;border:1px solid var(--asub-hairline);background:var(--asub-surface-2);animation:asub-reveal var(--asub-med) var(--asub-ease)}
 .asub-alert[data-tone=err],.asub-alert[data-tone=warn],.asub-alert[data-tone=ok]{border-color:color-mix(in srgb,var(--asub-tone) 26%,transparent);background:color-mix(in srgb,var(--asub-tone) 7%,var(--card,var(--background)));color:color-mix(in srgb,var(--asub-tone) 78%,var(--foreground))}
-.asub-error-next{margin-top:2px;color:var(--foreground)}
+.asub-error-next{margin-top:4px;color:var(--foreground);white-space:pre-line}
 .asub-error-detail{display:block;margin-top:3px;color:var(--muted-foreground);font-size:11.5px;overflow-wrap:anywhere}
 
 /* === Settings: health bento, grouped inset cards, floating save bar === */

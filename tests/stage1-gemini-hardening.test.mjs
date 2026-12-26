@@ -154,6 +154,7 @@ async function runFixture(t, mode) {
   watcher.close = () => {};
   const backend = createGeminiDesktopBackend({
     paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    submissionVerify: { liveVerifyMs: 4500, totalVerifyMs: 10_000, axProbeTimeoutMs: 2500 },
     adminClient: {
       paths: { eventsJsonl: join(root, 'events') },
       async issueRun({ outboxDir }) { out = outboxDir; return { run_token: 'test-run-token', run_secret: 'sec' }; },
@@ -216,12 +217,13 @@ test('failure to persist the recovered ID still permits delivery', async t => {
   assert.deepEqual(calls, { sends: 1, reads: 2, revoke: 1, bound: ['own'] });
 });
 
-test('three inconclusive reads keep credentials and never resend', async t => {
+test('inconclusive verification over bounded window revokes credentials and never resends', async t => {
   const { result, calls, brief } = await runFixture(t, 'unknown');
   assert.equal(result.errorCode, 'submission-unknown');
-  assert.deepEqual(calls, { sends: 1, reads: 3, revoke: 0, bound: [] });
-  assert.match(brief(), /test-run-token/);
-  t.mock.timers.tick(1_800_000);
+  assert.equal(calls.sends, 1);
+  assert.ok(calls.reads >= 3, `expected at least 3 sidebar reads, got ${calls.reads}`);
+  assert.equal(calls.revoke, 1, 'revokes host credential once bounded verification window expires');
+  assert.deepEqual(calls.bound, []);
   assert.doesNotMatch(brief(), /test-run-token/);
 });
 

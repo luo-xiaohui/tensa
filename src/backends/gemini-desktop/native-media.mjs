@@ -11,11 +11,62 @@
 import { basename, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { realpathSync } from 'node:fs';
-import { parseSidebar, pickNewConversation } from './cua-ax-parsers.mjs';
+import { parseSidebar, resolveNewConversation } from './cua-ax-parsers.mjs';
 import { dispatchContext } from './desktop-runtime.mjs';
 import { abortError } from './native-helper.mjs';
 
 const LEFTOVER_MS = 30 * 60_000;
+const MAX_FRESH_REQS = 64;
+
+export const windowIdentityKey = win => `${win?.pid ?? ''}:${win?.startUs ?? win?.expectedStartUs ?? ''}:${win?.windowId ?? ''}`;
+
+function ensureFreshConversationMap(runtime) {
+  if (!runtime || typeof runtime !== 'object') return null;
+  if (!(runtime.requiresFreshConversations instanceof Map)) {
+    runtime.requiresFreshConversations = new Map();
+  }
+  return runtime.requiresFreshConversations;
+}
+
+export function recordFreshConversationReq(runtime, win, rolledBackConvId) {
+  const map = ensureFreshConversationMap(runtime);
+  const key = windowIdentityKey(win);
+  if (!map || key === '::') return;
+  map.delete(key);
+  map.set(key, { window: key, rolledBackConvId: typeof rolledBackConvId === 'string' ? rolledBackConvId : '', at: Date.now() });
+  while (map.size > MAX_FRESH_REQS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function getFreshConversationReq(runtime, win) {
+  const map = runtime?.requiresFreshConversations;
+  if (!(map instanceof Map)) return null;
+  return map.get(windowIdentityKey(win)) || null;
+}
+
+export function clearFreshConversationReq(runtime, win) {
+  const map = runtime?.requiresFreshConversations;
+  if (!(map instanceof Map) || !win) return;
+  map.delete(windowIdentityKey(win));
+}
+
+export function evaluateSendIdentityProof(sent, foreignIds) {
+  const cid = typeof sent?.confirmedConvId === 'string' ? sent.confirmedConvId : '';
+  const proof = sent?.identityProof;
+  if (!cid || !proof || proof.convId !== cid) return null;
+  if (proof.foreignMarkerSeen === true) {
+    foreignIds.add(cid);
+    return null;
+  }
+  if (proof.complete !== true || proof.selected !== true || proof.titleMatched !== true
+      || proof.ownLeadingMarker !== true || proof.foreignMarkerSeen !== false || foreignIds.has(cid)) {
+    return null;
+  }
+  return { convId: cid, title: typeof proof.title === 'string' ? proof.title : '' };
+}
 export const PREPARE_TIMEOUT_MS = 35_000;
 export const PASTE_IMAGE_TIMEOUT_MS = 35_000;
 export const VISION_FOLDER_PROMPT_SUFFIX = ' 图片目录已连接。请直接用 Gemini 原生已连接文件夹看任务指定的图片，其他操作遵循任务书。';
@@ -38,6 +89,8 @@ export function createMediaTxState() {
     pasteAttempted: false,
     folderMutationAttempted: false,
     folderSelectionAttempted: false,
+    folderForegroundMs: null,
+    lastPasteEvidence: null,
     modelSwitchAttempted: false,
     navigationAttempted: false,
     submitted: false,
@@ -47,6 +100,9 @@ export function createMediaTxState() {
 
 export function absorbTxState(tx, res) {
   if (!res || typeof res !== 'object') return;
+  if (Number.isInteger(res.folderForegroundMs) && res.folderForegroundMs >= 0) {
+    tx.folderForegroundMs = res.folderForegroundMs;
+  }
   if (res.uiMutated === true) tx.uiMutated = true;
   if (res.pasteAttempted === true || res.pasteState === 'confirmed' || res.pasteState === 'unknown') {
     tx.pasteAttempted = true;
@@ -98,6 +154,14 @@ export function hasCleanNoFolderProof(res) {
     && res.contextStable === true
     && res.folderSelectionAttempted === false
   );
+}
+
+export function submissionEvidence(win, initialBeforeIds, res) {
+  const start = win.expectedStartUs ?? win.startUs;
+  return {
+    sidebarBefore: [...new Set([...initialBeforeIds, ...extractSidebarIds(res?.sidebarBefore)])],
+    appIdentity: { pid: win.pid, startUs: Number.isInteger(start) && start > 0 ? start : null, windowId: win.windowId }
+  };
 }
 
 function extractSidebarIds(sidebarBefore) {
@@ -182,23 +246,22 @@ export async function runNativeMediaTransaction({
     return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '目录与会话绑定路径不符。' } };
   }
 
-  // The page only shows a name, so what an earlier task left behind counts for the same window and for a while.
-  const windowKey = win => `${win?.pid}:${win?.windowId}`;
+  // The page only shows a name, so what an earlier task left behind counts for the same process+window and for a while.
   const leftoverIn = win => {
     const old = runtime.leftoverFolders;
-    return old && old.window === windowKey(win) && Date.now() - old.at < LEFTOVER_MS ? old.folders : [];
+    return old && old.window === windowIdentityKey(win) && Date.now() - old.at < LEFTOVER_MS ? old.folders : [];
   };
 
   // Folders this task selected on the blank new-chat page. Left there, they would block every later task.
   // Filled only from the helper's receipt: without one the folder may be the user's own.
-  let leftover = [], usedWindow = null;
+  let leftover = [], usedWindow = null, initialBeforeIds = [];
   const dropLeftover = async err => {
     if (!leftover.length || tx.submitted || tx.submissionUnconfirmed || err?.submissionUnconfirmed || tx.pasteAttempted) return;
     // The helper only acts on an empty new-chat page whose folder matches.
     const res = await run('detach-folder', { ...windowTargetPayload(usedWindow), mode: 'new', folders: leftover, allowFocus: false },
       { timeoutMs: 15_000, signal: null }).catch(() => null);
     // If that failed too, the next new task takes the folder off once it is on the blank page.
-    runtime.leftoverFolders = res?.ok === true ? null : { folders: leftover, window: windowKey(usedWindow), at: Date.now() };
+    runtime.leftoverFolders = res?.ok === true ? null : { folders: leftover, window: windowIdentityKey(usedWindow), at: Date.now() };
   };
 
   const transact = async st => {
@@ -230,6 +293,7 @@ export async function runNativeMediaTransaction({
     // Phase 1: prepare
     const context = dispatchContext.getStore();
     let prep;
+    const prepFreshReq = mode === 'new' ? getFreshConversationReq(runtime, win) : null;
     const prepare = () => run('prepare', {
         ...windowTargetPayload(win),
         mode,
@@ -242,6 +306,7 @@ export async function runNativeMediaTransaction({
         taskRoot: taskRoot || '',
         priorFolder: previous,
         connectFolder,
+        ...(prepFreshReq ? { forceNewChat: true, ...(prepFreshReq.rolledBackConvId ? { detourConvId: prepFreshReq.rolledBackConvId } : {}) } : {}),
         ...(mode === 'new' && leftoverIn(win).length ? { leftoverFolders: leftoverIn(win) } : {}),
         ...(candidates && !keepFolder ? { connectFolders: candidates, reselectFolder } : {}),
         requireFolder
@@ -288,7 +353,11 @@ export async function runNativeMediaTransaction({
     }
 
     absorbTxState(tx, prep);
-    if (mode === 'new' && (prep?.ok || prep?.code === 'folder-not-authorized')) runtime.leftoverFolders = null;
+    if (mode === 'new' && (prep?.ok || prep?.code === 'folder-not-authorized') && runtime.leftoverFolders) {
+      const sameWindow = runtime.leftoverFolders.window === windowIdentityKey(win);
+      const expired = Date.now() - runtime.leftoverFolders.at >= LEFTOVER_MS;
+      if (sameWindow || expired) runtime.leftoverFolders = null;
+    }
     if (mode === 'new' && candidates && prep?.folderSelectionAttempted === true) {
       leftover = [prep.selectedFolder || prep.connectedFolder].filter(Boolean);
     }
@@ -301,6 +370,14 @@ export async function runNativeMediaTransaction({
     let expectFolder = '';
     let visionConnected = false;
     let connectedFolder = '';
+    const prepForegroundMs = Number.isInteger(prep?.folderForegroundMs) && prep.folderForegroundMs >= 0
+      ? prep.folderForegroundMs
+      : tx.folderForegroundMs;
+    const withPrepForeground = obj => (
+      prepForegroundMs !== null && obj?.folderForegroundMs == null
+        ? { ...obj, folderForegroundMs: prepForegroundMs }
+        : obj
+    );
 
     if (prep?.ok === true) {
       visionConnected = Boolean(prep.folderConnected);
@@ -315,8 +392,8 @@ export async function runNativeMediaTransaction({
         : reported === basename(connectFolder));
       if (visionConnected !== Boolean(connectFolder) || (visionConnected &&
           (!matches || (!selected && !sameFolder(previous, connectFolder))))) {
-        return { res: { ok: false, code: 'folder-mismatch', uiMutated: tx.uiMutated, fallbackSafe: false,
-          error: '无法确认当前会话连接的完整目录路径，已停止发送。' } };
+        return { res: withPrepForeground({ ok: false, code: 'folder-mismatch', uiMutated: tx.uiMutated, fallbackSafe: false,
+          error: '无法确认当前会话连接的完整目录路径，已停止发送。' }) };
       }
       connectedFolder = visionConnected ? connectFolder : '';
       expectFolder = connectedFolder;
@@ -342,6 +419,7 @@ export async function runNativeMediaTransaction({
             submissionUnconfirmed: false,
             attachedInUi: false,
             visionConnected: false,
+            ...(prepForegroundMs !== null && { folderForegroundMs: prepForegroundMs }),
             error: prep.message || prep.error || '未找到已授权的中转目录，未发送。',
             backend: 'native'
           }
@@ -392,7 +470,10 @@ export async function runNativeMediaTransaction({
 
     // Remember it before anything can stop this task.
     onFolder?.(connectedFolder);
-    args.onFolder?.(connectedFolder, { menuRows: prep?.folderMenuRows });
+    args.onFolder?.(connectedFolder, {
+      menuRows: prep?.folderMenuRows,
+      ...(prepForegroundMs !== null && { foregroundMs: prepForegroundMs })
+    });
     if (signal?.aborted) throw decorateAbort(abortError('Cancelled after Gemini native prepare'), tx);
     // The message, the task brief and the images depend on what was really connected.
     if (resolveDelivery) ({ text, images } = await resolveDelivery(connectedFolder));
@@ -405,7 +486,7 @@ export async function runNativeMediaTransaction({
     if (imageList.length > 0) {
       if (!runtime.pasteboard || typeof runtime.pasteboard.withImageOnPasteboard !== 'function') {
         return {
-          res: {
+          res: withPrepForeground({
             ok: false,
             code: 'pasteboard-unavailable',
             phase: 'before-send',
@@ -415,7 +496,7 @@ export async function runNativeMediaTransaction({
             pasteAttempted: tx.pasteAttempted,
             error: 'PasteboardGuard is unavailable for native image attachment',
             backend: 'native'
-          }
+          })
         };
       }
 
@@ -425,6 +506,9 @@ export async function runNativeMediaTransaction({
         }
         let pasteRes;
         let lastPasteState = null;
+        let lastPasteRes = null;
+        const stepBaseline = baselineAttachments;
+        tx.lastPasteEvidence = null;
         try {
           pasteRes = await runtime.pasteboard.withImageOnPasteboard(img, async lease => {
             if (signal?.aborted) {
@@ -442,7 +526,7 @@ export async function runNativeMediaTransaction({
                 shortTag: shortTag || '',
                 taskRoot: taskRoot || '',
                 expectFolder,
-                baselineAttachments,
+                baselineAttachments: stepBaseline,
                 baselineAttachmentKeys,
                 expectedPasteboardChangeCount: expectedChangeCount,
                 pasteboardName
@@ -456,7 +540,17 @@ export async function runNativeMediaTransaction({
             }
             // Absorb receipt immediately inside the lease callback so a subsequent clipboard
             // restore failure can never wipe out confirmed paste/uiMutated state.
+            lastPasteRes = res;
             absorbTxState(tx, res);
+            tx.lastPasteEvidence = {
+              baselineAttachments: Number.isInteger(res?.baselineAttachments) && res.baselineAttachments >= 0
+                ? res.baselineAttachments
+                : stepBaseline,
+              ...(Number.isInteger(res?.attachmentCount) && res.attachmentCount >= 0 && { attachmentCount: res.attachmentCount }),
+              ...(typeof res?.readComplete === 'boolean' && { readComplete: res.readComplete }),
+              ...(typeof res?.stillUploading === 'boolean' && { stillUploading: res.stillUploading }),
+              ...(typeof res?.pasteState === 'string' && res.pasteState && { pasteState: res.pasteState })
+            };
             if (res?.pasteState === 'unknown') return { ...res, ok: false };
             if (res?.ok === true) {
               tx.pastedCount += 1;
@@ -465,7 +559,7 @@ export async function runNativeMediaTransaction({
               lastPasteState = 'confirmed';
               baselineAttachments = Number.isFinite(res.attachmentCount)
                 ? res.attachmentCount
-                : baselineAttachments + 1;
+                : stepBaseline + 1;
               if (Array.isArray(res.attachmentKeys)) {
                 baselineAttachmentKeys = [...res.attachmentKeys];
               }
@@ -479,27 +573,36 @@ export async function runNativeMediaTransaction({
             throw decorateAbort(err, tx);
           }
           absorbTxState(tx, err);
+          const merged = { ...(lastPasteRes && typeof lastPasteRes === 'object' ? lastPasteRes : {}), ...(err && typeof err === 'object' ? err : {}) };
           return {
-            res: {
+            res: withPrepForeground({
               ok: false,
               code: err?.code || 'paste-failed',
-              phase: err?.phase || (tx.pasteAttempted ? 'after-paste' : 'before-send'),
-              pasteState: err?.pasteState || lastPasteState || (tx.pasteAttempted ? 'unknown' : 'not-pasted'),
+              phase: err?.phase || lastPasteRes?.phase || (tx.pasteAttempted ? 'after-paste' : 'before-send'),
+              pasteState: err?.pasteState || lastPasteState || lastPasteRes?.pasteState || (tx.pasteAttempted ? 'unknown' : 'not-pasted'),
               uiMutated: tx.uiMutated,
               fallbackSafe: false,
               pastedCount: tx.pastedCount,
               pasteAttempted: tx.pasteAttempted,
+              baselineAttachments: Number.isInteger(err?.baselineAttachments)
+                ? err.baselineAttachments
+                : Number.isInteger(lastPasteRes?.baselineAttachments)
+                  ? lastPasteRes.baselineAttachments
+                  : stepBaseline,
+              ...(Number.isInteger(merged.attachmentCount) && { attachmentCount: merged.attachmentCount }),
+              ...(typeof merged.readComplete === 'boolean' && { readComplete: merged.readComplete }),
+              ...(typeof merged.stillUploading === 'boolean' && { stillUploading: merged.stillUploading }),
               ...(err?.clipboardRestoreStatus ? { clipboardRestoreStatus: err.clipboardRestoreStatus } : {}),
               error: err?.message || String(err),
               backend: 'native'
-            }
+            })
           };
         }
 
         if (!pasteRes?.ok) {
           clearCachedWindowIfLost(pasteRes);
           return {
-            res: {
+            res: withPrepForeground({
               ...(pasteRes && typeof pasteRes === 'object' ? pasteRes : {}),
               ok: false,
               code: pasteRes?.code || 'paste-failed',
@@ -511,7 +614,7 @@ export async function runNativeMediaTransaction({
               pasteAttempted: tx.pasteAttempted,
               error: pasteRes?.message || pasteRes?.error || 'Native image paste failed',
               backend: 'native'
-            }
+            })
           };
         }
 
@@ -547,7 +650,10 @@ export async function runNativeMediaTransaction({
       expectAttachmentKeys: baselineAttachmentKeys
     };
 
-    const sent = await nativeSend(win, sendPayload, st, signal);
+    // Clear prior paste observation once Phase 3 Send begins so any Send error reports Send's own observation.
+    tx.lastPasteEvidence = null;
+    initialBeforeIds = extractSidebarIds(prep?.sidebarBefore);
+    const sent = await nativeSend(win, sendPayload, st, signal, initialBeforeIds);
     absorbTxState(tx, sent);
 
     if (!sent?.ok) {
@@ -556,7 +662,7 @@ export async function runNativeMediaTransaction({
         && isFallbackSafe(sent);
       if (safeToFallback) return { fallback: true, res: sent };
       return {
-        res: {
+        res: withPrepForeground({
           ...sent,
           ok: false,
           uiMutated: tx.uiMutated,
@@ -565,7 +671,7 @@ export async function runNativeMediaTransaction({
           pasteAttempted: tx.pasteAttempted,
           error: fallbackPolicy === 'never' ? formatNativeNeverError(sent) : (sent?.message || sent?.error || 'Gemini native send failed'),
           backend: 'native'
-        }
+        })
       };
     }
 
@@ -576,7 +682,7 @@ export async function runNativeMediaTransaction({
     runtime.notifySubmitted?.(args.onSubmitted, win);
 
     if (mode === 'reply') {
-      st.confirmed = {
+      st.confirmed = withPrepForeground({
         ...sent,
         ok: true,
         submitted: true,
@@ -588,18 +694,24 @@ export async function runNativeMediaTransaction({
         connectedFolder,
         attachedInUi: visionConnected || tx.pastedCount > 0,
         attachedImages: tx.pastedCount
-      };
+      });
       return { res: st.confirmed };
     }
 
-    // New task identity resolution via pickNewConversation(sidebarBefore, sidebarAfter)
-    const beforeIds = extractSidebarIds(prep?.sidebarBefore);
+    // New task identity resolution via resolveNewConversation + Swift confirmedConvId proof
+    const freshReq = getFreshConversationReq(runtime, win);
+    const needFresh = Boolean(freshReq);
+    const beforeIds = [...new Set([
+      ...initialBeforeIds,
+      ...extractSidebarIds(sent?.sidebarBefore),
+      ...(needFresh && freshReq.rolledBackConvId ? [freshReq.rolledBackConvId] : [])
+    ])];
     const beforeSet = new Set(beforeIds);
     const observed = new Set();
     const foreignIds = new Set();
     let started = sent.started === true;
-    let picked = null;
-    const buildResult = () => ({
+    let picked = evaluateSendIdentityProof(sent, foreignIds);
+    const buildResult = () => withPrepForeground({
       ok: true,
       submitted: true,
       sendState: 'confirmed',
@@ -628,14 +740,27 @@ export async function runNativeMediaTransaction({
           started ||= snap.hasStop === true;
           const rows = parseSidebar(snap.md);
           for (const r of rows) if (!beforeSet.has(r.convId)) observed.add(r.convId);
-          picked = pickNewConversation(rows, beforeSet, shortTag, started && observed.size === 1, foreignIds);
+          picked = resolveNewConversation(snap, rows, beforeSet, shortTag, started && observed.size === 1, foreignIds);
           for (const id of foreignIds) observed.delete(id);
         }
         st.confirmed = buildResult();
         if (!picked) await sleep(identityIntervalMs);
       }
+      if (!picked && signal?.aborted) {
+        const snap = await snapshotUnlocked(win, null, { retry: false }).catch(() => null);
+        if (snap?.ok) {
+          const rows = parseSidebar(snap.md);
+          for (const r of rows) if (!beforeSet.has(r.convId)) observed.add(r.convId);
+          picked = resolveNewConversation(snap, rows, beforeSet, shortTag, false, foreignIds);
+          for (const id of foreignIds) observed.delete(id);
+          st.confirmed = buildResult();
+        }
+      }
     } catch {
       // Never turn a confirmed submission into an error.
+    }
+    if (picked?.convId && needFresh) {
+      clearFreshConversationReq(runtime, win);
     }
 
     if (windowVersion != null && runtime.cachedWindowVersion === windowVersion && !runtime.cachedWindow) {
@@ -653,13 +778,54 @@ export async function runNativeMediaTransaction({
       throw err;
     }
   }).catch(err => {
-    if (!tx.pasteAttempted || err?.submissionUnconfirmed) throw err;
+    if (err?.submissionUnconfirmed && usedWindow) {
+      Object.assign(err, submissionEvidence(usedWindow, initialBeforeIds, err));
+    }
+    if (!tx.pasteAttempted || err?.submissionUnconfirmed) {
+      if (err && typeof err === 'object' && tx.folderForegroundMs !== null && err.folderForegroundMs == null) {
+        try { err.folderForegroundMs = tx.folderForegroundMs; } catch {}
+      }
+      throw err;
+    }
+    const fallbackEv = tx.lastPasteEvidence || {};
+    const mergedBaseline = Number.isInteger(err?.baselineAttachments) && err.baselineAttachments >= 0
+      ? err.baselineAttachments
+      : Number.isInteger(fallbackEv.baselineAttachments) && fallbackEv.baselineAttachments >= 0
+        ? fallbackEv.baselineAttachments
+        : undefined;
+    const mergedCount = Number.isInteger(err?.attachmentCount) && err.attachmentCount >= 0
+      ? err.attachmentCount
+      : Number.isInteger(fallbackEv.attachmentCount) && fallbackEv.attachmentCount >= 0
+        ? fallbackEv.attachmentCount
+        : undefined;
+    const mergedReadComplete = typeof err?.readComplete === 'boolean'
+      ? err.readComplete
+      : typeof fallbackEv.readComplete === 'boolean'
+        ? fallbackEv.readComplete
+        : undefined;
+    const mergedStillUploading = typeof err?.stillUploading === 'boolean'
+      ? err.stillUploading
+      : typeof fallbackEv.stillUploading === 'boolean'
+        ? fallbackEv.stillUploading
+        : undefined;
     return { res: {
       ok: false, name: err.code === 'ABORT_ERR' ? 'AbortError' : err.name,
-      code: err.code, pasteState: err.pasteState ?? 'unknown'
+      code: err.code, pasteState: err.pasteState ?? fallbackEv.pasteState ?? 'unknown',
+      ...(mergedBaseline !== undefined && { baselineAttachments: mergedBaseline }),
+      ...(mergedCount !== undefined && { attachmentCount: mergedCount }),
+      ...(mergedReadComplete !== undefined && { readComplete: mergedReadComplete }),
+      ...(mergedStillUploading !== undefined && { stillUploading: mergedStillUploading }),
+      ...(Number.isInteger(err?.folderForegroundMs) && err.folderForegroundMs >= 0
+        ? { folderForegroundMs: err.folderForegroundMs }
+        : tx.folderForegroundMs !== null
+          ? { folderForegroundMs: tx.folderForegroundMs }
+          : {})
     } };
   });
   const receipt = outcome.res;
+  if (receipt?.submissionUnconfirmed && usedWindow) {
+    Object.assign(receipt, submissionEvidence(usedWindow, initialBeforeIds, receipt));
+  }
   // A later step reports only itself, so a refusal is completed with what the whole transaction touched.
   if (receipt && !receipt.ok) {
     for (const flag of ['navigationAttempted', 'folderMutationAttempted', 'folderSelectionAttempted', 'pasteAttempted']) if (tx[flag]) receipt[flag] = true;

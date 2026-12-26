@@ -1,3 +1,5 @@
+import { classifyNetworkError } from '../shared/network-error.mjs';
+import { createNetworkFetch } from '../shared/network-transport.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync } from 'node:fs';
@@ -15,29 +17,37 @@ function checkURL(url, localOrigin) {
   const local = loopback(url) && url.origin === localOrigin && ['http:', 'https:'].includes(url.protocol);
   if (url.username || url.password || (!local &&
       (url.protocol !== 'https:' || url.port || !ALLOWED_RELEASE_HOSTS.includes(url.hostname)))) {
-    throw Error('Unsafe release URL or redirect');
+    throw Object.assign(Error('Unsafe release URL or redirect'), { code: 'unsafe-url' });
   }
 }
 
 export async function safeFetchBytes(url, {
-  maxBytes = 65536, maxRedirects = 5, timeoutMs = 60000, headers, fetchImpl = fetch, allowLoopback = false
+  maxBytes = 65536, maxRedirects = 5, timeoutMs = 60000, headers, fetchImpl, allowLoopback = false,
+  env = process.env, resource = '', systemProxyCache = null
 } = {}) {
   let next = new URL(url);
-  const localOrigin = allowLoopback ? next.origin : loopback(next) && process.env.TENSA_RELEASE_BASE_URL
-    ? new URL(process.env.TENSA_RELEASE_BASE_URL).origin : undefined;
+  const localOrigin = allowLoopback ? next.origin : loopback(next) && env.TENSA_RELEASE_BASE_URL
+    ? new URL(env.TENSA_RELEASE_BASE_URL).origin : undefined;
   if (!positive(maxBytes) || !Number.isSafeInteger(maxRedirects) || maxRedirects < 0) throw Error('Invalid fetch limits');
   if (next.pathname.endsWith('/release-manifest.json')) maxBytes = Math.min(65536, maxBytes);
   const clean = new Headers(headers);
-  for (const key of ['authorization', 'cookie', 'proxy-authorization', 'host']) clean.delete(key);
+  fetchImpl ??= createNetworkFetch({ env, resource, systemProxyCache });
   const signal = AbortSignal.timeout(positive(timeoutMs) ? timeoutMs : 60000);
   for (let hop = 0; ; hop++) {
     checkURL(next, localOrigin);
-    const response = await fetchImpl(next.href, {
-      redirect: 'manual', headers: new Headers(clean), credentials: 'omit', signal
-    });
+    const hopHeaders = new Headers(clean);
+    for (const key of ['authorization', 'cookie', 'proxy-authorization', 'host']) hopHeaders.delete(key);
+    let response;
+    try {
+      response = await fetchImpl(next.href, {
+        redirect: 'manual', headers: hopHeaders, credentials: 'omit', signal
+      });
+    } catch (err) {
+      throw classifyNetworkError(err, { targetHost: next.hostname, resource });
+    }
     const { status, headers: received, body } = response;
     if (status !== 200) {
-      await body?.cancel();
+      await body?.cancel().catch(() => {});
       if (status === 304) return { status, headers: received, bytes: Buffer.alloc(0) };
       const location = received.get('location');
       if (![301, 302, 303, 307, 308].includes(status) || !location || hop >= maxRedirects) {
@@ -47,16 +57,22 @@ export async function safeFetchBytes(url, {
       continue;
     }
     const limit = next.pathname.endsWith('/release-manifest.json') ? Math.min(65536, maxBytes) : maxBytes;
+    const sizeError = Object.assign(Error('Release exceeds size limit'), { code: 'size-limit' });
     if (Number(received.get('content-length')) > limit) {
-      await body?.cancel();
-      throw Error('Release exceeds size limit');
+      await body?.cancel().catch(() => {});
+      throw sizeError;
     }
     const chunks = [];
     let total = 0;
-    for await (const chunk of body) {
-      total += chunk.length;
-      if (total > limit) throw Error('Release exceeds size limit');
-      chunks.push(chunk);
+    try {
+      for await (const chunk of body) {
+        total += chunk.length;
+        if (total > limit) throw sizeError;
+        chunks.push(chunk);
+      }
+    } catch (err) {
+      if (err === sizeError) throw err;
+      throw classifyNetworkError(err, { targetHost: next.hostname, resource });
     }
     return { status, headers: received, bytes: Buffer.concat(chunks, total) };
   }

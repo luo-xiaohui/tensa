@@ -158,8 +158,7 @@ export function readStagedImage(staged, { maxBytes = GEMINI_IMAGE_MAX_BYTES } = 
     if (sha256Hex(buf) !== staged.sha256) throw new Error('hash mismatch');
     return buf;
   } catch (err) {
-    throw attachError('image-snapshot-tampered', 'staged copy of ' + JSON.stringify(staged?.relPath || '') +
-      ' failed verification (' + (err.code || err.message) + ')');
+    throw attachError('image-snapshot-tampered', 'staged image failed verification (' + (err.code || err.message) + ')');
   }
 }
 

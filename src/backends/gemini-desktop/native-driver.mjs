@@ -18,6 +18,7 @@ import { isNonInteractiveWindow, thumbnailError } from './window-state.mjs';
 import { sleepAbortable } from './cua-async.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { buildTrustedDesktopLaunchEnv } from '../../shared/env.mjs';
+import { kernelProcessInfo } from '../../shared/peer-auth.mjs';
 import {
   requiredVisionError,
   parseSidebar,
@@ -28,12 +29,22 @@ import {
 import {
   NON_MAIN_TITLES,
   notOnChatPageError,
+  resolveNewConversation,
   stripGeminiWindowPrefix
 } from './cua-ax-parsers.mjs';
 import { parseFolderDialog } from './cua-ax-parsers.mjs';
 import { folderControls } from './vision-ui.mjs';
 import { verifyFolderBinding } from './vision-ui.mjs';
-import { hasCleanNoFolderProof, PREPARE_TIMEOUT_MS, runNativeMediaTransaction } from './native-media.mjs';
+import {
+  clearFreshConversationReq,
+  evaluateSendIdentityProof,
+  getFreshConversationReq,
+  hasCleanNoFolderProof,
+  PREPARE_TIMEOUT_MS,
+  recordFreshConversationReq,
+  runNativeMediaTransaction,
+  submissionEvidence
+} from './native-media.mjs';
 
 import {
   abortError,
@@ -122,6 +133,7 @@ export function selectNativeMainWindow(candidates, { expectedPid = null, expecte
     if (!c || typeof c !== 'object') return false;
     if (!Number.isInteger(c.pid) || c.pid <= 0) return false;
     if (!Number.isInteger(c.windowId) || c.windowId <= 0) return false;
+    if (/^AXToolTip$/i.test(c.subrole) || c.subrole === 'AXDialog') return false;
     const rawTitle = String(c.title || '').trim();
     const strippedTitle = stripGeminiWindowPrefix(rawTitle);
     if (NON_MAIN_TITLES.has(rawTitle) || NON_MAIN_TITLES.has(strippedTitle)) return false;
@@ -134,10 +146,12 @@ export function selectNativeMainWindow(candidates, { expectedPid = null, expecte
 
   const eligible = interactive.filter(c => !c.authSeen && !c.connectorPageSeen && (c.hasComposer === true || c.hasSidebar === true));
   if (eligible.length === 0) {
+    const thumbnail = !authSeen && !connectorPageSeen && valid.some(c =>
+      isNonInteractiveWindow(c) && (c.minimized === true || c.hasComposer || c.hasSidebar)
+    );
     return {
       win: null,
-      // A tooltip is a small window of its own.
-      ...(valid.some(c => c.subrole !== 'AXDialog' && isNonInteractiveWindow(c)) ? { code: 'window-thumbnail' } : {}),
+      ...(thumbnail ? { code: 'window-thumbnail' } : {}),
       authSeen,
       connectorPageSeen: !authSeen && connectorPageSeen,
       windowCount: list.length
@@ -235,6 +249,7 @@ const FALLBACK_HARD_REFUSAL_CODES = new Set([
 ]);
 
 const NATIVE_ERROR_META_KEYS = [
+  'stage',
   'causeCode',
   'pastedCount',
   'reason',
@@ -248,6 +263,9 @@ const NATIVE_ERROR_META_KEYS = [
   'modelSwitchAttempted',
   'navigationAttempted',
   'submissionUnconfirmed',
+  'sidebarBefore',
+  'appIdentity',
+  'textWritten',
   'rollbackAttempted',
   'rollbackVerified',
   'clickedStop',
@@ -258,10 +276,13 @@ const NATIVE_ERROR_META_KEYS = [
   'contextStable',
   'folderSelectionAttempted',
   'folderMutationAttempted',
+  'folderForegroundMs',
   'pasteState',
-  'causeCode',
   'pasteAttempted',
-  'pastedCount',
+  'attachmentCount',
+  'baselineAttachments',
+  'readComplete',
+  'stillUploading',
   'submitted',
   'attachedInUi',
   'visionConnected',
@@ -377,7 +398,11 @@ export function createNativeDriver(fallback, opts = {}) {
   }
   const helperPath = opts.helperPath || DEFAULT_NATIVE_HELPER;
   const fallbackPolicy = opts.fallbackPolicy === 'never' ? 'never' : 'auto';
-  const run = opts.runHelper || ((cmd, args, o) => execHelper(helperPath, cmd, args, o));
+  const invoke = opts.runHelper || ((cmd, args, o) => execHelper(helperPath, cmd, args, o));
+  const run = async (cmd, args, options) => {
+    const receipt = await invoke(cmd, args, options);
+    return receipt?.ok === false ? { ...receipt, stage: cmd } : receipt;
+  };
   const observe = opts.spawnObserver || ((args, o) => spawnObserver(helperPath, args, o));
   // Injected runners (tests) skip the file checks; a real binary must exist AND match its build stamp,
   // otherwise every call takes the cua-driver path (stale or unverifiable builds are never executed).
@@ -445,6 +470,7 @@ export function createNativeDriver(fallback, opts = {}) {
       disc?.ok === true
       && disc?.discoveryComplete === true
       && disc?.windowCount === 0
+      && !disc?.tooltipSeen
     );
     const getSingleCandidatePid = async disc => {
       if (Array.isArray(disc?.apps) && disc.apps.length === 1 && Number.isFinite(disc.apps[0]?.pid)) {
@@ -459,7 +485,7 @@ export function createNativeDriver(fallback, opts = {}) {
       }
       return 0;
     };
-    const discoverOnce = async () => {
+    const discoverOnce = async ({ duringLaunch = false } = {}) => {
       const disc = await run('discover', {}, { timeoutMs: 10_000, signal }).catch(err =>
         ({ ok: false, code: err?.code || 'discover-failed', error: err?.message }));
       if (signal?.aborted) throw abortError('Cancelled during Gemini native window discovery');
@@ -475,12 +501,24 @@ export function createNativeDriver(fallback, opts = {}) {
           fallback.cachedWindow = nextWin;
           return { win: nextWin, disc };
         }
-        if (picked.code === 'window-thumbnail') throw thumbnailError();
         if (picked.authSeen) {
           throw Object.assign(new Error('Gemini.app is showing a sign-in screen; sign in manually and retry.'), { code: 'gemini-auth-required' });
         }
         if (picked.connectorPageSeen) {
           throw notOnChatPageError();
+        }
+        if (picked.code === 'window-thumbnail') {
+          const hasMinimized = disc.candidates.some(c => c?.minimized === true);
+          if (duringLaunch && !hasMinimized) return { win: null, disc };
+          throw thumbnailError();
+        }
+        if ((!disc.candidates.length && disc.tooltipSeen) ||
+            (disc.candidates.length && disc.candidates.every(c => /^AXToolTip$/i.test(c?.subrole)))) {
+          if (duringLaunch) return { win: null, disc };
+          // A live tooltip is not evidence of a zero-window startup deadlock.
+          throw Object.assign(new Error('Gemini.app main window not found'), {
+            code: 'gemini-window-not-found', uiMutated: false, fallbackSafe: false
+          });
         }
         return { win: null, disc };
       }
@@ -560,7 +598,7 @@ export function createNativeDriver(fallback, opts = {}) {
               const pids = await fallback._findGeminiAppPidsAsync(signal).catch(() => []);
               await fallback._trackLaunchPids(launch, pids, signal).catch(() => {});
             }
-            const polled = await discoverOnce();
+            const polled = await discoverOnce({ duringLaunch: true });
             if (polled.win) return { win: polled.win, deadlockedPid: 0 };
             if (
               recoveredAttempts < MAX_DEADLOCK_RECOVERIES
@@ -626,7 +664,7 @@ export function createNativeDriver(fallback, opts = {}) {
   };
   /** Looking for the window touches nothing, so a refusal here states that it came before Send. */
   const resolveWindow = args => findMainWindow(args).catch(err => {
-    if (err && typeof err === 'object' && !err.submissionUnconfirmed) try { err.phase ??= 'before-send'; } catch {}
+    if (err && typeof err === 'object' && !err.submissionUnconfirmed) try { err.phase ??= 'before-send'; err.stage ??= 'discover'; } catch {}
     throw err;
   });
 
@@ -706,8 +744,8 @@ export function createNativeDriver(fallback, opts = {}) {
     stats.fallback++; return fallback[name](args);
   };
 
-  const sendUnknown = cause => Object.assign(new Error('Gemini native send outcome unknown; not retried'),
-    { code: 'send-unknown', submissionUnconfirmed: true, cause });
+  const sendUnknown = (cause, evidence) => Object.assign(new Error('Gemini native send outcome unknown; not retried'),
+    { ...evidence, code: 'send-unknown', submissionUnconfirmed: true, cause });
 
   /**
    * GUI lock with the caller's AbortSignal forwarded. `st` tracks the send lifecycle so a lock-level
@@ -720,7 +758,7 @@ export function createNativeDriver(fallback, opts = {}) {
     } catch (err) {
       if (err?.submissionUnconfirmed) throw err;
       if (st.confirmed) return { res: st.confirmed };
-      if (st.sendStarted) throw sendUnknown(err);
+      if (st.sendStarted) throw sendUnknown(err, st.evidence);
       throw err;
     }
   };
@@ -728,34 +766,41 @@ export function createNativeDriver(fallback, opts = {}) {
   /** Text send shared by new task / reply. Returns helper result or throws submissionUnconfirmed. */
   // Gemini puts a prompt back into the composer when it is stopped early. Only a text listed here may be cleared.
   const sentTexts = [];
-  const nativeSend = async (win, payload, st, signal) => {
+  const nativeSend = async (win, payload, st, signal, initialBeforeIds = []) => {
     // Last cancellation check before the helper starts: after this point the signal is ignored.
     if (signal?.aborted) throw abortError('Cancelled before Gemini native Send');
     let res;
+    st.evidence = submissionEvidence(win, initialBeforeIds);
     st.sendStarted = true;
-    if (sentTexts.push(payload.text) > 40) sentTexts.shift();
+    const sentEntry = { text: payload.text, mode: payload.mode === 'new' ? 'new' : 'reply' };
+    if (sentTexts.push(sentEntry) > 40) sentTexts.shift();
     try {
       // The signal is intentionally NOT forwarded: aborting mid-send would make the outcome unknown.
       res = await run('send', { ...windowTargetPayload(win), ...payload }, { timeoutMs: 47_000, signal: null });
     } catch (err) {
       // We cannot tell whether Send was pressed: unknown, never retried.
-      throw sendUnknown(err);
+      throw sendUnknown(err, submissionEvidence(win, initialBeforeIds, err));
     }
+    st.evidence = submissionEvidence(win, initialBeforeIds, res);
     if (!res?.ok) clearCachedWindowIfLost(res, win);
     if (res?.ok === true && res.submitted === true && res.sendState !== 'unknown') return res;
     if (res?.ok === true || mayHaveSent(res)) {
       // ok without submitted, ok:false with submitted, after-send, unknown...: never retried.
       throw Object.assign(new Error(res?.error || 'Gemini native send outcome unknown; not retried'),
-        { code: 'send-unknown', submissionUnconfirmed: true });
+        { ...pickNativeMeta(res), ...st.evidence, code: 'send-unknown', submissionUnconfirmed: true });
     }
     // Helper reported a before-send refusal: nothing was pressed (text may still be in the composer).
     st.sendStarted = false;
-    sentTexts.splice(sentTexts.lastIndexOf(payload.text), 1);
+    const idx = sentTexts.lastIndexOf(sentEntry);
+    if (idx >= 0) sentTexts.splice(idx, 1);
     return isFallbackSafe(res) ? res : { ...res, fallbackSafe: false };
   };
 
   /** Pre-send guard on a fresh snapshot (helper repeats it atomically right before writing). */
   const guardComposer = snap => {
+    if (snap.approvalPending === true) {
+      return { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'approval-pending', error: 'A dialog waits for the user' };
+    }
     if (!Number.isFinite(snap.draftLength) || snap.draftLength < 0) {
       return {
         ok: false,
@@ -774,13 +819,31 @@ export function createNativeDriver(fallback, opts = {}) {
     if (!leavable && ((snap.folders ?? 0) > 0 || fc.count > 0 || fc.hasDisabledRemove)) {
       return { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'folder-present', error: 'Composer has a connected folder; not touched' };
     }
-    if ((snap.attachments ?? 0) > 0 || countAttachmentMarkers(snap.md) > 0) {
-      return { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'attachment-present', error: 'Composer already holds attachments; not touched' };
+    const snapCount = Number.isInteger(snap.attachments) && snap.attachments > 0 ? snap.attachments : 0;
+    const count = (snap.complete === true && Number.isInteger(snap.attachments) && snap.attachments >= 0)
+      ? snap.attachments
+      : Math.max(snapCount, countAttachmentMarkers(snap.md));
+    if (count > 0) {
+      return { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'attachment-present',
+        attachmentCount: count, baselineAttachments: count,
+        readComplete: snap.complete === true, stillUploading: snap.stillUploading,
+        error: 'Composer already holds attachments; not touched' };
     }
     return null;
   };
 
+  const MAX_CONNECTED_FOLDERS = 200;
   const connectedFolders = new Map();
+  const rememberConnectedFolder = (id, folder) => {
+    if (!id || !folder) return;
+    connectedFolders.delete(id);
+    connectedFolders.set(id, folder);
+    while (connectedFolders.size > MAX_CONNECTED_FOLDERS) {
+      const oldest = connectedFolders.keys().next().value;
+      if (oldest === undefined) break;
+      connectedFolders.delete(oldest);
+    }
+  };
   const native = {
     nativeStats: stats,
     isNativeAvailable: available,
@@ -794,7 +857,14 @@ export function createNativeDriver(fallback, opts = {}) {
         throw Object.assign(new Error(visionErr), { code: 'vision-unconfirmed' });
       }
       if (!available()) return useFallback('dispatchNewTask', args);
-      if (hasVisionPayload(args)) {
+      // Even a text-only successor must let prepare verify and remove our own unexpired leftover.
+      const hasFreshLeftover = Boolean(
+        fallback.leftoverFolders
+        && Array.isArray(fallback.leftoverFolders.folders)
+        && fallback.leftoverFolders.folders.length > 0
+        && Date.now() - fallback.leftoverFolders.at < 30 * 60_000
+      );
+      if (hasVisionPayload(args) || hasFreshLeftover) {
         const outcome = await runNativeMediaTransaction({
           mode: 'new',
           args,
@@ -816,7 +886,8 @@ export function createNativeDriver(fallback, opts = {}) {
         });
         if (outcome.fallback) return useFallback('dispatchNewTask', args, outcome.res || null);
         const res = outcome.res;
-        if (res?.ok && res.convId && res.connectedFolder) connectedFolders.set(res.convId, res.connectedFolder);
+        if (res?.ok && res.convId && res.connectedFolder) rememberConnectedFolder(res.convId, res.connectedFolder);
+        else if (res?.ok && res.convId && !res.visionConnected) connectedFolders.delete(res.convId);
         if (!res?.ok) {
           const msg = fallbackPolicy === 'never'
             ? (res?.error || 'Gemini Desktop dispatch failed')
@@ -841,21 +912,34 @@ export function createNativeDriver(fallback, opts = {}) {
             return isFallbackSafe(before) ? { fallback: true, res: before, errRes: before } : { res: before, errRes: before };
           }
           const blocked = guardComposer(before);
-          if (blocked) return { res: blocked };
-          const beforeIds = parseSidebar(before.md).map(r => r.convId);
-          const sent = await nativeSend(win, { mode: 'new', text, modelLabel, switchModel: true, expectAttachments: 0 }, st, signal);
+          if (blocked) return { res: { ...blocked, stage: 'snapshot' } };
+          const initialBeforeIds = parseSidebar(before.md).map(r => r.convId);
+          const freshReq = getFreshConversationReq(fallback, win);
+          const needFresh = Boolean(freshReq);
+          const sent = await nativeSend(win, {
+            mode: 'new', text, modelLabel, switchModel: true, expectAttachments: 0,
+            ...(needFresh ? { forceNewChat: true, ...(freshReq.rolledBackConvId ? { detourConvId: freshReq.rolledBackConvId } : {}) } : {})
+          }, st, signal, initialBeforeIds);
           if (!sent.ok) {
             if (fallbackPolicy === 'never') return { res: { ...sent, error: formatNativeNeverError(sent) }, errRes: sent };
             return isFallbackSafe(sent) ? { fallback: true, res: sent, errRes: sent } : { res: sent, errRes: sent };
           }
+          const beforeIds = [...new Set([
+            ...initialBeforeIds,
+            ...(needFresh && freshReq.rolledBackConvId ? [freshReq.rolledBackConvId] : []),
+            ...(Array.isArray(sent.sidebarBefore) ? sent.sidebarBefore.filter(id => typeof id === 'string' && id) : [])
+          ])];
           stats.native++;
           fallback.notifySubmitted?.(args.onSubmitted, win);
           // Identity: the Send is confirmed; failures below never resend, they only leave identityPending.
+          // Keep rolledBackConvId in beforeIds (blocking untagged fallback) without unconditionally blacklisting it
+          // in foreignIds: Gemini 1.159.5 can cleanly reuse a 0-heading empty slot even after forced New chat,
+          // while any mixed/dirty slot is rejected & added to foreignIds by evaluateSendIdentityProof / resolveNewConversation.
           const beforeSet = new Set(beforeIds);
           const observed = new Set();
           const foreignIds = new Set();
           const started = sent.started === true;
-          let picked = null;
+          let picked = evaluateSendIdentityProof(sent, foreignIds);
           const actualModelLabel = resolveActualModelLabel(sent, modelLabel);
           const result = () => ({
             ok: true, submitted: true, sendState: 'confirmed', backend: 'native',
@@ -871,14 +955,32 @@ export function createNativeDriver(fallback, opts = {}) {
               if (snap?.ok) {
                 const rows = parseSidebar(snap.md);
                 for (const r of rows) if (!beforeSet.has(r.convId)) observed.add(r.convId);
-                picked = pickNewConversation(rows, beforeSet, shortTag, started && observed.size === 1, foreignIds);
+                picked = resolveNewConversation(snap, rows, beforeSet, shortTag, started && observed.size === 1, foreignIds);
                 for (const id of foreignIds) observed.delete(id);
               }
               st.confirmed = result();
               if (!picked) await sleep(identityIntervalMs);
             }
+            // If cancelled immediately after confirmed Send before picking convId, do one bounded
+            // read-only snapshot so cancellation can still target the created conversation (exact tag only).
+            if (!picked && signal?.aborted) {
+              const snap = await snapshotUnlocked(win, null, { retry: false }).catch(() => null);
+              if (snap?.ok) {
+                const rows = parseSidebar(snap.md);
+                for (const r of rows) if (!beforeSet.has(r.convId)) observed.add(r.convId);
+                picked = resolveNewConversation(snap, rows, beforeSet, shortTag, false, foreignIds);
+                for (const id of foreignIds) observed.delete(id);
+                st.confirmed = result();
+              }
+            }
           } catch {
             // Never let a post-send read failure turn a confirmed submission into an error.
+          }
+          if (picked?.convId) {
+            connectedFolders.delete(picked.convId);
+            if (needFresh) {
+              clearFreshConversationReq(fallback, win);
+            }
           }
           if (windowVersion != null && fallback.cachedWindowVersion === windowVersion && !fallback.cachedWindow) {
             fallback.cachedWindow = { ...win };
@@ -918,7 +1020,7 @@ export function createNativeDriver(fallback, opts = {}) {
           mode: 'reply',
           args,
           // The page already shows this folder, whether or not the message gets sent.
-          onFolder: folder => folder ? connectedFolders.set(convId, folder) : connectedFolders.delete(convId),
+          onFolder: folder => folder ? rememberConnectedFolder(convId, folder) : connectedFolders.delete(convId),
           runtime: fallback,
           run,
           locked,
@@ -936,7 +1038,7 @@ export function createNativeDriver(fallback, opts = {}) {
           sleep
         });
         if (outcome.res?.ok) {
-          if (outcome.res.connectedFolder) connectedFolders.set(convId, outcome.res.connectedFolder);
+          if (outcome.res.connectedFolder) rememberConnectedFolder(convId, outcome.res.connectedFolder);
           else connectedFolders.delete(convId);
         }
         return outcome.fallback ? useFallback('replyToConversation', args, outcome.res || null) : outcome.res;
@@ -1093,6 +1195,16 @@ export function createNativeDriver(fallback, opts = {}) {
         return withFreshWindowRetry({ signal }, async win => {
           // Window lookup may have awaited: re-check cancellation before the helper can click Stop.
           if (signal?.aborted) return { res: { ok: false, code: 'ABORT_ERR', error: 'Cancelled before Gemini native stop' } };
+          const matchTag = args.runTag || args.shortTag || '';
+          const matchedEntries = matchTag
+            ? sentTexts.filter(entry =>
+                entry.text.startsWith(`[GD:${matchTag}]`)
+                || entry.text.startsWith(`[GD:${matchTag}:`)
+                || (!args.runTag && entry.text.startsWith(`[GD:${matchTag}-`)))
+            : [];
+          const newChatSentTexts = args.allowNewChatRollback === true && matchTag
+            ? matchedEntries.filter(entry => entry.mode === 'new').map(entry => entry.text)
+            : [];
           let res;
           try {
             res = await run('stop', {
@@ -1102,7 +1214,8 @@ export function createNativeDriver(fallback, opts = {}) {
               shortTag: args.shortTag || '',
               taskRoot: args.taskRoot || '',
               ...(args.tagOnly && { tagOnly: true }),
-              sentTexts: args.shortTag ? sentTexts.filter(text => text.startsWith(`[GD:${args.shortTag}`)) : [],
+              sentTexts: matchedEntries.map(entry => entry.text),
+              newChatSentTexts,
               allowFocus: true
             }, { timeoutMs: 15_000, signal: null });
           } catch (err) {
@@ -1110,6 +1223,9 @@ export function createNativeDriver(fallback, opts = {}) {
             return { res: { ok: false, code: 'stop-unknown', error: err?.message || String(err) }, errRes: err };
           }
           if (!res?.ok) clearCachedWindowIfLost(res, win);
+          if (res?.ok && res.rolledBackToNewChat === true && res.freshChatPressed !== true) {
+            recordFreshConversationReq(fallback, win, convId);
+          }
           if (fallbackPolicy === 'never') {
             return {
               res: {
@@ -1199,6 +1315,32 @@ export function createNativeDriver(fallback, opts = {}) {
         return { ok: snap?.ok === true && !snap.timedOut && !snap.ioError, code: snap?.code, complete: snap?.complete !== false || snap?.controlsComplete === true,
           chatPage: snap?.chatPage, controls: snap?.controls };
       }, signal ?? undefined);
+    },
+
+    async getSubmissionSnapshot({ signal = null, queueSignal = null, expectedAppIdentity = null } = {}) {
+      if (!available()) return { ok: false, code: 'native-unavailable' };
+      return fallback.withGuiLock(async () => {
+        const win = await findMainWindow({ signal, launchIfMissing: false });
+        if (!win) return { ok: false, code: 'gemini-window-not-found' };
+        const startUs = validStartUs(win.expectedStartUs ?? win.startUs ?? kernelProcessInfo(win.pid)?.startUs) ?? null;
+        if (expectedAppIdentity && (
+          (expectedAppIdentity.pid != null && win.pid !== expectedAppIdentity.pid) ||
+          (expectedAppIdentity.windowId != null && win.windowId !== expectedAppIdentity.windowId) ||
+          (expectedAppIdentity.startUs != null && startUs !== expectedAppIdentity.startUs)
+        )) {
+          return { ok: false, code: 'window-identity-mismatch' };
+        }
+        const snap = await run('snapshot', { ...windowTargetPayload(win), ...(startUs ? { expectedStartUs: startUs } : {}), maxElements: 2400, forWrite: false },
+          { timeoutMs: 15_000, signal });
+        if (snap?.code === 'process-identity-mismatch') return { ok: false, code: 'window-identity-mismatch' };
+        if (!snap?.ok || snap.timedOut || snap.ioError) return { ok: false, code: snap?.code || 'snapshot-failed' };
+        return {
+          ok: true, md: snap.md, rows: parseSidebar(snap.md), complete: snap.complete === true,
+          newChat: snap.newChat === true, selectedConvId: snap.selectedConvId || '',
+          selectionState: snap.selectionState || '', hasStop: snap.hasStop === true,
+          pid: win.pid, startUs, windowId: win.windowId
+        };
+      }, queueSignal ?? signal ?? undefined);
     },
 
     async getSidebarEvidence(args = {}) {
@@ -1600,6 +1742,7 @@ export function createHybridDriver(cua, native, { isCuaAvailable = () => true, e
     dispatchNewTask: args => routeWrite('dispatchNewTask', args),
     replyToConversation: args => routeWrite('replyToConversation', args),
     getSidebar: args => routeReadOrStop('getSidebar', args),
+    ...(typeof native?.getSubmissionSnapshot === 'function' && { getSubmissionSnapshot: args => native.getSubmissionSnapshot(args) }),
     getSidebarEvidence: args => routeReadOrStop('getSidebarEvidence', args),
     inspectConversation: args => routeReadOrStop('inspectConversation', args),
     stopConversation: args => routeReadOrStop('stopConversation', args),

@@ -1,3 +1,6 @@
+import { classifyNetworkError, isNetworkError, toSafeNetworkPayload } from '../shared/network-error.mjs';
+import { redactManifestAssets } from '../shared/redact.mjs';
+import { createSystemProxyCache } from '../shared/proxy-policy.mjs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir, homedir } from 'node:os';
 import { assertPluginUpgradeable, pendingDryRun } from './install-layout.mjs';
@@ -24,7 +27,7 @@ const checksumName = 'checksums.sha256';
 const metadata = '.tensa-release.json';
 const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
 
-function endpoint({ repo = process.env.TENSA_RELEASE_REPO || DEFAULT_RELEASE_REPO, baseUrl = process.env.TENSA_RELEASE_BASE_URL, version }) {
+function endpoint({ env = process.env, repo = env.TENSA_RELEASE_REPO || DEFAULT_RELEASE_REPO, baseUrl = env.TENSA_RELEASE_BASE_URL, version }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error('Invalid repository');
   const path = version ? 'download/v' + releaseVersion(version) : 'latest/download';
   const base = baseUrl || 'https://github.com/' + repo + '/releases/' + path;
@@ -34,11 +37,11 @@ function endpoint({ repo = process.env.TENSA_RELEASE_REPO || DEFAULT_RELEASE_REP
 }
 
 export async function checkForUpdates({
-  repo, baseUrl, cachePath = getDataPaths().cliUpdateCacheJson, force = false, fetchImpl,
+  repo, baseUrl, cachePath = getDataPaths().cliUpdateCacheJson, force = false, fetchImpl, env = process.env,
   currentVersion = PLUGIN_VERSION, currentEpoch, currentBuildId = BUILD_ID
 } = {}) {
   try {
-    const { url, localOrigin } = endpoint({ repo, baseUrl });
+    const { url, localOrigin } = endpoint({ repo, baseUrl, env });
     const now = Date.now();
     let cached;
     try {
@@ -46,16 +49,17 @@ export async function checkForUpdates({
       if (data.url === url && validateReleaseManifest(data.manifest, { localOrigin })) cached = data;
     } catch { /* cache miss */ }
     const fresh = cached && now >= cached.checkedAt && now - cached.checkedAt < 86400000;
-    let manifest = cached?.manifest;
+    let manifest = redactManifestAssets(cached?.manifest);
     if (force || !fresh) {
       const response = await safeFetchBytes(url, {
-        fetchImpl, allowLoopback: !!localOrigin, timeoutMs: 30000,
+        fetchImpl, env, resource: 'manifest', systemProxyCache: createSystemProxyCache(),
+        allowLoopback: !!localOrigin, timeoutMs: 30000,
         headers: cached?.etag ? { 'If-None-Match': cached.etag } : {}
       });
       if (response.status === 200) {
-        try { manifest = validateReleaseManifest(JSON.parse(response.bytes), { localOrigin }); }
+        try { manifest = redactManifestAssets(validateReleaseManifest(JSON.parse(response.bytes), { localOrigin })); }
         catch { return { ok: false, offline: false, updateAvailable: false, errorCode: 'invalid-manifest' }; }
-      } else if (!cached) throw Error('Unexpected 304');
+      } else if (!cached?.etag) throw Error('Unexpected 304');
       const etag = response.headers.get('etag') ?? (response.status === 304 ? cached.etag : null);
       try {
         mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
@@ -68,12 +72,19 @@ export async function checkForUpdates({
       latestVersion: manifest.version, currentVersion, currentBuildId,
       buildChanged: order === 0 && !!currentBuildId && currentBuildId !== manifest.buildId };
   } catch (error) {
+    if (isNetworkError(error)) {
+      return {
+        ok: false, offline: true, rateLimited: false, updateAvailable: false,
+        errorCode: 'network-offline',
+        network: toSafeNetworkPayload(error)
+      };
+    }
     if (error.status === 404) return { ok: false, offline: false, updateAvailable: false, errorCode: 'release-not-found' };
     const rateLimited = [403, 429].includes(error.status);
-    return {
-      ok: false, offline: true, rateLimited, updateAvailable: false,
-      ...(!rateLimited ? { errorCode: 'network-offline' } : {})
-    };
+    const failure = { ok: false, offline: true, rateLimited, updateAvailable: false };
+    if (rateLimited) return failure;
+    const network = toSafeNetworkPayload(classifyNetworkError(error, { resource: 'manifest' }));
+    return { ...failure, errorCode: 'network-offline', ...(network ? { network } : {}) };
   }
 }
 
@@ -86,7 +97,10 @@ export function probeNativeAccessibilityPostUpgrade(currentDir) {
 }
 
 async function applyService({ force, currentDir, dataDir, home, geminiHost, beforeServiceStart }) {
-  const { manage } = await import(pathToFileURL(join(realpathSync(currentDir), 'scripts/universal.mjs')).href);
+  // A same-version rollback restores different bytes at the same real path.
+  const entry = pathToFileURL(join(realpathSync(currentDir), 'scripts/universal.mjs'));
+  entry.searchParams.set('activation', randomUUID());
+  const { manage } = await import(entry.href);
   const args = ['--upgrade', ...(force ? ['--force'] : []), ...(geminiHost ? ['--gemini-host'] : [])];
   return manage(args, {
     pluginRoot: currentDir, transactional: true,
@@ -263,7 +277,7 @@ function readSmall(path) {
 }
 
 async function obtain(options, work, stagingDir) {
-  const { fromTarball, version, expectedSha256, fetchImpl } = options;
+  const { fromTarball, version, expectedSha256, fetchImpl, env = process.env } = options;
   let tarballPath = fromTarball, manifest, checksumsText, bytes;
   if (fromTarball) {
     const dir = dirname(fromTarball);
@@ -274,17 +288,22 @@ async function obtain(options, work, stagingDir) {
     if (existsSync(join(dir, checksumName))) checksumsText = readSmall(join(dir, checksumName));
   } else {
     const { url, localOrigin } = endpoint(options);
-    const request = async (href, maxBytes = 65536, timeoutMs = 30000) => {
-      const response = await safeFetchBytes(href, { maxBytes, timeoutMs, fetchImpl,
+    const systemProxyCache = createSystemProxyCache();
+    const request = async (href, resource, maxBytes = 65536, timeoutMs = 30000) => {
+      const response = await safeFetchBytes(href, { maxBytes, timeoutMs, fetchImpl, env, resource, systemProxyCache,
         allowLoopback: !!localOrigin && new URL(href).origin === localOrigin });
       if (response.status !== 200) throw Error('Unexpected HTTP status');
       return response.bytes;
     };
-    manifest = validateReleaseManifest(JSON.parse(await request(url)), { localOrigin });
+    const rawManifest = await request(url, 'manifest');
+    let parsedManifest;
+    try { parsedManifest = JSON.parse(rawManifest); }
+    catch { throw Object.assign(Error('发布清单格式无效。'), { code: 'invalid-manifest' }); }
+    manifest = validateReleaseManifest(parsedManifest, { localOrigin });
     if (version && version !== manifest.version) throw Error('Release version mismatch');
     const asset = manifest.assets[arch];
-    checksumsText = (await request(new URL(checksumName, asset.url))).toString();
-    bytes = await request(asset.url, asset.size, 180000);
+    checksumsText = (await request(new URL(checksumName, asset.url), 'checksums')).toString();
+    bytes = await request(asset.url, 'tarball', asset.size, 180000);
     if (!options.dryRun) {
       tarballPath = join(work, asset.file);
       writeFileSync(tarballPath, bytes, { flag: 'wx', mode: 0o600 });
@@ -319,7 +338,8 @@ async function obtain(options, work, stagingDir) {
     const metadataJson = name => {
       const data = readEntry(name);
       if (data.length > 65536) throw Error('Release metadata exceeds limit');
-      return JSON.parse(data);
+      try { return JSON.parse(data); }
+      catch { throw Object.assign(Error('安装包元数据格式无效。'), { code: 'invalid-release-metadata' }); }
     };
     const build = metadataJson('dist/build-manifest.json');
     checkIdentity(build, metadataJson('package.json'), version, manifest);
@@ -366,8 +386,14 @@ function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi } = 
   if (!existsSync(universalPath) || !statSync(universalPath).size) throw Error('L1 missing scripts/universal.mjs');
   const cliMode = statSync(join(pluginRoot, 'bin/tensa.mjs')).mode;
   if (!(cliMode & 0o100)) throw Error('L1 bin/tensa.mjs is not executable');
-  const build = readJson(join(pluginRoot, 'dist/build-manifest.json'));
-  const version = checkIdentity(build, readJson(join(pluginRoot, 'package.json')), requested, manifest);
+  let build, pkg;
+  try {
+    build = readJson(join(pluginRoot, 'dist/build-manifest.json'));
+    pkg = readJson(join(pluginRoot, 'package.json'));
+  } catch {
+    throw Object.assign(Error('安装包元数据格式无效。'), { code: 'invalid-release-metadata' });
+  }
+  const version = checkIdentity(build, pkg, requested, manifest);
   const l2 = verifyLayer2MacNative({ pluginRoot, ...(dryRun && { skipAbiProbe: true, probeAbi }) });
   if (!l2.ok) throw Error('L2 release check failed: ' + [...l2.missing, ...l2.problems].join(', '));
   return { version, minSchemaVersion: Number.isSafeInteger(build.minSchemaVersion) && build.minSchemaVersion > 0 ? build.minSchemaVersion : null };

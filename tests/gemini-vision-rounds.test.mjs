@@ -34,6 +34,7 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
     if(bound) symlinkSync(root,alias,'dir');
     const backend=createGeminiDesktopBackend({
       paths:getDataPaths(bound ? alias : root), thinkingReader:null, isScreenLocked:async()=>false,notify(){},
+      submissionVerify:{liveVerifyMs:25,totalVerifyMs:80,axProbeTimeoutMs:30},
       driver:{
         async dispatchNewTask({images}){
           sends++;
@@ -76,6 +77,7 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
         out=dir;
         const watcher=new EventEmitter();
         watcher.close=()=>{};
+        if(mode==='unknown') return watcher;
         if(mode==='partial-album'||bound) {
           deliver({status:'input_required',requested_images:['shots/8.png','shots/9.png'],result_markdown:'first eight'});
         } else if(mode==='album') { writeFileSync(join(out,'RESULT.md'),'partial'); deliver({status:'completed'}); }

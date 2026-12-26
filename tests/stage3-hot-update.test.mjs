@@ -39,7 +39,7 @@ async function server(t, handler) {
       assert.equal(opts.redirect, 'manual');
       let status = 200, headers;
       const chunks = [];
-      handler({ url: new URL(url).pathname, headers: Object.fromEntries(opts.headers) }, {
+      handler({ url: new URL(url).pathname + new URL(url).search, headers: Object.fromEntries(opts.headers) }, {
         writeHead(code, fields) { status = code; headers = fields; },
         write(data) { chunks.push(Buffer.from(data)); },
         end(data) { if (data) chunks.push(Buffer.from(data)); }
@@ -175,10 +175,10 @@ test('SHA256, second checksum, Tar Slip, absolute, links, devices, modes, collis
   assert.equal(statSync(stagingDir).mode & 0o777, 0o700);
 });
 
-function payload(dir, version, extra = '', { minSchemaVersion = 8 } = {}) {
+function payload(dir, version, extra = '', { minSchemaVersion = 8, universal = 'export {};' } = {}) {
   const manifestObj = { version, buildId: 'deadbeef', bridgeProtocol: 1, hostsysAbi: 1 };
   if (minSchemaVersion !== null) manifestObj.minSchemaVersion = minSchemaVersion;
-  const entries = [['package.json', JSON.stringify({ version })], ['bin/tensa.mjs', 'export {};', '0', 0o755], ['scripts/universal.mjs', 'export {};'], ['dist/mcp-server.mjs', extra || 'export {};'], ['dist/db-worker.mjs', 'export {};'], ['sidecars/core/main.mjs', 'export {};'],
+  const entries = [['package.json', JSON.stringify({ version })], ['bin/tensa.mjs', 'export {};', '0', 0o755], ['scripts/universal.mjs', universal], ['dist/mcp-server.mjs', extra || 'export {};'], ['dist/db-worker.mjs', 'export {};'], ['sidecars/core/main.mjs', 'export {};'],
     ['dist/mac-agent-bridge.mjs', 'export {};'], ['dist/build-manifest.json', JSON.stringify(manifestObj)], ['dist/tensa-launcher', '#!/bin/sh\n', '0', 0o755],
     ['dist/gemini-native-driver', '#!/bin/sh\n[ "$1" = probe ] && echo \'{ "ok": true, "axTrusted": false }\'\n', '0', 0o755]];
   if (process.platform === 'darwin') {
@@ -255,11 +255,17 @@ test('online pinned release verifies manifest, checksums and payload', async t =
   let tamper = true;
   const { baseUrl, fetchImpl } = await server(t, (req, res) => {
     const obj = manifest(baseUrl, bytes);
+    for (const asset of Object.values(obj.assets)) asset.url += '?sig=privateSignature';
     if (req.url === '/release-manifest.json') return res.end(JSON.stringify(obj));
     if (req.url === '/checksums.sha256') return res.end(Object.values(obj.assets).map(a => a.sha256 + '  ' + a.file).join('\n'));
+    assert.match(req.url, /\.tar\.gz\?sig=privateSignature$/);
     res.end(tamper ? Buffer.alloc(bytes.length) : bytes);
   });
   const opts = { baseUrl, fetchImpl, tensaHome: join(dir, 'home'), dataDir: dir, applyServiceUpgrade: noop };
+  const cachePath = join(dir, 'update-cache.json');
+  const status = await checkForUpdates({ baseUrl, fetchImpl, cachePath });
+  assert.equal(status.ok, true);
+  assert.doesNotMatch(JSON.stringify(status) + readFileSync(cachePath, 'utf8'), /privateSignature/);
   await assert.rejects(upgradeRelease({ ...opts, version: '1.0.1' }), /version mismatch/);
   await assert.rejects(upgradeRelease(opts), /SHA256/);
   assert.equal(existsSync(join(opts.tensaHome, 'current')), false);
@@ -386,4 +392,30 @@ test('blind-review regressions: phased DB rollback, 0600 cleanup, geminiHost/hom
   assert.equal(existsSync(`${dbPath}-shm`), false);
   const leftovers = execFileSync('/bin/ls', [tensaHome], { encoding: 'utf8' });
   assert.match(leftovers, /pre-rollback-/);
+});
+
+test('same-version rollback reloads the restored universal entry after a failed activation', async t => {
+  const dir = temp(t);
+  const log = join(dir, 'activations');
+  const opts = { tensaHome: join(dir, 'home'), dataDir: dir, fromTarball: join(dir, 'release.tar.gz') };
+  function stage(name) {
+    const universal = `
+      import { appendFileSync } from 'node:fs';
+      export async function manage(args, { beforeServiceStart }) {
+        await beforeServiceStart();
+        appendFileSync(${JSON.stringify(log)}, '${name}\\n');
+        if ('${name}' === 'broken') throw Error('bad activation');
+        return { runtime: {} };
+      }`;
+    const bytes = payload(dir, '1.0.0', '', { universal });
+    writeFileSync(opts.fromTarball, bytes);
+    opts.expectedSha256 = hash(bytes);
+  }
+  stage('original');
+  await upgradeRelease({ ...opts, applyServiceUpgrade: noop });
+  stage('broken');
+  await assert.rejects(upgradeRelease({ ...opts, replaceVersion: true }), {
+    message: 'bad activation', rollback: { status: 'rolled-back', restored: true }
+  });
+  assert.equal(readFileSync(log, 'utf8'), 'broken\noriginal\n');
 });

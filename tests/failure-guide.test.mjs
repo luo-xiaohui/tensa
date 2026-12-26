@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { DbClient } from '../src/db/client.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { failureFields, messageState, stoppedBeforeSend } from '../src/backends/gemini-desktop/failure-evidence.mjs';
 import { readRunningGeminiVersion } from '../src/backends/gemini-desktop/cua-preflight.mjs';
@@ -43,17 +45,20 @@ test('advice depends on whether the message went out, and only recorded evidence
   for (const sent of ['unknown', 'sent', 'followup-not-sent']) {
     const f = gemini('composer-not-mounted', evidence(sent));
     assert.deepEqual([f.sent, f.action, f.retrySafe], [sent, 'user', false]);
-    assert.match(f.next, /原对话/);
+    assert.match(f.next, /Gemini 桌面端/);
   }
   const old = gemini('composer-not-mounted', []);
   assert.deepEqual([old.sent, old.retrySafe], ['unknown', false], 'an old record is never assumed to be unsent');
   assert.match(old.sentText, /没有记录/);
   const draft = gemini('draft-present', []).next;
-  assert.ok(draft.startsWith('先看') && /清空输入框/.test(draft), 'check first, then the usual advice');
-  assert.equal(gemini('submission-unknown', []).next.match(/原对话/g).length, 1);
+  assert.ok(draft.startsWith('请先打开 Gemini 桌面端') && /清空输入框/.test(draft), 'check first, then the usual advice');
+  const unknown = gemini('submission-unknown', []);
+  assert.equal(unknown.next.match(/请先打开 Gemini 桌面端/g).length, 1);
+  assert.match(unknown.next, /1\..*本次派发已结束，结果不会自动回传给主代理.*手动带回结论.*不要重复发送/);
+  assert.match(unknown.next, /2\..*新开任务重发/);
   const loading = gemini('composer-not-mounted', null);
   assert.deepEqual([loading.sent, loading.sentText, loading.retrySafe], [undefined, undefined, false], 'events that are not loaded prove nothing');
-  assert.match(loading.next, /先看/);
+  assert.match(loading.next, /打开 Gemini 桌面端/);
   assert.equal(gemini('composer-not-mounted', evidence('made-up')).sent, 'unknown');
 
   assert.equal(gemini('selection-unconfirmed', evidence('not-sent')).retrySafe, false, 'someone has to look first');
@@ -125,6 +130,7 @@ async function turn(t, { driver, prompt = '任务', onOutbox, prepare, over = {}
   let backend;
   backend = createGeminiDesktopBackend({
     paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {}, driver,
+    submissionVerify: { liveVerifyMs: 25, totalVerifyMs: 80, axProbeTimeoutMs: 30 },
     adminClient: { paths: { eventsJsonl: join(root, 'log') }, issueRun: async () => ({ run_token: 'abc', run_secret: 'def' }),
       renewRun: async () => {}, revokeRun: async () => ({ state: 'drained', still_alive: [], in_flight_calls: 0 }) },
     watchOutbox(dir) {
@@ -221,7 +227,7 @@ test('doctor counts limits, sign-in and the user\'s own drafts apart from faults
   add.run('codex', 'running', null, now, null);
   db.close();
   const stats = recentOutcomes(path, { now });
-  assert.deepEqual(stats.backends, { 'gemini-desktop': { runs: 8, completed: 1, stopped: 1, external: 3, faults: 3,
+  assert.deepEqual(stats.backends, { 'gemini-desktop': { runs: 8, completed: 1, stopped: 1, external: 3, refused: 0, faults: 3,
     codes: { 'conversation-busy': 1, 'new-chat-failed': 1, unknown: 1 } } });
   assert.match(formatDoctorResult({ recentOutcomes: stats, platform: 'darwin' }, { color: false }), /Gemini: 8 次，完成 1，失败 3（另有已停止 1，额度、登录或等你处理 3）/);
   assert.equal(recentOutcomes(join(dir, 'none.db')), null);
@@ -280,4 +286,54 @@ for (const how of ['deadline', 'cancel']) test(`acceptance: ${how} while Send is
   assert.notEqual(out.result?.cancellationProof?.desktopStopProof?.kind, 'not-submitted');
   assert.equal((await stopped)?.status ?? out.result?.status, 'cancel_unconfirmed', 'an unproven stop is reported as such');
   if (out.result?.status === 'cancel_unconfirmed') assert.equal(out.evidence?.sent, 'unknown');
+});
+
+test('stored interrupted run with legacy cancelling status_line resolves to 已停止 in listSessions and getRun', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tensa-stopped-status-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = new DbClient({
+    dbPath: join(dir, 'state.db'),
+    backupsDir: join(dir, 'backups'),
+    workerPath: fileURLToPath(new URL('../src/db/worker.mjs', import.meta.url))
+  });
+  t.after(() => db.close());
+  await db.start();
+  await db.call('acceptRun', {
+    session: {
+      sessionId: 'gd_legacy_stop',
+      backend: 'gemini-desktop',
+      model: 'neon',
+      permission: 'read-only',
+      cwd: dir,
+      effectiveCwd: dir,
+      title: '历史已停止任务'
+    },
+    run: {
+      runId: 'run_legacy_stop',
+      turn: 1,
+      backend: 'gemini-desktop',
+      permission: 'read-only',
+      promptSummary: 'test'
+    }
+  });
+  await db.call('upsertEventsBatch', {
+    items: [{
+      runId: 'run_legacy_stop',
+      itemId: 'status_line',
+      seq: 1,
+      type: 'status_line',
+      status: 'running',
+      payload: { text: '正在中止运行…', phase: 'cancelling' }
+    }]
+  });
+  await db.call('finalizeRun', {
+    runId: 'run_legacy_stop',
+    sessionId: 'gd_legacy_stop',
+    status: 'interrupted',
+    finalText: ''
+  });
+  const run = await db.call('getRun', { runId: 'run_legacy_stop' });
+  const listed = await db.call('listSessions', { limit: 10 });
+  assert.equal(run.statusLine, '已停止');
+  assert.equal(listed.sessions[0].latestStatusLine, '已停止');
 });

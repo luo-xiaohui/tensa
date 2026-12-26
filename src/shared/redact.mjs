@@ -52,19 +52,42 @@ function redactJwtRun(run) {
 
 // Scheme + authority only (stops at whitespace, `/`, `?`, `#`, `\`). Userinfo ends at the LAST `@`,
 // so passwords containing `@` or longer than any fixed bound are still fully redacted.
-const URL_AUTHORITY_RE = /((?:https?|postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?):\/\/)([^\s/?#\\]+)/gi;
+const URL_AUTHORITY_RE = /((?:https?|socks5h?|postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?):\/\/)([^\s/?#\\]+)/gi;
 
 function redactUrlAuthority(match, scheme, authority) {
   const at = authority.lastIndexOf('@');
   if (at <= 0) return match;
   const colon = authority.indexOf(':');
-  if (colon < 0 || colon >= at) return match;
+  if (colon < 0 || colon >= at) return `${scheme}<redacted>${authority.slice(at)}`;
   return `${scheme}${authority.slice(0, colon + 1)}<redacted>${authority.slice(at)}`;
+}
+
+const SIGNED_QUERY_KEY = 'sig|signature|X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|X-Goog-Signature|jwt';
+const SIGNED_QUERY_KEY_RE = new RegExp(`^(?:${SIGNED_QUERY_KEY})$`, 'i');
+const SIGNED_QUERY_VALUE_RE = new RegExp(String.raw`([?&](?:${SIGNED_QUERY_KEY})=)[^&#\s"'\\]+`, 'gi');
+
+export function redactUrlSecrets(text) {
+  return text.replace(URL_AUTHORITY_RE, redactUrlAuthority).replace(SIGNED_QUERY_VALUE_RE, '$1<redacted>');
+}
+
+// Project update manifests for status responses and caches without changing download URLs.
+export function redactManifestAssets(manifest) {
+  if (!manifest?.assets) return manifest;
+  const assets = { ...manifest.assets };
+  for (const [platform, asset] of Object.entries(assets)) {
+    if (typeof asset?.url !== 'string' || !asset.url.includes('?')) continue;
+    const url = new URL(asset.url);
+    if ([...url.searchParams.keys()].some(key => SIGNED_QUERY_KEY_RE.test(key))) {
+      url.search = '';
+      assets[platform] = { ...asset, url: url.href };
+    }
+  }
+  return { ...manifest, assets };
 }
 
 const SECRET_PATTERNS = [
   { re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, rep: '$1<redacted>' },
-  { re: /(\bauthorization\b\\?["']?[ \t]*[:=][ \t]*\\?["']?Basic[ \t]+)[A-Za-z0-9+/=_-]{6,}/gi, rep: '$1<redacted>' },
+  { re: /(\bauthorization\b\\?["']?[ \t]*[:=][ \t]*\\?["']?Basic[ \t]+)[A-Za-z0-9+/=_-]+/gi, rep: '$1<redacted>' },
   { re: /\b(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,})\b/g, rep: '<redacted-api-key>' },
   { re: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, rep: '<redacted-gh-token>' },
   { re: /(?<![/\\A-Za-z0-9_.-])glpat-[0-9A-Za-z_-]{20,}(?![0-9A-Za-z_-])/g, rep: '<redacted-gitlab-token>' },
@@ -79,7 +102,6 @@ const SECRET_PATTERNS = [
   { re: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g, rep: '<redacted-stripe-key>' },
   { re: /\bnpm_[0-9A-Za-z]{20,}\b/g, rep: '<redacted-npm-token>' },
   { re: JWT_RUN_RE, rep: redactJwtRun },
-  { re: URL_AUTHORITY_RE, rep: redactUrlAuthority },
   { re: /\b(AccountKey\s*=\s*)([^"'\s;]{16,})/gi, rep: '$1<redacted>' },
   { re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*")([^"\r\n]{6,})(")/gi, rep: '$1<redacted>$3' },
   { re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*')([^'\r\n]{6,})(')/gi, rep: '$1<redacted>$3' },
@@ -92,7 +114,7 @@ const SECRET_PATTERNS = [
     rep: (match, prefix, val) => (val === '<redacted>' ? match : `${prefix}<redacted>`)
   },
   {
-    re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*)([^"'\s,}]{6,})/gi,
+    re: /(?<![?&]X-Amz-Security-)(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*)([^"'\s,}]{6,})/gi,
     rep: (match, prefix, val) => (val === '<redacted>' || /^(?:Bearer|Basic|Digest)$/i.test(val) ? match : `${prefix}<redacted>`)
   },
   { re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, rep: '<redacted-private-key>' }
@@ -160,7 +182,7 @@ function redactNamedValues(text) {
 
 export function redactText(input) {
   if (typeof input !== 'string' || !input) return '';
-  let out = input;
+  let out = redactUrlSecrets(input);
   for (const { re, rep } of SECRET_PATTERNS) {
     out = out.replace(re, rep);
   }

@@ -148,9 +148,12 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
   const isBusy = Boolean(updateInfo && (Number(updateInfo.activeRuns || 0) > 0 || updateInfo.upgradeReady === false));
   const releaseLink = safeHttpsUrl(updateInfo?.latest?.releaseUrl);
   const currentVer = val(updateInfo?.currentVersion) || c.uiVer || '未知';
+  const network = updateInfo?.offline ? updateInfo.network : null;
+  const summaryText = typeof network?.summary === 'string' ? network.summary.trim() : '';
+  const hint = typeof network?.hint === 'string' ? network.hint.trim() : '';
   const checkNote = !showUpdateBar && updateInfo?.manualChecked
     ? (updateInfo.offline
-      ? '暂无法连接更新源'
+      ? summaryText || '暂无法连接更新源'
       : (updateInfo.throttled ? '刚刚已检查' : '已是最新版本'))
     : null;
 
@@ -160,7 +163,7 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
     c.uiBuild && h('span', { className: 'asub-release-muted asub-release-build', title: c.uiBuild },
       '构建 ', h('span', { className: 'asub-release-mono' }, short(c.uiBuild))),
     c.unknown && h('span', { className: 'asub-release-muted' }, c.unknown),
-    checkNote && h('span', { className: 'asub-release-muted', role: 'status', 'data-testid': 'agysub-release-check-note' }, checkNote),
+    checkNote && h('span', { className: 'asub-release-muted', role: 'status', title: hint || undefined, 'data-testid': 'agysub-release-check-note' }, checkNote),
     h('div', { className: 'asub-release-actions' },
       onCheckUpdate && h('button', {
         type: 'button',
