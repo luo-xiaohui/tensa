@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawnSync as spawnSyncRaw } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync,
@@ -22,6 +22,17 @@ import { detectToolBin } from '../src/shared/executable.mjs';
 import { createUstarTarGz } from '../src/shared/ustar.mjs';
 
 const root = resolve(import.meta.dirname, '..');
+function spawnSync(command, args, options) {
+  const result = spawnSyncRaw(command, args, {
+    timeout: command === '/bin/sh' ? 60_000 : 30_000,
+    killSignal: 'SIGKILL',
+    ...options
+  });
+  if (result.error) {
+    throw new Error(`Subprocess failed: ${command} ${args.join(' ')}\n${result.error.message}\n${result.stderr ?? ''}`, { cause: result.error });
+  }
+  return result;
+}
 const read = path => readFileSync(path, 'utf8');
 const put = (path, data) => {
   mkdirSync(dirname(path), { recursive: true });

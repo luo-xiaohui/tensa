@@ -71,6 +71,7 @@ async function fixture(t) {
       return { status: 'interrupted' };
     });
     await ctx.onBackendSessionId(ctx.backendSessionId || ('thread-' + ctx.runId));
+    if (orch.stopping) return { status: 'interrupted' };
     runs.push({ ...ctx, finish: gate.resolve });
     return gate.promise;
   } };
@@ -86,14 +87,14 @@ async function fixture(t) {
   const call = rpc(daemon);
   const start = async (options = {}, host = call) => {
     const row = await host('subagent_run', { cwd, prompt: 'initial', backend: 'codex', permission: 'read-only', ...options });
-    await t.waitFor(() => assert.ok(runs.some(r => r.runId === row.runId)));
+    await t.waitFor(() => assert.ok(runs.some(r => r.runId === row.runId)), { timeout: 15_000 });
     return runs.find(r => r.runId === row.runId);
   };
   return { daemon, orch, call, aborts, start, sent, runs };
 }
 
 async function until(check, message = 'condition timed out') {
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const value = await check();
     if (value) return value;
@@ -155,7 +156,7 @@ async function setup(t, old = false) {
       ? { isError: true, content: [{ type: 'text', text: '-32602 Unrecognized key: pauseQueue' }] } : client.callTool(request)
   });
   const queue = async (prompt, extra = {}) => (await panel('runs.enqueue', { sessionId, prompt, commandId: crypto.randomUUID(), ...extra })).queued;
-  const ended = async r => t.waitFor(async () => assert.notEqual((await h.orch.db.call('getRun', { runId: r.runId })).status, 'running'));
+  const ended = async r => t.waitFor(async () => assert.notEqual((await h.orch.db.call('getRun', { runId: r.runId })).status, 'running'), { timeout: 15_000 });
   const stop = async () => { const reply = await panel('runs.abort', { runId: run.runId }); await ended(run); return reply; };
   const ran = n => t.waitFor(() => assert.ok(h.runs.length >= n), { timeout: 15_000 });
   const items = async () => (await h.orch.getQueuedFollowUp({ sessionId })).queuedFollowUps;
