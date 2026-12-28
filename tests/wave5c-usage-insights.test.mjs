@@ -524,7 +524,7 @@ test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports ra
 
   const tree = render();
   const fullText = textOf(tree);
-  assert.match(textOf(findByTestId(tree, 'agysub-usage-kpi-cost')), /费用\$0\.24后端上报 · 只含 Claude/);
+  assert.match(textOf(findByTestId(tree, 'agysub-usage-kpi-cost')), /费用\$0\.240后端上报 · 只含 Claude · 订阅不扣费/);
   assert.match(textOf(findByTestId(tree, 'agysub-usage-kpi-runs')), /3完成率 66\.7% · 未完成 1/);
   for (const id of ['kpi-tokens', 'kpi-cost', 'kpi-runs', 'kpi-duration', 'mix', 'backends', 'trend'])
     assert.ok(findByTestId(tree, 'agysub-usage-' + id), id);

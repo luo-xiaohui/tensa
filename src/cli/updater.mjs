@@ -3,11 +3,12 @@ import { redactManifestAssets } from '../shared/redact.mjs';
 import { createSystemProxyCache } from '../shared/proxy-policy.mjs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir, homedir } from 'node:os';
+import { inspectPluginOwnership, validateIntegrations, mergeClaudeHooks } from './integrations.mjs';
 import { assertPluginUpgradeable, pendingDryRun } from './install-layout.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync
+  readdirSync, rmdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,7 +19,7 @@ import { verifyLayer1CoreJs, verifyLayer2MacNative } from '../../scripts/install
 import { acquireIdleOwnerLock } from '../core/migration.mjs';
 import { inspectTarArchive, MAX_ARCHIVE, checksumFor, compareReleaseVersion, releaseVersion, safeFetchBytes, validateReleaseManifest,
   verifyAndExtractTarball } from './release-verifier.mjs';
-import { advanceTransaction, moveVersion, acquireUpgradeLock, atomicJson, commitTransaction, freezeVersionDir, recoverPendingTransaction,
+import { pluginSnapshot, pluginConflict, verifyPlugin, readIntegrationFile, advanceTransaction, moveVersion, acquireUpgradeLock, atomicJson, commitTransaction, freezeVersionDir, recoverPendingTransaction,
   removeStagingDir, rollbackSymlinks, swapVersionSymlinksAtomic, syncDirectory } from './transaction.mjs';
 
 const arch = 'darwin-' + process.arch;
@@ -218,31 +219,91 @@ async function restoreOld(options, tx) {
   commitTransaction(options.tensaHome);
 }
 
+function integrationContext(options) {
+  const { tensaHome, dataDir, pluginLinkPath } = options;
+  const home = options.home ?? (tensaHome === getTensaHomeDir() ? homedir() : undefined);
+  const link = pluginLinkPath ?? (home && join(home, '.gemini/config/plugins/tensa'));
+  const statePath = join(getDataPaths(dataDir, { home }).stateDir, 'install-integrations-v1.json');
+  const before = readIntegrationFile(statePath);
+  const state = before === null ? { version: 1 } : validateIntegrations(JSON.parse(before));
+  const plugin = link && inspectPluginOwnership(link, tensaHome, undefined, state.antigravity);
+  if (plugin?.ownership === 'conflict' && (pluginLinkPath || state.antigravity)) throw pluginConflict(link);
+  const watch = link && (pluginLinkPath || ['created', 'borrowed'].includes(plugin.ownership));
+  const pluginBefore = watch ? pluginSnapshot(link) : undefined;
+  if (watch && (pluginBefore.dev !== (plugin.dev ?? null) || pluginBefore.ino !== (plugin.ino ?? null)))
+    throw pluginConflict(link);
+  return { home, link, statePath, before, state, pluginLinkPath: watch ? link : undefined, pluginBefore,
+    managePlugin: plugin?.ownership === 'created' || (!!pluginLinkPath && plugin.ownership === 'missing') };
+}
+
+function planIntegrations(context, target, tx) {
+  const { home, statePath, state, before } = context;
+  if (readIntegrationFile(statePath) !== before) throw Error('Integration manifest changed during upgrade');
+  const files = [];
+  const json = value => JSON.stringify(value, null, 2) + '\n';
+  if (tx.pluginCreated && state.antigravity && tx.oldPlugin !== tx.expectedPlugin) {
+    state.antigravity = { enabled: true, ownership: 'created', target: tx.expectedPlugin, dev: tx.pluginDev, ino: tx.pluginIno };
+  }
+  const hook = state.claudeHook;
+  const supported = lstatSync(join(target, 'dist/claude-hook.mjs'), { throwIfNoEntry: false })?.isFile() === true;
+  const suspend = hook && !supported && !hook.suspendedForRollback;
+  const resume = supported && hook?.suspendedForRollback;
+  if (suspend || resume) {
+    if (!home) throw Error('Missing Claude settings home');
+    const path = join(home, '.claude/settings.json');
+    const original = readIntegrationFile(path);
+    const doc = JSON.parse(original?.replace(/^\uFEFF/, '').trim() || '{}');
+    const merged = mergeClaudeHooks(doc, { prior: hook, command: hook.command, stopHook: hook.stopHook, remove: suspend });
+    const next = JSON.stringify(doc) === JSON.stringify(merged.settings) ? original : json(merged.settings);
+    if (next !== original) files.push({ path, before: original, next });
+    if (resume) {
+      Object.assign(hook, merged.state);
+      delete hook.suspendedForRollback;
+    } else hook.suspendedForRollback = true;
+    const digest = value => createHash('sha256').update(value ?? '').digest('hex');
+    if (hook.digest === digest(original)) hook.digest = digest(next);
+    else {
+      delete hook.digest;
+      delete hook.original;
+      delete hook.originalHash;
+    }
+  }
+  if (before !== null && JSON.stringify(state) !== JSON.stringify(JSON.parse(before)))
+    files.push({ path: statePath, before, next: json(state) });
+  return files;
+}
+
 async function withLock(options, action) {
   const { tensaHome } = options;
   const unlock = acquireUpgradeLock(tensaHome);
   try {
     const pending = recoverPendingTransaction(tensaHome, { keepJournal: true });
     if (pending && pending.phase !== 'committed') await restoreOld(options, pending);
+    if (pending?.pluginConflict) throw pluginConflict(pending.pluginLinkPath);
+    options.integrations = integrationContext(options);
     ensurePrivateDir(join(tensaHome, 'versions'));
     return await action();
   } finally { unlock(); }
 }
 
 async function activate(options, targetVersionDir, version, database, replacement) {
-  const { tensaHome, pluginLinkPath, force } = options;
+  const { tensaHome, integrations, force } = options;
+  const { pluginLinkPath, pluginBefore, managePlugin } = integrations;
   const cliLink = options.cliLink ?? (options.home || tensaHome === getTensaHomeDir()
     ? join(options.home || homedir(), '.local/bin/tensa') : undefined);
   const tx = swapVersionSymlinksAtomic({ tensaHome, targetVersionDir, version, pluginLinkPath,
+    pluginBefore, managePlugin, planIntegrations: tx => planIntegrations(integrations, replacement || targetVersionDir, tx),
     database, cliLink, force, replacement });
   try {
     await restart(options, false, async () => {
+      verifyPlugin(tx);
       if (database) {
         await copyDatabase(database.path, database.before);
         if (database.source) await restoreDatabaseFile(database.source, database.path, database.schema);
       }
       advanceTransaction(tensaHome, tx, 'db-applied');
     });
+    verifyPlugin(tx);
   } catch (err) {
     options.backupDir ??= err.backupDir;
     if (err.rollback?.status === 'blocked') throw err;
@@ -257,6 +318,7 @@ async function activate(options, targetVersionDir, version, database, replacemen
       throw Object.assign(new AggregateError([err, restoreError], err.message + ' (old service recovery pending)'),
         { rollback: { status: 'incomplete', restored: false, failures: [restoreError.message] } });
     }
+    if (tx.pluginConflict) err = pluginConflict(tx.pluginLinkPath);
     const backups = {
       ...(options.backupDir && { backupDir: options.backupDir }),
       ...(database && existsSync(database.before) && { databaseBackup: database.before })
@@ -518,7 +580,12 @@ export async function upgradeRelease(options = {}) {
       }
       const result = await activate(options, target, build.version, database, existing && replace ? stagingDir : undefined);
       // The upgrade is already committed, so a cleanup problem must not turn it into a failure.
-      try { result.pruned = pruneSupersededReleases(tensaHome, { keep: [result.versionBackup, result.databaseBackup] }); } catch {}
+      const warnings = [];
+      try {
+        result.pruned = pruneSupersededReleases(tensaHome, { keep: [result.versionBackup, result.databaseBackup],
+          pluginLinkPath: options.integrations.link, warnings });
+      } catch { warnings.push('旧版本清理未完成，已保留未检查的目录。'); }
+      if (warnings.length) result.warnings = warnings;
       await accessibility(result, options);
       return result;
     } finally {
@@ -534,7 +601,7 @@ const DB_SNAPSHOT_RE = new RegExp(`^pre-(?:upgrade|rollback)-${UUID}\\.db$`);
 const KEEP_DB_SNAPSHOTS = 2;
 
 /** Remove only files this updater created. Keeps current, previous, the newest snapshots and `keep`. */
-export function pruneSupersededReleases(tensaHome, { keep = [] } = {}) {
+export function pruneSupersededReleases(tensaHome, { keep = [], pluginLinkPath, warnings = [] } = {}) {
   const removed = [];
   const versions = join(tensaHome, 'versions');
   const kept = new Set(keep.filter(Boolean).map(path => resolve(path)));
@@ -542,13 +609,37 @@ export function pruneSupersededReleases(tensaHome, { keep = [] } = {}) {
     const path = join(tensaHome, link);
     if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) kept.add(resolve(tensaHome, readlinkSync(path)));
   }
+  if (pluginLinkPath && lstatSync(pluginLinkPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    const real = realpathSync(pluginLinkPath);
+    const root = realpathSync(versions);
+    if (real.startsWith(root + '/')) kept.add(join(versions, real.slice(root.length + 1).split('/')[0]));
+  }
   const drop = path => {
     try { removeStagingDir(path); removed.push(path); } catch { /* Retried after the next upgrade. */ }
   };
-  if (existsSync(versions)) {
+  if (lstatSync(versions, { throwIfNoEntry: false })?.isDirectory()) {
     for (const entry of readdirSync(versions, { withFileTypes: true })) {
       const path = join(versions, entry.name);
-      if (entry.isDirectory() && VERSION_ENTRY_RE.test(entry.name) && !kept.has(path)) drop(path);
+      if (!entry.isDirectory() || kept.has(path) || !VERSION_ENTRY_RE.test(entry.name)) continue;
+      try {
+        const file = join(path, metadata);
+        const names = readdirSync(path);
+        if (!names.length) {
+          rmdirSync(path);
+          removed.push(path);
+          continue;
+        }
+        if (lstatSync(join(path, '.git'), { throwIfNoEntry: false }) || !lstatSync(file).isFile()) throw Error();
+        const record = readJson(file);
+        schemaLimit(record.minSchemaVersion);
+        const metadataOnly = names.length === 1 && names[0] === metadata;
+        const hasTree = record.treeSha256 !== undefined;
+        const verifiedTree = typeof record.treeSha256 === 'string' && /^[a-f0-9]{64}$/.test(record.treeSha256) &&
+          record.treeSha256 === treeDigest(path);
+        if (typeof record.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.sha256) ||
+            (hasTree ? !verifiedTree : !metadataOnly)) throw Error();
+        drop(path);
+      } catch { warnings.push('已保留无法验证归属的版本目录 ' + path); }
     }
   }
   const snapshots = readdirSync(tensaHome, { withFileTypes: true })

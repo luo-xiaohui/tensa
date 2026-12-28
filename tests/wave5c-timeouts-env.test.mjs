@@ -243,17 +243,20 @@ else { process.stdin.resume(); setInterval(() => {}, 1000); }`, { mode: 0o700 })
 
 for (const mode of ['idle', 'locked', 'folder', 'folder-unstoppable', 'folder-late-answer']) {
   const locked = mode === 'locked', folder = mode.startsWith('folder');
-  test('#21 Gemini ' + (locked ? 'hard deadline cancels a locked turn'
+  test('#21 Gemini ' + (locked ? 'pauses hard deadline while locked and cancels once unlocked budget expires'
     : folder ? 'stall stops native file tools: ' + mode : 'idle threshold detects a stall'), async t => {
     const { cwd, dir, paths } = fixture(t);
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
-    let revokes = 0, stops = 0, brief, replied = false;
+    let revokes = 0, stops = 0, brief, replied = false, screenLocked = false, outbox;
+    const progress = [];
     const watching = Promise.withResolvers();
     const backend = createGeminiDesktopBackend({
-      paths, thinkingReader: null, isScreenLocked: async () => locked,
+      budgetClock: { nowMono: () => Date.now() },
+      paths, thinkingReader: null, isScreenLocked: async () => screenLocked,
       driver: {
         async replyToConversation({ connectFolders, resolveDelivery }) {
           replied = true;
+          if (locked) screenLocked = true;
           if (!folder) return { ok: true, submitted: true };
           brief = (await resolveDelivery(connectFolders[0])).text.match(/\S+TASK\.md/)[0];
           return { ok: true, submitted: true, visionConnected: true, connectedFolder: connectFolders[0] };
@@ -273,17 +276,47 @@ for (const mode of ['idle', 'locked', 'folder', 'folder-unstoppable', 'folder-la
       adminClient: {
         paths: { eventsJsonl: join(dir, 'events.jsonl') },
         async issueRun() { return { run_token: 'tok', run_secret: 'sec' }; },
+        async renewRun() { return { ok: true }; },
         async revokeRun() { revokes++; return { state: 'drained', still_alive: [], in_flight_calls: 0 }; }
       },
-      watchOutbox() { watching.resolve(); return { close() {} }; }
+      watchOutbox(dir) {
+        outbox = dir;
+        watching.resolve();
+        return Object.assign(new EventEmitter(), { close() {} });
+      }
     });
-    const ctx = context(cwd, 'gemini-desktop', { hardTimeoutMs: 60000, idleTimeoutMs: 30000 });
+    const ctx = context(cwd, 'gemini-desktop', { hardTimeoutMs: 60000, idleTimeoutMs: 30000,
+      ...(folder && { folderAccess: 'workspace' }) });
+    ctx.onEvent = ev => { if (ev.itemId?.startsWith('gdprog:')) progress.push(ev.payload.text); };
     const result = backend.execute({ ...ctx, isResume: true, turn: 2, backendSessionId: 'own', ...(folder && { permission: 'workspace-exec' }) });
     await Promise.race([watching.promise, result]);
     await new Promise(resolve => setImmediate(resolve));
-    t.mock.timers.tick(30000);
-    await new Promise(resolve => setImmediate(resolve));
-    if (locked) t.mock.timers.tick(30000);
+    if (locked) {
+      let settled = false;
+      result.then(() => { settled = true; });
+      // Locked for 90s (> hardTimeoutMs): hard deadline must stay paused.
+      for (let i = 0; i < 36; i++) {
+        t.mock.timers.tick(2500);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(settled, false, 'hard deadline must remain paused while screen is locked');
+      // Unlock and let the remaining active hard budget expire (with progress preventing stall-timeout).
+      screenLocked = false;
+      t.mock.timers.tick(2500);
+      await new Promise(resolve => setImmediate(resolve));
+      for (let i = 1; i <= 23; i++) {
+        if (i % 8 === 0) writeFileSync(join(outbox, 'progress.json'), JSON.stringify({ message: 'step ' + i }));
+        t.mock.timers.tick(2500);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(settled, false, 'active budget should last the full 60 seconds');
+      }
+      assert.deepEqual(progress, ['step 8', 'step 16']);
+      t.mock.timers.tick(2500);
+      await new Promise(resolve => setImmediate(resolve));
+    } else {
+      t.mock.timers.tick(30000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
     const outcome = await result;
     if (mode === 'folder-unstoppable') {
       assert.equal(outcome.status, 'cancel_unconfirmed', 'the slot stays reserved while Gemini may still write');

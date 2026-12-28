@@ -335,7 +335,7 @@ function fixture(t, state = {}) {
           prompt: task.token, effectiveCwd: root, model: 'neon', permission: 'workspace-write', signal: controller.signal,
           images: opts.image ? [file] : [],
           settings: { platforms: { 'gemini-desktop': { autoLaunch: opts.autoLaunch ?? false, maxConcurrent: opts.limit || 2,
-            folderAccess: opts.connect ? 'workspace' : 'off' } } },
+            tempImageView: false, folderAccess: opts.connect ? 'workspace' : 'off' } } },
           registerAbortHandler(fn) { task.abort = fn; },
           async onBackendSessionId(id) { task.bound = id; }, async onUsage() {},
           onStatusLine(_, phase) { if (phase === 'queued') task.waiting.resolve(); },

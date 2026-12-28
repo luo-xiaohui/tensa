@@ -353,7 +353,7 @@ test('UI diagnostics render neutral cuaOptional, partial native labels without �
   const fullAutoDriverChip = fullAutoDiag.chips.find(c => c.key === 'driver');
   assert.equal(fullAutoDriverChip.tone, 'ok');
   assert.doesNotMatch(fullAutoDriverChip.label, /实验|纯文本/);
-  assert.equal(fullAutoDiag.detail, '原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）');
+  assert.equal(fullAutoDiag.detail, '原生驱动已完整就绪（极长历史会话定位可用屏幕辅助模式）');
 
   // 3. healthLabels for full native (never 纯文本)
   const perms = [{ value: 'workspace-exec', title: '工作区执行' }, { value: 'full-access', title: '完全访问' }];

@@ -70,3 +70,53 @@ export function monitorProcessCancellation(proc, signal, signals, { graceful, gr
     dispose() { signal?.removeEventListener('abort', abort); }
   };
 }
+
+// A detached writer may keep either pipe open long after the CLI leader exits.
+export function observeProcessExit(proc, { quietMs = 1000, maxDrainMs = 5000, cancellation } = {}) {
+  const streams = [proc.stdout, proc.stderr].filter(Boolean);
+  const { promise: finished, resolve } = Promise.withResolvers();
+  let code = null, signal = null, spawnError = null;
+  let quiet, deadline;
+  let residualCleanup = Promise.resolve(true);
+  function activity(chunk) {
+    if (chunk.length) quiet.refresh();
+  }
+  function dispose() {
+    clearTimeout(quiet);
+    clearTimeout(deadline);
+    proc.off('exit', onExit);
+    proc.off('error', onError);
+    proc.off('close', onClose);
+    for (const stream of streams) stream.off('data', activity);
+  }
+  function settle(drainReason) {
+    dispose();
+    resolve({ code, signal, spawnError, drainReason });
+  }
+  function onError(err) {
+    spawnError = err;
+    settle('spawn-error');
+  }
+  function onExit(exitCode, exitSignal) {
+    code = exitCode;
+    signal = exitSignal;
+    quiet = setTimeout(() => settle('quiet'), quietMs);
+    deadline = setTimeout(() => settle('deadline'), maxDrainMs);
+    for (const stream of streams) stream.on('data', activity);
+    // Residual cleanup must never resolve the cancellation promise.
+    if (!cancellation?.requested && isProcessGroupAlive(proc.pid)) {
+      residualCleanup = terminateProcessGroup(proc.pid);
+    }
+  }
+  function onClose(closeCode, closeSignal) {
+    if (!quiet) {
+      code = closeCode;
+      signal = closeSignal;
+    }
+    settle('close');
+  }
+  proc.once('error', onError);
+  proc.once('exit', onExit);
+  proc.once('close', onClose);
+  return { finished, dispose, waitResidualCleanup: () => residualCleanup, get spawnError() { return spawnError; } };
+}

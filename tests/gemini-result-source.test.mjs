@@ -289,7 +289,7 @@ test('sameTurnProps invalidates memoization when backend changes', () => {
   assert.equal(sameTurnProps(base, { ...base, backend: 'gemini-desktop' }), false);
 });
 
-test('Gemini Desktop completed turn renders small "来自 RESULT.md" right above formal output and keeps write-proof warning', () => {
+test('Gemini Desktop completed turn renders small "来自结果文件" right above formal output and keeps write-proof warning', () => {
   const tree = renderWorkspace({
     backend: 'gemini-desktop',
     runs: [{
@@ -313,9 +313,9 @@ test('Gemini Desktop completed turn renders small "来自 RESULT.md" right above
   const sourceNodes = findAll(turn, n => n.props?.['data-testid'] === 'agysub-gemini-result-source');
   assert.equal(sourceNodes.length, 1);
   assert.equal(sourceNodes[0].props.className, 'asub-setting-helper');
-  assert.equal(textOf(sourceNodes[0]), '来自 RESULT.md');
+  assert.equal(textOf(sourceNodes[0]), '来自结果文件');
 
-  const proofNodes = findAll(turn, n => n.props?.role === 'status' && textOf(n).includes('缺少本轮签名记录'));
+  const proofNodes = findAll(turn, n => n.props?.role === 'status' && textOf(n) === '本轮结果校验不完整，建议核对或重试');
   assert.equal(proofNodes.length, 1, 'signature missing warning must be preserved');
 
   const sourceIdx = turn.children.findIndex(c => c?.props?.['data-testid'] === 'agysub-gemini-result-source');
@@ -323,7 +323,7 @@ test('Gemini Desktop completed turn renders small "来自 RESULT.md" right above
   assert.ok(sourceIdx >= 0 && mdIdx === sourceIdx + 1, 'source label must sit directly above formal output');
 });
 
-test('Gemini Desktop question, running step, error, and other backends do not show "来自 RESULT.md"', () => {
+test('Gemini Desktop question, running step, error, and other backends do not show "来自结果文件"', () => {
   const gdNonFormal = renderWorkspace({
     backend: 'gemini-desktop',
     runs: [
@@ -337,7 +337,7 @@ test('Gemini Desktop question, running step, error, and other backends do not sh
     }
   });
   assert.equal(findAll(gdNonFormal, n => n.props?.['data-testid'] === 'agysub-gemini-result-source').length, 0);
-  assert.equal(textOf(gdNonFormal).includes('来自 RESULT.md'), false);
+  assert.doesNotMatch(textOf(gdNonFormal), /来自结果文件|来自 RESULT\.md/);
 
   for (const otherBackend of ['claude', 'codex', 'agy']) {
     const otherTree = renderWorkspace({
@@ -345,11 +345,11 @@ test('Gemini Desktop question, running step, error, and other backends do not sh
       runs: [{ runId: `r_${otherBackend}`, turn: 1, status: 'completed', promptSummary: '任务', finalText: '其他后端输出' }]
     });
     assert.equal(findAll(otherTree, n => n.props?.['data-testid'] === 'agysub-gemini-result-source').length, 0);
-    assert.equal(textOf(otherTree).includes('来自 RESULT.md'), false);
+    assert.doesNotMatch(textOf(otherTree), /来自结果文件|来自 RESULT\.md/);
   }
 });
 
-test('Gemini Desktop worker-reported-failure with real non-empty report renders "来自 RESULT.md" above report', () => {
+test('Gemini Desktop worker-reported-failure with real non-empty report renders "来自结果文件" above report', () => {
   const tree = renderWorkspace({
     backend: 'gemini-desktop',
     runs: [{
@@ -366,7 +366,7 @@ test('Gemini Desktop worker-reported-failure with real non-empty report renders 
   assert.ok(turn);
   const sourceNodes = findAll(turn, n => n.props?.['data-testid'] === 'agysub-gemini-result-source');
   assert.equal(sourceNodes.length, 1);
-  assert.equal(textOf(sourceNodes[0]), '来自 RESULT.md');
+  assert.equal(textOf(sourceNodes[0]), '来自结果文件');
   const sourceIdx = turn.children.findIndex(c => c?.props?.['data-testid'] === 'agysub-gemini-result-source');
   const mdIdx = turn.children.findIndex(c => c?.props?.['data-testid'] === 'mock-md');
   assert.ok(sourceIdx >= 0 && mdIdx === sourceIdx + 1);

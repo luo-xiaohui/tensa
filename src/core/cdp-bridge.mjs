@@ -28,7 +28,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OVERVIEW_LIMIT } from '../shared/overview.mjs';
 import { UiRpcRouter, mergeOverview, sanitizeConflict } from './ui-router.mjs';
-import { createWireDeltaDecoder, createWireDeltaEncoder } from './event-bus.mjs';
+import { createWireDeltaDecoder, createWireDeltaEncoder, isCompactBoundary } from './event-bus.mjs';
 
 const NATIVE_UI_VERSION = 7;
 const HOST_BINDING_NAME = '__agysubNativeHost';
@@ -370,7 +370,7 @@ export class CdpHostBridge extends UiRpcRouter {
     issueEmbedTicket,
     navigateNativeUi
   }) {
-    super({remote, homeDir, dbPath, hostNativeSubagents, pickDirectory, copyClipboard:copyClipboardMac});
+    super({remote, homeDir, dbPath, hostNativeSubagents, pickDirectory, copyClipboard:copyClipboardMac, hostKind:'antigravity'});
     this.orchestrator = orchestrator;
     this.eventBus = eventBus;
     this.settingsStore = settingsStore;
@@ -558,6 +558,7 @@ ${bundleCode}
    * lives on `record.runId` (never top-level), and `{ kind: 'run_status', runId, status, sessionId? }`.
    */
   _onBusMessage(msg) {
+    if (isCompactBoundary(msg?.event)) return;
     if (!msg || this.stopped) return;
     if (msg.kind === 'run_status') {
       this.statusRevision += 1;

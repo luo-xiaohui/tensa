@@ -1,19 +1,22 @@
+import { createCompactionTracker } from '../../shared/status-phase.mjs';
+import { assertImageSupport, isolationArgs, modalitiesFor, readCodexCompactLimit, supportsImages } from './config.mjs';
 import { parseSemver, meetsMinVersion } from '../../shared/semver.mjs';
-import { codexLastUsage, executeAppServer, readCodexAccountLimits } from './app-server.mjs';
+import { manageHistory, restoreThread, groupThread } from './history.mjs';
+import { groupInBackground, withHistoryServer, codexLastUsage, executeAppServer, readCodexAccountLimits } from './app-server.mjs';
 import { parse } from 'smol-toml';
 import { execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, opendirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { classifyCommandDisplay } from '../../shared/command-classifier.mjs';
-import { findExecutable, nvmBinPaths, sessionIdBarrier, userToolPaths } from '../base.mjs';
+import { asExecutableCommand, resolveToolCommand, sessionIdBarrier } from '../base.mjs';
 import { getDataPaths } from '../../shared/constants.mjs';
 import { inspectAllowedHostMedia, stageHostMediaImage } from '../../shared/host-media.mjs';
 import { MODEL_CATALOG } from '../../shared/model-catalog.mjs';
 import { SAFE_IDENT_RE, SAFE_TOKEN_RE, assertWebSearchPolicy, resolveBackendEnvPolicy, resolveBackendTimeouts, startBackendWatchdog } from '../../shared/profiles.mjs';
-import { readNdjsonLines } from '../../shared/ndjson.mjs';
+import { readCliOutput } from '../../shared/ndjson.mjs';
 import { buildSanitizedChildEnv, buildSubagentRecursionEnv } from '../../shared/env.mjs';
-import { assertRunNotAborted, isProcessGroupAlive, monitorProcessCancellation } from '../../shared/process-group.mjs';
+import { assertRunNotAborted, monitorProcessCancellation, observeProcessExit } from '../../shared/process-group.mjs';
 import { CODEX_AUTH_MESSAGE, redactCodexDiagnostic, redactText, sanitizeToolArgs, truncateHeadTail } from '../../shared/redact.mjs';
 import { parseQuotaError, rateLimitsSignature } from '../../core/quota-guard.mjs';
 
@@ -56,23 +59,21 @@ export function parseCodexModelsCache(raw) {
       efforts.push(ef);
     }
     const priority = Number.isFinite(Number(item.priority)) ? Number(item.priority) : Number.MAX_SAFE_INTEGER;
-    entries.push({ id, label, efforts, _priority: priority, _index: i });
+    const inputModalities = modalitiesFor(item);
+    entries.push({ id, label, efforts, _priority: priority, _index: i,
+      ...(inputModalities && { inputModalities, supportsImages: supportsImages(inputModalities) }) });
   }
   entries.sort((a, b) => (a._priority - b._priority) || (a._index - b._index));
-  return entries.map(({ id, label, efforts }) => ({ id, label, efforts }));
+  return entries.map(({ _priority, _index, ...entry }) => entry);
 }
 
-export function detectCodexBin({
-  home = homedir(), path = process.env.PATH || '', execPath = process.execPath,
-  system = ['/opt/homebrew/bin/codex', '/usr/local/bin/codex']
-} = {}) {
-  // The daemon's Node can outlive an nvm upgrade, even while the old CLI still exists.
-  const adjacent = execPath && join(dirname(execPath), 'codex');
-  const nvmBins = nvmBinPaths('codex', home);
-  const local = join(home, '.local', 'bin', 'codex');
-  const preferred = nvmBins.includes(adjacent) ? [...nvmBins, local] : [adjacent, local, ...nvmBins];
-  return findExecutable('codex', [...preferred, ...system], path)
-    || findExecutable('codex', userToolPaths('codex', home), '');
+export function resolveCodexCommand(opts = {}) {
+  return resolveToolCommand('codex', opts);
+}
+
+export function detectCodexBin(opts) {
+  // Legacy callers supply a standalone home without inheriting the daemon's tool roots.
+  return resolveCodexCommand(opts?.home ? { env: {}, ...opts } : opts)?.command || '';
 }
 
 export function discoverCodexMcpNames(effectiveCwd = '') {
@@ -92,7 +93,9 @@ export function discoverCodexMcpNames(effectiveCwd = '') {
       console.warn('[tensa] Cannot read Codex config.toml, skipping MCP discovery for this file.');
       continue;
     }
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) continue;
     for (const [name,server] of Object.entries(servers)) {
+      if (!server || typeof server !== 'object' || Array.isArray(server)) continue;
       const self = /\b(?:tensa(?:_core)?|agy-subagents(?:_core)?)\b|agy-subagents/i.test(name)
         || /\b(?:tensa(?:_core)?|agy-subagents(?:_core)?)\b|agy-subagents|mcp-server[.]mjs/i.test(JSON.stringify([server.command, server.args]));
       names.set(name,self || !!names.get(name));
@@ -137,6 +140,32 @@ export function codexRolloutPathCacheSize() {
   return rolloutPathCache.size;
 }
 
+// A legacy exec binary may not support app-server at all. Only start a maintenance
+// process for a matching managed rollout, and recheck ownership over RPC before writing.
+export function managedRollout(path, threadId) {
+  if (!path) return false;
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const chunks = [];
+    const limit = 4 * 1024 * 1024;
+    for (let offset = 0; ; ) {
+      if (offset >= limit) return false;
+      const buf = Buffer.allocUnsafe(Math.min(65536, limit - offset));
+      const size = readSync(fd, buf, 0, buf.length, offset);
+      if (!size) break;
+      const line = buf.subarray(0, size);
+      const end = line.indexOf(10);
+      chunks.push(end < 0 ? line : line.subarray(0, end));
+      if (end >= 0) break;
+      offset += size;
+    }
+    const meta = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return meta.type === 'session_meta' && meta.payload?.id === threadId && meta.payload.originator === 'agy_subagents';
+  } catch { return false; }
+  finally { if (fd != null) closeSync(fd); }
+}
+
 export function findCodexRolloutFile(threadId, { maxDateDirs = ROLLOUT_MAX_DATE_DIRS } = {}) {
   if (!threadId) return null;
   const sessionsRoot = codexSessionsRoot();
@@ -144,13 +173,24 @@ export function findCodexRolloutFile(threadId, { maxDateDirs = ROLLOUT_MAX_DATE_
   const cached = rolloutPathCache.get(cacheKey);
   if (cached) {
     try {
-      if (statSync(cached).isFile()) {
+      if (lstatSync(cached).isFile()) {
         rememberRolloutPath(cacheKey, cached); // refresh LRU recency
         return cached;
       }
     } catch {}
     rolloutPathCache.delete(cacheKey); // ENOENT / replaced: evict and rescan
   }
+  const archive = join(sessionsRoot, '..', 'archived_sessions');
+  let dir;
+  try {
+    dir = opendirSync(archive);
+    for (let entry; (entry = dir.readSync()); ) {
+      if (!entry.name.endsWith(threadId + '.jsonl') || !entry.isFile()) continue;
+      const found = join(archive, entry.name);
+      rememberRolloutPath(cacheKey, found);
+      return found;
+    }
+  } catch {} finally { dir?.closeSync(); }
   if (!existsSync(sessionsRoot)) return null;
   let scanned = 0;
   for (const y of listDescending(sessionsRoot)) {
@@ -367,8 +407,9 @@ function imageFailureLabel(index, raw) {
  * (`invalid-images`) instead of being silently skipped, so visual reviews never see fewer images than
  * requested. Error text only carries ordinal + base name + reason, never host absolute paths.
  */
-export function validateCodexImages(images, effectiveCwd, { stagingDir = '', hostMediaOpts } = {}) {
+export function validateCodexImages(images, effectiveCwd, { stagingDir = '', hostMediaOpts, inputModalities } = {}) {
   if (!Array.isArray(images) || images.length === 0) return [];
+  assertImageSupport(inputModalities);
   const failures = [];
   if (images.length > MAX_CODEX_IMAGES) {
     failures.push({ index: -1, name: '', reason: `too-many-images (max ${MAX_CODEX_IMAGES}, got ${images.length})` });
@@ -528,19 +569,36 @@ export function resolveCodexTransport({ startFingerprint, settings }) {
 }
 
 export function createCodexBackend({ codexBin: configuredBin, paths = getDataPaths(), hostMediaOpts } = {}) {
-  const findBin = () => configuredBin === undefined ? detectCodexBin() : configuredBin;
+  let discovery;
+  function withModalities(entries) {
+    if (!discovery || discovery.path !== codexModelsCachePath()) return entries;
+    const now = Date.now();
+    const models = new Map(entries.map(entry => [entry.id, entry]));
+    for (const [id, { inputModalities, expires }] of discovery.values) {
+      if (now >= expires) {
+        discovery.values.delete(id);
+        continue;
+      }
+      if (!SAFE_IDENT_RE.test(id) || id.startsWith('-')) continue;
+      const entry = models.get(id) ?? { id, label: id, efforts: [] };
+      models.set(id, { ...entry, inputModalities: [...inputModalities], supportsImages: supportsImages(inputModalities) });
+    }
+    return [...models.values()];
+  }
+  const findBin = () => configuredBin === undefined ? resolveCodexCommand() : asExecutableCommand(configuredBin);
 
   return {
     name: 'codex',
 
     async probe(settings) {
-      const codexBin = findBin();
+      const executable = findBin();
+      const codexBin = executable?.command;
       if (!codexBin || !existsSync(codexBin)) {
         return { available: false, error: 'codex CLI binary not found in standard paths' };
       }
       try {
         const ver = await new Promise((resolveVer, rejectVer) => {
-          execFile(codexBin, ['--version'], {
+          execFile(codexBin, [...executable.prefixArgs, '--version'], {
             env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'codex')),
             encoding: 'utf8', timeout: 4000
           }, (err, stdout) => {
@@ -589,11 +647,11 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       try {
         const st = statSync(cacheFile);
         const key = `${cacheFile}:${st.mtimeMs}:${st.size}`;
-        if (this._modelsCache?.key === key) return this._modelsCache.entries;
+        if (this._modelsCache?.key === key) return withModalities(this._modelsCache.entries);
       } catch {}
       const state = readCodexModelsCacheState(cacheFile);
       this._modelsCache = state;
-      return state.entries;
+      return withModalities(state.entries);
     },
 
     buildFingerprintExtras({ settings, effectiveCwd } = {}) {
@@ -603,16 +661,36 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
     // Read-only account quota probe used by the live quota sync (never starts a thread or turn).
     async readAccountLimits(settings, { signal = null, timeoutMs } = {}) {
       if (settings?.platforms?.codex?.enabled === false) return { ok: false, code: 'not-supported' };
-      const codexBin = findBin();
+      const executable = findBin();
+      const codexBin = executable?.command;
       if (!codexBin || !existsSync(codexBin)) return { ok: false, code: 'codex-not-found' };
       const env = buildSanitizedChildEnv(buildSubagentRecursionEnv('', 1), process.env, resolveBackendEnvPolicy(settings, 'codex'));
       // Same plugin policy as the run transports, so the throwaway server starts nothing extra.
       const args = settings?.platforms?.codex?.disablePlugins !== false ? ['--disable', 'plugins'] : [];
-      return readCodexAccountLimits({ codexBin, env, args, signal, ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}) });
+      return readCodexAccountLimits({ codexBin: executable, env, args, signal, ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}) });
+    },
+
+    async history(settings, action, busy, reserve) {
+      const cfg = settings.platforms.codex;
+      try {
+        const codexBin = findBin();
+        if (!cfg.enabled || !codexBin?.command) throw new Error();
+        const env = buildSanitizedChildEnv(buildSubagentRecursionEnv('', 1), process.env, resolveBackendEnvPolicy(settings, 'codex'));
+        return await withHistoryServer({ codexBin, env }, rpc => manageHistory(rpc, cfg, action, busy, reserve));
+      } catch {
+        const reason = '请检查 Codex CLI 是否已启用并更新到支持历史分组的版本。';
+        if (action) throw Object.assign(new Error(reason), { code: 'codex-history-unavailable' });
+        return { ok: true, available: false, total: 0, ungroupedCount: 0, archivableCount: 0,
+          sectionName: cfg.historySectionName, sectionId: null, reason };
+      }
     },
 
     async execute(ctx) {
-      const codexBin = findBin();
+      const history = ctx.settings?.platforms?.codex;
+      if (!ctx.isResume && history?.historyMode === 'ephemeral') ctx = { ...ctx, ephemeral: true };
+      if (ctx.isResume && ctx.ephemeral === true) ctx = { ...ctx, ephemeral: false };
+      const executable = findBin();
+      const codexBin = executable?.command;
       const {
         runId, isResume, isFork, forkFromBackendSessionId,
         prompt, systemPrompt, effectiveCwd,
@@ -635,16 +713,22 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       const imageStagingDir = (Array.isArray(images) && images.length && paths?.runsRuntimeDir)
         ? join(paths.runsRuntimeDir, String(runId || `codex_${Date.now()}`).replace(/[^A-Za-z0-9._-]/g, '_'), 'staged-images')
         : '';
+      let restoreParent;
       const cleanupStagedImages = () => {
         if (!imageStagingDir) return;
         try { rmSync(imageStagingDir, { recursive: true, force: true }); } catch {}
       };
       try {
-      const imagePaths = validateCodexImages(images, effectiveCwd, { stagingDir: imageStagingDir, hostMediaOpts });
+      const transport = resolveCodexTransport(ctx);
+      const resolveInputModalities = id => this.getModels(settings).find(entry => entry.id === id)?.inputModalities;
+      const inputModalities = images?.length && transport === 'exec' ? resolveInputModalities(model) : undefined;
+      const imagePaths = validateCodexImages(images, effectiveCwd, {
+        stagingDir: imageStagingDir, hostMediaOpts, inputModalities
+      });
 
       // Strictly place ALL flags BEFORE `resume` / `fork` subcommands
       const args = ['exec', '--json', '--skip-git-repo-check', '-C', effectiveCwd];
-      if (ephemeral) {
+      if (ephemeral === true) {
         args.push('--ephemeral');
       }
       const configStart = args.length;
@@ -676,6 +760,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       args.push('-c', `web_search="${webSearch}"`);
       // Capture only the shared config flags, never exec-specific flags or subcommands.
       const appServerArgs = args.slice(configStart);
+      args.push(...isolationArgs(ephemeral));
       if (model) args.push('-m', model);
       if (effort) {
         if (!SAFE_TOML_TOKEN_RE.test(effort)) {
@@ -712,7 +797,8 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
 
       // Snapshot baseline rollout totals BEFORE running on resume so this run records ONLY per-turn deltas!
       let baselineRolloutTotals = null;
-      let rolloutPath = null;
+      let rolloutPath = isResume && backendSessionId ? findCodexRolloutFile(backendSessionId) : null;
+      const hadPreRollout = Boolean(rolloutPath);
       let limitsSince = Infinity, preLimitsSig = '';
       const readTelemetry = path => readRolloutTokenTelemetry(path, { limitsSince });
       const totalsOf = t => ({
@@ -727,7 +813,6 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       let forkParentKnown = false;
       let forkParentLimits = null;
       if (isResume && backendSessionId) {
-        rolloutPath = findCodexRolloutFile(backendSessionId);
         if (rolloutPath) {
           try { limitsSince = statSync(rolloutPath).size; } catch {}
         }
@@ -758,7 +843,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
           if (advancedPastBaseline(info.total_token_usage)) return true;
           return rateLimitsSignature(info.rate_limits) !== forkParentSig;
         }
-        if (!isResume) return true;
+        if (!isResume || !hadPreRollout) return true;
         return info.appendedLimits === true || advancedPastBaseline(info.total_token_usage)
           || Boolean(preLimitsSig && rateLimitsSignature(info.rate_limits) !== preLimitsSig);
       };
@@ -774,10 +859,18 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         ? `${systemPrompt.trim()}\n\n---\n\n${prompt}`
         : prompt;
 
-      const transport = resolveCodexTransport(ctx);
       if (transport === 'app-server') {
         return await executeAppServer(ctx, {
-          codexBin, args: appServerArgs, env, webSearch, imagePaths, fullPrompt, runCfg,
+          resolveInputModalities,
+          onModalities(values) {
+            const path = codexModelsCachePath();
+            if (discovery?.path !== path) discovery = { path, values: new Map() };
+            // Only explicit observations refresh that model's expiry, even on the last page.
+            const expires = Date.now() + CODEX_MODELS_CACHE_STALE_MS;
+            for (const [id, inputModalities] of values) discovery.values.set(id, { inputModalities, expires });
+          },
+          isArchived: id => findCodexRolloutFile(id)?.includes('archived_sessions/'),
+          codexBin: executable, args: appServerArgs, env, webSearch, imagePaths, fullPrompt, runCfg,
           baseline: baselineRolloutTotals, isAuthFailure: isCodexAuthFailure,
           ...(isFork ? { forkBaseline: { known: forkParentKnown, rateLimits: forkParentLimits } } : {}),
           isFreshRolloutLimits,
@@ -788,10 +881,23 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         });
       }
 
+      const configuredCompactWindow = readCodexCompactLimit();
+      const compaction = createCompactionTracker({ onEvent, onStatusLine });
       onStatusLine('正在启动 Codex CLI…', 'running');
       assertRunNotAborted(signal);
       const runStartedAt = Date.now();
-      const proc = spawn(codexBin, args, {
+      // The exec transport otherwise labels these threads as ordinary user CLI conversations.
+      if (history?.historyMode === 'section' || history?.historyMode === 'archive') {
+        env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = 'agy_subagents';
+      }
+      const source = isFork ? forkFromBackendSessionId : backendSessionId;
+      const maintenance = work => withHistoryServer({ codexBin: executable, env }, work);
+      if (source && findCodexRolloutFile(source)?.includes('archived_sessions/')) {
+        const restored = await maintenance(rpc => restoreThread(rpc, source));
+        if (restored && isFork) restoreParent = () => maintenance(rpc => rpc.request('thread/archive', { threadId: source }, 4000));
+        assertRunNotAborted(signal);
+      }
+      const proc = spawn(codexBin, [...executable.prefixArgs, ...args], {
         cwd: effectiveCwd,
         env,
         detached: true,
@@ -799,21 +905,13 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       });
       proc.stdin.on('error', () => {});
 
-      // Attach error listener IMMEDIATELY so ENOENT cannot crash daemon!
-      let spawnError = null;
-      const exitPromise = new Promise(resolveExit => {
-        proc.once('error', err => {
-          spawnError = err;
-          resolveExit(-1);
-        });
-        proc.once('close', code => resolveExit(code));
-      });
-
       const cancellation = monitorProcessCancellation(proc, signal);
+      const exit = observeProcessExit(proc, { cancellation });
       const abortProc = cancellation.abort;
-      registerAbortHandler(abortProc);
-      proc.once('exit', () => {
-        if (isProcessGroupAlive(proc.pid)) void abortProc();
+      let userCancelled = false;
+      registerAbortHandler(() => {
+        userCancelled = true;
+        return abortProc();
       });
 
       let threadId = isFork ? '' : (backendSessionId || '');
@@ -851,8 +949,8 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         const cached = Number(total?.cached_input_tokens || 0);
         const output = Number(total?.output_tokens || 0);
         const thinking = Number(total?.reasoning_output_tokens || 0);
-        const freshRollout = rolloutUsage && ((!isResume && !isFork) || (baseline
-          && (input > baseline.input || cached > baseline.cached || output > baseline.output || thinking > baseline.thinking)));
+        const freshRollout = rolloutUsage && ((!isFork && (!isResume || !hadPreRollout))
+          || advancedPastBaseline(total));
         const elapsedToolMs = sumToolTimeMs([...toolIntervals, ...[...itemStartTimes.values()].map(start => [start, now])]);
         const genMs = Math.max(100, now - runStartedAt - elapsedToolMs);
         if (turnUsage) {
@@ -871,10 +969,12 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         if (!exactTurnUsage && !freshRollout) return;
 
         const last = freshRollout ? rolloutUsage.last_token_usage : null;
-        const winInfo = modelWindows.resolve('codex', model, { runtimeWindow: rolloutUsage?.model_context_window || null });
-        const contextTokens = last
-          ? Number(last.total_tokens ?? (Number(last.input_tokens || 0) + Number(last.output_tokens || 0)))
-          : exactTurnUsage?.input ?? null;
+        const winInfo = modelWindows.resolve('codex', model, { configuredCompactWindow, runtimeWindow: rolloutUsage?.model_context_window || null });
+        const lastUsage = codexLastUsage(last);
+        // A turn can span many context windows. Only the last sample measures occupancy.
+        const lastTotal = last?.total_tokens ?? (lastUsage
+          ? lastUsage.inputTokens + lastUsage.cacheReadTokens + lastUsage.outputTokens : null);
+        const contextTokens = Number.isSafeInteger(lastTotal) && lastTotal >= 0 ? lastTotal : null;
         const turnInput = exactTurnUsage?.input ?? Math.max(0, input - (baseline?.input || 0));
         const turnCached = exactTurnUsage?.cached ?? Math.max(0, cached - (baseline?.cached || 0));
         const turnOutput = exactTurnUsage?.output ?? Math.max(0, output - (baseline?.output || 0));
@@ -884,12 +984,14 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         const turnThinking = exactTurnUsage?.thinking ?? rolloutThinking;
         const usage = {
           usageSource: exactTurnUsage || !baseline ? 'reported' : 'derived',
-          lastUsage: codexLastUsage(last),
+          lastUsage,
           model,
           contextTokens,
+          windowSource: winInfo.windowSource,
           contextWindow: winInfo.contextWindow,
-          compactWindow: null,
-          compactSource: 'none',
+          compactWindow: winInfo.compactWindow ?? null,
+          compactSource: winInfo.compactSource ?? 'none',
+          compactEnabled: winInfo.compactEnabled ?? null,
           inputTokens: Math.max(0, turnInput - turnCached),
           cacheReadTokens: turnCached,
           cacheCreateTokens: 0,
@@ -939,7 +1041,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
             rolloutPath = null;
             rolloutUsage = null;
           }
-          if (!ephemeral) {
+          if (ephemeral !== true) {
             identity.record(threadId, model);
           }
           onStatusLine(`Codex 会话已建立 (${model})`, 'running');
@@ -951,6 +1053,14 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
           return;
         }
 
+        if (ev.item && ev.type.startsWith('item.')) {
+          if (['context_compaction', 'contextCompaction'].includes(ev.item.type)) {
+            if (ev.type === 'item.started') compaction.start(ev.item.id);
+            if (ev.type === 'item.completed') compaction.complete(ev.item.id, ev.item, ev.item.started_at ?? '');
+            return;
+          }
+          compaction.resume();
+        }
         if (ev.type === 'item.started' && ev.item) {
           const item = ev.item;
           const id = item.id || `item_${Date.now()}`;
@@ -1111,17 +1221,12 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         }
       };
 
-      proc.stdout.on('data', chunk => {
-        if (chunk?.length) watchdog.activity();
-      });
-      const finishStdout = readNdjsonLines(proc.stdout, processLine, err => {
-        stopWithError(err);
-      });
-
-      proc.stderr.setEncoding('utf8');
-      proc.stderr.on('data', chunk => {
+      const onStderr = chunk => {
         if (chunk && chunk.trim()) watchdog.activity();
         stderrTail = (stderrTail + chunk).slice(-4000);
+      };
+      const output = readCliOutput(proc, {
+        exit, cancellation, watchdog, onLine: processLine, onStderr, onFrameError: stopWithError
       });
 
       try {
@@ -1130,22 +1235,33 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         proc.stdin.write(fullPrompt, 'utf8');
         proc.stdin.end();
 
-        const exitCode = await Promise.race([exitPromise, cancellation.finished]);
-        const cancelled = cancellation.requested || isProcessGroupAlive(proc.pid) ? await abortProc() : null;
-        if (spawnError) throw spawnError;
-        finishStdout();
+        const { outcome } = await output.finished;
         await identity.flush();
         updateUsage({ force: true });
         await pendingUsage;
 
-        if (cancelled?.status === 'cancel_unconfirmed') {
+        const residualDead = await exit.waitResidualCleanup();
+      const cancelled = cancellation.requested ? await abortProc() : null;
+        if (!residualDead || cancelled?.status === 'cancel_unconfirmed') {
           return { status: 'cancel_unconfirmed', finalText: lastAgentMessageText };
         }
-        if (signal?.aborted) {
+        if (threadId && !ephemeral && (history?.historyMode === 'archive' ||
+            ((!isResume || isFork) && history?.historyMode === 'section')) && managedRollout(rolloutPath, threadId)) {
+          const organize = async rpc => {
+            const { thread } = await rpc.request('thread/read', { threadId, includeTurns: false }, 3000);
+            if (thread?.originator !== 'agy_subagents' || thread.id !== threadId) return;
+            if (history.historyMode === 'archive') await rpc.request('thread/archive', { threadId }, 4000);
+            else await groupThread(rpc, thread, history, ctx.title);
+          };
+          if (history.historyMode === 'archive') await maintenance(organize).catch(() => {});
+          else groupInBackground({ codexBin: executable, env }, organize);
+        }
+        if (outcome?.spawnError) throw outcome.spawnError;
+        if (signal?.aborted || userCancelled) {
           return { status: 'interrupted', finalText: lastAgentMessageText };
         }
-        if (failure || turnFailure || unresolvedErrorMessage || exitCode !== 0) {
-          const rawMessage = failure?.message || turnFailure || unresolvedErrorMessage || stderrTail.trim() || `Codex exited with ${proc.exitCode ?? proc.signalCode ?? "unknown status"}`;
+        if (failure || turnFailure || unresolvedErrorMessage || outcome?.code !== 0) {
+          const rawMessage = failure?.message || turnFailure || unresolvedErrorMessage || stderrTail.trim() || `Codex exited with ${outcome?.code ?? outcome?.signal ?? "unknown status"}`;
           const authTexts = typeof turnFailure === 'string' && turnFailure.trim()
             ? [turnFailure]
             : [unresolvedErrorMessage || lastErrorEventMessage, stderrTail];
@@ -1191,7 +1307,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         if (cancelled.status === 'cancel_unconfirmed') err.cancelUnconfirmed = true;
         throw err;
       } finally {
-        watchdog.dispose();
+        output.dispose();
         cancellation.dispose();
         if (cancellation.requested) {
           for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) pipe.destroy();
@@ -1199,6 +1315,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       }
       } finally {
         cleanupStagedImages();
+        if (restoreParent) await ctx.restoreForkParent?.(restoreParent).catch(() => {});
       }
     }
   };

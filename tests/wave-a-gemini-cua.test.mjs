@@ -191,6 +191,7 @@ function guards(root) {
 function probeFixture(t, driver, services = {}) {
   const root = temporary(t);
   return createGeminiDesktopBackend({
+    sessionStateReader: { async read() { return { ok: true, ready: true, locked: false, displayAsleep: false }; } },
     paths: getDataPaths(root), driver, nativeDriver: { isNativeAvailable: () => true },
     adminClient: { async health() { return { ok: true }; } },
     probeServices: {
@@ -320,7 +321,8 @@ function backendFixture(t, driver, thinkingReader = null) {
   function execute(id, opts = {}) {
     return backend.execute({
       sessionId: id, runId: 'run-' + id, turn: 1, prompt: 'test', model: 'active', permission: 'read-only',
-      effectiveCwd: cwd, settings: { platforms: { 'gemini-desktop': { maxConcurrent: 2, relayFolders: [folder] } } },
+      effectiveCwd: cwd, settings: { platforms: { 'gemini-desktop': { maxConcurrent: 2, relayFolders: [folder],
+        ...(opts.images && { tempImageView: false, folderAccess: 'workspace' }) } } },
       registerAbortHandler() {}, async onUsage() {}, async onBackendSessionId() {}, onStatusLine() {}, onEvent() {},
       ...opts
     });

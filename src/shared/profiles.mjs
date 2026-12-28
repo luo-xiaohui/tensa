@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { ACTIVE_BACKENDS, BACKENDS, LIMITS, PERMISSION_LEVELS, PERMISSION_RANK, getDataPaths } from './constants.mjs';
-import { readClaudeConfiguredCompactWindow } from './context-window.mjs';
+import { CLAUDE_WINDOW_SUFFIX, readClaudeConfiguredCompactWindow } from './context-window.mjs';
 import { MODEL_CATALOG, formatModelLabel, normalizeModelId } from './model-catalog.mjs';
 import { DEFAULT_HOST_CONNECTOR_ID, validateConnectorId } from './host-contract.mjs';
 
@@ -38,6 +38,8 @@ export const LEGACY_OFFLINE_UI_SETTING_KEYS = Object.freeze([
 ]);
 
 function normalizeDeprecatedSettings(settings) {
+  const cfg = settings.platforms?.codex;
+  if (typeof cfg?.historySectionName === 'string') cfg.historySectionName = cfg.historySectionName.trim();
   for (const dotted of DEPRECATED_SETTING_KEYS) {
     const [section, backend, key] = dotted.split('.');
     const target = settings?.[section]?.[backend];
@@ -164,6 +166,8 @@ export function createDefaultSettings() {
         defaultPermission: 'workspace-exec',
         permissionCeiling: 'workspace-exec',
         quotaTier: '',
+        historyMode: 'section',
+        historySectionName: 'Tensa',
         disablePlugins: true,
         disableMultiAgentV2: true,
         allowedMcpServers: [],
@@ -191,7 +195,7 @@ export function createDefaultSettings() {
         visionFolders: [],
         relayFolders: [],
         visionAutoConnect: true,
-        folderAccess: 'workspace',
+        folderAccess: 'off',
         folderAccessReadOnly: false,
         launchGuards: {
           launcherAppPath: '',
@@ -359,7 +363,9 @@ export function validateSettings(candidate) {
       if (typeof p.enabled !== 'boolean') {
         errors.push(`platforms.${backend}.enabled must be a boolean.`);
       }
-      if (typeof p.defaultModel !== 'string' || !SAFE_IDENT_RE.test(p.defaultModel)) {
+      if (typeof p.defaultModel !== 'string' || !SAFE_IDENT_RE.test(
+        backend === 'claude' ? p.defaultModel.replace(CLAUDE_WINDOW_SUFFIX, '') : p.defaultModel
+      )) {
         errors.push(`Invalid platforms.${backend}.defaultModel.`);
       }
       if (typeof p.defaultEffort !== 'string' || (p.defaultEffort !== '' && !SAFE_TOKEN_RE.test(p.defaultEffort))) {
@@ -396,6 +402,11 @@ export function validateSettings(candidate) {
           errors.push(`Invalid platforms.claude.cacheTtl: ${p.cacheTtl}`);
         }
       } else if (backend === 'codex') {
+        if (!['section', 'archive', 'ephemeral', 'normal'].includes(p.historyMode)) errors.push('Invalid platforms.codex.historyMode.');
+        if (typeof p.historySectionName !== 'string' || !p.historySectionName.trim() ||
+            Array.from(p.historySectionName.trim()).length > 64 || /[\x00-\x1f\x7f]/.test(p.historySectionName)) {
+          errors.push('Invalid platforms.codex.historySectionName.');
+        }
         if (typeof p.disablePlugins !== 'boolean' || typeof p.disableMultiAgentV2 !== 'boolean' || typeof p.experimentalAppServer !== 'boolean') {
           errors.push('platforms.codex boolean flags must be booleans.');
         }
@@ -600,7 +611,13 @@ export function resolveEffectivePermission({
   };
 }
 
-export function resolveModelAndEffort({ backend, requestedModel = null, requestedEffort = null, settings }) {
+export function compatibleEffort(backend, model, effort, catalog) {
+  const id = backend === 'claude' ? String(model).replace(CLAUDE_WINDOW_SUFFIX, '') : model;
+  const target = catalog?.find?.(entry => entry.id === id) ?? MODEL_CATALOG[backend]?.find(entry => entry.id === id);
+  return target?.efforts && !target.efforts.includes(effort) ? '' : effort;
+}
+
+export function resolveModelAndEffort({ backend, requestedModel = null, requestedEffort = null, settings, catalog }) {
   const platformCfg = settings.platforms[backend];
   const allowOverride = settings.global.allowCallerModelOverride !== false;
   const overridden = {};
@@ -615,7 +632,7 @@ export function resolveModelAndEffort({ backend, requestedModel = null, requeste
   }
 
   let effort = platformCfg.defaultEffort || '';
-  if (requestedEffort) {
+  if (requestedEffort != null) {
     if (allowOverride) {
       effort = requestedEffort;
     } else if (requestedEffort !== effort) {
@@ -625,7 +642,7 @@ export function resolveModelAndEffort({ backend, requestedModel = null, requeste
 
   return {
     model,
-    effort,
+    effort: compatibleEffort(backend, model, effort, catalog),
     overridden: Object.keys(overridden).length > 0 ? overridden : null
   };
 }
@@ -714,8 +731,16 @@ export class SettingsStore {
       for (const backend of ACTIVE_BACKENDS) {
         if (!Object.hasOwn(raw.platforms[backend] || {}, 'permissionCeiling')) merged.platforms[backend].permissionCeiling = LEGACY_PERMISSION_CEILING;
       }
-      const gemini = raw.platforms['gemini-desktop'];
-      if (gemini && !Object.hasOwn(gemini, 'folderAccess')) Object.assign(merged.platforms['gemini-desktop'], this._keptFolderAccess());
+      const rawGemini = raw.platforms['gemini-desktop'];
+      if (!Object.hasOwn(rawGemini ?? {}, 'folderAccess')) {
+        // Older installs connected the workspace by default. Persist only on the next save.
+        const kept = this._keptFolderAccess();
+        const gemini = merged.platforms['gemini-desktop'];
+        gemini.folderAccess = kept.folderAccess ?? 'workspace';
+        if (!Object.hasOwn(rawGemini ?? {}, 'folderAccessReadOnly')) {
+          gemini.folderAccessReadOnly = kept.folderAccessReadOnly ?? false;
+        }
+      }
       const rawUpdates = raw.global?.updates;
       if (rawUpdates === undefined) {
         merged.global.updates = { ...defaults.global.updates };

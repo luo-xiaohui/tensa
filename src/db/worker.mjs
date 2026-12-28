@@ -1,3 +1,7 @@
+import { handoffStorage } from './handoff.mjs';
+import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
+import { verificationStorage, publicOverrides } from './verification.mjs';
+import { VERIFICATION_SUMMARY_EVENT_ID } from '../shared/verification-contract.mjs';
 import { steerStorage, guardSteerItem } from './steer.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, openSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
@@ -10,9 +14,14 @@ import { STATUS_PHASES, statusPhaseForRunStatus } from '../shared/status-phase.m
 import { redactText } from '../shared/redact.mjs';
 import { CURRENT_SCHEMA_VERSION, PROMPT_FULL_MAX_CHARS, runMigrations } from './schema.mjs';
 
+const ordinaryEvent = row => row.type !== 'compact_boundary' && !row.item_id.startsWith('compact_boundary:') && !isReservedSystemEvent({ id: row.item_id, type: row.type });
 const LIVE_RUN_STATUS_SQL = "'queued', 'starting', 'running', 'cancelling'";
 const ACTIVE_RUN_STATUS_SQL = `${LIVE_RUN_STATUS_SQL}, 'cancel_unconfirmed'`;
 const STALE_TERMINAL_STATUS_RE = /^(?:正在中止|正在停止|等待并发|正在启动)/;
+
+function storedPhase(phase, status) {
+  return phase === 'compacting' ? statusPhaseForRunStatus(status, phase) : phase;
+}
 
 function resolveStoredStatusLine(payloadJson, runStatus) {
   let text = '', phase = '';
@@ -23,6 +32,11 @@ function resolveStoredStatusLine(payloadJson, runStatus) {
       phase = typeof parsed?.phase === 'string' ? parsed.phase : '';
     } catch {}
   }
+  if (runStatus === 'cancelled') return '已取消';
+  if (runStatus !== 'running' && runStatus !== 'starting' && (phase === 'compacting' || text.includes('正在整理上下文'))) {
+    return runStatus === 'completed' ? '已完成' : runStatus === 'interrupted' ? '已停止' : '';
+  }
+  if (phase === 'verifying' && TERMINAL_RUN_STATUSES.has(runStatus)) text = '';
   if (runStatus === 'interrupted') {
     if (!text || phase === 'cancelling' || phase === 'running' || phase === 'queued' || STALE_TERMINAL_STATUS_RE.test(text)) {
       return '已停止';
@@ -228,7 +242,7 @@ function inferUsageSource({ usageSource, costUsd, inputTokens, cacheReadTokens, 
   return total > 0 ? 'derived' : '';
 }
 
-function serializeLastUsage(lastUsage) {
+function serializeLastUsage(lastUsage, limit = LAST_USAGE_JSON_MAX_CHARS) {
   if (lastUsage == null || lastUsage === '') return '';
   let raw = '';
   if (typeof lastUsage === 'string') {
@@ -241,7 +255,7 @@ function serializeLastUsage(lastUsage) {
     }
   }
   if (!raw) return '';
-  if (raw.length <= LAST_USAGE_JSON_MAX_CHARS) return raw;
+  if (raw.length <= limit) return raw;
   if (typeof lastUsage === 'object' && !Array.isArray(lastUsage)) {
     const compact = {};
     for (const [k, v] of Object.entries(lastUsage)) {
@@ -251,10 +265,29 @@ function serializeLastUsage(lastUsage) {
     }
     try {
       const compactJson = JSON.stringify(compact);
-      if (compactJson.length <= LAST_USAGE_JSON_MAX_CHARS) return compactJson;
+      if (compactJson.length <= limit) return compactJson;
     } catch {}
   }
-  return JSON.stringify({ truncated: true, preview: raw.slice(0, LAST_USAGE_JSON_MAX_CHARS - 48) });
+  const preview = JSON.stringify({ truncated: true, preview: raw.slice(0, limit - 48) });
+  return preview.length <= limit ? preview : JSON.stringify({ truncated: true });
+}
+
+// v8 stores the optional provenance beside the last sample. Keep legacy JSON
+// readable and expose only the original sample to lastUsage consumers.
+const WINDOW_SOURCES = new Set(['observed', 'persisted', 'family-table', 'fallback']);
+function usageSnapshot(raw) {
+  const value = parseLastUsage(raw);
+  return (WINDOW_SOURCES.has(value?._windowSource) || value?._contextCleared === true) && Object.hasOwn(value, 'sample')
+    ? { windowSource: value._windowSource, contextCleared: value._contextCleared, lastUsage: value.sample }
+    : { lastUsage: value };
+}
+
+function serializeSnapshot(lastUsage, windowSource, contextCleared) {
+  if (!contextCleared && !WINDOW_SOURCES.has(windowSource)) return serializeLastUsage(lastUsage);
+  const meta = contextCleared ? { _contextCleared: true } : { _windowSource: windowSource };
+  const limit = LAST_USAGE_JSON_MAX_CHARS - JSON.stringify({ ...meta, sample: null }).length;
+  const sample = parseLastUsage(serializeLastUsage(lastUsage, limit));
+  return JSON.stringify({ ...meta, sample });
 }
 
 function parseLastUsage(raw) {
@@ -280,18 +313,57 @@ function roundUsd(value) {
   return Number((Number(value) || 0).toFixed(6));
 }
 
+function sessionCompactCounts(sessionIds) {
+  if (!sessionIds.length) return new Map();
+  // Keep the page outermost so even a single-session lookup only visits its runs.
+  const rows = stmt(`
+    SELECT r.session_id, COUNT(DISTINCT CASE
+      WHEN e.item_id LIKE 'compact_boundary:uuid:%' THEN e.item_id
+      ELSE e.run_id || ':' || e.item_id END) AS n
+    FROM json_each(?) page
+    CROSS JOIN runs r ON r.session_id = page.value
+    CROSS JOIN events e ON e.run_id = r.run_id
+    WHERE e.item_id >= 'compact_boundary:' AND e.item_id < 'compact_boundary;'
+    GROUP BY r.session_id
+  `).all(JSON.stringify(sessionIds));
+  return new Map(rows.map(row => [row.session_id, row.n]));
+}
+
+function contextSummary(tokens, window, limit, source, backend, count, windowSource) {
+  const pos = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0;
+  const used = tokens != null && Number.isFinite(tokens) && tokens >= 0 ? tokens : null;
+  const max = pos(window);
+  const compact = pos(limit);
+  const effMax = compact && max ? Math.min(compact, max) : max || compact;
+  return {
+    usedTokens: used,
+    maxTokens: max,
+    ...(max && windowSource ? { windowSource } : {}),
+    compactWindow: compact || null,
+    compactSource: source || 'none',
+    compactEnabled: source === 'disabled' ? false : backend === 'claude' || compact > 0 ? true : null,
+    compactCount: Math.floor(pos(count)),
+    effectiveMaxTokens: effMax || null,
+    usedPercent: used != null && max > 0 ? Number(Math.min(100, (used / max) * 100).toFixed(1)) : null
+  };
+}
+
 function normalizeUsageRow(row) {
   if (!row) return null;
-  const lastUsage = parseLastUsage(row.last_usage_json);
+  const { lastUsage, windowSource, contextCleared } = usageSnapshot(row.last_usage_json);
   return {
     runId: row.run_id,
     sessionId: row.session_id,
     backend: row.backend,
     model: row.model,
+    ...(contextCleared && { contextCleared: true }),
     contextTokens: row.context_tokens,
     contextWindow: row.context_window,
+    ...(windowSource ? { windowSource } : {}),
     compactWindow: row.compact_window,
     compactSource: row.compact_source,
+    compactEnabled: row.compact_source === 'disabled' ? false
+      : row.backend === 'claude' || row.compact_window > 0 ? true : null,
     inputTokens: row.input_tokens,
     cacheReadTokens: row.cache_read_tokens,
     cacheCreateTokens: row.cache_create_tokens,
@@ -352,6 +424,7 @@ function queueSnapshot(sessionId) {
   const queuedFollowUps = stmt(`SELECT * FROM queued_follow_up_items WHERE session_id = ? ${queueOrder}`).all(sessionId)
     .map(r => ({
       itemId: r.item_id, commandId: r.command_id, revision: r.revision, text: r.prompt,
+      ...queuedRoute(r.request_digest),
       permission: r.permission, mode: r.mode, notifyParent: Boolean(r.notify_parent),
       ...(JSON.parse(r.error_json || 'null')?.code === 'steer-sending'
         ? { dispatching: true, error: null } : { error: JSON.parse(r.error_json || 'null') }), position: r.position, createdAt: r.created_at, updatedAt: r.updated_at
@@ -431,27 +504,37 @@ function legacyFollowUpDigest(prompt, permission = '', notifyParent) {
   return createHash('sha256').update(JSON.stringify([prompt, permission, notifyParent !== false])).digest('hex');
 }
 
-function followUpDigest(prompt, permission = '', notifyParent, expectedRunId = null, fallback = null) {
+// v8: keep the route with the original command digest across edits, restarts and retries.
+// Unrouted requests retain their original hex digest and legacy matching rules.
+function queuedRoute(value) {
+  if (!value?.startsWith('{')) return {};
+  const { digest, ...modelChange } = JSON.parse(value);
+  return { modelChange };
+}
+
+function followUpDigest(prompt, permission = '', notifyParent, expectedRunId = null, fallback = null, route = null) {
+  if (route) return JSON.stringify({ digest: followUpDigest(prompt, permission, notifyParent, expectedRunId, fallback),
+    model: route.model, effort: route.effort });
   return createHash('sha256')
     .update(JSON.stringify([prompt, permission, notifyParent !== false, expectedRunId ?? null, fallback ?? null]))
     .digest('hex');
 }
 
-function digestMatchesFollowUp(storedDigest, prompt, permission, notifyParent, expectedRunId = null, fallback = null) {
-  const expected = followUpDigest(prompt, permission, notifyParent, expectedRunId ?? null, fallback ?? null);
+function digestMatchesFollowUp(storedDigest, prompt, permission, notifyParent, expectedRunId = null, fallback = null, route = null) {
+  const expected = followUpDigest(prompt, permission, notifyParent, expectedRunId ?? null, fallback ?? null, route);
   if (storedDigest === expected) return true;
-  if (expectedRunId == null && fallback == null) {
+  if (!route && expectedRunId == null && fallback == null) {
     return storedDigest === legacyFollowUpDigest(prompt, permission, notifyParent);
   }
   return false;
 }
 
-function queuedCommand({ sessionId, commandId, prompt, permission, notifyParent, expectedRunId = null, fallback = null }) {
+function queuedCommand({ sessionId, commandId, prompt, permission, notifyParent, expectedRunId = null, fallback = null, route = null }) {
   if (!commandId) return null;
   const receipt = stmt('SELECT request_digest, run_id FROM follow_up_receipts WHERE session_id=? AND command_id=?')
     .get(sessionId, commandId);
   if (receipt) {
-    if (!digestMatchesFollowUp(receipt.request_digest, prompt, permission, notifyParent, expectedRunId, fallback)) {
+    if (!digestMatchesFollowUp(receipt.request_digest, prompt, permission, notifyParent, expectedRunId, fallback, route)) {
       queueError('idempotency-conflict', 'Command has different content.');
     }
     return { commandId, runId: receipt.run_id, deduplicated: true };
@@ -466,7 +549,7 @@ function queuedCommand({ sessionId, commandId, prompt, permission, notifyParent,
   }
   const original = dispatchPrompts.get(existing.item_id);
   const matches = existing.request_digest
-    ? digestMatchesFollowUp(existing.request_digest, prompt, permission, notifyParent, expectedRunId, fallback)
+    ? digestMatchesFollowUp(existing.request_digest, prompt, permission, notifyParent, expectedRunId, fallback, route)
     : (original !== undefined ? original === prompt : existing.prompt === redactText(prompt));
   if (!matches) {
     queueError('idempotency-conflict', 'This command already has a different prompt.');
@@ -474,11 +557,11 @@ function queuedCommand({ sessionId, commandId, prompt, permission, notifyParent,
   return { ...queueResult(sessionId, existing.item_id), deduplicated: true };
 }
 
-function putFollowUp({ sessionId, prompt, revision = randomUUID(), commandId = '', permission = '',
+function putFollowUp({ sessionId, route = null, prompt, revision = randomUUID(), commandId = '', permission = '',
   mode = 'queue', notifyParent, expectedRunId, fallback = null, promoteFront = false, itemId = '', expectedRevision, fromRunId = '' }, promote) {
   const result = transaction(() => {
     if (prompt && commandId) {
-      const existing = queuedCommand({ sessionId, commandId, prompt, permission, notifyParent, expectedRunId: expectedRunId ?? null, fallback: fallback ?? null });
+      const existing = queuedCommand({ sessionId, route, commandId, prompt, permission, notifyParent, expectedRunId: expectedRunId ?? null, fallback: fallback ?? null });
       if (existing) return existing;
     }
     const session = stmt('SELECT status FROM sessions WHERE session_id = ?').get(sessionId);
@@ -511,7 +594,7 @@ function putFollowUp({ sessionId, prompt, revision = randomUUID(), commandId = '
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(itemId, sessionId, commandId, steer ? bounds.first - 1 : bounds.last + 1, revision,
           safe, Number(safe !== prompt), permission, steer ? 'steer' : 'queue', Number(notifyParent !== false), now, now,
-          commandId ? followUpDigest(prompt, permission, notifyParent, expectedRunId ?? null, fallback ?? null) : '');
+          commandId || route ? followUpDigest(prompt, permission, notifyParent, expectedRunId ?? null, fallback ?? null, route) : '');
     }
     const queued = queueResult(sessionId, itemId);
     if (steer) {
@@ -545,6 +628,12 @@ function wakeBatch(r) {
   };
 }
 
+function restoredWakeTransfer(fromRunId, toRunId) {
+  const batches = stmt(`SELECT * FROM wake_batches WHERE state='armed'
+    AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value=?)`).all(toRunId);
+  return { wakeTransferFromRunId: fromRunId, reboundWakeBatches: batches.map(wakeBatch) };
+}
+
 function transferWake(sessionId, fromRunId, toRunId, kind, commandId, now) {
   stmt(`INSERT INTO run_links(from_run_id, to_run_id, session_id, kind, command_id, created_at)
     VALUES (?, ?, ?, ?, ?, ?)`).run(fromRunId, toRunId, sessionId, kind, commandId, now);
@@ -572,6 +661,10 @@ const gcSources = [
       ${table === 'idempotency_keys'
         ? 'item.created_at < ? AND (r.run_id IS NULL OR r.ended_at IS NOT NULL)'
         : 'r.ended_at < ?'}
+      ${table === 'events' ? `AND item.item_id NOT IN ('${VERIFICATION_SUMMARY_EVENT_ID}',
+        'tensa:handoff:v1:summary','tensa:handoff:v1:snapshot','tensa:handoff:v1:origin','tensa:handoff:v1:lineage')
+        AND NOT (item.item_id >= 'compact_boundary:' AND item.item_id < 'compact_boundary;')
+        AND item.item_id NOT LIKE 'tensa:handoff:v1:changes:%'` : ''}
       AND (r.run_id IS NULL OR r.status NOT IN (${ACTIVE_RUN_STATUS_SQL})) AS expired
     FROM ${table} item
     LEFT JOIN runs r ON r.run_id = item.run_id
@@ -826,7 +919,40 @@ function pauseStoppedFollowUps(sessionId, now) {
     .run(JSON.stringify({ code: 'stopped-by-user', message: '已随停止操作暂停，点「继续」恢复排队。' }), now, sessionId).changes;
 }
 
+function writeOutput(runId, safeText) {
+  const byteLen = Buffer.byteLength(safeText, 'utf8');
+  // Slice preview cleanly without breaking surrogate pairs
+  let inlineText = safeText;
+  if (byteLen > LIMITS.INLINE_OUTPUT_BYTES) {
+    let cut = Math.min(safeText.length, 16_384);
+    if (cut > 0 && cut < safeText.length) {
+      const c = safeText.charCodeAt(cut - 1);
+      if (c >= 0xD800 && c <= 0xDBFF) cut += 1;
+    }
+    inlineText = safeText.slice(0, cut);
+  }
+
+  stmt("UPDATE runs SET final_text=?, output_bytes=?, output_state='full' WHERE run_id=?")
+    .run(inlineText, byteLen, runId);
+  stmt('DELETE FROM output_chunks WHERE run_id = ?').run(runId);
+  if (byteLen > LIMITS.INLINE_OUTPUT_BYTES) {
+    const chunks = splitUnicodeSafeChunks(safeText, 32_768);
+    const ins = stmt('INSERT INTO output_chunks(run_id, chunk_index, byte_offset, char_length, text) VALUES (?, ?, ?, ?, ?)');
+    for (const ch of chunks) {
+      // Store exact UTF-16 charOffset + exact UTF-16 char_length (NOT SQLite code-point LENGTH()!)
+      ins.run(runId, ch.index, ch.charOffset, ch.text.length, ch.text);
+    }
+  }
+  return byteLen;
+}
+
+const verificationStore = verificationStorage({ stmt, transaction, writeOutput });
+const handoffStore = handoffStorage({ stmt });
 const handlers = {
+  readGoalSource: handoffStore.readGoalSource,
+  readSessionOrigin: handoffStore.readSessionOrigin,
+  readHandoff: handoffStore.readHandoff,
+  ...verificationStore.methods,
   getMigrationMeta() { return migrationMeta; },
   ...deliveries.methods,
   health() {
@@ -835,10 +961,13 @@ const handlers = {
     return { ok: true, sqliteVersion: ver.v, schemaVersion: uv.user_version };
   },
 
-  ownsTargets({ ownerKey, sessionId, runIds }) {
+  ownsTargets({ ownerKey, sessionId, runIds = [], requireRunInSession = false }) {
     if (sessionId && !stmt('SELECT 1 FROM sessions WHERE session_id = ? AND owner_key = ?').get(sessionId, ownerKey)) return false;
-    const lookup = stmt('SELECT 1 FROM runs r JOIN sessions s ON s.session_id = r.session_id WHERE r.run_id = ? AND s.owner_key = ?');
-    return runIds.every(id => typeof id === 'string' && !!lookup.get(id, ownerKey));
+    const lookup = stmt('SELECT r.session_id FROM runs r JOIN sessions s ON s.session_id = r.session_id WHERE r.run_id = ? AND s.owner_key = ?');
+    return runIds.every(id => {
+      const row = typeof id === 'string' && lookup.get(id, ownerKey);
+      return !!row && (!requireRunInSession || !sessionId || row.session_id === sessionId);
+    });
   },
 
   getIdempotencyKey(params) {
@@ -847,17 +976,45 @@ const handlers = {
 
   getQueuedFollowUp({ sessionId, readyOnly = false }) {
     if (readyOnly) {
-      const row = stmt(`SELECT item_id, revision, prompt, requires_original, permission, notify_parent FROM queued_follow_up_items
+      const row = stmt(`SELECT item_id, revision, prompt, requires_original, permission, notify_parent, request_digest FROM queued_follow_up_items
         WHERE session_id = ? AND error_json IS NULL ${queueOrder} LIMIT 1`).get(sessionId);
       if (row?.requires_original && !dispatchPrompts.has(row.item_id)) {
         return { itemId: row.item_id, revision: row.revision, requiresOriginal: true };
       }
-      return row && { itemId: row.item_id, revision: row.revision, permission: row.permission,
+      return row && { ...queuedRoute(row.request_digest), itemId: row.item_id, revision: row.revision, permission: row.permission,
         notifyParent: Boolean(row.notify_parent), text: dispatchPrompts.get(row.item_id) ?? row.prompt };
     }
     const snapshot = queueSnapshot(sessionId);
     const head = snapshot.queuedFollowUp;
     return { ...snapshot, ...head, ...(head ? { text: dispatchPrompts.get(head.itemId) ?? head.text } : {}) };
+  },
+
+  getWatchRows({ runIds }) {
+    const query = stmt(`SELECT r.run_id AS runId, r.session_id AS sessionId, r.backend, r.status,
+      r.ended_at AS endedAt, s.owner_key AS ownerKey, s.conversation_id AS conversationId
+      FROM runs r JOIN sessions s ON s.session_id = r.session_id WHERE r.run_id = ?`);
+    return runIds.map(id => query.get(id)).filter(Boolean);
+  },
+
+  recentTerminalConversations({ ownerKey, sinceMs }) {
+    const statuses = [...TERMINAL_RUN_STATUSES];
+    return stmt(`SELECT DISTINCT s.conversation_id AS conversationId
+      FROM runs r JOIN sessions s ON s.session_id = r.session_id
+      WHERE s.owner_key = ? AND r.ended_at >= ?
+      AND r.status IN (${statuses.map(() => '?').join(',')})`)
+      .all(ownerKey, sinceMs, ...statuses);
+  },
+
+  listTerminalRunsForConversation({ ownerKey, conversationId, sinceMs, limit = 256 }) {
+    const statuses = [...TERMINAL_RUN_STATUSES];
+    return stmt(`SELECT r.run_id AS runId, r.status, r.ended_at AS endedAt
+      FROM sessions s INDEXED BY idx_sessions_conv JOIN runs r ON r.session_id = s.session_id
+      WHERE s.owner_key = ? AND s.conversation_id = ? AND r.ended_at >= ?
+      AND r.status IN (${statuses.map(() => '?').join(',')})
+      AND NOT EXISTS (SELECT 1 FROM session_wake_holds h WHERE h.from_run_id = r.run_id)
+      AND NOT EXISTS (SELECT 1 FROM run_links l WHERE l.from_run_id = r.run_id)
+      ORDER BY r.ended_at DESC, r.run_id DESC LIMIT ?`)
+      .all(ownerKey, conversationId, sinceMs, ...statuses, Math.max(1, Math.trunc(limit)));
   },
 
   resolveWaitRuns({ runIds }) {
@@ -891,6 +1048,13 @@ const handlers = {
         : stmt('DELETE FROM session_wake_holds WHERE session_id = ? RETURNING from_run_id').get(sid);
       return { releasedWakeFromRunId: row?.from_run_id || '' };
     });
+  },
+
+  activeCodexThreads() {
+    return stmt(`SELECT DISTINCT backend_session_id AS id FROM sessions s WHERE s.backend='codex'
+      AND s.backend_session_id!='' AND (s.status IN ('running','queued','cancel_unconfirmed')
+      OR EXISTS (SELECT 1 FROM runs r WHERE r.session_id=s.session_id AND r.status IN (${ACTIVE_RUN_STATUS_SQL}))
+      OR EXISTS (SELECT 1 FROM queued_follow_up_items q WHERE q.session_id=s.session_id))`).all().map(row => row.id);
   },
 
   countWaiting({ exceptSession = '' }) {
@@ -988,6 +1152,8 @@ const handlers = {
     linkKind = '',
     commandId = '',
     worktree = null,
+    origin = null,
+    lineage = null,
     isResume = false,
     forkParentSessionId = '',
     quotaRetry = null
@@ -995,6 +1161,7 @@ const handlers = {
     const now = Date.now();
     db.exec('BEGIN IMMEDIATE');
     try {
+      if (run.overridden) run.overridden = publicOverrides(JSON.stringify(run.overridden));
       if (idempotencyKey) {
         const dup = findIdempotentRequest({
           operation: idempotencyOperation, key: idempotencyKey, requestDigest: idempotencyRequestDigest
@@ -1034,7 +1201,7 @@ const handlers = {
                 effectivePermission: existingReceipt.target_permission || run.permission,
                 ...(existingReceipt.target_worktree_path ? { worktreePath: existingReceipt.target_worktree_path } : {}),
                 ...(existingReceipt.target_clamped_from ? { clampedFrom: existingReceipt.target_clamped_from } : {}),
-                ...(existingReceipt.target_overridden_json ? { overridden: JSON.parse(existingReceipt.target_overridden_json) } : {})
+                ...(existingReceipt.target_overridden_json ? { overridden: publicOverrides(existingReceipt.target_overridden_json) } : {})
               }
             };
           }
@@ -1176,13 +1343,27 @@ const handlers = {
         requiresOriginal,
         run.permission,
         run.clampedFrom || null,
-        run.overridden ? JSON.stringify(run.overridden) : null,
+        JSON.stringify({ ...run.overridden, _route: { model: session.model || '', effort: session.effort || '' } }),
         run.hasImages ? 1 : 0,
         run.settingsVersion || 1,
         now,
         now
       );
 
+      if (origin) {
+        const src = stmt(`SELECT r.run_id FROM runs r JOIN sessions s ON s.session_id=r.session_id
+          WHERE r.session_id=? AND r.run_id=? AND s.turn_count=r.turn AND s.status!='archived'
+          AND NOT EXISTS (SELECT 1 FROM queued_follow_up_items WHERE session_id=s.session_id)
+          AND NOT EXISTS (SELECT 1 FROM runs WHERE session_id=s.session_id AND status IN (${ACTIVE_RUN_STATUS_SQL}))`)
+          .get(origin.sourceSessionId, origin.sourceRunId);
+        if (!src) throw Object.assign(new Error('Source changed'), { code: 'handoff-source-busy' });
+        const targetManifestHash = worktree?.targetManifestHash;
+        if (worktree?.copiedDependencies?.length && !/^[a-f0-9]{64}$/.test(targetManifestHash))
+          throw Object.assign(new Error('Missing dependency evidence'), { code: 'handoff-evidence-incomplete' });
+        handoffStore.origin(run.runId, targetManifestHash ? { ...origin, targetManifestHash } : origin);
+      }
+      if (lineage && !origin && !isResume) handoffStore.lineage(run.runId, lineage);
+      if (run.verificationPlan) verificationStore.planRun(run.runId, run.verificationPlan, run.status);
       if (worktree) {
         db.prepare(`
           INSERT OR REPLACE INTO worktrees (
@@ -1286,32 +1467,42 @@ const handlers = {
   },
 
   recordProcessLaunch({ runId, pid, pgid, procStartTime, status = 'running' }) {
-    stmt(`
-      UPDATE runs SET pid = ?, pgid = ?, proc_start_time = ?, status = ?
-      WHERE run_id = ? AND status IN ('queued', 'running', 'cancelling')
-    `).run(pid ?? null, pgid ?? null, procStartTime || '', status, runId);
-    return { ok: true };
+    return transaction(() => {
+      if (!verificationStore.agentLaunch(runId, status)) return { ok: false };
+      stmt(`
+        UPDATE runs SET pid = ?, pgid = ?, proc_start_time = ?, status = ?
+        WHERE run_id = ? AND status IN ('queued', 'running', 'cancelling')
+      `).run(pid ?? null, pgid ?? null, procStartTime || '', status, runId);
+      return { ok: true };
+    });
   },
 
-  updateSessionBackendId({ sessionId, backendSessionId, model, freezeModel = false, expectedRunId = '' }) {
-    stmt(`
+  updateSessionBackendId({ sessionId, backendSessionId, model, effort, freezeModel = false, expectedRunId = '' }) {
+    const promotedModel = effort !== undefined && expectedRunId ? model : model || null;
+    const update = stmt(`
       UPDATE sessions
       SET backend_session_id = CASE
             WHEN COALESCE(backend_session_id, '') = '' OR backend_session_id = ?
             THEN COALESCE(NULLIF(?, ''), backend_session_id) ELSE backend_session_id END,
-          model = COALESCE(NULLIF(?, ''), model),
+          model = COALESCE(?, model), effort = COALESCE(?, effort),
           start_fingerprint_json = CASE WHEN ? AND backend = 'agy' AND turn_count = 1
             THEN json_set(start_fingerprint_json, '$.model', ?) ELSE start_fingerprint_json END,
           updated_at = ?
       WHERE session_id = ?
-      AND (? = '' OR turn_count = (SELECT turn FROM runs WHERE run_id = ? AND session_id = sessions.session_id))
-    `).run(backendSessionId || '', backendSessionId || '', model || '', Number(Boolean(freezeModel && model)),
+      AND (? = '' OR turn_count = (SELECT turn FROM runs WHERE run_id = ? AND session_id = sessions.session_id
+        AND status IN (${LIVE_RUN_STATUS_SQL})))
+    `).run(backendSessionId || '', backendSessionId || '', promotedModel, effort ?? null, Number(Boolean(freezeModel && model)),
       model || '', Date.now(), sessionId, expectedRunId, expectedRunId);
+    if (update.changes && model && expectedRunId) stmt("UPDATE runs SET overridden_json = json_set(COALESCE(overridden_json, '{}'), '$._route.model', ?) WHERE run_id = ? AND session_id = ?")
+      .run(model, expectedRunId, sessionId);
     return { ok: true };
   },
 
   upsertEventsBatch({ items }) {
     if (!Array.isArray(items) || items.length === 0) return { count: 0 };
+    if (items.some(ev => isReservedSystemEvent(ev) || isReservedSystemEvent(ev.itemId) || !Number.isSafeInteger(ev.seq) || ev.seq < 0 ||
+        (ev.updatedSeq !== undefined && (!Number.isSafeInteger(ev.updatedSeq) || ev.updatedSeq < 0))))
+      throw Object.assign(new Error('Reserved verification event'), { code: 'reserved-verification-event' });
     const now = Date.now();
     const insertEvent = stmt(`
       INSERT INTO events (run_id, item_id, seq, updated_seq, type, status, payload_json, created_at, updated_at)
@@ -1372,7 +1563,7 @@ const handlers = {
 
   upsertUsage({
     runId, sessionId, backend, model,
-    contextTokens, contextWindow, compactWindow, compactSource,
+    contextTokens, contextWindow, windowSource, compactWindow, compactSource,
     inputTokens, cacheReadTokens, cacheCreateTokens, outputTokens,
     cacheTtl, costUsd, speedTps, thinkingTokens,
     usageSource, lastUsage, updatedAt
@@ -1388,7 +1579,26 @@ const handlers = {
       outputTokens,
       thinkingTokens
     });
-    const serializedLastUsage = serializeLastUsage(lastUsage);
+    const supplied = typeof compactSource === 'string' ? compactSource.trim() : '';
+    const source = compactWindow > 0 && (!supplied || supplied === 'none') ? 'configured' : supplied;
+    // Partial updates (e.g. speed only) preserve the sample and its window independently.
+    const hasSample = lastUsage != null && lastUsage !== '';
+    const hasWindow = contextWindow !== undefined;
+    const hasTokens = contextTokens !== undefined;
+    const updateSnapshot = hasWindow || hasTokens || hasSample;
+    let serializedLastUsage = '';
+    if (updateSnapshot) {
+      // v8 has nullable columns for both missing and explicitly cleared samples.
+      // Mark an explicit reset so an older turn cannot resurface after a speed update.
+      const previous = hasWindow && hasSample && contextWindow > 0 ? null
+        : stmt('SELECT context_tokens, context_window, last_usage_json FROM usage_metrics WHERE run_id = ?').get(runId);
+      const snapshot = usageSnapshot(previous?.last_usage_json);
+      const tokens = hasTokens ? contextTokens : previous?.context_tokens;
+      const capacity = hasWindow ? contextWindow : previous?.context_window;
+      const cleared = tokens == null && capacity == null && (hasTokens || hasWindow || snapshot.contextCleared);
+      serializedLastUsage = serializeSnapshot(hasSample ? lastUsage : snapshot.lastUsage,
+        hasWindow ? (capacity > 0 ? windowSource : null) : snapshot.windowSource, cleared);
+    }
     const ts = updatedAt != null && Number.isFinite(Number(updatedAt)) ? Math.floor(Number(updatedAt)) : Date.now();
     stmt(`
       INSERT INTO usage_metrics (
@@ -1397,13 +1607,13 @@ const handlers = {
         input_tokens, cache_read_tokens, cache_create_tokens, output_tokens,
         cache_ttl, cost_usd, speed_tps, thinking_tokens,
         usage_source, last_usage_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'none'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id) DO UPDATE SET
         model = COALESCE(NULLIF(excluded.model, ''), usage_metrics.model),
-        context_tokens = COALESCE(excluded.context_tokens, usage_metrics.context_tokens),
-        context_window = COALESCE(excluded.context_window, usage_metrics.context_window),
-        compact_window = COALESCE(excluded.compact_window, usage_metrics.compact_window),
-        compact_source = COALESCE(NULLIF(excluded.compact_source, ''), usage_metrics.compact_source),
+        context_tokens = CASE WHEN ? THEN excluded.context_tokens ELSE usage_metrics.context_tokens END,
+        context_window = CASE WHEN ? THEN excluded.context_window ELSE usage_metrics.context_window END,
+        compact_window = CASE WHEN ? THEN excluded.compact_window ELSE usage_metrics.compact_window END,
+        compact_source = COALESCE(NULLIF(?, ''), usage_metrics.compact_source),
         input_tokens = excluded.input_tokens,
         cache_read_tokens = excluded.cache_read_tokens,
         cache_create_tokens = excluded.cache_create_tokens,
@@ -1413,35 +1623,26 @@ const handlers = {
         cost_usd = COALESCE(excluded.cost_usd, usage_metrics.cost_usd),
         speed_tps = CASE WHEN ? THEN excluded.speed_tps ELSE usage_metrics.speed_tps END,
         usage_source = COALESCE(NULLIF(excluded.usage_source, ''), usage_metrics.usage_source),
-        last_usage_json = COALESCE(NULLIF(excluded.last_usage_json, ''), usage_metrics.last_usage_json),
+        last_usage_json = CASE WHEN ? THEN excluded.last_usage_json ELSE usage_metrics.last_usage_json END,
         updated_at = excluded.updated_at
     `).run(
       runId, sessionId, backend, model || '',
-      contextTokens ?? null, contextWindow ?? null, compactWindow ?? null, compactSource || 'none',
+      contextTokens ?? null, contextWindow ?? null,
+      source === 'disabled' || source === 'none' ? null : compactWindow ?? null, source,
       inputTokens || 0, cacheReadTokens || 0, cacheCreateTokens || 0, outputTokens || 0,
       cacheTtl || '', cost, speed, thinkingTokens ?? null,
-      resolvedSource, serializedLastUsage, ts,
-      Number(speedTps === null || speed !== null)
+      resolvedSource, serializedLastUsage, ts, Number(hasTokens), Number(hasWindow),
+      Number(compactWindow !== undefined || source === 'disabled' || source === 'none'), source,
+      Number(speedTps === null || speed !== null), Number(updateSnapshot)
     );
     return { ok: true };
   },
 
   finalizeRun({ runId, sessionId, status, finalText = '', errorCode = null, errorMessage = null,
-    toolsMeta = '', preserveOutput = false, expectedStatus, expectedBackend = '', pauseFollowUps = false, stopQueue = false }) {
+    handoff, verification, toolsMeta = '', preserveOutput = false, expectedStatus, expectedBackend = '', pauseFollowUps = false, stopQueue = false }) {
     const now = Date.now();
     const safeText = redactText(finalText || '');
-    const byteLen = Buffer.byteLength(safeText, 'utf8');
-    // Slice preview cleanly without breaking surrogate pairs
-    let inlineText = safeText;
-    if (byteLen > LIMITS.INLINE_OUTPUT_BYTES) {
-      let cut = Math.min(safeText.length, 16_384);
-      if (cut > 0 && cut < safeText.length) {
-        const c = safeText.charCodeAt(cut - 1);
-        if (c >= 0xD800 && c <= 0xDBFF) cut += 1;
-      }
-      inlineText = safeText.slice(0, cut);
-    }
-
+    let byteLen = 0;
     db.exec('BEGIN IMMEDIATE');
     try {
       if (!expectedStatus && status === 'cancel_unconfirmed' &&
@@ -1475,6 +1676,31 @@ const handlers = {
           }
         }
       }
+      const prior = stmt('SELECT status FROM runs WHERE run_id=? AND session_id=?').get(runId, sessionId);
+      const replay = prior && TERMINAL_RUN_STATUSES.has(prior.status) && prior.status !== 'cancel_unconfirmed';
+      const transition = replay ? { replay: true } : verificationStore.finish(runId, status, verification, errorCode);
+      if (transition?.replay) {
+        // A committed write may have lost its reply. Never touch output or a newer queue twice.
+        const held = stmt('SELECT 1 FROM session_wake_holds WHERE from_run_id=?').get(runId);
+        const saved = stmt('SELECT status,error_code AS errorCode FROM runs WHERE run_id=?').get(runId);
+        const next = !held && stmt(`SELECT to_run_id FROM run_links WHERE from_run_id=?
+          ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(runId);
+        const transfer = next && restoredWakeTransfer(runId, next.to_run_id);
+        const queuePaused = saved.status !== 'completed' && !!stmt(`SELECT 1 FROM queued_follow_up_items
+          WHERE session_id=? AND json_extract(error_json,'$.code')='stopped-by-user' LIMIT 1`).get(sessionId);
+        db.exec('COMMIT');
+        return { ok: true, updated: true, ...saved, deferredForFollowUp: !!held, wakeHoldFromRunId: held ? runId : '',
+          queuePaused,
+          releasedWakeFromRunId: held || transfer ? '' : runId,
+          ...(transfer && { transfer: { ...transfer, response: { runId: next.to_run_id } } }) };
+      }
+      handoffStore.finish(runId, handoff);
+      if (transition?.invalidPass) {
+        status = 'failed';
+        errorCode = errorMessage = 'verify-persistence-failed';
+      }
+      if (transition?.verifying) preserveOutput = true;
+      if ((transition?.verifying || verification) && status !== 'completed') stopQueue = true;
       if (deliveries.recover(runId) && !errorCode) {
         errorCode = 'delivery-unknown';
         errorMessage = '插话投递待核实，未自动重发。';
@@ -1486,30 +1712,27 @@ const handlers = {
           WHERE run_id = ?
         `).run(status, errorCode, safeError, now, runId);
       } else {
-        stmt(`
-          UPDATE runs
-          SET status = ?, final_text = ?, output_bytes = ?, output_state = 'full', error_code = ?, error_message = ?, ended_at = ?
-          WHERE run_id = ?
-        `).run(status, inlineText, byteLen, errorCode, safeError, now, runId);
-
-        stmt('DELETE FROM output_chunks WHERE run_id = ?').run(runId);
-        if (byteLen > LIMITS.INLINE_OUTPUT_BYTES) {
-          const chunks = splitUnicodeSafeChunks(safeText, 32_768);
-          const ins = stmt('INSERT INTO output_chunks(run_id, chunk_index, byte_offset, char_length, text) VALUES (?, ?, ?, ?, ?)');
-          for (const ch of chunks) {
-            // Store exact UTF-16 charOffset + exact UTF-16 char_length (NOT SQLite code-point LENGTH()!)
-            ins.run(runId, ch.index, ch.charOffset, ch.text.length, ch.text);
-          }
-        }
+        byteLen = writeOutput(runId, safeText);
+        stmt('UPDATE runs SET status=?, error_code=?, error_message=?, ended_at=? WHERE run_id=?')
+          .run(status, errorCode, safeError, now, runId);
       }
 
+      // Restart recovery can finalize a run without a live adapter to replace its status line.
+      if (TERMINAL_RUN_STATUSES.has(status)) {
+        const phase = statusPhaseForRunStatus(status);
+        const text = status === 'completed' ? '已完成' : status === 'interrupted' ? '已停止' : '';
+        stmt(`UPDATE events SET status = ?, payload_json = ?, updated_at = ?
+          WHERE run_id = ? AND item_id = 'status_line' AND
+          (status = 'compacting' OR json_extract(payload_json, '$.phase') = 'compacting'
+            OR instr(payload_json, '正在整理上下文') > 0)`).run(phase, JSON.stringify({ text, phase }), now, runId);
+      }
       const sessionStatus = status === 'completed' ? 'idle' : status;
       const current = stmt(`
         UPDATE sessions SET status = ?, latest_status_phase = ?, updated_at = ?
         WHERE session_id = ? AND turn_count = (SELECT turn FROM runs WHERE run_id = ?)
       `).run(sessionStatus, statusPhaseForRunStatus(status), now, sessionId, runId);
 
-      if (!preserveOutput && (safeText || toolsMeta)) {
+      if ((!preserveOutput || verification) && (safeText || toolsMeta)) {
         upsertSearchDoc(sessionId, {
           summary: safeText.slice(0, 600),
           toolsMeta: toolsMeta || undefined
@@ -1518,14 +1741,14 @@ const handlers = {
 
       let wakeHoldFromRunId = '';
       let releasedWakeFromRunId = '';
-      if (stopQueue) pauseStoppedFollowUps(sessionId, now);
+      const queuePaused = stopQueue && pauseStoppedFollowUps(sessionId, now) > 0;
       if (current.changes && (pauseFollowUps || TERMINAL_RUN_STATUSES.has(status))) {
         if (pauseFollowUps) {
           pauseIsolationFollowUps(sessionId, now);
           releasedWakeFromRunId = clearHold(sessionId);
         } else {
           if (status === 'paused_quota') pauseQuotaFollowUps(sessionId, now);
-          const next = !['auth_required', 'cancel_unconfirmed', 'paused_quota'].includes(status) &&
+          const next = !stopQueue && !['auth_required', 'cancel_unconfirmed', 'paused_quota'].includes(status) &&
             stmt(`SELECT mode, command_id FROM queued_follow_up_items WHERE session_id = ?
               AND error_json IS NULL ${queueOrder} LIMIT 1`).get(sessionId);
           if (next) {
@@ -1536,8 +1759,8 @@ const handlers = {
         }
       }
       db.exec('COMMIT');
-      return { ok: true, updated: true, outputBytes: byteLen, deferredForFollowUp: Boolean(wakeHoldFromRunId),
-        wakeHoldFromRunId, releasedWakeFromRunId };
+      return { ok: true, updated: true, ...(transition?.invalidPass && { status, errorCode }), outputBytes: byteLen, deferredForFollowUp: Boolean(wakeHoldFromRunId),
+        wakeHoldFromRunId, releasedWakeFromRunId, queuePaused };
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
       throw err;
@@ -1578,7 +1801,7 @@ const handlers = {
       worktreeReview: parseWorktreeReview(worktree?.review_summary),
       worktreeLanding: parseWorktreeLanding(worktree?.review_summary),
       status: row.status,
-      latestStatusPhase: row.latest_status_phase,
+      latestStatusPhase: storedPhase(row.latest_status_phase, latestRun?.status),
       turnCount: row.turn_count,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1587,12 +1810,31 @@ const handlers = {
     };
   },
 
+  getCompactionBaseline({ sessionId }) {
+    const ids = stmt(`
+      SELECT DISTINCT e.item_id FROM runs r CROSS JOIN events e ON e.run_id = r.run_id
+      WHERE r.session_id = ? AND e.item_id >= 'compact_boundary:uuid:' AND e.item_id < 'compact_boundary:uuid;'
+    `).all(sessionId);
+    return { count: sessionCompactCounts([sessionId]).get(sessionId) ?? 0, uuids: ids.map(row => row.item_id) };
+  },
+
   getSessionDetail({ sessionId }) {
     const session = handlers.getSession({ sessionId });
     if (!session) return null;
+    if (session.worktree) {
+      session.readonlyReview = session.permission === 'read-only' && Boolean(handoffStore.readSessionOrigin({ sessionId }));
+    }
     const runRows = stmt('SELECT run_id FROM runs WHERE session_id = ? ORDER BY turn ASC').all(sessionId);
     const runs = runRows.map(r => handlers.getRun({ runId: r.run_id })).filter(Boolean);
-    return { session, runs, ...queueSnapshot(sessionId) };
+    const latest = runs.at(-1);
+    const contextRun = runs.findLast(run => run.usage?.contextWindow != null || run.usage?.contextTokens != null
+      || run.usage?.compactWindow != null || run.usage?.compactSource === 'disabled' || run.usage?.contextCleared);
+    const model = latest?.model || latest?.usage?.model;
+    const contextModel = contextRun?.model || contextRun?.usage?.model;
+    const usage = model && contextModel && model !== contextModel ? null : contextRun?.usage;
+    const contextWindow = contextSummary(usage?.contextTokens, usage?.contextWindow, usage?.compactWindow,
+      usage?.compactSource, usage?.backend, sessionCompactCounts([sessionId]).get(sessionId), usage?.windowSource);
+    return { session: { ...session, contextWindow }, runs, contextWindow, ...queueSnapshot(sessionId) };
   },
 
   getRun({ runId, includeWakeTransfer = false, includeWakeHold = false }) {
@@ -1612,17 +1854,15 @@ const handlers = {
     let wakeTransfer;
     if (includeWakeTransfer) {
       const link = stmt('SELECT from_run_id FROM run_links WHERE to_run_id=?').get(runId);
-      if (link) {
-        const batches = stmt(`SELECT * FROM wake_batches WHERE state='armed'
-          AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value=?)`).all(runId);
-        wakeTransfer = { wakeTransferFromRunId: link.from_run_id, reboundWakeBatches: batches.map(wakeBatch) };
-      }
+      if (link) wakeTransfer = restoredWakeTransfer(link.from_run_id, runId);
     }
     const usageRow = stmt('SELECT * FROM usage_metrics WHERE run_id = ?').get(runId) || null;
     const statusLineRow = stmt("SELECT payload_json FROM events WHERE run_id = ? AND item_id = 'status_line'").get(runId);
     const toolCountRow = stmt("SELECT COUNT(*) AS c FROM events WHERE run_id = ? AND type IN ('tool_call', 'tool_call_update')").get(runId);
     return {
       runId: row.run_id,
+      ...(row.overridden_json && JSON.parse(row.overridden_json)._route),
+      ...(row.overridden_json?.includes('"_verification"') && verificationStore.fields(row.run_id)),
       sessionId: row.session_id,
       turn: row.turn,
       backend: row.backend,
@@ -1637,7 +1877,7 @@ const handlers = {
       promptChars: Math.max(Number(row.prompt_chars || 0), String(row.prompt_summary || '').length),
       permission: row.permission,
       clampedFrom: row.clamped_from,
-      overridden: row.overridden_json ? JSON.parse(row.overridden_json) : null,
+      overridden: publicOverrides(row.overridden_json),
       hasImages: Boolean(row.has_images),
       settingsVersion: row.settings_version,
       pid: row.pid,
@@ -1650,6 +1890,8 @@ const handlers = {
       errorMessage: row.error_message,
       lastSeq: row.last_seq,
       statusLine: resolveStoredStatusLine(statusLineRow?.payload_json, row.status),
+      compactCount: stmt(`SELECT COUNT(*) AS c FROM events WHERE run_id = ?
+        AND item_id >= 'compact_boundary:' AND item_id < 'compact_boundary;'`).get(runId).c,
       toolCount: Number(toolCountRow?.c || 0),
       createdAt: row.created_at,
       startedAt: row.started_at,
@@ -1702,7 +1944,7 @@ const handlers = {
       turn: row.target_turn ?? 1,
       permission: row.target_permission || '',
       clampedFrom: row.target_clamped_from || null,
-      overridden: row.target_overridden_json ? JSON.parse(row.target_overridden_json) : null,
+      overridden: publicOverrides(row.target_overridden_json),
       worktreePath: row.target_worktree_path || ''
     };
   },
@@ -1727,6 +1969,7 @@ const handlers = {
         runId: r.run_id,
         sessionId: r.session_id,
         backend: r.backend,
+        agentStatus: verificationStore.marker(r.run_id)?.agentStatus ?? r.status,
         turn: r.turn,
         status: r.status,
         errorCode: r.error_code || null,
@@ -1770,7 +2013,7 @@ const handlers = {
       FROM runs r
       LEFT JOIN sessions s ON s.session_id = r.session_id
       WHERE r.status IN (${ACTIVE_RUN_STATUS_SQL})
-    `).all();
+    `).all().map(row => ({ ...row, executionPhase: verificationStore.marker(row.run_id)?.executionPhase ?? 'agent' }));
   },
 
   getGeminiGcProtection() {
@@ -1828,7 +2071,7 @@ const handlers = {
     if (status === 'active') {
       clauses.push(`s.status IN (${LIVE_RUN_STATUS_SQL})`);
     } else if (status === 'attention') {
-      clauses.push(`(s.status IN ('failed','interrupted','input_required','auth_required','cancel_unconfirmed','paused_quota')
+      clauses.push(`(s.status IN ('failed','cancelled','interrupted','input_required','auth_required','cancel_unconfirmed','paused_quota')
         OR (s.status != 'archived' AND s.latest_status_phase IN ('waiting_approval','input_required','auth_required')))`);
     } else if (status === 'completed') {
       clauses.push("s.status = 'idle' AND s.turn_count > 0");
@@ -1935,12 +2178,25 @@ const handlers = {
           SUM(u.output_tokens) AS total_output
         FROM page s JOIN usage_metrics u ON u.session_id = s.session_id GROUP BY u.session_id
       ),
-      latest_usage AS (
-        SELECT u.session_id, u.context_tokens, u.context_window, u.compact_window, u.speed_tps,
-          ROW_NUMBER() OVER (PARTITION BY u.session_id ORDER BY u.updated_at DESC, u.rowid ASC) AS seq
+      latest_speed AS (
+        SELECT u.session_id, u.speed_tps,
+          ROW_NUMBER() OVER (PARTITION BY u.session_id ORDER BY r.turn DESC) AS seq
         FROM page s JOIN usage_metrics u ON u.session_id = s.session_id
+        JOIN runs r ON r.run_id = u.run_id
+        WHERE u.speed_tps IS NOT NULL
+      ),
+      latest_context AS (
+        SELECT u.session_id, u.run_id,
+          COALESCE(NULLIF(json_extract(r.overridden_json, '$._route.model'), ''), u.model) AS model,
+          ROW_NUMBER() OVER (PARTITION BY u.session_id ORDER BY r.turn DESC) AS seq
+        FROM page s JOIN usage_metrics u ON u.session_id = s.session_id
+        JOIN runs r ON r.run_id = u.run_id
+        WHERE u.context_window IS NOT NULL OR u.context_tokens IS NOT NULL
+          OR u.compact_window IS NOT NULL OR u.compact_source = 'disabled'
+          OR CASE WHEN json_valid(u.last_usage_json) THEN json_extract(u.last_usage_json, '$._contextCleared') = 1 END
       )
       SELECT s.*, r.run_id AS latest_run_id, r.status AS latest_run_status,
+        json_extract(r.overridden_json, '$._verification.hash') AS verification_revision,
         r.last_seq AS latest_run_seq, (SELECT group_concat(revision, ',') FROM queued_follow_up_items WHERE session_id = s.session_id) AS queued_revision,
         a.session_id IS NOT NULL AS has_active_run,
         SUBSTR(COALESCE(NULLIF(r.final_text, ''), NULLIF(r.error_message, ''), r.prompt_summary, ''), 1, 240) AS latest_summary,
@@ -1950,8 +2206,8 @@ const handlers = {
         e.payload_json AS latest_status_line_json,
         w.status AS worktree_status, w.branch_name AS worktree_branch, w.review_summary AS worktree_review_summary,
         t.total_cache_read, t.total_cache_create, t.total_input, t.total_output,
-        u.context_tokens AS latest_context_tokens, u.context_window AS latest_context_window,
-        u.compact_window AS latest_compact_window, u.speed_tps AS latest_speed_tps,
+        u.context_tokens AS latest_context_tokens, u.context_window AS latest_context_window, u.last_usage_json,
+        u.compact_window AS latest_compact_window, u.compact_source AS latest_compact_source, speed.speed_tps AS latest_speed_tps,
         json_extract(s.start_fingerprint_json, '$.forkedFrom') AS forked_from_session_id,
         COALESCE(NULLIF(p.title, ''), NULLIF(p.role, ''), '') AS forked_from_title
       FROM page s
@@ -1962,7 +2218,13 @@ const handlers = {
       LEFT JOIN events e ON e.run_id = r.run_id AND e.item_id = 'status_line'
       LEFT JOIN worktrees w ON w.session_id = s.session_id
       LEFT JOIN usage_totals t ON t.session_id = s.session_id
-      LEFT JOIN latest_usage u ON u.session_id = s.session_id AND u.seq = 1
+      LEFT JOIN latest_speed speed ON speed.session_id = s.session_id AND speed.seq = 1
+      LEFT JOIN latest_context lc ON lc.session_id = s.session_id AND lc.seq = 1
+      LEFT JOIN usage_metrics current_usage ON current_usage.run_id = r.run_id
+      LEFT JOIN usage_metrics u ON u.run_id = lc.run_id AND (
+        COALESCE(lc.model, '') = '' OR lc.model = COALESCE(
+          NULLIF(json_extract(r.overridden_json, '$._route.model'), ''), NULLIF(current_usage.model, ''), lc.model)
+      )
       ORDER BY s.updated_at DESC, s.session_id DESC
     `;
     const rows = (q ? db.prepare(listSql) : stmt(listSql)).all(...params, cap + 1, offsetFallback);
@@ -1970,6 +2232,7 @@ const handlers = {
     const hasMore = rows.length > cap;
     const sliced = hasMore ? rows.slice(0, cap) : rows;
     const lastRow = sliced.at(-1);
+    const counts = sessionCompactCounts(sliced.map(row => row.session_id));
     return {
       sessions: sliced.map(r => {
         const denom = (r.total_cache_read || 0) + (r.total_cache_create || 0) + (r.total_input || 0);
@@ -1997,31 +2260,21 @@ const handlers = {
           status: r.status,
           turnCount: r.turn_count,
           latestRunId: r.latest_run_id,
+          ...(r.verification_revision && verificationStore.fields(r.latest_run_id, true)),
           latestRunStatus: r.latest_run_status,
           detailRevision: [r.updated_at, r.latest_run_id, r.latest_run_status,
-            r.latest_status_phase, r.queued_revision, r.worktree_status, r.worktree_review_summary].join(':'),
+            r.latest_status_phase, r.queued_revision, r.worktree_status, r.worktree_review_summary,
+            ...(r.verification_revision ? [r.verification_revision] : [])].join(':'),
           hasActiveRun: Boolean(r.has_active_run),
-          latestStatusPhase: r.latest_status_phase,
+          latestStatusPhase: storedPhase(r.latest_status_phase, r.latest_run_status),
           latestSummary: r.latest_summary || '',
           latestStatusLine: resolveStoredStatusLine(r.latest_status_line_json, r.latest_run_status),
           latestStartedAt: r.latest_started_at || null,
           latestEndedAt: r.latest_ended_at || null,
           latestEventAt: r.latest_event_at || null,
           cacheHitRatio: denom > 0 ? Number(((r.total_cache_read || 0) / denom).toFixed(3)) : null,
-          contextWindow: (() => {
-            const used = Number(r.latest_context_tokens || 0);
-            const max = Number(r.latest_context_window || 0);
-            const compact = Number(r.latest_compact_window || 0);
-            const effMax = compact > 0 && max > 0 ? Math.min(compact, max) : (max || compact);
-            if (!effMax && !used) return null;
-            return {
-              usedTokens: used,
-              maxTokens: max,
-              compactWindow: compact || null,
-              effectiveMaxTokens: effMax || null,
-              usedPercent: effMax > 0 && used > 0 ? Number(Math.min(100, (used / effMax) * 100).toFixed(1)) : null
-            };
-          })(),
+          contextWindow: contextSummary(r.latest_context_tokens, r.latest_context_window, r.latest_compact_window,
+            r.latest_compact_source, r.latest_compact_source ? r.backend : null, counts.get(r.session_id), usageSnapshot(r.last_usage_json).windowSource),
           speedTps: r.latest_speed_tps ?? null,
           tokens: {
             input: r.total_input || 0,
@@ -2113,7 +2366,7 @@ const handlers = {
         WHERE run_id = ?
         ORDER BY seq ASC
       `).all(runId);
-      const steps = rows.map(r => {
+      const steps = rows.filter(ordinaryEvent).map(r => {
         const payload = JSON.parse(r.payload_json) || {};
         const step = {
           itemId: r.item_id,
@@ -2145,7 +2398,7 @@ const handlers = {
     if (section === 'tool') {
       if (!itemId) return { found: false, error: 'itemId is required for section="tool".' };
       const row = db.prepare('SELECT * FROM events WHERE run_id = ? AND item_id = ?').get(runId, itemId);
-      if (!row) return { found: false, error: `Tool item "${itemId}" not found.` };
+      if (!row || !ordinaryEvent(row)) return { found: false, error: `Tool item "${itemId}" not found.` };
       const serialized = JSON.stringify({
         itemId: row.item_id,
         type: row.type,
@@ -2167,7 +2420,7 @@ const handlers = {
       WHERE run_id = ? AND updated_seq > ?
       ORDER BY updated_seq ASC
     `).all(runId, Number(sinceSeq) || 0);
-    return rows.map(r => ({
+    return rows.filter(ordinaryEvent).map(r => ({
       itemId: r.item_id,
       seq: r.seq,
       updatedSeq: r.updated_seq,
@@ -2400,6 +2653,9 @@ const handlers = {
       if (unconfirmed) {
         pauseIsolationFollowUps(sessionId, now);
         // Preserve the cancellation diagnostics and output while resolving the recovery state.
+        for (const { run_id } of unconfirmedRuns) {
+          verificationStore.finish(run_id, 'interrupted', null, 'isolation-manually-released');
+        }
         db.prepare("UPDATE runs SET status = 'interrupted' WHERE session_id = ? AND status = 'cancel_unconfirmed'")
           .run(sessionId);
       }
@@ -2490,6 +2746,41 @@ const handlers = {
       return { ok: true, clearedCount: clearedSessionIds.length, clearedSessionIds };
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  },
+
+  transferArmedSingleWake({ batchId, expectedGeneration, runId, fromOwner, toOwner }) {
+    db.exec('BEGIN IMMEDIATE');
+    const reject = reason => {
+      db.exec('ROLLBACK');
+      return { ok: false, reason };
+    };
+    try {
+      const row = stmt('SELECT * FROM wake_batches WHERE batch_id = ?').get(batchId);
+      if (!row || row.owner_conv_id !== fromOwner || row.generation !== expectedGeneration ||
+          row.state !== 'armed' || row.auto_single !== 1 || !fromOwner || !runId ||
+          typeof toOwner !== 'string' || !toOwner.trim() || toOwner === fromOwner) {
+        return reject('source_changed');
+      }
+      const ids = JSON.parse(row.run_ids_json);
+      if (!Array.isArray(ids) || ids.length !== 1 || ids[0] !== runId) return reject('source_changed');
+      if (stmt('SELECT 1 FROM session_wake_holds WHERE from_run_id = ? LIMIT 1').get(runId)) {
+        return reject('wake_held');
+      }
+      if (stmt(`SELECT 1 FROM wake_batches AS b, json_each(b.run_ids_json) AS ids
+          WHERE b.owner_conv_id = ? AND b.state IN ('armed', 'sending', 'unknown')
+            AND ids.value = ? LIMIT 1`).get(toOwner, runId)) {
+        return reject('target_conflict');
+      }
+      const updated = stmt(`UPDATE wake_batches SET owner_conv_id = ?, generation = generation + 1,
+        attempts = 0, last_error = '', updated_at = ? WHERE batch_id = ? RETURNING *`)
+        .get(toOwner, Date.now(), batchId);
+      const batch = wakeBatch(updated);
+      db.exec('COMMIT');
+      return { ok: true, batch };
+    } catch (err) {
+      db.exec('ROLLBACK');
       throw err;
     }
   },
@@ -2603,7 +2894,7 @@ const handlers = {
         MAX(0,COALESCE(u.input_tokens,0)) AS inp, MAX(0,COALESCE(u.cache_read_tokens,0)) AS cached,
         MAX(0,COALESCE(u.cache_create_tokens,0)) AS created, MAX(0,COALESCE(u.output_tokens,0)) AS out,
         MAX(0,COALESCE(u.thinking_tokens,0)) AS thinking, u.cost_usd AS cost, u.cache_ttl LIKE '%1h%' AS longcache, TRIM(u.usage_source) AS source,
-        r.status AS status, CASE WHEN r.ended_at > r.started_at THEN r.ended_at - r.started_at ELSE 0 END AS dur
+        COALESCE(json_extract(r.overridden_json,'$._verification.agentStatus'),r.status) AS status, CASE WHEN r.ended_at > r.started_at THEN r.ended_at - r.started_at ELSE 0 END AS dur
       FROM runs r LEFT JOIN usage_metrics u ON u.run_id = r.run_id
       ${safeHostKind ? 'JOIN sessions s ON s.session_id = r.session_id' : ''}
       WHERE ${[range, ...clauses].join(' AND ')}`;

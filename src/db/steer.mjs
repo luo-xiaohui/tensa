@@ -35,7 +35,8 @@ export function steerStorage({ stmt, transaction, targetItem, dispatchPrompts, r
       if (stmt('SELECT 1 FROM follow_up_receipts WHERE session_id=? AND command_id=?').get(sessionId, commandId)) {
         queueError('idempotency-conflict', 'Command was already dispatched.');
       }
-      const active = stmt("SELECT permission FROM runs WHERE run_id=? AND session_id=? AND status='running'").get(runId, sessionId);
+      const active = stmt(`SELECT permission FROM runs WHERE run_id=? AND session_id=? AND status='running'
+        AND json_extract(overridden_json, '$._verification.executionPhase') IS NOT 'verifying'`).get(runId, sessionId);
       if (!active || active.permission !== permission) queueError('queue-changed', 'Active run or permission changed.');
       const now = Date.now();
       let revision = '';

@@ -39,7 +39,7 @@ test('Gemini relay folders UI with pickDirectory: add, cancel, duplicate, error,
   try {
     const { R, expand } = createMiniReact();
     const UI = createUiKit({ React: R });
-    const { store, saves } = createStore();
+    const { store, saves } = createStore({ folderAccess: 'workspace' });
     const longPath = '/Users/example/Documents/gemini-relay-slots/dedicated-empty-slot-alpha-01';
     const queue = [
       { path: `${longPath}/` },
@@ -60,6 +60,7 @@ test('Gemini relay folders UI with pickDirectory: add, cancel, duplicate, error,
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
+    findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
     let tree = render();
 
     const geminiCard = findByTestId(tree, 'agysub-backend-card-gemini-desktop');
@@ -71,7 +72,7 @@ test('Gemini relay folders UI with pickDirectory: add, cancel, duplicate, error,
     assert.match(cardText, /专用空目录/);
     assert.match(cardText, /一次只供一个任务/);
     assert.match(cardText, /完成后清理/);
-    assert.match(cardText, /回退到原生附件/);
+    assert.match(cardText, /日常看图无需设置中转目录/);
 
     assert.ok(findByTestId(geminiCard, 'agysub-gemini-relay-empty'));
     assert.equal(findByTestId(geminiCard, 'agysub-gemini-relay-manual-input'), null);
@@ -152,6 +153,7 @@ test('Gemini folder conflict validation: NFC lowercase & nesting blocked for rel
     const nfcVision = '/Users/example/Pictures/Caf\u00e9';
     const nfdVisionLower = '/Users/example/pictures/cafe\u0301';
     const { store, saves } = createStore({
+      folderAccess: 'workspace',
       visionFolders: [nfcVision],
       relayFolders: ['/Users/example/relay-1/', '/Users/example/relay-1', '/Users/example/relay-2', '/Users/example/relay-3']
     });
@@ -181,6 +183,7 @@ test('Gemini folder conflict validation: NFC lowercase & nesting blocked for rel
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
+    findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
     let tree = render();
     flushEffects();
 
@@ -284,7 +287,7 @@ test('Shared Finder picker ref blocks double-click and disables both add buttons
   try {
     const { R, expand } = createMiniReact();
     const UI = createUiKit({ React: R });
-    const { store } = createStore();
+    const { store } = createStore({ folderAccess: 'workspace' });
 
     let resolvePick;
     let pickCalls = 0;
@@ -298,6 +301,7 @@ test('Shared Finder picker ref blocks double-click and disables both add buttons
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
+    findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
     let tree = render();
 
     const relayBtn = findByTestId(tree, 'agysub-gemini-relay-add-btn');
@@ -337,11 +341,12 @@ test('Gemini relay folders fallback manual input validates and enforces 2-item c
   try {
     const { R, expand, flushEffects } = createMiniReact();
     const UI = createUiKit({ React: R });
-    const { store } = createStore({ relayFolders: ['/Users/example/relay-1'] });
+    const { store } = createStore({ folderAccess: 'workspace', relayFolders: ['/Users/example/relay-1'] });
 
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store });
     const render = () => expand(R.createElement(SettingsView, {}));
+    findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
     let tree = render();
     flushEffects();
 

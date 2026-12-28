@@ -15,12 +15,13 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
+          package-manager-cache: false
       - name: Verify tag, version consistency, and skill sync
         run: |
           node scripts/sync-skills.mjs --check
@@ -65,8 +66,8 @@ jobs:
             arch: x64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           architecture: ${{ matrix.arch }}
@@ -79,7 +80,7 @@ jobs:
       - run: node scripts/package-release.mjs --arch ${{ matrix.arch }} --out release --repo "$GITHUB_REPOSITORY"
       - name: Smoke test unpacked release archive in isolated physical temp dir
         run: node scripts/smoke-release.mjs --tarball release/tensa-*-darwin-${{ matrix.arch }}.tar.gz --arch ${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: darwin-${{ matrix.arch }}
           path: release/
@@ -92,13 +93,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
-      - uses: actions/download-artifact@v4
+          package-manager-cache: false
+      - uses: actions/download-artifact@v7
         with:
           pattern: darwin-*
           path: artifacts

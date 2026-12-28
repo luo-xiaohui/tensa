@@ -5,18 +5,19 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, write
 import { availableParallelism, homedir, loadavg } from 'node:os';
 import { join, resolve } from 'node:path';
 import { classifyCommandDisplay } from '../../shared/command-classifier.mjs';
-import { findExecutable, sessionIdBarrier, userToolPaths } from '../base.mjs';
+import { asExecutableCommand, resolveToolCommand, sessionIdBarrier } from '../base.mjs';
 import {
   LIMITS,
   NODE24_BIN,
   getDataPaths,
   getPluginRoot
 } from '../../shared/constants.mjs';
-import { readNdjsonLines } from '../../shared/ndjson.mjs';
+import { readCliOutput } from '../../shared/ndjson.mjs';
 import { assertWebSearchPolicy, resolveBackendEnvPolicy, resolveBackendTimeouts, startBackendWatchdog } from '../../shared/profiles.mjs';
 import { buildSanitizedChildEnv, buildSubagentRecursionEnv } from '../../shared/env.mjs';
-import { assertRunNotAborted, isProcessGroupAlive, monitorProcessCancellation } from '../../shared/process-group.mjs';
-import { isSyntheticModelName } from '../../shared/context-window.mjs';
+import { assertRunNotAborted, monitorProcessCancellation, observeProcessExit } from '../../shared/process-group.mjs';
+import { createCompactionTracker } from '../../shared/status-phase.mjs';
+import { claudePrimaryUsage, claudeWindowModel, isSyntheticModelName, parseEnvBool, readClaudeWindowEnv } from '../../shared/context-window.mjs';
 import { redactText, sanitizeToolArgs, truncateHeadTail } from '../../shared/redact.mjs';
 import { buildClaudeDenyRules, createGuardPolicy } from './guard-policy.mjs';
 import { parseQuotaError } from '../../core/quota-guard.mjs';
@@ -72,11 +73,13 @@ function claudeModelFamily(model) {
   return '';
 }
 
-export function detectClaudeBin({
-  home = homedir(), path = process.env.PATH || '', system = ['/opt/homebrew/bin/claude', '/usr/local/bin/claude']
-} = {}) {
-  return findExecutable('claude', [join(home, '.local', 'bin', 'claude'), ...system], path)
-    || findExecutable('claude', [join(home, '.claude', 'local', 'claude'), ...userToolPaths('claude', home)], '');
+export function resolveClaudeCommand(opts = {}) {
+  return resolveToolCommand('claude', opts);
+}
+
+export function detectClaudeBin(opts) {
+  // Legacy callers supply a standalone home without inheriting the daemon's tool roots.
+  return resolveClaudeCommand(opts?.home ? { env: {}, ...opts } : opts)?.command || '';
 }
 
 function sha256File(filePath) {
@@ -348,7 +351,7 @@ const MIN_SPEED_GEN_MS = 400;
  *   tool execution and queueing are excluded from `speedTps`, while tool-JSON generation is included;
  * - stable item ids: blocks streamed via `stream_event` are finalized in place on `content_block_stop`
  *   and the follow-up single-block `assistant` frames reuse those ids (never a duplicate `:0` copy).
- * System frames (init / compact / retry) stay with the caller; use `state` / `markCompactObserved()`.
+ * The caller handles init and retries. Compaction status and boundaries share this parser.
  */
 /**
  * Prompt-cache TTL for one Claude run. Single-turn work (`oneShot` / `ephemeral`) never re-reads a 1h
@@ -372,6 +375,7 @@ export function createClaudeStreamParser({
   now = () => Date.now(),
   runStartedAt,
   initialModel = '',
+  windowEnv = process.env,
   effectiveCwd = '',
   resolveWindows = () => ({ contextWindow: null, compactWindow: null, compactSource: '' }),
   adjustCost = raw => raw,
@@ -385,6 +389,7 @@ export function createClaudeStreamParser({
 } = {}) {
   const startedAt = Number.isFinite(runStartedAt) ? runStartedAt : now();
   const state = {
+    requestedModel: initialModel,
     observedModel: initialModel,
     observedContextWindow: null,
     compactObserved: false,
@@ -398,9 +403,12 @@ export function createClaudeStreamParser({
   };
 
   const setObservedModel = model => {
-    if (typeof model === 'string' && model && !isSyntheticModelName(model)) state.observedModel = model;
+    if (typeof model !== 'string' || !model || isSyntheticModelName(model)) return;
+    if (state.observedModel !== model) state.observedContextWindow = null;
+    state.observedModel = model;
   };
   const reportTool = (name, target) => {
+    if (compaction.active) return;
     const verb = { Bash: '正在运行命令', Read: '正在读取', Edit: '正在编辑', Write: '正在写入', MultiEdit: '正在编辑' }[name];
     const label = verb || `正在调用 ${name || '工具'}`;
     const hint = target.replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -421,6 +429,7 @@ export function createClaudeStreamParser({
   const exactOutMids = new Set(); // message_delta delivered the real output_tokens for this message
   const streamChars = new Map(); // mid -> streamed chars (text + thinking + tool JSON) awaiting exact usage
   let lastEstimateAt = 0;
+  const compaction = createCompactionTracker({ onEvent, onStatusLine, idScope: 'uuid' });
   let lastContextTokens = null;
   let lastUsage = null;
   let observedTtl = '';
@@ -474,7 +483,7 @@ export function createClaudeStreamParser({
   };
 
   const emitUsage = ({ contextTokens, inputTokens, cacheReadTokens, cacheCreateTokens, outputTokens, cacheTtlLabel, costUsd, usageSource = 'reported' }) => {
-    const winInfo = resolveWindows(state.observedModel, {
+    const winInfo = resolveWindows(claudeWindowModel(state.requestedModel, state.observedModel), {
       runtimeWindow: state.observedContextWindow,
       compactObserved: state.compactObserved
     }) || {};
@@ -485,8 +494,10 @@ export function createClaudeStreamParser({
       const res = onUsage({
         model: state.observedModel,
         contextTokens: contextTokens ?? null,
+        windowSource: winInfo.windowSource,
         contextWindow: winInfo.contextWindow ?? null,
         compactWindow: winInfo.compactWindow ?? null,
+        compactEnabled: winInfo.compactEnabled ?? null,
         compactSource: winInfo.compactSource ?? '',
         inputTokens: inputTokens || 0,
         cacheReadTokens: cacheReadTokens || 0,
@@ -904,16 +915,10 @@ export function createClaudeStreamParser({
     }
     // Prefer matching primary observedModel in modelUsage (do NOT overwrite Opus 1M with auxiliary Haiku 200K!)
     if (msg.modelUsage && typeof msg.modelUsage === 'object') {
-      const exact = msg.modelUsage[state.observedModel];
-      if (exact?.contextWindow) {
-        state.observedContextWindow = Number(exact.contextWindow);
-      } else {
-        let maxWin = 0;
-        for (const mUsage of Object.values(msg.modelUsage)) {
-          if (Number(mUsage?.contextWindow || 0) > maxWin) maxWin = Number(mUsage.contextWindow);
-        }
-        if (maxWin > 0) state.observedContextWindow = maxWin;
-      }
+      const primary = claudeWindowModel(state.requestedModel, state.observedModel);
+      const usage = claudePrimaryUsage(msg.modelUsage, primary, parseEnvBool(windowEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT));
+      const win = Number(usage?.contextWindow);
+      state.observedContextWindow = Number.isSafeInteger(win) && win > 0 ? win : null;
     }
     if (msg.usage || typeof msg.total_cost_usd === 'number') {
       const u = msg.usage || {};
@@ -936,6 +941,25 @@ export function createClaudeStreamParser({
 
   function processMessage(msg) {
     if (!msg || typeof msg !== 'object') return false;
+    const main = msg.parent_tool_use_id == null;
+    if (main && msg.type === 'result') compaction.reset();
+    if (msg.type === 'system' && main) {
+      if (msg.subtype === 'api_retry') {
+        compaction.reset();
+        return true;
+      }
+      if (msg.subtype === 'status') {
+        if (msg.status === 'compacting') compaction.start();
+        else if (msg.status == null) compaction.resume();
+        return true;
+      }
+      if (msg.subtype === 'compact_boundary') {
+        state.compactObserved = true;
+        compaction.complete(msg.uuid, msg.compact_metadata ?? {}, msg.timestamp ?? '');
+        return true;
+      }
+    }
+    if (main && ['stream_event', 'assistant', 'user'].includes(msg.type)) compaction.resume();
     if (msg.type === 'stream_event' && msg.event) { handleStreamEvent(msg); return true; }
     if (msg.type === 'assistant' && msg.message) { handleAssistant(msg); return true; }
     if (msg.type === 'user' && Array.isArray(msg.message?.content)) { handleUser(msg); return true; }
@@ -981,23 +1005,24 @@ export function resolveClaudeHandshakeTimeoutMs({
 }
 
 export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configuredBin, pluginRoot = getPluginRoot(), handshakeTimeoutMs } = {}) {
-  const findBin = () => configuredBin === undefined ? detectClaudeBin() : configuredBin;
+  const findBin = () => configuredBin === undefined ? resolveClaudeCommand() : asExecutableCommand(configuredBin);
   const guardScriptPath = resolveHookGuardPath(pluginRoot);
   // Pin expected hook-guard SHA-256 once at daemon startup so mid-run tampering is always detected!
   const pinnedGuardSha = existsSync(guardScriptPath) ? sha256File(guardScriptPath) : '';
 
   const minimum = '2.1.259';
   let cached;
-  async function probe({ refresh = true, claudeBin = findBin(), settings } = {}) {
+  async function probe({ refresh = true, executable = findBin(), settings } = {}) {
+    const claudeBin = executable?.command;
     if (!claudeBin || !existsSync(claudeBin)) {
       return { available: false, error: 'claude CLI binary not found in standard paths' };
     }
     try {
       const stat = statSync(claudeBin);
-      const key = [claudeBin, stat.dev, stat.ino, stat.mtimeMs, stat.size].join(':');
+      const key = JSON.stringify([claudeBin, executable.prefixArgs, stat.dev, stat.ino, stat.mtimeMs, stat.size]);
       if (!refresh && cached?.key === key) return cached.result;
       const version = await new Promise((resolveVer, rejectVer) => {
-        const child = execFile(claudeBin, ['--version'], {
+        const child = execFile(claudeBin, [...executable.prefixArgs, '--version'], {
           env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'claude')),
           encoding: 'utf8', timeout: 4000
         }, (err, stdout) => {
@@ -1024,7 +1049,8 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
     probe: settings => probe({ settings }),
 
     async execute(ctx) {
-      const claudeBin = findBin();
+      const executable = findBin();
+      const claudeBin = executable?.command;
       const {
         runId, sessionId, isResume, isFork, forkFromBackendSessionId,
         prompt, systemPrompt, cwd, effectiveCwd, worktreePath,
@@ -1039,7 +1065,7 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         throw Object.assign(new Error('Claude CLI binary not found; install Claude Code first.'), { code: 'claude-not-found' });
       }
 
-      const info = await probe({ refresh: false, claudeBin, settings });
+      const info = await probe({ refresh: false, executable, settings });
       assertRunNotAborted(signal);
       if (info.capabilities?.permissionPromptsNone === false) {
         throw Object.assign(new Error(info.warnings[0]), { code: 'claude-version-too-old' });
@@ -1049,7 +1075,7 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
       const fp = startFingerprint || {};
       const excludeDynamic = fp.excludeDynamicSystemPrompt !== false;
       const strictSeatbelt = Boolean(fp.strictSeatbelt);
-      const autoCompactWindow = fp.autoCompactWindow || 500_000;
+      const autoCompactWindow = fp.autoCompactWindow || settings?.platforms?.claude?.autoCompactWindow || 500_000;
       const cacheTtl = resolveClaudeCacheTtl({ startFingerprint: fp, oneShot, ephemeral });
       const mcpProfile = fp.mcpProfile || 'minimal';
       const resolvedHandshakeMs = Number.isFinite(handshakeTimeoutMs) && handshakeTimeoutMs > 0
@@ -1151,7 +1177,7 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         assertRunNotAborted(signal);
       }
       const runStartedAt = Date.now();
-      const proc = spawn(claudeBin, args, {
+      const proc = spawn(claudeBin, [...executable.prefixArgs, ...args], {
         cwd: effectiveCwd,
         env,
         detached: true,
@@ -1159,21 +1185,13 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
       });
       proc.stdin.on('error', () => {});
 
-      // Attach error listener IMMEDIATELY so ENOENT can never crash daemon!
-      let spawnError = null;
-      const exitPromise = new Promise(resolveExit => {
-        proc.once('error', err => {
-          spawnError = err;
-          resolveExit(-1);
-        });
-        proc.once('close', code => resolveExit(code));
-      });
-
       const cancellation = monitorProcessCancellation(proc, signal, [['SIGINT', 5000], ['SIGTERM', 5000], ['SIGKILL', 2000]]);
+      const exit = observeProcessExit(proc, { cancellation });
       const abortProc = cancellation.abort;
-      registerAbortHandler(abortProc);
-      proc.once('exit', () => {
-        if (isProcessGroupAlive(proc.pid)) void abortProc();
+      let userCancelled = false;
+      registerAbortHandler(() => {
+        userCancelled = true;
+        return abortProc();
       });
 
       let failure = null;
@@ -1189,13 +1207,17 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
       });
 
       let stderrTail = '';
+      const windowEnv = readClaudeWindowEnv(env);
       const identity = sessionIdBarrier(onBackendSessionId, onEvent, abortProc);
       let sawAuthErrorFrame = false;
       const parser = createClaudeStreamParser({
         runStartedAt,
         initialModel: model,
+        windowEnv,
         effectiveCwd,
-        resolveWindows: (observedModel, { runtimeWindow, compactObserved }) => modelWindows.resolve('claude', observedModel, {
+        resolveWindows: (observedModel, { runtimeWindow, compactObserved }) => modelWindows.resolve('claude',
+          observedModel, {
+          env: windowEnv,
           runtimeWindow,
           configuredCompactWindow: autoCompactWindow,
           compactObserved
@@ -1237,14 +1259,14 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
                 onStatusLine(`模型漂移警告：请求 ${model}，实际运行 ${pState.observedModel}`, 'warning');
               }
             }
-          } else if (msg.subtype === 'api_retry') {
+          } else if (msg.subtype === 'api_retry' && msg.parent_tool_use_id == null) {
+            parser.processMessage(msg);
             onStatusLine(`API 重试中 (${msg.attempt || '?'}): ${msg.error || ''}`, 'retrying');
-          } else if (msg.subtype === 'compact_boundary') {
-            parser.markCompactObserved();
-            onStatusLine('已触发上下文自动压缩', 'running');
+          } else if (msg.subtype === 'compact_boundary' || msg.subtype === 'status') {
+            parser.processMessage(msg);
           } else if (msg.subtype === 'permission_denied') {
             parser.processMessage(msg);
-            onStatusLine(`权限拦截: ${msg.tool_name || msg.message || ''}`, 'running');
+            if (msg.parent_tool_use_id == null) onStatusLine(`权限拦截: ${msg.tool_name || msg.message || ''}`, 'running');
           }
           return;
         }
@@ -1258,17 +1280,12 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         parser.processMessage(msg);
       };
 
-      proc.stdout.on('data', chunk => {
-        if (chunk?.length) watchdog.activity();
-      });
-      const finishStdout = readNdjsonLines(proc.stdout, processJsonLine, err => {
-        stopWithError(err);
-      });
-
-      proc.stderr.setEncoding('utf8');
-      proc.stderr.on('data', chunk => {
+      const onStderr = chunk => {
         if (chunk && chunk.trim()) watchdog.activity();
         stderrTail = (stderrTail + chunk).slice(-4000);
+      };
+      const output = readCliOutput(proc, {
+        exit, cancellation, watchdog, onLine: processJsonLine, onStderr, onFrameError: stopWithError, flush: () => parser.flush()
       });
 
       let promptWritten = false;
@@ -1285,7 +1302,7 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
             timeoutMs: resolvedHandshakeMs,
             signal,
             proc,
-            getSpawnError: () => failure || spawnError
+            getSpawnError: () => failure || exit.spawnError
           });
           onStatusLine('安全护栏握手已确认，正在派发任务…', 'running');
         }
@@ -1299,17 +1316,16 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         proc.stdin.write(userFrame, 'utf8');
         proc.stdin.end();
 
-        const exitCode = await Promise.race([exitPromise, cancellation.finished]);
-        const cancelled = cancellation.requested || isProcessGroupAlive(proc.pid) ? await abortProc() : null;
-        if (spawnError) throw spawnError;
-        finishStdout();
-        parser.flush();
+        const { outcome } = await output.finished;
         await identity.flush();
 
-        if (cancelled?.status === 'cancel_unconfirmed') {
+        const residualDead = await exit.waitResidualCleanup();
+      const cancelled = cancellation.requested ? await abortProc() : null;
+        if (!residualDead || cancelled?.status === 'cancel_unconfirmed') {
           return { status: 'cancel_unconfirmed', finalText: pState.finalResultText || pState.lastAssistantText };
         }
-        if (signal?.aborted) {
+        if (outcome?.spawnError) throw outcome.spawnError;
+        if (signal?.aborted || userCancelled) {
           return { status: 'interrupted', finalText: pState.finalResultText || pState.lastAssistantText };
         }
         if (pState.successfulToolCalls === 0 && pState.guardrailDeniedCalls > 0) {
@@ -1323,8 +1339,8 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         }
         const terminal = pState.lastResultMsg;
         const terminalIsError = Boolean(terminal && (terminal.is_error === true || terminal.subtype !== 'success'));
-        if (failure || exitCode !== 0 || terminalIsError) {
-          const errorMessage = failure?.message || terminal?.result || stderrTail.trim() || `Claude exited with ${proc.exitCode ?? proc.signalCode ?? "unknown status"}`;
+        if (failure || outcome?.code !== 0 || terminalIsError) {
+          const errorMessage = failure?.message || terminal?.result || stderrTail.trim() || `Claude exited with ${outcome?.code ?? outcome?.signal ?? "unknown status"}`;
           // Only the CLI's own error surfaces are inspected (never model prose from a successful result frame).
           // Prefer structured terminal error text over stderrTail so hook/subprocess logs cannot flip non-auth failures.
           const skipAuthClassify = Boolean(
@@ -1393,7 +1409,7 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         if (cancelled.status === 'cancel_unconfirmed') err.cancelUnconfirmed = true;
         throw err;
       } finally {
-        watchdog.dispose();
+        output.dispose();
         cancellation.dispose();
         parser.dispose();
         cleanupRunRuntime();

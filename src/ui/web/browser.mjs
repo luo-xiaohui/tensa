@@ -4,8 +4,8 @@ export const subscribe=startEventStream;
 export const currentId=getHostConversationId;
 export const embedded=false;
 export const expand=()=>Promise.resolve();
-export async function send(method,params){
-  const res=await authedFetch('/api/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,params})});
+export async function send(method,params,deadlineMs){
+  const res=await authedFetch('/api/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,params,deadlineMs})});
   const text=await res.text();
   let data={};
   try{data=text?JSON.parse(text):{};}catch{}

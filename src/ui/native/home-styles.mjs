@@ -1,8 +1,8 @@
 /**
  * Home page and permanent sidebar, shared by the browser workbench and Antigravity.
- * `:is(#app,.asub-page)` lifts these rules above both hosts' generic button and sidebar styles.
+ * `:is(#app,.asub-page,.asub-ws)` lifts these rules above both hosts' generic button and sidebar styles.
  */
-const P = ':is(#app,.asub-page)';
+const P = ':is(#app,.asub-page,.asub-ws)';
 const SHELL = `${P} .asub-ws[data-shell]`;
 
 export const HOME_STYLES = `
@@ -15,17 +15,31 @@ export const HOME_STYLES = `
 ${SHELL}{--asub-side-w:264px;--asub-ink:color-mix(in srgb,var(--foreground) 82%,transparent)}
 ${SHELL} .asub-ws-side.asub-hist-side{width:var(--asub-side-w);scrollbar-gutter:auto;margin:0;padding:0 8px;gap:0;border:0;border-right:1px solid var(--asub-hairline-soft,var(--asub-hairline));background:color-mix(in srgb,var(--foreground) 2.6%,var(--background));box-shadow:none}
 ${SHELL}[data-history=open]:not([data-history-overlay]) .asub-ws-header{left:var(--asub-side-w);padding-left:20px}
+${SHELL}[data-history-overlay][data-history=open] .asub-ws-header{z-index:26}
 ${SHELL} .asub-ws-header{border-bottom-color:var(--asub-hairline-soft,var(--asub-hairline))}
 ${SHELL} .asub-hist-toggle{top:9px;left:10px;opacity:.75}
 ${SHELL} .asub-hist-toggle:hover{opacity:1}
 ${SHELL}[data-history=open]:not([data-history-overlay]) .asub-hist-toggle{left:calc(var(--asub-side-w) - 38px)}
 ${SHELL} .asub-ws-side.asub-hist-side[data-overlay=true]{position:absolute;inset:0 auto 0 0;width:min(290px,86%);max-width:none;background:var(--background);box-shadow:0 0 0 1px var(--asub-hairline),16px 0 48px -12px rgb(0 0 0 / .25)}
+/* Reserve the toggle's 28px plus its inset on whichever edge it occupies. */
+${SHELL}:not([data-history-overlay]) .asub-side-brand{padding-right:36px}
 ${SHELL}[data-history-overlay] .asub-side-brand{padding-left:36px}
 ${SHELL}[data-history-overlay] .asub-hist-scrim{inset:0}
 
 /* --- Sidebar --- */
-${P} .asub-side-brand{display:flex;align-items:center;flex:none;height:46px;padding:0 4px}
+${P} .asub-side-brand{display:flex;flex-wrap:wrap;align-items:center;flex:none;min-height:46px;padding:0 4px}
 ${P} .asub-side-brand button{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 6px;border:0;border-radius:8px;background:transparent;color:var(--foreground);font:inherit;font-size:14px;font-weight:600;letter-spacing:-.01em;cursor:pointer}
+${P} .asub-side-brand .asub-return-host{gap:3px;margin-left:auto;font-size:12px;font-weight:400;white-space:nowrap;color:var(--muted-foreground)}
+${P} .asub-side-brand button:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)}
+/* Native settings can be narrower than the host viewport. Keep both exits reachable
+   while the section list scrolls horizontally. */
+@container asub-page (max-width:920px){
+  ${P} .asub-settings-layout{flex-direction:column}
+  ${P} .asub-settings-layout .asub-settings-side{display:flex;flex-direction:row;align-items:center;width:100%;padding:0 8px;border:0}
+  ${P} .asub-settings-layout .asub-settings-side nav{flex-direction:row;min-width:0;overflow-x:auto;margin:0;scrollbar-width:none}
+  ${P} .asub-settings-layout .asub-side-item{width:auto;white-space:nowrap}
+  ${P} .asub-settings-layout :is(.asub-side-brand button:first-child,.asub-side-label,.asub-side-foot,.asub-settings-tabs){display:none}
+}
 ${P} .asub-side-item{display:flex;align-items:center;gap:9px;flex:none;width:100%;height:34px;padding:0 10px;border:0;border-radius:9px;background:transparent;color:var(--foreground);font:inherit;font-size:13px;font-weight:500;text-align:left;cursor:pointer;transition:background-color .12s ease}
 ${P} .asub-side-item:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)}
 ${P} .asub-side-item[aria-current]{background:color-mix(in srgb,var(--foreground) 7%,transparent)}
@@ -87,15 +101,16 @@ ${P} .asub-home-send:disabled{opacity:1;background:color-mix(in srgb,var(--foreg
 .asub-home-context:has([aria-expanded=true]){z-index:3}
 
 ${P} .asub-pick{position:relative;display:inline-flex;min-width:0}
-${P} .asub-pick-btn{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:340px;height:30px;padding:0 9px;border:0;border-radius:9px;background:transparent;color:var(--muted-foreground);font:inherit;font-size:12.5px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+${P} .asub-pick-btn{display:inline-flex;box-sizing:border-box;align-items:center;gap:6px;min-width:0;max-width:340px;height:30px;padding:0 9px;border:0;border-radius:9px;background:transparent;color:var(--muted-foreground);font:inherit;font-size:12.5px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 ${P} .asub-pick-btn:is(:hover,[aria-expanded=true]){background:color-mix(in srgb,var(--foreground) 6%,transparent);color:var(--foreground)}
 ${P} .asub-pick-btn[aria-pressed=true]{background:color-mix(in srgb,var(--primary) 11%,transparent);color:var(--primary)}
 ${P} .asub-pick-btn[data-tone=warn]{color:var(--warning,#a4570f)}
 .asub-pick-label{min-width:0;padding-block:3px;overflow:hidden;text-overflow:ellipsis}
 .asub-home-bar .asub-pick-btn{color:color-mix(in srgb,var(--foreground) 78%,var(--muted-foreground))}
 .asub-pick-btn .asub-line-icon:last-child:not(:first-child){opacity:.6}
+.asub-pick-menu,.asub-composer-popover{border:1px solid var(--asub-hairline);border-radius:14px;background:var(--popover,var(--card,var(--background)));box-shadow:var(--asub-float-outline,0 0 0 0 transparent),0 2px 6px rgb(0 0 0 / .05),0 18px 48px -10px rgb(0 0 0 / .24);box-sizing:border-box;}
 .asub-pick-menu>*{flex:none}
-.asub-pick-menu{display:flex;flex-direction:column;overflow-y:auto;position:absolute;z-index:40;top:calc(100% + 6px);left:0;max-width:calc(100cqw - 24px);padding:6px;border:1px solid var(--asub-hairline);border-radius:14px;background:var(--popover,var(--card,var(--background)));box-shadow:0 2px 6px rgb(0 0 0 / .05),0 18px 48px -10px rgb(0 0 0 / .24);box-sizing:border-box;animation:asub-pick-in .13s ease-out}
+.asub-pick-menu{display:flex;flex-direction:column;overflow-y:auto;position:absolute;z-index:40;top:calc(100% + 6px);left:0;max-width:calc(100cqw - 24px);padding:6px;animation:asub-pick-in .13s ease-out}
 @keyframes asub-pick-in{from{opacity:0;transform:translateY(-4px)}}
 .asub-pick-menu>.asub-pick-list{flex:0 1 auto;min-height:104px;max-height:300px;overflow-y:auto;overscroll-behavior:contain}
 :root:not(.overlay-scrollbars) .asub-pick-list{scrollbar-width:thin}

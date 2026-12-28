@@ -1,7 +1,10 @@
+import { HANDOFF_ERROR_CODES, supportsWorktreeDerivation, validateHandoffOperation } from '../../shared/handoff-contract.mjs';
+import { failureHint } from '../../shared/failure-guide.mjs';
 import { effortOptionLabel } from '../../shared/model-catalog.mjs';
 import { describeBackendTrafficLight, isActiveCooldown } from './attention-inbox.mjs';
 import { describeRecoverableError } from './diagnostics-model.mjs';
 import {
+  BACKEND_LABELS,
   HOST_CHOICES,
   HOST_NOTES,
   PERMISSION_DESCRIPTIONS,
@@ -23,6 +26,11 @@ import {
   writeRememberedHostKind
 } from '../web/dispatch-form.mjs';
 
+// Format system notices only. Preserve prompts, model IDs and submission data.
+function displayNotice(text) {
+  return text?.replace(/(?<![\w./-])(gemini-desktop|claude|codex|agy)(?![\w./-])/g, key => BACKEND_LABELS[key]);
+}
+
 const CUSTOM_MODEL_SENTINEL = '__custom__';
 function basenameOf(p) {
   const parts = String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
@@ -31,6 +39,8 @@ function basenameOf(p) {
 
 /** Map runs.start error codes to user-friendly Chinese messages. */
 export function formatRunStartError(err) {
+  if (err?.code === 'submission-in-progress') return err.message;
+  if (HANDOFF_ERROR_CODES.includes(err?.code)) return failureHint(err.code);
   const card = describeRecoverableError({
     kind: 'run-start',
     status: err?.status,
@@ -87,6 +97,7 @@ export function createNewRunForm({ React }) {
     loadingConfig = false,
     canSubmit = true,
     onClose,
+    captureDraftCleanup,
     onSubmitted,
     onRefreshError,
     storage,
@@ -102,6 +113,7 @@ export function createNewRunForm({ React }) {
     const [hostKind, setHostKind] = React.useState(() =>
       draft?.hostKind ? normalizeHostKind(draft.hostKind) : readRememberedHostKind(storage)
     );
+    const [originalId, setOriginalId] = React.useState(draft?.conversationId || '');
     const [linkConversation, setLinkConversation] = React.useState(() =>
       typeof draft?.linkConversation === 'boolean' ? draft.linkConversation : true
     );
@@ -122,7 +134,12 @@ export function createNewRunForm({ React }) {
     const [permission, setPermission] = React.useState(() =>
       initialPermission(backendProfile(config, initialBackend(config, draft?.backend, probes)), draft?.permission)
     );
-    const [worktree, setWorktree] = React.useState(() => Boolean(draft?.worktree));
+    const [worktree, setWorktree] = React.useState(() => Boolean(draft?.worktree && supportsWorktreeDerivation(backend)));
+    const [inheritance, setInheritance] = React.useState(() => {
+      if (!worktree || !draft?.worktreeFromSessionId || !draft.worktreeFromRunId || !draft.expectedSnapshotHash) return null;
+      const { worktreeFromSessionId, worktreeFromRunId, expectedSnapshotHash } = draft;
+      return { worktreeFromSessionId, worktreeFromRunId, expectedSnapshotHash };
+    });
     const [allowWebSearch, setAllowWebSearch] = React.useState(() => Boolean(draft?.allowWebSearch));
     const [prompt, setPrompt] = React.useState(() => draft?.prompt || '');
     const [pending, setPending] = React.useState(false);
@@ -144,6 +161,9 @@ export function createNewRunForm({ React }) {
     const revisionRef = React.useRef(0);
     const receiptTimerRef = React.useRef(null);
     const inflightRef = React.useRef(false);
+    // A reply belongs only to the mounted form and the revision that sent it.
+    const useCommitEffect = React.useLayoutEffect || React.useEffect;
+    useCommitEffect(() => () => { revisionRef.current++; }, []);
     const touchedRef = React.useRef({
       backend: Boolean(draft?.backend),
       permission: Boolean(draft?.permission),
@@ -287,7 +307,8 @@ export function createNewRunForm({ React }) {
     const effortOptions = effortOptionsForModel(catalog, backend, effectiveModel, profile.model);
     const effectiveEffort = effortOptions.includes(effort) ? effort : '';
     const showWebSearch = canAllowWebSearch(backend, effectivePermission);
-    const showLinkConv = !embedded && surface === 'native' && Boolean(returnConvId) && hostKind === 'antigravity';
+    const showLinkConv = !embedded && surface === 'native' && Boolean(originalId || returnConvId) && hostKind === 'antigravity';
+    const linkedToOriginal = showLinkConv && linkConversation && originalId && originalId !== returnConvId;
     const recentWorkspaces = workspacesState.status === 'loading'
       ? []
       : workspacesState.status === 'loaded'
@@ -310,6 +331,7 @@ export function createNewRunForm({ React }) {
 
     const changedDraft = Boolean(draft) && draft.backend === backend && !effectiveLoadingConfig &&
       ((draft.permission && !profile.options.includes(draft.permission)) || (draft.model && !profile.modelOverride));
+
 
     function buildPayload(overrides = null) {
       const nextBackend = overrides && 'backend' in overrides ? overrides.backend : backend;
@@ -335,7 +357,8 @@ export function createNewRunForm({ React }) {
       const nextWebSearch = Boolean(overrides && 'allowWebSearch' in overrides ? overrides.allowWebSearch : allowWebSearch);
       const nextLinkConv = Boolean(overrides && 'linkConversation' in overrides ? overrides.linkConversation : linkConversation);
       const nextShowWebSearch = canAllowWebSearch(nextBackend, nextPerm);
-      const nextShowLinkConv = !embedded && surface === 'native' && Boolean(returnConvId) && nextHostKind === 'antigravity';
+      const targetId = overrides?.linkConversation && returnConvId ? returnConvId : originalId || returnConvId;
+      const nextShowLinkConv = !embedded && surface === 'native' && nextHostKind === 'antigravity';
 
       const data = {
         backend: nextBackend,
@@ -343,26 +366,42 @@ export function createNewRunForm({ React }) {
         permission: nextPerm,
         prompt: nextPrompt
       };
+      if (draft?.ephemeral && nextBackend === 'codex') data.ephemeral = true;
+      if (draft?.handoffSourceRunId) {
+        data.handoffSourceRunId = draft.handoffSourceRunId;
+        if (draft.retryMode === 'handoff' && draft.quotaSnapshot?.backend === nextBackend)
+          Object.assign(data, draft.quotaSnapshot.fields);
+        if (draft.retryMode === 'handoff') Object.assign(data, { retryMode: 'handoff',
+          retryOfSessionId: draft.retryOfSessionId, retryOfRunId: draft.retryOfRunId, quotaOriginRunId: draft.quotaOriginRunId });
+      }
       if (!embedded) data.hostKind = nextHostKind;
       if (draft?.title) data.title = draft.title;
       if (draft?.role) data.role = draft.role;
+      if (draft?.systemPrompt) data.systemPrompt = draft.systemPrompt;
+      if (nextBackend === 'claude' && draft?.backend === 'claude') {
+        if (draft.mcpProfile) data.mcpProfile = draft.mcpProfile;
+        if (draft.cacheTtl) data.cacheTtl = draft.cacheTtl;
+      }
       if (nextModel) data.model = nextModel;
       if (nextEffort) data.effort = nextEffort;
-      if (nextWorktree) data.worktree = true;
+      if (nextWorktree && nextBackend !== 'gemini-desktop') {
+        data.worktree = true;
+        if (inheritance) Object.assign(data, inheritance);
+      }
       if (nextShowWebSearch && nextWebSearch) data.allowWebSearch = true;
-      if (nextShowLinkConv && nextLinkConv && returnConvId) {
-        data.conversationId = returnConvId;
+      if (nextShowLinkConv && nextLinkConv && targetId) {
+        data.conversationId = targetId;
       }
       return data;
     }
 
     function scheduleReceiptCheck(nextOverrides) {
+      const token = ++revisionRef.current;
       if (typeof submission?.hasPendingReceipt !== 'function') return;
       if (receiptTimerRef.current) {
         clearTimeout(receiptTimerRef.current);
         receiptTimerRef.current = null;
       }
-      const token = ++revisionRef.current;
       setMatchedReceipt(false);
       const values = buildPayload(nextOverrides);
       if (!values.cwd || !values.prompt) return;
@@ -407,12 +446,17 @@ export function createNewRunForm({ React }) {
         promptInputRef.current?.focus?.();
         return;
       }
+      const revision = revisionRef.current;
+      const clearAcceptedDraft = captureDraftCleanup?.();
       inflightRef.current = true;
       setPending(true);
       setError('');
       try {
         const result = typeof submission === 'function'
-          ? await submission(payload)
+          ? await submission(payload, draft && {
+            ...(draft.lockPermission && { lockPermission: draft.lockPermission }),
+            ...(draft.notice && { notice: draft.notice })
+          })
           : await store.request('runs.start', payload);
         const validSessionId = typeof result?.sessionId === 'string' && result.sessionId.trim().length > 0;
         const validRunId = typeof result?.runId === 'string' && result.runId.trim().length > 0;
@@ -422,14 +466,18 @@ export function createNewRunForm({ React }) {
             { code: 'outcome-unknown' }
           );
         }
-        onSubmitted?.(result, payload);
-        onClose?.();
+        clearAcceptedDraft?.();
+        if (revision === revisionRef.current) {
+          onSubmitted?.(result, payload);
+          onClose?.();
+        }
         if (typeof store?.refreshSessions === 'function') {
           void store.refreshSessions().catch(() => {
             onRefreshError?.('\u4efb\u52a1\u5df2\u53d7\u7406\uff0c\u4f1a\u8bdd\u5217\u8868\u6682\u65f6\u65e0\u6cd5\u5237\u65b0\u3002\u8bf7\u52ff\u91cd\u590d\u6d3e\u53d1\u3002');
           });
         }
       } catch (err) {
+        if (revision !== revisionRef.current) return;
         const msg = formatRunStartError(err);
         const needsReceipt = typeof submission?.needsReceipt === 'function' && submission.needsReceipt(payload);
         setError(needsReceipt ? `${msg} \u8bf7\u5148\u68c0\u67e5\u4f1a\u8bdd\uff0c\u539f\u6837\u91cd\u8bd5\u4f1a\u590d\u7528\u540c\u4e00\u8bf7\u6c42\u3002` : msg);
@@ -444,11 +492,15 @@ export function createNewRunForm({ React }) {
       if (model) touchedRef.current.model = true;
       const nextProfile = backendProfile(config, next);
       const nextModel = nextProfile.modelOverride ? model : '';
+      if (!supportsWorktreeDerivation(next)) {
+        setInheritance(null);
+        setWorktree(false);
+      }
       setBackend(next);
       setModelSelect(nextModel);
       setCustomModel('');
       setEffort('');
-      const explicitPerm = draft?.lockPermission
+      const explicitPerm = next === 'gemini-desktop' && inheritance ? 'read-only' : draft?.lockPermission
         ? (draft?.permission || 'read-only')
         : (touchedRef.current.permission || draft?.permission ? permission : undefined);
       const nextPerm = initialPermission(nextProfile, explicitPerm);
@@ -510,6 +562,7 @@ export function createNewRunForm({ React }) {
     }
 
     function toggleLinkConversation(next) {
+      if (next && returnConvId) setOriginalId('');
       setLinkConversation(next);
       scheduleReceiptCheck({ linkConversation: next });
     }
@@ -521,12 +574,12 @@ export function createNewRunForm({ React }) {
 
     return {
       backend, backendInfo, choices, profile, traffic, touchedRef,
-      hostKind, linkConversation, showLinkConv,
+      hostKind, linkConversation, showLinkConv, linkedToOriginal,
       modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
       effortOptions, effectiveEffort,
       cwd, recentWorkspaces, firstRecentPath,
       effectivePermission, permissionNote, lockedPermSupported, lockPermissionDowngraded,
-      worktree, allowWebSearch, showWebSearch, prompt,
+      worktree, inheritance, allowWebSearch, showWebSearch, prompt,
       pending, picking, error, matchedReceipt, changedDraft, effectiveLoadingConfig,
       canClearBackendCooldown, clearingCooldown, handleClearBackendCooldown,
       dialogRef, formRef, cwdInputRef, promptInputRef,
@@ -537,7 +590,7 @@ export function createNewRunForm({ React }) {
 }
 
 /**
- * "New session" dialog for prepared drafts (recovery, cross review, trial run) in the Web Console
+ * "New session" dialog for prepared drafts (recovery, trial run) in the Web Console
  * and Native `/subagents`. Accepts `{ React }` so Native builds reuse the host's React instance.
  */
 export function createNewRunDialog({ React }) {
@@ -548,12 +601,12 @@ export function createNewRunDialog({ React }) {
     const { embedded = false, draft = null, pickDirectory = null, canSubmit = true, onClose } = props;
     const {
       backend, backendInfo, choices, profile, traffic, touchedRef,
-      hostKind, linkConversation, showLinkConv,
+      hostKind, linkConversation, showLinkConv, linkedToOriginal,
       modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
       effortOptions, effectiveEffort,
       cwd, recentWorkspaces, firstRecentPath,
       effectivePermission, permissionNote, lockedPermSupported, lockPermissionDowngraded,
-      worktree, allowWebSearch, showWebSearch, prompt,
+      worktree, inheritance, allowWebSearch, showWebSearch, prompt,
       pending, picking, error, matchedReceipt, changedDraft, effectiveLoadingConfig,
       canClearBackendCooldown, clearingCooldown, handleClearBackendCooldown,
       dialogRef, formRef, cwdInputRef, promptInputRef,
@@ -594,7 +647,7 @@ export function createNewRunDialog({ React }) {
         }
       },
         h('header', { className: 'asub-dialog-head' },
-          h('h2', { id: 'new-run-title' }, '\u65b0\u5efa\u4f1a\u8bdd'),
+          h('h2', { id: 'new-run-title' }, draft?.handoffSourceRunId || draft?.retryMode === 'handoff' ? '换后端继续' : '新建会话'),
           h('button', {
             type: 'button',
             className: 'asub-dialog-close',
@@ -606,7 +659,7 @@ export function createNewRunDialog({ React }) {
 
         typeof draft?.notice === 'string' && draft.notice.trim() && h('div', {
           className: 'asub-tel-hint', role: 'status', 'data-testid': 'agysub-new-run-notice'
-        }, draft.notice.trim()),
+        }, displayNotice(draft.notice.trim())),
 
         // Row 1: 执行后端 + 归属平台
         h('div', { className: 'asub-form-grid' },
@@ -626,7 +679,7 @@ export function createNewRunDialog({ React }) {
               className: 'asub-form-hint asub-fallback-note',
               role: 'status',
               'data-testid': 'agysub-backend-fallback-note'
-            }, backendInfo.note)
+            }, displayNotice(backendInfo.note))
           ),
           !embedded && h('label', { className: 'asub-form-field' },
             h('span', { className: 'asub-form-label' }, '\u5f52\u5c5e\u5e73\u53f0'),
@@ -642,7 +695,7 @@ export function createNewRunDialog({ React }) {
 
         h('div', { className: 'asub-traffic-light', role: 'status', 'data-tone': traffic.tone },
           h('span', { className: 'asub-traffic-dot', 'aria-hidden': true }),
-          h('span', null, traffic.label, traffic.detail && ` · ${traffic.detail}`),
+          h('span', null, displayNotice(traffic.label), traffic.detail && ` · ${displayNotice(traffic.detail)}`),
           canClearBackendCooldown && h('button', {
             type: 'button',
             className: 'asub-daemon-chip asub-daemon-chip-btn asub-traffic-action',
@@ -662,8 +715,12 @@ export function createNewRunDialog({ React }) {
               checked: linkConversation,
               onChange: e => toggleLinkConversation(e.target.checked)
             }),
-            h('span', null, '\u5173\u8054\u5230\u5f53\u524d\u5bf9\u8bdd')
+            h('span', null, linkedToOriginal ? '关联到原对话' : '关联到当前对话')
           )
+        ),
+        linkedToOriginal && props.returnConvId && h('div', { className: 'asub-form-hint', role: 'status' },
+          '原样重试仍归属原对话。改为关联当前对话会派发新任务。',
+          h('button', { type: 'button', disabled: pending, onClick: () => toggleLinkConversation(true) }, '改为关联当前对话')
         ),
 
         // Row 2: 本次模型 + 推理强度
@@ -767,26 +824,30 @@ export function createNewRunDialog({ React }) {
             }, `\u5f53\u524d\u540e\u7aef\u4e0d\u652f\u6301\u9501\u5b9a\u7684\u300c${PERMISSION_LABELS[draft?.permission] || draft?.permission}\u300d\u6743\u9650\uff0c\u5df2\u89e3\u9664\u9501\u5b9a\u5e76\u56de\u843d\u4e3a\u300c${PERMISSION_LABELS[effectivePermission] || effectivePermission}\u300d\uff0c\u53ef\u81ea\u884c\u8c03\u6574\u3002`),
             h('small', { className: 'asub-form-hint' }, [PERMISSION_DESCRIPTIONS[effectivePermission], permissionNote].filter(Boolean).join(' · '))
           ),
-          h('div', { className: 'asub-form-flags' },
-            h('label', { className: 'asub-form-check' },
-              h('input', {
-                type: 'checkbox',
-                name: 'worktree',
-                checked: worktree,
-                onChange: e => toggleWorktree(e.target.checked)
-              }),
-              h('span', null, 'Git Worktree \u9694\u79bb')
+          h('div', { className: 'asub-form-field asub-form-options' },
+            h('div', { className: 'asub-form-flags' },
+              inheritance ? h('span', { role: 'status' }, '已选择继承改动 · 独立工作区')
+                : backend !== 'gemini-desktop' && h('label', { className: 'asub-form-check' },
+                h('input', {
+                  type: 'checkbox',
+                  name: 'worktree',
+                  checked: worktree,
+                  onChange: e => toggleWorktree(e.target.checked)
+                }),
+                h('span', null, '使用独立工作区')
+              ),
+              showWebSearch && h('label', { className: 'asub-form-check' },
+                h('input', {
+                  type: 'checkbox',
+                  name: 'allowWebSearch',
+                  checked: allowWebSearch,
+                  onChange: e => toggleWebSearch(e.target.checked)
+                }),
+                h('span', null, '\u5141\u8bb8\u8054\u7f51\u68c0\u7d22')
+              )
             ),
-            h('small', { className: 'asub-form-hint asub-worktree-hint' }, WORKTREE_DESCRIPTION),
-            showWebSearch && h('label', { className: 'asub-form-check' },
-              h('input', {
-                type: 'checkbox',
-                name: 'allowWebSearch',
-                checked: allowWebSearch,
-                onChange: e => toggleWebSearch(e.target.checked)
-              }),
-              h('span', null, '\u5141\u8bb8\u8054\u7f51\u68c0\u7d22')
-            )
+            !inheritance && backend !== 'gemini-desktop' && h('small', { className: 'asub-form-hint asub-worktree-hint' }, WORKTREE_DESCRIPTION),
+            !inheritance && draft?.worktreeFromSessionId && h('small', { role: 'status' }, '已改为仅带摘要，新会话看不到未合并的改动。')
           )
         ),
 
@@ -807,7 +868,7 @@ export function createNewRunDialog({ React }) {
         changedDraft && h('p', { className: 'note', role: 'status' }, '\u8bbe\u7f6e\u5df2\u53d8\u66f4\uff0c\u5df2\u6309\u5f53\u524d\u4e0a\u9650\u8c03\u6574\u8349\u7a3f\uff0c\u4e0d\u4f1a\u590d\u7528\u65e7\u8bf7\u6c42\u3002'),
         !effectiveLoadingConfig && !profile.enabled && h('p', { className: 'err', role: 'status' }, '\u5f53\u524d\u540e\u7aef\u5df2\u505c\u7528\uff0c\u8bf7\u6539\u9009\u5176\u4ed6\u540e\u7aef\u6216\u5728\u8bbe\u7f6e\u4e2d\u542f\u7528\u3002'),
         matchedReceipt && h('p', { className: 'note', role: 'status' }, '\u4e0e\u4e0a\u6b21\u672a\u786e\u8ba4\u7684\u8bf7\u6c42\u76f8\u540c\uff0c\u70b9\u51fb\u6d3e\u53d1\u4f1a\u590d\u7528\u540c\u4e00\u8bf7\u6c42\uff0c\u4e0d\u4f1a\u91cd\u590d\u521b\u5efa\u4f1a\u8bdd\u3002'),
-        error && h('p', { className: 'err', role: 'alert' }, error),
+        error && h('p', { className: 'err', role: 'alert' }, displayNotice(error)),
 
         h('footer', { className: 'asub-dialog-foot' },
           h('button', {

@@ -42,15 +42,18 @@ async function fixture(t, root = mkdtempSync(join(tmpdir(), 'w3c-')), locked = t
   assert.ok(host.runs instanceof RunRegistry);
   const controller = new MacAgentHostController({ builtinHost: host, homeDir: root, settings, env: {} });
   await controller.resolveStatus();
+  let isLocked = false;
   const driver = {
     async dispatchNewTask({ onSubmitted }) {
       onSubmitted({ pid: process.pid, windowId: 7 });
+      // Lock after dispatch succeeds so pre-dispatch lock sentinel allows the fixture run to start.
+      isLocked = locked;
       return { ok: true, submitted: true, convId: 'target', foreignIds: ['other'] };
     },
     async stopConversation() { return { ok: false }; }
   };
   const adapter = createGeminiDesktopBackend({ paths, driver, hostController: controller,
-    thinkingReader: null, isScreenLocked: async () => locked });
+    thinkingReader: null, isScreenLocked: async () => isLocked });
   const db = new DbClient({ dbPath: paths.stateDb, backupsDir: paths.backupsDir, workerPath: resolve('src/db/worker.mjs') });
   await db.start();
   const settingsStore = new SettingsStore(paths.settingsJson);
@@ -77,7 +80,7 @@ async function fixture(t, root = mkdtempSync(join(tmpdir(), 'w3c-')), locked = t
     return { runId, sessionId, done, turn, dispatch, proof: () => read(proofPath(runId)),
       async cancel() { await orch.abort({ runId }); await done; return db.call('getRun', { runId }); } };
   }
-  return { root, host, controller, driver, adapter, db, orch, close, proofPath, launch };
+  return { root, host, controller, driver, adapter, db, orch, close, proofPath, launch, setLocked(value) { isLocked = value; } };
 }
 
 test('real controller drains before AX succeeds, 5s retry commits before both slot releases', async t => {
@@ -265,13 +268,14 @@ test('stale abort cannot overwrite completion, rejected conditional write holds 
 });
 
 for (const deliver of [false,true]) test('locked real child exit within 2s, delivery='+deliver, async t => {
-  const { launch, driver, db } = await fixture(t);
+  const { launch, driver, db, setLocked } = await fixture(t);
   const child = spawn(process.execPath,['-e','setInterval(()=>{},1000)']);
   t.after(() => child.kill());
   await once(child,'spawn');
   const pid = child.pid;
   driver.dispatchNewTask = async ({onSubmitted,signal}) => {
     onSubmitted({pid,startUs:kernelProcessInfo(pid)?.startUs,windowId:1});
+    setLocked(true);
     // The app can die while native is still looking for the conversation.
     if (deliver) await once(signal,'abort');
     return {ok:true,submitted:true,convId:'locked'};
@@ -416,7 +420,7 @@ test('Wave3 blind-review P1: desktopStop handles conversation-not-visible and re
 
 test('Wave3 blind-review P1: exit race preserves verified input_required & failed DONE.json and Turn 2 uses stable sessionTag', async t => {
   for (const terminalStatus of ['input_required', 'failed']) {
-    const { db, driver, launch } = await fixture(t, undefined, true);
+    const { db, driver, launch, setLocked } = await fixture(t, undefined, true);
     const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)']);
     t.after(() => { try { child.kill('SIGKILL'); } catch {} });
     await once(child, 'spawn');
@@ -431,6 +435,7 @@ test('Wave3 blind-review P1: exit race preserves verified input_required & faile
       outboxDir = taskMd.match(/\*\*Outbox Directory\*\*: `([^`]+)`/)[1];
       capturedTaskId = taskMd.match(/\*\*Task ID\*\*: `([^`]+)`/)?.[1] || '';
       args.onSubmitted?.({ pid: child.pid, startUs, windowId: 7 });
+      setLocked(true);
       await once(args.signal, 'abort');
       return { ok: true, submitted: true, convId: 'target' };
     };

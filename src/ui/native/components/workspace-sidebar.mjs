@@ -1,3 +1,4 @@
+import { renderSideBrand } from '../../shared/settings-index.mjs';
 import { isPlainEscape } from '../../web/dispatch-form.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
 import { createLiveIdleBadge, sessionIdleMs } from './live-idle-badge.mjs';
@@ -424,7 +425,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       key, className: 'asub-ws-side-group', role: 'group', 'aria-label': title
     },
       h('div', { className: 'asub-ws-side-head' },
-        h('span', { className: 'asub-ov-group-head', 'aria-hidden': true }, shell ? title : `${title} (${list.length})`),
+        h('span', { className: 'asub-ov-group-head', 'aria-hidden': true }, !shell || title === '需处理' || title === '进行中' ? `${title} (${list.length})` : title),
         title === '需处理' && onDismissAttention && dismissible.length > 0 && h('button', {
           type: 'button',
           className: 'asub-ov-icon-act asub-ov-clear',
@@ -529,9 +530,10 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       );
     const filtering = Boolean(hostFilter || backendFilter || showArchived);
     const renderShellTop = () => h(UI.R.Fragment, null,
-      h('div', { className: 'asub-side-brand' },
-        h('button', { type: 'button', title: '回到主页', onClick: shell.onHome },
-          h(UI.Icon, { name: 'subagents', size: 18 }), 'Tensa')),
+      renderSideBrand(h, {
+        brandIcon: h(UI.Icon, { name: 'subagents', size: 18 }),
+        onHome: shell.onHome, onReturnHost: shell.onBack, backLabel: shell.backLabel
+      }),
       shell.onNew && h('button', {
         type: 'button', className: 'asub-side-item asub-side-new', 'data-testid': 'agysub-new-run-btn',
         'aria-current': selectedId ? undefined : 'page', onClick: shell.onNew
@@ -555,7 +557,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       'data-kbd-nav': kbdNav ? 'true' : undefined,
       'aria-label': '会话记录'
     },
-      store.state.reconnecting && h('div', { role: 'status', className:'asub-scope' }, '正在重新连接后台…'),
+      !shell?.status && store.state.reconnecting && h('div', { role: 'status', className:'asub-scope' }, '正在重新连接后台…'),
       shell ? renderShellTop() : hostFilterBar(),
       h('div', { className: 'asub-search', hidden: searchHidden || undefined },
         h(UI.Icon, { name: 'search', size: 14, className: 'asub-search-ico' }),
@@ -593,6 +595,10 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         !recent.pending && !archive.pending && !(needPage && recent.error) && !(showArchived && archive.error) && filteredSessions.length === 0 && h('div', { style: { padding: '16px 8px', fontSize: 12, color: 'var(--muted-foreground)', textAlign: 'center' } },
           search ? '没有匹配的会话' : allSwept ? '没有新的会话' : '还没有会话')
       ),
+      shell?.onDock && h('button', {
+        type: 'button', className: 'asub-side-item', 'data-testid': 'agysub-page-dock',
+        title: '收回到当前对话的右侧侧栏', onClick: shell.onDock
+      }, h(UI.Icon, { name: 'close_fullscreen', size: 17 }), '收回到侧栏'),
       shell ? renderShellFoot() : historyFooter()
     );
   }

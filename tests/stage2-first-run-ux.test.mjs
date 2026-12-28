@@ -21,11 +21,8 @@ import {
   buildGeminiMcpReadiness,
   buildSaveFeedbackMessage
 } from '../src/ui/native/components/settings-view.mjs';
-import {
-  buildCrossReviewDraft,
-  pickCrossFamilyBackend
-} from '../src/ui/native/components/cross-review.mjs';
 
+import { inferModelFamily } from '../src/shared/handoff-contract.mjs';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const readSrc = rel => readFileSync(join(REPO_ROOT, rel), 'utf8');
 
@@ -204,20 +201,13 @@ test('honest save feedback never claims immediate effect and warns on active-wor
   assert.ok(!deferred.text.includes('立即生效'));
 });
 
-test('cross-review copy uses 另一家模型复核 and workspace-header Fork title is plain-language', () => {
-  const missing = pickCrossFamilyBackend({
-    sourceBackend: 'codex',
-    settings: { platforms: { codex: { enabled: true }, claude: { enabled: false }, agy: { enabled: false }, 'gemini-desktop': { enabled: false } } }
-  });
-  assert.ok(missing.unavailableReason.includes('另一家模型复核'));
+test('AGY review requires an explicitly identifiable model family', () => {
+  for (const [model, family] of [['default',''],['',''],['unknown',''],['Claude Opus','anthropic'],['Gemini Neon','google']]) {
+    assert.equal(inferModelFamily('agy', model), family);
+  }
+});
 
-  const draft = buildCrossReviewDraft({
-    session: { sessionId: 's1', title: 'Demo', backend: 'codex', cwd: '/tmp/demo' },
-    run: { backend: 'codex', finalText: 'done' },
-    targetBackend: 'claude'
-  });
-  assert.ok(draft.title.startsWith('另一家模型复核 · '));
-
+test('Fork title is plain-language', () => {
   const headerSrc = readSrc('src/ui/native/components/workspace-header.mjs');
   assert.ok(headerSrc.includes('复制当前上下文开一个新会话，原会话不受影响'));
 });
@@ -264,7 +254,9 @@ test('workspace empty state trial run, native example copy, liveEventsVersion, a
   const settingsSrc = readSrc('src/ui/native/components/settings-view.mjs');
   assert.ok(settingsSrc.includes('describeGeminiDriver'));
   assert.ok(settingsSrc.includes('verifiedConnectorId'));
-  assert.ok(!settingsSrc.includes('立即生效'));
+  assert.match(settingsSrc, /'data-testid': 'agysub-immediate-badge' }, '立即生效'/);
+  assert.equal(settingsSrc.match(/立即生效/g).length, 1);
+  assert.ok(!settingsSrc.includes('即时生效'));
   assert.ok(settingsSrc.includes('未检测到的平台（'));
   assert.ok(settingsSrc.includes('agysub-default-backend-quick-switch'));
   assert.ok(settingsSrc.includes('agysub-gemini-mcp-readiness'));

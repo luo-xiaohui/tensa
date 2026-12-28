@@ -205,7 +205,7 @@ test('normalizeGeminiDesktopDriver and GEMINI_DESKTOP_DRIVER_OPTIONS enforce aut
     GEMINI_DESKTOP_DRIVER_OPTIONS.map(o => o.value),
     ['auto', 'cua', 'native']
   );
-  assert.match(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, /CUA/);
+  assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，可选屏幕辅助模式）');
   assert.doesNotMatch(GEMINI_DESKTOP_DRIVER_OPTIONS[2].label, /实验/);
   assert.match(GEMINI_DESKTOP_DRIVER_OPTIONS[2].label, /原生驱动/);
 
@@ -303,9 +303,13 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     const advanced = findByTestId(geminiCard, 'agysub-gemini-compat-disclosure');
     for (const id of ['auto-images', 'structured-delivery', 'desktop-driver', 'diagnostics'])
       assert.ok(findByTestId(advanced, 'agysub-gemini-' + id), id);
+    assert.equal(findByTestId(geminiCard, 'agysub-gemini-mode-off').props.checked, true);
+    assert.equal(findByTestId(geminiCard, 'agysub-gemini-folder-access'), null);
+    findByTestId(geminiCard, 'agysub-gemini-mode-connected').props.onChange();
+    const connected = findByTestId(render(), 'agysub-backend-card-gemini-desktop');
     for (const id of ['folder-access', 'folder-access-readonly', 'max-concurrent']) {
-      assert.ok(findByTestId(geminiCard, 'agysub-gemini-' + id), id);
-      assert.ok(!findByTestId(advanced, 'agysub-gemini-' + id), id);
+      assert.ok(findByTestId(connected, 'agysub-gemini-' + id), id);
+      assert.ok(!findByTestId(findByTestId(connected, 'agysub-gemini-compat-disclosure'), 'agysub-gemini-' + id), id);
     }
 
     // Switch driver to native, toggle both switches off, and save

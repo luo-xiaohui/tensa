@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { classifyNetworkError, formatNetworkErrorCliLines, isNetworkError, toSafeNetworkPayload } from '../src/shared/network-error.mjs';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { runWait } from '../src/cli/wait.mjs';
+import { formatCliError } from '../src/cli/errors.mjs';
+import { inspectPluginOwnership } from '../src/cli/integrations.mjs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDirectEntry } from '../src/cli/entry.mjs';
@@ -12,7 +15,7 @@ import {
   UNSUPPORTED_PLATFORM_EXIT_CODE,
   UNSUPPORTED_PLATFORM_MESSAGE
 } from '../scripts/install-policy.mjs';
-import { DEFAULT_LAUNCH_LABEL, NON_MAC_SUPPORTED_SCOPE, getDataPaths, getDefaultPluginDataDir, getPluginRoot } from '../src/shared/constants.mjs';
+import { DEFAULT_LAUNCH_LABEL, NON_MAC_SUPPORTED_SCOPE, getDataPaths, getDefaultPluginDataDir, getPluginRoot, getTensaHomeDir } from '../src/shared/constants.mjs';
 import { BUILD_ID, PLUGIN_VERSION } from '../src/shared/release.mjs';
 import {
   checkForUpdates as defaultCheckForUpdates,
@@ -33,8 +36,9 @@ import {
   formatUpgradeResult
 } from '../src/cli/format.mjs';
 
-const MAC_ONLY_COMMANDS = new Set(['install', 'upgrade', 'rollback', 'uninstall', 'open', 'settings']);
+const MAC_ONLY_COMMANDS = new Set(['hook', 'install', 'upgrade', 'rollback', 'uninstall', 'open', 'settings']);
 const KNOWN_COMMANDS = new Set([
+  'wait', 'hook',
   'install',
   'update-check',
   'upgrade',
@@ -56,6 +60,13 @@ function readJsonOptional(filePath) {
   }
 }
 
+function upgradePlugin(home, pluginRoot, paths) {
+  const link = join(home, '.gemini/config/plugins/tensa');
+  const state = readJsonOptional(join(paths.stateDir, 'install-integrations-v1.json'));
+  const plugin = inspectPluginOwnership(link, getTensaHomeDir(home), pluginRoot, state?.version === 1 ? state.antigravity : undefined);
+  if (plugin.ownership === 'created') return link;
+}
+
 function readTextOptional(filePath) {
   try {
     if (!filePath || !existsSync(filePath)) return '';
@@ -67,14 +78,20 @@ function readTextOptional(filePath) {
 
 function parseCommandArgs(command, rawArgs) {
   const opts = { json: false };
-  const boolFlags = new Set(['--json']);
+  const boolFlags = new Set(['--json', '--debug']);
   const valueFlags = new Set();
   if (['upgrade', 'uninstall', 'update-check'].includes(command)) boolFlags.add('--force');
   let optionalBundle = false;
 
   switch (command) {
+    case 'hook':
+      if (rawArgs.includes('--help') || rawArgs.includes('-h')) return { ok: true, help: true, opts };
+      opts.action = rawArgs.shift();
+      for (const flag of ['--claude', '--stop-hook', '--dry-run']) boolFlags.add(flag);
+      break;
     case 'install':
-      for (const f of ['--claude', '--codex', '--claude-desktop', '--gemini-host', '--service-only', '--dry-run']) {
+      for (const flag of ['--auto','--antigravity','--force','--claude-hook','--claude-stop-hook','--no-claude-hook']) boolFlags.add(flag);
+      for (const f of ['--claude', '--codex', '--claude-desktop', '--gemini-host', '--no-gemini-host', '--service-only', '--dry-run']) {
         boolFlags.add(f);
       }
       break;
@@ -147,6 +164,16 @@ function parseCommandArgs(command, rawArgs) {
     return { ok: false, error: `Unknown or invalid argument for "${command}": ${token}` };
   }
 
+  if (command === 'hook' && (!['install','status','uninstall'].includes(opts.action) || !opts.claude)) {
+    return { ok: false, error: '请运行 tensa hook <install|status|uninstall> --claude。' };
+  }
+  if (command === 'install') {
+    const explicit = ['claude','codex','claude-desktop','antigravity','gemini-host'].some(k => opts[k]);
+    const hook = opts['claude-hook'] || opts['claude-stop-hook'];
+    if ((opts['gemini-host'] && opts['no-gemini-host']) || (opts.auto && (opts['service-only'] || explicit)) || (hook && (opts['no-claude-hook'] || opts['service-only']))) {
+      return { ok: false, error: '安装选项互斥，请运行 tensa help。' };
+    }
+  }
   if (opts.sha256 && !opts.version && !opts.from) {
     return { ok: false, error: '--sha256 需要同时指定 --version 或 --from。' };
   }
@@ -194,6 +221,7 @@ function collectReadOnlyStatus({
   const keepAlive = /<key>KeepAlive<\/key>\s*<true\s*\/>/.test(plistText);
   const clients = Array.isArray(universalManifest?.clients) ? universalManifest.clients : [];
 
+  if (readJsonOptional(join(dataPaths.stateDir, 'install-integrations-v1.json'))?.antigravity?.enabled) clients.push('antigravity');
   const buildManifest = readJsonOptional(join(pluginRoot, 'dist', 'build-manifest.json'));
   const expectedBuildId = buildManifest?.buildId ?? buildId ?? null;
 
@@ -267,12 +295,14 @@ export async function runCli(argv = [], deps = {}) {
     fetchImpl
   } = deps;
 
-  const fmtOpts = { env, isTTY };
-  const args = Array.isArray(argv) ? argv : [];
+  const fmtOpts = { env, isTTY, home };
+  let args = Array.isArray(argv) ? argv : [];
   const wantsJsonGlobal = args.includes('--json');
 
   const emitJson = obj => writeLine(stdout, JSON.stringify(obj));
 
+  const helpArgs = args.filter(arg => arg !== '--json');
+  if (!helpArgs.length || ['help', '--help', '-h'].includes(helpArgs[0])) args = helpArgs;
   // No args or top-level help
   if (args.length === 0 || args[0] === 'help' || args[0] === '--help' || args[0] === '-h') {
     if (args.length > 1 && !(args[0] === 'help' && args.length === 2 && KNOWN_COMMANDS.has(args[1]))) {
@@ -281,7 +311,8 @@ export async function runCli(argv = [], deps = {}) {
       else writeLine(stderr, msg);
       return { exitCode: 2 };
     }
-    writeLine(stdout, formatHelp(fmtOpts));
+    if (wantsJsonGlobal) emitJson({ help: formatHelp({ ...fmtOpts, color: false }) });
+    else writeLine(stdout, formatHelp(fmtOpts));
     return { exitCode: 0 };
   }
 
@@ -312,6 +343,12 @@ export async function runCli(argv = [], deps = {}) {
     return { exitCode: 2 };
   }
 
+  if (command === 'wait') {
+    if (wantsJsonGlobal && restArgs.includes('--help')) {
+      return runWait(['--help'], { stdout: { write: help => emitJson({ help: help.trim() }) } });
+    }
+    return runWait(restArgs.filter(a => a !== '--debug'), { ...deps, stdout, stderr, dataPaths, env });
+  }
   const parsed = parseCommandArgs(command, restArgs);
   if (!parsed.ok) {
     if (wantsJsonGlobal) emitJson({ ok: false, error: parsed.error, exitCode: 2 });
@@ -319,7 +356,8 @@ export async function runCli(argv = [], deps = {}) {
     return { exitCode: 2 };
   }
   if (parsed.help) {
-    writeLine(stdout, formatHelp(fmtOpts));
+    if (wantsJsonGlobal) emitJson({ help: formatHelp({ ...fmtOpts, color: false }) });
+    else writeLine(stdout, formatHelp(fmtOpts));
     return { exitCode: 0 };
   }
 
@@ -360,9 +398,16 @@ export async function runCli(argv = [], deps = {}) {
 
   try {
     switch (command) {
+      case 'hook': {
+        const result = await manage(['--hook-' + opts.action, ...(opts['stop-hook'] ? ['--claude-stop-hook'] : [])], manageOpts);
+        if (asJson) emitJson(result);
+        else writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') +
+          `Claude Hook ${result.enabled ? '已启用' : '未启用'}，Stop ${result.stopHook ? '已启用' : '未启用'}`);
+        return { exitCode: result.exitCode ?? 0, data: result };
+      }
       case 'install': {
         const manageArgs = ['--install'];
-        for (const f of ['claude', 'codex', 'claude-desktop', 'gemini-host', 'service-only']) {
+        for (const f of ['claude', 'codex', 'claude-desktop', 'gemini-host', 'no-gemini-host', 'service-only', 'auto', 'antigravity', 'force', 'claude-hook', 'claude-stop-hook', 'no-claude-hook']) {
           if (opts[f]) manageArgs.push(`--${f}`);
         }
         const result = await manage(manageArgs, manageOpts);
@@ -394,8 +439,7 @@ export async function runCli(argv = [], deps = {}) {
         const isReleaseUpgrade = Boolean(opts.version || opts.from);
         let result;
         if (isReleaseUpgrade) {
-          const pluginDir = join(home, '.gemini', 'config', 'plugins', 'tensa');
-          const pluginLinkPath = lstatSync(pluginDir, { throwIfNoEntry: false })?.isSymbolicLink() ? pluginDir : undefined;
+          const pluginLinkPath = upgradePlugin(home, pluginRoot, dataPaths);
           result = await upgradeRelease({
             env,
             version: opts.version,
@@ -425,8 +469,7 @@ export async function runCli(argv = [], deps = {}) {
       }
 
       case 'rollback': {
-        const pluginDir = join(home, '.gemini', 'config', 'plugins', 'tensa');
-        const pluginLinkPath = lstatSync(pluginDir, { throwIfNoEntry: false })?.isSymbolicLink() ? pluginDir : undefined;
+        const pluginLinkPath = upgradePlugin(home, pluginRoot, dataPaths);
         const result = await rollbackRelease({
           toVersion: opts.to,
           restoreDbBackup: opts['restore-db-backup'],
@@ -524,12 +567,14 @@ export async function runCli(argv = [], deps = {}) {
     if (isNetworkError(err)) netErr = err;
     else if (isNetworkError(err?.cause)) netErr = err.cause;
     else if (err?.cause && err.message === 'fetch failed') netErr = classifyNetworkError(err);
-    const message = netErr ? netErr.summary : String(err?.message || err).split('\n')[0];
+    const formatted = formatCliError(err, { command, debug: opts.debug, env, isTTY, stderr });
+    const message = netErr ? netErr.summary : formatted;
     if (asJson) {
       emitJson({
         ok: false,
         command,
         error: message,
+        ...(err?.code === 'config-json-invalid' ? { client: err.client, configPath: err.configPath, line: err.line, column: err.column } : {}),
         ...(err?.rollback ? { rollback: err.rollback } : {}),
         ...(netErr ? { code: netErr.code, network: toSafeNetworkPayload(netErr) }
           : err?.code ? { code: err.code } : {}),
@@ -553,5 +598,11 @@ export { formatBundleSummary };
 if (isDirectEntry(import.meta.url, 'tensa.mjs')) {
   runCli(process.argv.slice(2)).then(({ exitCode }) => {
     process.exitCode = exitCode;
+  }).catch(err => {
+    const args = process.argv.slice(2);
+    const error = formatCliError(err, { command: args[0], debug: args.includes('--debug') });
+    process.exitCode = err?.exitCode ?? 1;
+    if (args.includes('--json')) writeLine(process.stdout, JSON.stringify({ ok: false, code: err?.code, error, exitCode: process.exitCode }));
+    else writeLine(process.stderr, error);
   });
 }

@@ -11,6 +11,8 @@
 //   stop     {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?}
 //   inspect  {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?, onlyWhenBackground?}
 //   probe                           read-only, no prompt or launch
+//   session-state                   read-only atomic lock/display-sleep/console snapshot
+//   keep-display-awake [maxMs]      hold PreventUserIdleDisplaySleep until stdin EOF or cap
 //   observe  {pid, parentPid, windowId, intervalMs, durationMs, maxElements, debounceMs, maxWaitMs}
 //            One JSON line on stdin, then keep stdin open for the lifetime of the NDJSON stream.
 //
@@ -27,6 +29,7 @@
 import ApplicationServices
 import Cocoa
 import Darwin
+import IOKit.pwr_mgt
 
 // MARK: - Pure model
 
@@ -712,38 +715,174 @@ struct PasteObservationState: Equatable {
     }
 }
 
-/// Pure transition tracker for folder-connect foreground exposure.
+/// Pure evaluation of macOS interactive session state (screen lock, console ownership, active displays).
+/// Empty active display list is conservatively treated as displayAsleep = true.
+struct SessionStateEvaluation: Equatable {
+    let locked: Bool
+    let displayAsleep: Bool
+    let onConsole: Bool
+    let ready: Bool
+}
+
+func evaluateSessionState(screenLocked: Bool, onConsole: Bool, displaySleepStates: [Bool]) -> SessionStateEvaluation {
+    let displayAsleep = displaySleepStates.isEmpty ? true : displaySleepStates.allSatisfy { $0 }
+    let ready = !screenLocked && onConsole && !displayAsleep
+    return SessionStateEvaluation(locked: screenLocked, displayAsleep: displayAsleep, onConsole: onConsole, ready: ready)
+}
+
+/// Pure timeout policy for Wave A5: compress folder menu budgets while keeping paste menu untouched.
+func menuOpenTimeout(folder: Bool) -> TimeInterval { folder ? 0.15 : 0.35 }
+func menuPollInterval(folder: Bool) -> TimeInterval { folder ? 0.04 : 0.06 }
+func checkMenuInput(folder: Bool, quiet: Bool) throws {
+    if folder && !quiet { throw DriverError.code("input-busy", "User input active; skipped opening folder menu") }
+}
+func withMenuSession<T>(_ sample: [String: Any], action: () -> T) throws -> T {
+    if let code = sessionBlockCode(sample) {
+        throw DriverError.code(code, "macOS session unavailable before menu action")
+    }
+    return action()
+}
+func folderSettlePause() -> TimeInterval { 0.15 }
+func folderPressTimeout() -> TimeInterval { 0.15 }
+
+enum FocusRestoreAction: Equatable {
+    case none
+    case raiseOnly
+    case restoreFocus
+}
+
+/// Pure fail-closed decision matrix separating visual AXRaise from post-menu focus restoration.
+func decideFocusRestore(
+    menuClosed: Bool,
+    isPaste: Bool,
+    windowIdMatched: Bool,
+    pidAlive: Bool,
+    topIsGemini: Bool,
+    geminiActive: Bool,
+    geminiFocused: Bool = false,
+    userInteracted: Bool
+) -> FocusRestoreAction {
+    guard windowIdMatched, pidAlive, !userInteracted else { return .none }
+    if !topIsGemini && menuClosed && !isPaste && geminiFocused { return .restoreFocus }
+    guard topIsGemini, !geminiActive else { return .none }
+    if isPaste || !menuClosed { return .raiseOnly }
+    return .restoreFocus
+}
+
+/// Pure transition tracker for folder-connect foreground exposure (monotonic nanoseconds).
 struct FolderForegroundTracker: Equatable {
     var totalMs: Int? = nil
     var active = false
-    private var startedAt: Date? = nil
+    var measurementAvailable = false
+    var sampleCount = 0
+    private var startedAtNs: UInt64? = nil
 
     mutating func beginTracking(hasUserWindow: Bool) {
-        if totalMs == nil { totalMs = 0 }
-        active = hasUserWindow
-        if !hasUserWindow { startedAt = nil }
-    }
-
-    mutating func sample(geminiFront: Bool, at now: Date = Date()) {
-        guard active else { return }
-        if totalMs == nil { totalMs = 0 }
-        if geminiFront {
-            if startedAt == nil { startedAt = now }
+        if hasUserWindow {
+            active = true
         } else {
-            endSpan(at: now)
+            active = false
+            startedAtNs = nil
         }
     }
 
-    mutating func endSpan(at now: Date = Date()) {
-        guard let start = startedAt else { return }
-        let elapsed = max(0, Int(round(now.timeIntervalSince(start) * 1000)))
-        totalMs = (totalMs ?? 0) + elapsed
-        startedAt = nil
+    mutating func sample(geminiFront: Bool?, atNs nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        guard active, let geminiFront else { return }
+        measurementAvailable = true
+        if totalMs == nil { totalMs = 0 }
+        sampleCount += 1
+        if geminiFront {
+            if startedAtNs == nil { startedAtNs = nowNs }
+        } else {
+            endSpan(atNs: nowNs)
+        }
     }
 
-    mutating func finish(at now: Date = Date()) {
-        endSpan(at: now)
+    mutating func sample(geminiFront: Bool?, at now: Date) {
+        let ns = UInt64(max(0, now.timeIntervalSince1970) * 1_000_000_000)
+        sample(geminiFront: geminiFront, atNs: ns)
+    }
+
+    mutating func endSpan(atNs nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        guard let start = startedAtNs else { return }
+        let elapsedNs = nowNs >= start ? (nowNs - start) : 0
+        let elapsedMs = Int((elapsedNs + 500_000) / 1_000_000)
+        totalMs = (totalMs ?? 0) + max(0, elapsedMs)
+        startedAtNs = nil
+    }
+
+    mutating func finish(atNs nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        endSpan(atNs: nowNs)
         active = false
+    }
+
+    mutating func finish(at now: Date) {
+        let ns = UInt64(max(0, now.timeIntervalSince1970) * 1_000_000_000)
+        finish(atNs: ns)
+    }
+}
+
+/// Thread-safe 20ms background sampler using ONLY CGWindowList (via probeFront) and monotonic clock.
+/// Never touches AXUIElement or NSRunningApplication from the timer queue.
+final class FolderForegroundSampler {
+    private let queue = DispatchQueue(label: "tensa.folder-fg-sampler", qos: .userInitiated)
+    private var timer: DispatchSourceTimer?
+    private var tracker = FolderForegroundTracker()
+
+    var snapshot: FolderForegroundTracker {
+        queue.sync { tracker }
+    }
+
+    func start(hasUserWindow: Bool, intervalMs: Int = 20, probeFront: (() -> Bool?)? = nil) {
+        queue.sync {
+            if let existing = timer {
+                existing.cancel()
+                timer = nil
+            }
+            tracker.beginTracking(hasUserWindow: hasUserWindow)
+            guard hasUserWindow, let probeFront else { return }
+            tracker.sample(geminiFront: probeFront())
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            let step = max(5, intervalMs)
+            t.schedule(deadline: .now() + .milliseconds(step), repeating: .milliseconds(step), leeway: .milliseconds(5))
+            t.setEventHandler { [weak self] in
+                guard let self, self.tracker.active else { return }
+                self.tracker.sample(geminiFront: probeFront())
+            }
+            timer = t
+            t.resume()
+        }
+    }
+
+    func sampleNow(geminiFront: Bool?, atNs nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        queue.sync {
+            tracker.sample(geminiFront: geminiFront, atNs: nowNs)
+        }
+    }
+
+    func sampleNow(geminiFront: Bool?, at now: Date) {
+        queue.sync {
+            tracker.sample(geminiFront: geminiFront, at: now)
+        }
+    }
+
+    @discardableResult
+    func stopAndJoin(atNs nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> FolderForegroundTracker {
+        queue.sync {
+            if let existing = timer {
+                existing.cancel()
+                timer = nil
+            }
+            tracker.finish(atNs: nowNs)
+            return tracker
+        }
+    }
+
+    deinit {
+        if let existing = timer {
+            existing.cancel()
+            timer = nil
+        }
     }
 }
 
@@ -1360,6 +1499,157 @@ func matchesExpectedStartUs(_ actual: UInt64?, _ expected: UInt64?, exact: Bool 
     return diff <= 1_000_000
 }
 
+// App-level AX reads have their own error classification. Never feed them to a node breaker.
+struct GeminiInventory {
+    var windows: [AXUIElement] = []
+    var main: AXUIElement?
+    var focused: AXUIElement?
+    var errors: [String: AXError] = [:]
+    var tooltipSeen = false
+    var complete = true
+    var blocked = false
+    var minimized: [Bool?] = []
+    var normalEmpty: Bool {
+        windows.isEmpty && !tooltipSeen && !blocked && complete && errors[kAXWindowsAttribute] != nil &&
+        [kAXMainWindowAttribute, kAXFocusedWindowAttribute].allSatisfy {
+            errors[$0].map { $0 == .noValue || $0 == .attributeUnsupported } == true
+        }
+    }
+}
+
+func sameAXWindow(_ equal: Bool, _ pid: pid_t, _ id: UInt32?, _ other: pid_t, _ otherId: UInt32?) -> Bool {
+    equal || (pid == other && (id ?? 0) > 0 && id == otherId)
+}
+
+func blockingWindow(_ role: String, _ subrole: String, _ ident: String) -> Bool {
+    ident == "open-panel" || [role, subrole].contains { ["axdialog", "axsheet", "axsystemdialog"].contains($0.lowercased()) }
+}
+
+func geminiInventory(_ pid: pid_t, deadline: Date, probeOnly: Bool = false, checkSheets: Bool = false) -> GeminiInventory {
+    let app = AXUIElementCreateApplication(pid)
+    var result = GeminiInventory()
+    func read(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        let error: AXError = prepareAX(el, until: deadline)
+            ? AXUIElementCopyAttributeValue(el, key as CFString, &value) : .cannotComplete
+        result.errors[key] = error
+        if error == .success, value != nil { return value }
+        if error != .noValue && error != .attributeUnsupported { result.complete = false }
+        return nil
+    }
+    func single(_ key: String) -> AXUIElement? {
+        guard let value = read(app, key) else { return nil }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else { result.complete = false; return nil }
+        return (value as! AXUIElement)
+    }
+    let raw = read(app, kAXWindowsAttribute)
+    var all = raw as? [AXUIElement] ?? []
+    if raw != nil && !(raw is [AXUIElement]) { result.complete = false }
+    if !probeOnly || all.isEmpty {
+        result.main = single(kAXMainWindowAttribute)
+        result.focused = single(kAXFocusedWindowAttribute)
+        all += [result.main, result.focused].compactMap { $0 }
+    }
+    var ids: [UInt32?] = []
+    for w in all {
+        var owner: pid_t = 0
+        guard prepareAX(w, until: deadline), AXUIElementGetPid(w, &owner) == .success, owner == pid else {
+            result.complete = false
+            continue
+        }
+        let id = axElementWindowId(w)
+        if result.windows.indices.contains(where: { sameAXWindow(CFEqual(result.windows[$0], w), pid, ids[$0], owner, id) }) { continue }
+        let subrole = read(w, kAXSubroleAttribute) as? String ?? ""
+        if isTooltip(subrole) { result.tooltipSeen = true; continue }
+        result.windows.append(w)
+        ids.append(id)
+        if probeOnly { continue }
+        result.minimized.append(read(w, kAXMinimizedAttribute) as? Bool)
+        let role = read(w, kAXRoleAttribute) as? String ?? ""
+        let ident = read(w, kAXIdentifierAttribute) as? String ?? ""
+        let sheets = read(w, "AXSheets") as? [AXUIElement] ?? []
+        let modal = read(w, kAXModalAttribute) as? Bool
+        if blockingWindow(role, subrole, ident) || !sheets.isEmpty || modal == true { result.blocked = true }
+        // Some AX providers expose a sheet only as a child of the parent window.
+        if checkSheets, !result.blocked {
+            let children = read(w, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            for child in children {
+                guard let childRole = read(child, kAXRoleAttribute) as? String else { result.complete = false; break }
+                if blockingWindow(childRole, "", "") { result.blocked = true; break }
+            }
+        }
+        if role.isEmpty || subrole.isEmpty { result.complete = false }
+    }
+    return result
+}
+
+
+let spaceUnreachable = "gemini-space-window-unreachable"
+let incompleteInventory = "window-inventory-incomplete"
+
+func cgWindows(_ pid: pid_t) -> [[String: Any]]? {
+    let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    return rows?.filter {
+        $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0
+    }
+}
+
+// Layer zero alone also includes sheets and auxiliary panels. Require one opaque, main-sized
+// Gemini window. A redacted title cannot establish an offscreen window's identity on its own.
+func mainEvidence(_ pid: pid_t, deadline: Date) -> Int? {
+    guard let app = NSRunningApplication(processIdentifier: pid), !app.isHidden, !app.isTerminated,
+          app.bundleIdentifier == "com.google.GeminiMacOS",
+          let rows = cgWindows(pid), rows.count == 1, let row = rows.first,
+          let number = row[kCGWindowNumber as String] as? Int, number > 0,
+          let bounds = row[kCGWindowBounds as String] as? [String: Double],
+          (bounds["Width"] ?? 0) >= 480, (bounds["Height"] ?? 0) >= 360,
+          (row[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+          row[kCGWindowOwnerName as String] as? String == "Gemini" else { return nil }
+    let title = row[kCGWindowName as String] as? String ?? ""
+    guard title == "Gemini" || title.hasPrefix("Gemini — ") ||
+          (title.isEmpty && row[kCGWindowIsOnscreen as String] as? Bool == true) else { return nil }
+    // AXChildren can retain a minimized window or a panel while the three window
+    // attributes are empty. Use that information only as a veto, never as a target.
+    let ax = AXUIElementCreateApplication(pid)
+    guard prepareAX(ax, until: deadline) else { return nil }
+    var raw: CFTypeRef?
+    let error = AXUIElementCopyAttributeValue(ax, kAXChildrenAttribute as CFString, &raw)
+    guard error == .success || missingAttribute(error) else { return nil }
+    for child in raw as? [AXUIElement] ?? [] {
+        guard prepareAX(child, until: deadline), let role = attr(child, kAXRoleAttribute) as? String else { return nil }
+        if role == "AXSheet" || role == "AXDialog" { return nil }
+        if role != kAXWindowRole { continue }
+        let subrole = attr(child, kAXSubroleAttribute) as? String ?? ""
+        guard !isTooltip(subrole), !blockingWindow(role, subrole, attr(child, kAXIdentifierAttribute) as? String ?? ""),
+              attr(child, kAXMinimizedAttribute) as? Bool == false,
+              attr(child, kAXModalAttribute) as? Bool != true else { return nil }
+    }
+    return Date() < deadline ? number : nil
+}
+
+func missingWindowCode(_ first: GeminiInventory, _ second: GeminiInventory, _ before: Int?, _ after: Int?) -> String {
+    first.normalEmpty && second.normalEmpty && before != nil && before == after ? spaceUnreachable : incompleteInventory
+}
+
+func initializingInventory(_ inventory: GeminiInventory, cgCount: Int?) -> Bool {
+    inventory.normalEmpty && inventory.errors[kAXWindowsAttribute] == .success && cgCount == 0
+}
+
+func verifiedInventory(_ pid: pid_t, deadline: Date, checkSheets: Bool = false,
+                       allowInitializing: Bool = false) throws -> GeminiInventory {
+    let first = geminiInventory(pid, deadline: deadline, checkSheets: checkSheets)
+    if first.complete && !first.windows.isEmpty { return first }
+    let empty = allowInitializing && first.normalEmpty && initializingInventory(first, cgCount: cgWindows(pid)?.count)
+    let before = first.normalEmpty && !empty ? mainEvidence(pid, deadline: deadline) : nil
+    guard deadline.timeIntervalSinceNow > 0.12 else { throw DriverError.code(incompleteInventory, "AX inventory expired") }
+    Thread.sleep(forTimeInterval: 0.1)
+    let next = geminiInventory(pid, deadline: deadline, checkSheets: checkSheets)
+    if next.complete && !next.windows.isEmpty { return next }
+    if empty && initializingInventory(next, cgCount: cgWindows(pid)?.count) { return next }
+    let code = missingWindowCode(first, next, before, before == nil ? nil : mainEvidence(pid, deadline: deadline))
+    throw DriverError.code(code, "Gemini window inventory unavailable")
+}
+
 func findWindow(pid: pid_t, windowId: UInt32, expectedStartUs: UInt64?, exact: Bool = false, deadline: Date) throws -> AXUIElement {
     if let expectedStartUs, expectedStartUs > 0 {
         guard matchesExpectedStartUs(processStartUs(pid), expectedStartUs, exact: exact) else {
@@ -1371,10 +1661,7 @@ func findWindow(pid: pid_t, windowId: UInt32, expectedStartUs: UInt64?, exact: B
     guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.google.GeminiMacOS" else {
         throw DriverError.code("gemini-window-not-found", "Application identity changed")
     }
-    let app = AXUIElementCreateApplication(pid)
-    guard let windows = try? checkedAttribute(app, kAXWindowsAttribute, deadline: deadline) as? [AXUIElement] else {
-        throw DriverError.code("gemini-window-not-found", "No AX windows for pid")
-    }
+    let windows = try verifiedInventory(pid, deadline: deadline).windows
     for w in windows {
         guard prepareAX(w, until: deadline) else { continue }
         var wid: CGWindowID = 0
@@ -1783,11 +2070,11 @@ final class OperationContext {
     var attachmentKeys: [String]?
     var readComplete: Bool?
     var stillUploading: Bool?
-    var folderForegroundTracker = FolderForegroundTracker()
-    var folderForegroundMs: Int? {
-        get { folderForegroundTracker.totalMs }
-        set { folderForegroundTracker.totalMs = newValue }
-    }
+    let folderForegroundSampler = FolderForegroundSampler()
+    var folderMenuOpenMs: Int?
+    var folderSettleMs: Int?
+    var folderItemPressMs: Int?
+    var folderRestoreMs: Int?
     var sidebarBefore: [String]?
     var observedModel: String?
     let media: Bool
@@ -1806,24 +2093,32 @@ final class OperationContext {
         case "prepare", "choose-folder": seconds = 28
         case "paste-image": seconds = 32.0
         case "discover": seconds = 9
+        case "space-status": seconds = 3
+        case "isolate-space", "recall-space": seconds = 18
         case "observe": seconds = Double(min(max(durationMs, 0), 600_000)) / 1000
         default: seconds = 14
         }
         deadline = Date().addingTimeInterval(seconds)
     }
 
-    func beginFolderForeground(hasUserWindow: Bool? = nil) {
-        folderForegroundTracker.beginTracking(hasUserWindow: hasUserWindow ?? (userWindow != nil))
+    deinit {
+        folderForegroundSampler.stopAndJoin()
     }
 
-    func sampleFolderForeground(gemini: pid_t, at now: Date = Date()) {
-        guard folderForegroundTracker.active else { return }
-        let isFront = topWindow()?.pid == gemini
-        folderForegroundTracker.sample(geminiFront: isFront, at: now)
+    func beginFolderForeground(hasUserWindow: Bool? = nil, gemini: pid_t? = nil) {
+        let hasUser = hasUserWindow ?? (userWindow != nil)
+        let probe: (() -> Bool?)? = gemini.map { targetPid in { topWindow().map { $0.pid == targetPid } } }
+        folderForegroundSampler.start(hasUserWindow: hasUser, intervalMs: 20, probeFront: probe)
     }
 
-    func finishFolderForeground(at now: Date = Date()) {
-        folderForegroundTracker.finish(at: now)
+    func sampleFolderForeground(gemini: pid_t) {
+        guard folderForegroundSampler.snapshot.active else { return }
+        let isFront = topWindow().map { $0.pid == gemini }
+        folderForegroundSampler.sampleNow(geminiFront: isFront)
+    }
+
+    func finishFolderForeground() {
+        _ = folderForegroundSampler.stopAndJoin()
     }
 
     func addEvidence(to fields: inout [String: Any]) {
@@ -1831,8 +2126,8 @@ final class OperationContext {
         fields["attachmentCount"] = attachmentCount
         fields["readComplete"] = readComplete
         fields["stillUploading"] = stillUploading
+        let fg = folderForegroundSampler.stopAndJoin()
         guard media else { return }
-        if folderForegroundTracker.active { folderForegroundTracker.finish() }
         if forceNoFallback { fields["fallbackSafe"] = false }
         fields["navigationAttempted"] = navigationAttempted
         fields["modelSwitchAttempted"] = modelSwitchAttempted
@@ -1849,7 +2144,13 @@ final class OperationContext {
         fields["pasteState"] = pasteState
         fields["baselineAttachmentKeys"] = baselineAttachmentKeys
         fields["attachmentKeys"] = attachmentKeys
-        fields["folderForegroundMs"] = folderForegroundMs
+        fields["folderForegroundMs"] = fg.totalMs
+        fields["folderSampleCount"] = fg.sampleCount
+        fields["folderMeasurementAvailable"] = fg.measurementAvailable
+        if let folderMenuOpenMs { fields["folderMenuOpenMs"] = folderMenuOpenMs }
+        if let folderSettleMs { fields["folderSettleMs"] = folderSettleMs }
+        if let folderItemPressMs { fields["folderItemPressMs"] = folderItemPressMs }
+        if let folderRestoreMs { fields["folderRestoreMs"] = folderRestoreMs }
         if let sidebarBefore {
             let atSend = fields["sidebarBefore"] as? [String] ?? []
             fields["sidebarBefore"] = atSend.isEmpty ? sidebarBefore : Array(Set(sidebarBefore + atSend))
@@ -1899,6 +2200,12 @@ func fail(_ code: String, _ msg: String, phase: String = "before-send", ctx: Ope
     r["code"] = code
     r["error"] = msg
     r["phase"] = phase
+    if code == spaceUnreachable || code == incompleteInventory {
+        r["submitted"] = false
+        r["fallbackSafe"] = false
+        r["discoveryComplete"] = false
+        if code == spaceUnreachable { r["recovery"] = "activate-main-window" }
+    }
     if let ctx {
         ctx.addEvidence(to: &r)
         r["navigationAttempted"] = ctx.navigationAttempted
@@ -1935,25 +2242,31 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
     var candidates: [[String: Any]] = []
     var appInfos: [[String: Any]] = []
     var tooltipSeen = false
+    var appBlocked = false
     var discoveryComplete = true
     var timedOut = false
     for app in apps {
         let pid = app.processIdentifier
         let startUs = processStartUs(pid)
-        let axApp = AXUIElementCreateApplication(pid)
-        let mainWin = read(axApp, kAXMainWindowAttribute)
-        let focusedWin = read(axApp, kAXFocusedWindowAttribute)
-        var windows: [AXUIElement] = []
-        var windowsReadOk = false
+        let inventory: GeminiInventory
         do {
-            windows = try elementList(checkedAttribute(axApp, kAXWindowsAttribute, deadline: ctx.deadline))
-            windowsReadOk = true
-        } catch ReadFailure.expired {
-            timedOut = true
-            discoveryComplete = false
-        } catch {
-            discoveryComplete = false
-        }
+            inventory = try verifiedInventory(pid, deadline: ctx.deadline, allowInitializing: apps.count == 1)
+            if inventory.windows.isEmpty {
+                guard let startUs, processStartUs(pid) == startUs else {
+                    return ctx.failure(incompleteInventory, "Gemini process changed during discovery")
+                }
+                return ctx.failure(incompleteInventory, "Gemini has no window yet",
+                                   extra: ["initializing": true, "pid": Int(pid), "startUs": Int64(startUs)])
+            }
+        } catch DriverError.code(let code, let message) {
+            return ctx.failure(code, message)
+        } catch { return ctx.failure(incompleteInventory, "AX inventory failed") }
+        let mainWin = inventory.main
+        let focusedWin = inventory.focused
+        let windows = inventory.windows
+        tooltipSeen = tooltipSeen || inventory.tooltipSeen
+        let windowsReadOk = inventory.complete
+        if inventory.blocked { appBlocked = true }
         var appInfo: [String: Any] = [
             "pid": Int(pid),
             "windowCount": windows.count,
@@ -1962,18 +2275,21 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
         if let startUs { appInfo["startUs"] = Int64(startUs) }
         appInfos.append(appInfo)
         guard windowsReadOk else { continue }
-        for w in windows {
+        for (index, w) in windows.enumerated() {
             guard prepareAX(w, until: ctx.deadline) else {
                 if Date() >= ctx.deadline { timedOut = true; discoveryComplete = false }
                 continue
             }
             var wid: CGWindowID = 0
-            guard let fn = getWindowFn, fn(w, &wid) == .success, wid > 0 else { continue }
+            guard let fn = getWindowFn, fn(w, &wid) == .success, wid > 0 else {
+                return ctx.failure(incompleteInventory, "Cannot verify Gemini window ID")
+            }
             let (width, height) = windowSize(read(w, kAXSizeAttribute))
             let title = read(w, kAXTitleAttribute) as? String ?? ""
             let subrole = read(w, kAXSubroleAttribute) as? String ?? ""
             if isTooltip(subrole) { tooltipSeen = true; continue }
-            let minimized = read(w, kAXMinimizedAttribute) as? Bool ?? false
+            let minimized = inventory.minimized[index]
+            if minimized == nil { discoveryComplete = false }
             let isMain = read(w, kAXMainAttribute) as? Bool == true || (mainWin.map { CFEqual(w, $0) } ?? false)
             let isFocused = read(w, kAXFocusedAttribute) as? Bool == true || (focusedWin.map { CFEqual(w, $0) } ?? false)
             let tree = readTree(w, maxElements: 300, deadline: min(ctx.deadline, Date().addingTimeInterval(1.5)))
@@ -1988,7 +2304,7 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
                 "width": width,
                 "height": height,
                 "subrole": subrole,
-                "minimized": minimized,
+                "minimized": minimized as Any? ?? NSNull(),
                 "main": isMain,
                 "focused": isFocused,
                 "hasComposer": hasComposer,
@@ -2009,6 +2325,7 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
         "candidates": candidates,
         "windowCount": candidates.count,
         "tooltipSeen": tooltipSeen,
+        "blocked": appBlocked,
         "appCount": apps.count,
         "apps": appInfos,
         "discoveryComplete": discoveryComplete,
@@ -2045,16 +2362,18 @@ struct DriverWindow {
             && getWindowFn?(root, &id) == .success && id == windowId
     }
 
-    func requireInteractive() throws {
+    func requireInteractive(checkSession: Bool = true) throws {
+        if let code = sessionBlockCode(readSessionState(), checkSession: checkSession) {
+            throw DriverError.code(code, "macOS session unavailable")
+        }
         guard sameWindow() else { throw DriverError.code("window-identity-mismatch", "Window identity changed") }
         if isTooltip(attr(root, kAXSubroleAttribute) as? String ?? "") {
             throw DriverError.code("gemini-window-not-found", "Tooltip is not a chat window")
         }
         // A separate permission dialog is outside the chat window's AX subtree.
-        let app = AXUIElementCreateApplication(pid)
         let dialogCap = min(deadline, Date().addingTimeInterval(0.8))
-        if prepareAX(app, until: min(dialogCap, Date().addingTimeInterval(0.4))),
-           let windows = try? checkedAttribute(app, kAXWindowsAttribute, deadline: dialogCap) as? [AXUIElement] {
+        do {
+            let windows = try verifiedInventory(pid, deadline: dialogCap).windows
             for other in windows where !CFEqual(other, root) && Date() < dialogCap && prepareAX(other, until: dialogCap) {
                 let subrole = attr(other, kAXSubroleAttribute) as? String ?? ""
                 let ident = attr(other, kAXIdentifierAttribute) as? String ?? ""
@@ -2462,8 +2781,53 @@ extension DriverWindow {
     }
 }
 
+struct UserInputBaseline: Equatable {
+    let counters: [UInt32]
+}
+
+func captureUserInputBaseline() -> UserInputBaseline {
+    // Counters preserve even a single click during a blocking AX call.
+    let events: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+    return UserInputBaseline(counters: events.map {
+        CGEventSource.counterForEventType(.combinedSessionState, eventType: $0)
+    })
+}
+
+func userInteractedSince(_ baseline: UserInputBaseline) -> Bool {
+    captureUserInputBaseline() != baseline
+}
+
+enum FocusTop { case original, gemini, other }
+
+func executeFocusRestore(menuClosed: Bool, isPaste: Bool, startUs: UInt64?,
+                         identityMatches: (UInt64) -> Bool, top: () -> FocusTop,
+                         geminiActive: () -> Bool, geminiFocused: () -> Bool = { false }, userInteracted: () -> Bool,
+                         raise: () -> Bool, activate: () -> Void) {
+    guard let startUs, startUs > 0, identityMatches(startUs) else { return }
+    let topIsGemini = top() == .gemini
+    let focused = geminiFocused()
+    let action = decideFocusRestore(menuClosed: menuClosed, isPaste: isPaste,
+        windowIdMatched: true, pidAlive: true, topIsGemini: topIsGemini,
+        geminiActive: geminiActive(), geminiFocused: focused, userInteracted: userInteracted())
+    if !topIsGemini && focused {
+        guard action == .restoreFocus, identityMatches(startUs), top() == .original, !userInteracted() else { return }
+        activate()
+        return
+    }
+    guard action != .none, raise(), action == .restoreFocus else { return }
+    // AXRaise can block. Only the original window may have replaced Gemini.
+    guard identityMatches(startUs), top() == .original, !geminiActive(), !userInteracted() else { return }
+    activate()
+}
+
 /// The window the user is looking at, unless that is Gemini itself.
-struct UserWindow { let pid: pid_t; let number: Int; let element: AXUIElement }
+struct UserWindow {
+    let pid: pid_t
+    let startUs: UInt64?
+    let number: Int
+    let element: AXUIElement
+    let inputBaseline: UserInputBaseline
+}
 
 func topWindow() -> (pid: pid_t, number: Int)? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -2474,52 +2838,95 @@ func topWindow() -> (pid: pid_t, number: Int)? {
     return nil
 }
 
+func axElementWindowId(_ el: AXUIElement) -> CGWindowID? {
+    guard let fn = getWindowFn else { return nil }
+    var wid: CGWindowID = 0
+    return fn(el, &wid) == .success && wid > 0 ? wid : nil
+}
+
 extension OperationContext {
     /// Gemini works in the background, but an open menu makes Stage Manager bring its whole window forward.
     func rememberUserWindow(besides gemini: pid_t) {
         userWindow = nil
+        let baseline = captureUserInputBaseline()
         guard let top = topWindow(), top.pid != gemini else { return }
+        let startUs = processStartUs(top.pid)
         let app = AXUIElementCreateApplication(top.pid)
-        guard AXUIElementSetMessagingTimeout(app, 0.4) == .success,
-              let window = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute),
-              CFGetTypeID(window) == AXUIElementGetTypeID() else { return }
-        userWindow = UserWindow(pid: top.pid, number: top.number, element: window as! AXUIElement)
-    }
-
-    /// The menu keeps working behind other windows, so the user's window can come back while it is still open.
-    func raiseUserWindow(over gemini: pid_t) {
-        sampleFolderForeground(gemini: gemini)
-        guard let user = userWindow, let top = topWindow(), top.number != user.number,
-              top.pid == gemini, NSRunningApplication(processIdentifier: gemini)?.isActive != true else {
+        guard AXUIElementSetMessagingTimeout(app, 0.4) == .success else { return }
+        let wantWid = CGWindowID(top.number)
+        var candidates: [AXUIElement] = []
+        if let f = attr(app, kAXFocusedWindowAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() {
+            candidates.append(f as! AXUIElement)
+        }
+        if let m = attr(app, kAXMainWindowAttribute), CFGetTypeID(m) == AXUIElementGetTypeID() {
+            let elem = m as! AXUIElement
+            if !candidates.contains(where: { CFEqual($0, elem) }) { candidates.append(elem) }
+        }
+        if let wins = attr(app, kAXWindowsAttribute) as? [AXUIElement] {
+            for w in wins where !candidates.contains(where: { CFEqual($0, w) }) {
+                candidates.append(w)
+            }
+        }
+        guard let matched = candidates.first(where: { axElementWindowId($0) == wantWid }) else {
             return
         }
-        _ = AXUIElementSetMessagingTimeout(user.element, 0.4)
-        _ = AXUIElementPerformAction(user.element, kAXRaiseAction as CFString)
-        sampleFolderForeground(gemini: gemini)
+        userWindow = UserWindow(
+            pid: top.pid,
+            startUs: startUs,
+            number: top.number,
+            element: matched,
+            inputBaseline: baseline
+        )
     }
 
-    /// Puts the user's window back in front once the menu is closed. Does nothing if the user went to Gemini.
-    func giveFrontBack(from gemini: pid_t) {
+    private func restore(_ user: UserWindow, over gemini: pid_t, menuClosed: Bool, isPaste: Bool) {
+        sampleFolderForeground(gemini: gemini)
+        defer { sampleFolderForeground(gemini: gemini) }
+        executeFocusRestore(menuClosed: menuClosed, isPaste: isPaste, startUs: user.startUs,
+            identityMatches: { start in
+                AXUIElementSetMessagingTimeout(user.element, 0.4) == .success &&
+                axElementWindowId(user.element) == CGWindowID(user.number) &&
+                processStartUs(user.pid) == start
+            },
+            top: {
+                guard let top = topWindow(),
+                      let active = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      active == user.pid || active == gemini else { return .other }
+                if top.pid == user.pid && top.number == user.number { return .original }
+                return top.pid == gemini ? .gemini : .other
+            },
+            geminiActive: { NSRunningApplication(processIdentifier: gemini)?.isActive != false },
+            geminiFocused: {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == gemini { return true }
+                let system = AXUIElementCreateSystemWide()
+                var pid: pid_t = 0
+                guard prepareAX(system, until: min(self.deadline, Date().addingTimeInterval(0.2))),
+                      let app = attr(system, kAXFocusedApplicationAttribute),
+                      CFGetTypeID(app) == AXUIElementGetTypeID() else { return false }
+                return AXUIElementGetPid(app as! AXUIElement, &pid) == .success && pid == gemini
+            },
+            userInteracted: { userInteractedSince(user.inputBaseline) },
+            raise: { AXUIElementPerformAction(user.element, kAXRaiseAction as CFString) == .success },
+            activate: { _ = NSRunningApplication(processIdentifier: user.pid)?.activate(options: []) })
+    }
+
+    func raiseUserWindow(over gemini: pid_t) {
+        guard let user = userWindow else { return }
+        restore(user, over: gemini, menuClosed: false, isPaste: false)
+    }
+
+    func giveFrontBack(from gemini: pid_t, allowActivate: Bool, menuClosed verifiedClosed: Bool, isPaste: Bool) {
         guard let user = userWindow else { finishFolderForeground(); return }
         userWindow = nil
-        defer { finishFolderForeground() }
-        let end = min(deadline, Date().addingTimeInterval(0.6)), quiet = Date().addingTimeInterval(0.25)
-        var raised = false
-        while Date() < end {
-            guard let top = topWindow() else { return }
-            folderForegroundTracker.sample(geminiFront: top.pid == gemini)
-            if top.number == user.number {
-                if raised || Date() >= quiet { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            finishFolderForeground()
+            if !isPaste {
+                folderRestoreMs = Int((DispatchTime.now().uptimeNanoseconds - start + 500_000) / 1_000_000)
             }
-            else {
-                guard top.pid == gemini, NSRunningApplication(processIdentifier: gemini)?.isActive != true else { return }
-                _ = AXUIElementSetMessagingTimeout(user.element, 0.4)
-                _ = AXUIElementPerformAction(user.element, kAXRaiseAction as CFString)
-                raised = true
-                sampleFolderForeground(gemini: gemini)
-            }
-            Thread.sleep(forTimeInterval: 0.05)
         }
+        guard Date() < deadline else { return }
+        restore(user, over: gemini, menuClosed: allowActivate && verifiedClosed, isPaste: isPaste)
     }
 
     func recordMedia(_ t: LiveTree) {
@@ -2583,18 +2990,24 @@ extension OperationContext {
     }
 
     /// A click or a key anywhere can close an open menu, or land in it, so wait for a short pause. Never waits long.
-    func waitForInputPause() {
+    /// Returns false if the user is still actively typing/clicking when the pause budget expires.
+    @discardableResult
+    func waitForInputPause() -> Bool {
         let end = min(deadline.addingTimeInterval(-12), Date().addingTimeInterval(5))
-        while Date() < end, [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].contains(where: {
-            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.8
-        }) {
+        func busyNow() -> Bool {
+            [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].contains(where: {
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.8
+            })
+        }
+        while Date() < end, busyNow() {
             Thread.sleep(forTimeInterval: 0.1)
         }
+        return !busyNow()
     }
 
     // Only cancel an unambiguous menu on this window. Absence requires a complete re-read.
     @discardableResult
-    func closeMenu(_ w: DriverWindow, known: LiveTree? = nil) -> Bool {
+    func closeMenu(_ w: DriverWindow, known: LiveTree? = nil, isPaste: Bool = false) -> Bool {
         menuClosed = false
         let end = min(deadline, Date().addingTimeInterval(0.8))
         var cancelled = false
@@ -2605,7 +3018,11 @@ extension OperationContext {
             scan = nil
             if tree.complete {
                 let menus = tree.menus
-                if menus.isEmpty { menuClosed = true; giveFrontBack(from: w.pid); return true }
+                if menus.isEmpty {
+                    menuClosed = true
+                    giveFrontBack(from: w.pid, allowActivate: !isPaste, menuClosed: true, isPaste: isPaste)
+                    return true
+                }
                 if !cancelled, menus.count == 1, let i = menus.first, prepareAX(tree.elements[i], until: end) {
                     cancelled = true
                     _ = AXUIElementPerformAction(tree.elements[i], kAXCancelAction as CFString)
@@ -2619,22 +3036,26 @@ extension OperationContext {
 
     func openMenu(_ w: DriverWindow, control: AXUIElement, folder: Bool) throws -> LiveTree {
         let kind = folder ? "folder" : "paste"
-        waitForInputPause()
+        try checkMenuInput(folder: folder, quiet: waitForInputPause())
         rememberUserWindow(besides: w.pid)
-        guard prepareAX(control, until: min(deadline, Date().addingTimeInterval(0.35))) else {
+        let openBudget = menuOpenTimeout(folder: folder)
+        guard prepareAX(control, until: min(deadline, Date().addingTimeInterval(openBudget))) else {
             throw DriverError.code(kind + "-menu-missing", "Menu control unavailable")
         }
-        uiMutated = true
-        menuClosed = false
-        contextStable = false
         let action = folder ? kAXPressAction : kAXShowMenuAction
-        if folder { beginFolderForeground() }
-        let result = AXUIElementPerformAction(control, action as CFString)
+        let openStartNs = DispatchTime.now().uptimeNanoseconds
+        if folder { beginFolderForeground(gemini: w.pid) }
+        let result = try withMenuSession(readSessionState()) {
+            uiMutated = true
+            menuClosed = false
+            contextStable = false
+            return AXUIElementPerformAction(control, action as CFString)
+        }
         if folder { sampleFolderForeground(gemini: w.pid) }
         // Tracking an NSMenu can block the caller until the per-element AX timeout.
         var menu: LiveTree?
         if result == .success || result == .cannotComplete {
-            _ = poll(1.2, every: 0.06) { end in
+            _ = poll(1.2, every: menuPollInterval(folder: folder)) { end in
                 if folder { sampleFolderForeground(gemini: w.pid) }
                 let scan = w.menuTree(until: end)
                 guard scan.complete, !scan.menus.isEmpty else { return false }
@@ -2642,12 +3063,16 @@ extension OperationContext {
                 return true
             }
         }
+        if folder {
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds - openStartNs
+            folderMenuOpenMs = Int((elapsedNs + 500_000) / 1_000_000)
+        }
         guard let menu else {
-            closeMenu(w)
+            closeMenu(w, isPaste: !folder)
             throw DriverError.code(kind + "-menu-missing", "Menu did not appear")
         }
         guard menu.menus.count == 1 else {
-            closeMenu(w, known: menu)
+            closeMenu(w, known: menu, isPaste: !folder)
             throw DriverError.code(kind + "-menu-ambiguous", "Multiple menus")
         }
         return menu
@@ -2744,11 +3169,18 @@ extension OperationContext {
             t = w.read()
             try checkEmpty(t, target: target, until: deadline)
             // If it does not open again, the clean-page check below still decides whether to go on without.
-            if let picker = t.folder.pickerIndex, let again = try? openMenu(w, control: t.elements[picker], folder: true) {
-                menu = again
-                (match, folder) = pickFolder(in: menu.nodes, candidates: candidates)
-                settle()
-                folderMenuRows = folderMenuRowCount(menu.nodes)
+            if let picker = t.folder.pickerIndex {
+                do {
+                    menu = try openMenu(w, control: t.elements[picker], folder: true)
+                    (match, folder) = pickFolder(in: menu.nodes, candidates: candidates)
+                    settle()
+                    folderMenuRows = folderMenuRowCount(menu.nodes)
+                } catch DriverError.code(let code, let message)
+                    where ["input-busy", "screen-locked", "display-asleep", "session-state-unknown"].contains(code) {
+                    throw DriverError.code(code, message)
+                } catch {
+                    // Optional folder: the clean-page checks below still apply.
+                }
             }
         }
         // An authorised folder that no longer opens is as good as none when the caller can do without.
@@ -2775,7 +3207,14 @@ extension OperationContext {
             do {
                 raiseUserWindow(over: w.pid)
                 // SwiftUI NSMenu rows expose AXPress slightly before the menu action handler settles.
-                Thread.sleep(forTimeInterval: min(0.45, max(0, deadline.timeIntervalSinceNow)))
+                // Compressed settle window (150ms) polled in short slices while background 20ms CGWindow sampler runs.
+                let settleStartNs = DispatchTime.now().uptimeNanoseconds
+                let settleEnd = min(deadline, Date().addingTimeInterval(folderSettlePause()))
+                while Date() < settleEnd {
+                    let rem = settleEnd.timeIntervalSinceNow
+                    if rem > 0 { Thread.sleep(forTimeInterval: min(0.03, rem)) }
+                }
+                folderSettleMs = Int((DispatchTime.now().uptimeNanoseconds - settleStartNs + 500_000) / 1_000_000)
                 t = w.read()
                 try checkEmpty(t, target: target, until: deadline, menuOpen: true)
                 guard t.folder.state == "absent" else { throw DriverError.code("folder-present", "Folder changed") }
@@ -2783,16 +3222,23 @@ extension OperationContext {
                 guard fresh.complete, fresh.menus.count == 1,
                       case .found(let j) = findFolderMenuItem(in: fresh.nodes, folderName: folder),
                       CFEqual(menu.elements[i], fresh.elements[j]), menu.nodes[i].value == fresh.nodes[j].value,
-                      menu.nodes[i].title == fresh.nodes[j].title, prepareAX(fresh.elements[j], until: deadline) else {
+                      menu.nodes[i].title == fresh.nodes[j].title,
+                      prepareAX(fresh.elements[j], until: min(deadline, Date().addingTimeInterval(folderPressTimeout()))) else {
                     throw DriverError.code("folder-menu-ambiguous", "Folder menu changed")
                 }
-                folderSelectionAttempted = true
-                selectedFolder = folder
-                folderMutationAttempted = true
-                uiMutated = true
-                folderState = "unknown"
-                _ = press(fresh.elements[j])
-                giveFrontBack(from: w.pid)
+                try withMenuSession(readSessionState()) {
+                    folderSelectionAttempted = true
+                    selectedFolder = folder
+                    folderMutationAttempted = true
+                    uiMutated = true
+                    folderState = "unknown"
+                    let pressStartNs = DispatchTime.now().uptimeNanoseconds
+                    _ = press(fresh.elements[j])
+                    folderItemPressMs = Int((DispatchTime.now().uptimeNanoseconds - pressStartNs + 500_000) / 1_000_000)
+                }
+                // Menu may still be dismissing right after Press; visually raise only here, and defer focus
+                // restoration until the complete tree proves menus.isEmpty.
+                raiseUserWindow(over: w.pid)
             } catch {
                 closeMenu(w)
                 throw error
@@ -2803,10 +3249,16 @@ extension OperationContext {
             guard t.complete else { return false }
             clearStrayBlank(w, tree: &t)
             recordMedia(t)
+            if t.complete && t.menus.isEmpty && userWindow != nil {
+                giveFrontBack(from: w.pid, allowActivate: true, menuClosed: true, isPaste: false)
+            }
             return t.folder.refusal(expecting: folder) == nil && (try? target.check(t, until: end)) != nil
         }) else {
             closeMenu(w)
             throw DriverError.code("folder-connect-unconfirmed", "Could not confirm connected folder")
+        }
+        if userWindow != nil {
+            giveFrontBack(from: w.pid, allowActivate: t.complete && t.menus.isEmpty, menuClosed: t.complete && t.menus.isEmpty, isPaste: false)
         }
         return folder
     }
@@ -2922,9 +3374,7 @@ extension OperationContext {
 
     /// Gemini's window for choosing a folder, a standard macOS open panel.
     func openPanel(_ pid: pid_t) -> AXUIElement? {
-        let app = AXUIElementCreateApplication(pid)
-        guard prepareAX(app, until: deadline) else { return nil }
-        return (attr(app, kAXWindowsAttribute) as? [AXUIElement])?.first { attr($0, kAXIdentifierAttribute) as? String == "open-panel" }
+        return geminiInventory(pid, deadline: deadline).windows.first { attr($0, kAXIdentifierAttribute) as? String == "open-panel" }
     }
 
     /// Opens that window for the user, who chooses and confirms. With `check` it only tells whether it is still open.
@@ -2956,6 +3406,8 @@ extension OperationContext {
                 throw DriverError.code("folder-picker-missing", "No way to add a folder")
             }
             // The user is about to work in Gemini, so it may stay in front.
+            // Stop the 20ms background foreground sampler before clearing userWindow so it cannot leak.
+            finishFolderForeground()
             userWindow = nil
             uiMutated = true
             _ = press(menu.elements[i])
@@ -3064,16 +3516,16 @@ extension OperationContext {
                 readComplete = nil
                 stillUploading = nil
                 _ = press(finalMenu.elements[j])
-                giveFrontBack(from: w.pid)
+                giveFrontBack(from: w.pid, allowActivate: false, menuClosed: false, isPaste: true)
             } catch {
-                closeMenu(w, known: menu)
+                closeMenu(w, known: menu, isPaste: true)
                 throw error
             }
         }
         for attempt in 1... {
             do { try pasteOnce(); break } catch DriverError.code(let code, let message) {
                 // A click anywhere closes an open menu. Nothing was picked yet, so start over with a fresh read.
-                guard mayReopenMenu(attempt: attempt, picked: pasteAttempted, code: code, retryCodes: pasteMenuRetryCodes), closeMenu(w) else {
+                guard mayReopenMenu(attempt: attempt, picked: pasteAttempted, code: code, retryCodes: pasteMenuRetryCodes), closeMenu(w, isPaste: true) else {
                     throw DriverError.code(code, message)
                 }
                 Thread.sleep(forTimeInterval: min(0.6, max(0, deadline.timeIntervalSinceNow)))
@@ -3098,7 +3550,7 @@ extension OperationContext {
             if !now.menus.isEmpty {
                 menuClosed = false
                 obs.recordIncomplete()
-                guard closeMenu(w, known: now) else {
+                guard closeMenu(w, known: now, isPaste: true) else {
                     break
                 }
                 continue // require fresh identity, counts and no menus in the same snapshot
@@ -3132,7 +3584,7 @@ extension OperationContext {
         readComplete = obs.readComplete
         attachmentCount = obs.attachmentCount
         stillUploading = obs.stillUploading
-        closeMenu(w)
+        closeMenu(w, isPaste: true)
         return failure(code, "Paste attempted, attachment not confirmed", phase: "after-paste")
     }
 
@@ -3342,7 +3794,7 @@ extension OperationContext {
             let inputs = fresh.nodes.indices.filter { isComposer(fresh.nodes[$0], mode: "reply") }
             guard fresh.complete, inputs.count == 1,
                   fresh.selection.id == originalSelection, fresh.selection.reliable,
-                  (try? w.requireInteractive()) != nil else { return (false, false) }
+                  (try? w.requireInteractive(checkSession: false)) != nil else { return (false, false) }
             let targetComposer = fresh.elements[inputs[0]]
             guard prepareAX(targetComposer, until: deadline),
                   ownsDraft(original: original, written: text, current: attr(targetComposer, kAXValueAttribute) as? String,
@@ -3373,6 +3825,13 @@ extension OperationContext {
         let sentModel = currentModel(t.nodes) ?? ""
         let beforeIds = Set(t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) })
         let marker = promptMarker(text)
+        // Final check after the last AX read. Never reinterpret a failure after AXPress.
+        if let code = sessionBlockCode(readSessionState()) {
+            let rollback = rollbackDraft()
+            return failure(code, "macOS session unavailable before Send",
+                           extra: ["textWritten": true, "submitted": false,
+                                   "rollbackAttempted": rollback.attempted, "rollbackVerified": rollback.verified])
+        }
         sendAttempted = true
         let pressed = press(t.elements[si])
         let sentAt = Date()
@@ -3744,6 +4203,196 @@ extension OperationContext {
     }
 }
 
+
+func spaceState(fullscreen: Bool, visible: Bool, minimized: Bool) -> String {
+    if minimized { return "minimized" }
+    if fullscreen { return "isolated-fullscreen" }
+    return visible ? "shared-space" : "isolated-space"
+}
+
+enum SpaceAction { case unchanged, manual, write }
+func spaceAction(fullscreen: Bool, visible: Bool, isolate: Bool) -> SpaceAction {
+    if !fullscreen && !visible { return .manual }
+    return fullscreen == isolate ? .unchanged : .write
+}
+
+// The synchronous result is diagnostic only. Gemini can report -25205 and still enter fullscreen.
+// Only the read closure is repeated. A monotonic clock keeps the animation floor independent of wall time.
+func changeFullScreenOnce(_ desired: Bool, write: () -> AXError,
+                          poll: (() -> Bool) -> Bool, read: @escaping () -> Bool?,
+                          now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) -> (AXError, Bool) {
+    let start = now()
+    let error = write()
+    let confirmed = poll {
+        read() == desired && now() - start >= 1_400_000_000
+    }
+    return (error, confirmed)
+}
+
+func mayReturnToUser(_ top: FocusTop, activeAllowed: Bool, matched: Bool, interacted: Bool) -> Bool {
+    top != .other && activeAllowed && matched && !interacted
+}
+
+// Only activation of the captured front application may switch back to the original Space.
+// Recall normally leaves it in front already, so never activate it on that path.
+func restoreOriginalSpace(_ user: UserWindow?, gemini: pid_t, isolate: Bool, deadline: Date) -> (Bool, String) {
+    guard let user, let start = user.startUs else { return (false, "no-original-window") }
+    func current() -> FocusTop {
+        guard let t = topWindow() else { return .other }
+        if t.pid == user.pid && t.number == user.number { return .original }
+        return t.pid == gemini ? .gemini : .other
+    }
+    func safe() -> Bool {
+        guard sessionBlockCode(readSessionState()) == nil,
+              prepareAX(user.element, until: min(deadline, Date().addingTimeInterval(0.4))),
+              axElementWindowId(user.element) == CGWindowID(user.number),
+              let active = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+        return mayReturnToUser(current(), activeAllowed: active == gemini || active == user.pid,
+                               matched: processStartUs(user.pid) == start, interacted: userInteractedSince(user.inputBaseline))
+    }
+    guard safe() else { return (false, "focus-changed") }
+    if current() == .original && (!isolate || NSWorkspace.shared.frontmostApplication?.processIdentifier == user.pid) {
+        return (true, "already-front")
+    }
+    guard current() == .gemini || (isolate && current() == .original) else { return (false, "focus-changed") }
+    if isolate {
+        guard NSRunningApplication(processIdentifier: user.pid)?.activate(options: []) == true else {
+            return (false, "activation-failed")
+        }
+    }
+    guard safe(), isolate || current() == .gemini else { return (false, "focus-changed") }
+    _ = AXUIElementPerformAction(user.element, kAXRaiseAction as CFString)
+    let end = min(deadline, Date().addingTimeInterval(1.5))
+    while Date() < end && !userInteractedSince(user.inputBaseline) {
+        if current() == .original { return (true, "restored") }
+        Thread.sleep(forTimeInterval: 0.08)
+    }
+    return (false, "return-unconfirmed")
+}
+
+// Reserve the animation floor, focus restoration and AX recovery before the single write.
+func spaceWriteBudget(_ operationEnd: Date, deadlineMs: Double?, now: Date = Date()) -> Bool {
+    guard let deadlineMs, deadlineMs.isFinite else { return false }
+    return min(operationEnd, Date(timeIntervalSince1970: deadlineMs / 1000)).timeIntervalSince(now) >= 10
+}
+
+func spaceCommand(_ op: String, _ args: [String: Any], ctx: OperationContext) -> [String: Any] {
+    let started = DispatchTime.now().uptimeNanoseconds
+    let status = op == "space-status", isolate = op == "isolate-space"
+    var state = "unknown", reachable = false, changed = false, returned = false, reason = ""
+    var fullscreen: Bool?
+    let stage = UserDefaults.standard.persistentDomain(forName: "com.apple.WindowManager")?["GloballyEnabled"] as? Bool ?? false
+    let swoosh = UserDefaults.standard.persistentDomain(forName: "com.apple.dock")?["workspaces-auto-swoosh"] as? Bool ?? true
+    func result(_ code: String? = nil, _ message: String? = nil) -> [String: Any] {
+        var out: [String: Any] = [
+            "operation": op, "ok": code == nil, "state": state, "reachable": reachable,
+            "fullscreen": fullscreen as Any? ?? NSNull(), "autoSwoosh": swoosh, "stageManagerEnabled": stage,
+            "changed": changed, "returned": returned, "returnReason": reason,
+            "canIsolate": code == nil && state == "shared-space",
+            "canRecall": code == nil && state == "isolated-fullscreen",
+            "elapsedMs": Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+        ]
+        if let code { out["code"] = code; out["message"] = message ?? code }
+        return out
+    }
+    if let code = sessionBlockCode(readSessionState()) { return result(code) }
+    guard AXIsProcessTrusted() else { state = "ax-not-trusted"; return result(state) }
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").filter { !$0.isTerminated }
+    guard !apps.isEmpty else { state = "not-running"; return result("gemini-not-running") }
+    guard apps.count == 1, let app = apps.first else { return result("window-ambiguous") }
+    let pid = app.processIdentifier
+    guard let start = processStartUs(pid), status || (args["pid"] as? Int == Int(pid) && parseExpectedStartUs(args) == start)
+        else { return result("window-identity-mismatch") }
+    let inventory: GeminiInventory
+    do { inventory = try verifiedInventory(pid, deadline: ctx.deadline, checkSheets: true) }
+    catch DriverError.code(let code, let msg) {
+        state = code == spaceUnreachable ? "needs-activation" : "transitioning"
+        return result(code, msg)
+    } catch { return result(incompleteInventory) }
+    guard !inventory.blocked else { return result("approval-pending") }
+    guard inventory.windows.count == 1, let window = inventory.windows.first else { return result("window-ambiguous") }
+    guard let id = axElementWindowId(window), status || args["windowId"] as? Int == Int(id) else {
+        return result("window-identity-mismatch")
+    }
+    guard let minimized = inventory.minimized[0] else { return result(incompleteInventory) }
+    reachable = true
+    if minimized { state = "minimized"; return result("gemini-minimized") }
+    if app.isHidden { state = "needs-activation"; return result("gemini-hidden") }
+    func visible() -> Bool? {
+        guard let row = cgWindows(pid)?.first(where: { $0[kCGWindowNumber as String] as? UInt32 == id }) else { return nil }
+        return row[kCGWindowIsOnscreen as String] as? Bool ?? false
+    }
+    func readFull(_ el: AXUIElement, until end: Date) -> (AXError, Bool?) {
+        var raw: CFTypeRef?
+        guard prepareAX(el, until: end) else { return (.cannotComplete, nil) }
+        let err = AXUIElementCopyAttributeValue(el, "AXFullScreen" as CFString, &raw)
+        return (err, raw as? Bool)
+    }
+    guard let full = readFull(window, until: ctx.deadline).1, let onScreen = visible() else {
+        state = "transitioning"; return result(incompleteInventory)
+    }
+    fullscreen = full
+    state = spaceState(fullscreen: full, visible: onScreen, minimized: false)
+    if status { return result() }
+    switch spaceAction(fullscreen: full, visible: onScreen, isolate: isolate) {
+    case .manual: return result("gemini-space-manual-desktop")
+    case .unchanged: return result()
+    case .write: break
+    }
+
+    ctx.rememberUserWindow(besides: pid)
+    let latest = geminiInventory(pid, deadline: ctx.deadline, checkSheets: true)
+    guard latest.complete, latest.windows.count == 1, latest.minimized[0] == false,
+          axElementWindowId(latest.windows[0]) == id, processStartUs(pid) == start,
+          !app.isHidden, readFull(window, until: ctx.deadline).1 == full, visible() == onScreen
+          else { return result("window-identity-mismatch") }
+    if latest.blocked { return result("approval-pending") }
+    if let original = ctx.userWindow {
+        guard let current = topWindow(), current.pid == original.pid, current.number == original.number,
+              !userInteractedSince(original.inputBaseline) else { return result("input-busy") }
+    }
+    if let code = sessionBlockCode(readSessionState()) { return result(code) }
+    guard prepareAX(window, until: ctx.deadline),
+          spaceWriteBudget(ctx.deadline, deadlineMs: args["deadlineMs"] as? Double) else {
+        return result("gemini-space-transition-timeout")
+    }
+    let confirmationEnd = min(ctx.deadline.addingTimeInterval(-8), Date().addingTimeInterval(7))
+    let (write, confirmed) = changeFullScreenOnce(isolate, write: {
+        AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, isolate ? kCFBooleanTrue : kCFBooleanFalse)
+    }, poll: { condition in
+        ctx.poll(confirmationEnd.timeIntervalSinceNow) { _ in condition() }
+    }, read: { readFull(window, until: confirmationEnd).1 })
+    guard confirmed else {
+        state = "transitioning"; fullscreen = nil; reachable = false
+        return result("gemini-space-transition-timeout", "AXFullScreen unconfirmed (AXError \(write.rawValue))")
+    }
+    fullscreen = isolate
+    changed = true
+    (returned, reason) = restoreOriginalSpace(ctx.userWindow, gemini: pid, isolate: isolate,
+                                               deadline: min(ctx.deadline.addingTimeInterval(-6), Date().addingTimeInterval(2)))
+    let end = min(ctx.deadline, Date().addingTimeInterval(6))
+    var delay = 0.1
+    reachable = false
+    while Date() < end {
+        guard processStartUs(pid) == start else { return result("window-identity-mismatch") }
+        let fresh = geminiInventory(pid, deadline: end)
+        if fresh.blocked { state = "transitioning"; return result("approval-pending") }
+        if fresh.complete, let target = fresh.windows.first(where: { axElementWindowId($0) == id }) {
+            let (error, value) = readFull(target, until: end)
+            if error == .success, value == isolate, let visibleNow = visible() {
+                reachable = true
+                state = spaceState(fullscreen: isolate, visible: visibleNow, minimized: false)
+                return result()
+            }
+            if error != .cannotComplete && error != .success { break }
+        }
+        Thread.sleep(forTimeInterval: min(delay, max(0, end.timeIntervalSinceNow)))
+        delay = min(0.8, delay * 2)
+    }
+    state = "transitioning"
+    return result(incompleteInventory)
+}
+
 func probe() -> [String: Any] {
     let start = DispatchTime.now()
     let trusted = AXIsProcessTrusted()
@@ -3755,10 +4404,9 @@ func probe() -> [String: Any] {
     if trusted && pid > 0 {
         final class Box: @unchecked Sendable { var count = 0 }
         let box = Box()
+        let probeDeadline = Date().addingTimeInterval(0.25)
         let readWindows = DispatchWorkItem {
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.25)
-            box.count = (attr(app, kAXWindowsAttribute) as? [AXUIElement])?.count ?? 0
+            box.count = geminiInventory(pid, deadline: probeDeadline, probeOnly: true).windows.count
         }
         let waitStart = DispatchTime.now()
         DispatchQueue.global(qos: .userInitiated).async(execute: readWindows)
@@ -4566,14 +5214,14 @@ func selfTest() -> [String: Any] {
     check(uploadingReceipt["baselineAttachments"] as? Int == 0 && uploadingReceipt["attachmentCount"] as? Int == 1
           && uploadingReceipt["readComplete"] as? Bool == true && uploadingReceipt["stillUploading"] as? Bool == true, "paste-uploading-evidence")
 
-    // 2A transition-sampled folder foreground duration
+    // 2A + Wave A5 monotonic transition-sampled folder foreground duration
     let t0 = Date(timeIntervalSince1970: 1000)
     var fgNever = FolderForegroundTracker()
     fgNever.beginTracking(hasUserWindow: true)
     fgNever.sample(geminiFront: false, at: t0)
     fgNever.sample(geminiFront: false, at: t0.addingTimeInterval(1.2))
     fgNever.finish(at: t0.addingTimeInterval(1.5))
-    check(fgNever.totalMs == 0, "folder-fg-never-front-zero")
+    check(fgNever.totalMs == 0 && fgNever.measurementAvailable, "folder-fg-never-front-zero")
     var fgAlt = FolderForegroundTracker()
     fgAlt.beginTracking(hasUserWindow: true)
     fgAlt.sample(geminiFront: true, at: t0)
@@ -4584,16 +5232,219 @@ func selfTest() -> [String: Any] {
     check(fgAlt.totalMs == 600, "folder-fg-alternating-sum")
     let fgCtx = OperationContext(command: "prepare")
     fgCtx.beginFolderForeground(hasUserWindow: true)
-    fgCtx.folderForegroundTracker.sample(geminiFront: true, at: t0)
-    fgCtx.folderForegroundTracker.sample(geminiFront: false, at: t0.addingTimeInterval(0.42))
+    fgCtx.folderForegroundSampler.sampleNow(geminiFront: true, at: t0)
+    fgCtx.folderForegroundSampler.sampleNow(geminiFront: false, at: t0.addingTimeInterval(0.42))
     fgCtx.beginFolderForeground(hasUserWindow: true)
-    fgCtx.folderForegroundTracker.sample(geminiFront: true, at: t0.addingTimeInterval(1.0))
-    fgCtx.folderForegroundTracker.sample(geminiFront: false, at: t0.addingTimeInterval(1.15))
+    fgCtx.folderForegroundSampler.sampleNow(geminiFront: true, at: t0.addingTimeInterval(1.0))
+    fgCtx.folderForegroundSampler.sampleNow(geminiFront: false, at: t0.addingTimeInterval(1.15))
     let fgReceipt = fgCtx.success(["phase": "prepared"])
-    check(fgReceipt["folderForegroundMs"] as? Int == 570, "folder-foreground-ms-sum")
-    let fgZero = OperationContext(command: "prepare")
-    fgZero.beginFolderForeground(hasUserWindow: false)
-    check(fgZero.success(["phase": "prepared"])["folderForegroundMs"] as? Int == 0, "folder-foreground-ms-zero")
+    check(fgReceipt["folderForegroundMs"] as? Int == 570 && fgReceipt["folderMeasurementAvailable"] as? Bool == true, "folder-foreground-ms-sum")
+    let fgUnmeasured = OperationContext(command: "prepare")
+    fgUnmeasured.beginFolderForeground(hasUserWindow: false)
+    let unmeasuredReceipt = fgUnmeasured.success(["phase": "prepared"])
+    check(unmeasuredReceipt["folderForegroundMs"] == nil && unmeasuredReceipt["folderMeasurementAvailable"] as? Bool == false, "a5-folder-fg-unmeasured-nil")
+
+    // Wave A2 + A5 dedicated self-test checks
+    var waveAChecks: [String] = []
+    func waveCheck(_ name: String, _ passed: Bool) {
+        if passed { waveAChecks.append(name) } else { failures.append(name) }
+    }
+    var sessionSamples = 0
+    func asleepSession() -> [String: Any] {
+        sessionSamples += 1
+        return ["ok": true, "displayAsleep": true]
+    }
+    waveCheck("a2-draft-rollback-session-gate",
+        sessionBlockCode(asleepSession(), checkSession: false) == nil && sessionSamples == 0 &&
+        sessionBlockCode(asleepSession()) == "display-asleep" && sessionSamples == 1)
+    waveCheck("a2-send-session-gate",
+        sessionBlockCode(["ok": true, "ready": true]) == nil &&
+        sessionBlockCode(["ok": true, "locked": true]) == "screen-locked" &&
+        sessionBlockCode(["ok": true, "onConsole": false]) == "screen-locked" &&
+        sessionBlockCode(["ok": true, "displayAsleep": true]) == "display-asleep" &&
+        sessionBlockCode(["ok": false]) == "session-state-unknown")
+    let displayFailure = sessionSnapshot(screenLocked: false, onConsole: true, displayError: .failure,
+                                         sampledAtMs: 1) { [] }
+    waveCheck("a2-display-list-error", displayFailure["ok"] as? Bool == false &&
+              sessionBlockCode(displayFailure) == "session-state-unknown")
+    var busyCode = ""
+    do { try checkMenuInput(folder: true, quiet: false) }
+    catch DriverError.code(let code, _) { busyCode = code }
+    catch {}
+    waveCheck("a5-menu-input-isolation", busyCode == "input-busy" &&
+              (try? checkMenuInput(folder: false, quiet: false)) != nil &&
+              !mayReopenMenu(attempt: 1, picked: false, code: busyCode, retryCodes: folderMenuRetryCodes))
+    func menuActionBlocked(_ sample: [String: Any], expected: String) -> Bool {
+        var actions = 0
+        do {
+            try withMenuSession(sample) { actions += 1 }
+        } catch DriverError.code(let code, _) {
+            return actions == 0 && code == expected
+        } catch {}
+        return false
+    }
+    waveCheck("a5-session-before-menu-open",
+              menuActionBlocked(["ok": true, "locked": true], expected: "screen-locked") &&
+              menuActionBlocked(["ok": false], expected: "session-state-unknown"))
+    waveCheck("a5-session-before-folder-press",
+              menuActionBlocked(asleepSession(), expected: "display-asleep") &&
+              (try? withMenuSession(["ok": true, "ready": true]) { true }) == true)
+    let endAssertion = DisplayAssertionEnd()
+    var releases = 0
+    let endQueue = DispatchQueue(label: "tensa.self-test.release")
+    DispatchQueue.concurrentPerform(iterations: 4) { _ in
+        endQueue.sync { endAssertion.once { releases += 1 } }
+    }
+    waveCheck("a2-assertion-release-once", releases == 1)
+
+    let missing = FolderForegroundSampler()
+    missing.start(hasUserWindow: true) { nil }
+    let unavailable = missing.stopAndJoin()
+    waveCheck("a5-folder-fg-all-nil", unavailable.totalMs == nil &&
+              unavailable.sampleCount == 0 && !unavailable.measurementAvailable)
+    waveCheck("a5-folder-fg-all-false", fgNever.totalMs == 0 &&
+              fgNever.sampleCount == 2 && fgNever.measurementAvailable)
+    var gap = FolderForegroundTracker()
+    gap.beginTracking(hasUserWindow: true)
+    gap.sample(geminiFront: true, atNs: 0)
+    gap.sample(geminiFront: nil, atNs: 20_000_000)
+    gap.sample(geminiFront: false, atNs: 60_000_000)
+    gap.finish(atNs: 80_000_000)
+    waveCheck("a5-folder-fg-gap", gap.totalMs == 60 && gap.sampleCount == 2)
+
+    func exerciseFocus(_ name: String, before: FocusTop = .gemini, after: FocusTop = .original,
+                       closed: Bool = true, paste: Bool = false, start: UInt64? = 1,
+                       typed: Bool = false, typedDuringRaise: Bool = false,
+                       active: Bool = false, focused: Bool = false, switchedToGemini: Bool = false, stale: Bool = false,
+                       expectedRaises: Int = 0, expectedActivations: Int = 0) {
+        var raises = 0, activations = 0
+        executeFocusRestore(menuClosed: closed, isPaste: paste, startUs: start,
+            identityMatches: { $0 == 1 && (!stale || raises == 0) },
+            top: { raises == 0 ? before : after },
+            geminiActive: { active || (raises > 0 && switchedToGemini) },
+            geminiFocused: { focused },
+            userInteracted: { typed || (raises > 0 && typedDuringRaise) },
+            raise: { raises += 1; return true }, activate: { activations += 1 })
+        waveCheck("a5-focus-" + name, raises == expectedRaises && activations == expectedActivations)
+    }
+    exerciseFocus("cross-space", before: .original, active: true, focused: true, expectedActivations: 1)
+    exerciseFocus("cross-space-input", before: .original, typed: true, focused: true)
+    exerciseFocus("cross-space-other", before: .other, focused: true)
+    exerciseFocus("cross-space-paste", before: .original, paste: true, focused: true)
+    exerciseFocus("cross-space-open", before: .original, closed: false, focused: true)
+    waveCheck("b4-dedup", sameAXWindow(false, 7, 42, 7, 42) && !sameAXWindow(false, 7, 0, 7, 0)
+        && !sameAXWindow(false, 6, 42, 7, 42) && sameAXWindow(true, 7, nil, 7, nil))
+    let emptyInventory = GeminiInventory(errors: [kAXWindowsAttribute: .success, kAXMainWindowAttribute: .noValue,
+                                                    kAXFocusedWindowAttribute: .attributeUnsupported])
+    var incomplete = emptyInventory
+    incomplete.complete = false
+    waveCheck("b4-initializing", initializingInventory(emptyInventory, cgCount: 0)
+        && !initializingInventory(emptyInventory, cgCount: nil) && !initializingInventory(emptyInventory, cgCount: 1)
+        && !initializingInventory(incomplete, cgCount: 0))
+    let budgetNow = Date(timeIntervalSince1970: 100)
+    let budgetEnd = budgetNow.addingTimeInterval(18)
+    waveCheck("b4-space-budget", spaceWriteBudget(budgetEnd, deadlineMs: 110000, now: budgetNow)
+        && !spaceWriteBudget(budgetEnd, deadlineMs: 109999, now: budgetNow)
+        && !spaceWriteBudget(budgetEnd, deadlineMs: nil, now: budgetNow)
+        && !spaceWriteBudget(budgetNow, deadlineMs: 128000, now: budgetNow))
+    waveCheck("b4-unreachable", missingWindowCode(emptyInventory, emptyInventory, 4, 4) == spaceUnreachable &&
+        missingWindowCode(emptyInventory, incomplete, 4, 4) == incompleteInventory &&
+        missingWindowCode(emptyInventory, emptyInventory, nil, nil) == incompleteInventory &&
+        missingWindowCode(emptyInventory, emptyInventory, 4, 5) == incompleteInventory)
+    waveCheck("b4-dialog", isTooltip("AXToolTip") && blockingWindow("", "", "open-panel") &&
+        blockingWindow("AXSheet", "", "") && blockingWindow("", "AXDialog", ""))
+    waveCheck("b4-state", spaceState(fullscreen: true, visible: false, minimized: false) == "isolated-fullscreen" &&
+        spaceState(fullscreen: false, visible: true, minimized: false) == "shared-space" &&
+        spaceState(fullscreen: false, visible: false, minimized: false) == "isolated-space" &&
+        spaceState(fullscreen: true, visible: true, minimized: true) == "minimized")
+    waveCheck("b4-idempotent", spaceAction(fullscreen: true, visible: false, isolate: true) == .unchanged &&
+        spaceAction(fullscreen: false, visible: true, isolate: false) == .unchanged &&
+        spaceAction(fullscreen: false, visible: false, isolate: false) == .manual &&
+        spaceAction(fullscreen: false, visible: false, isolate: true) == .manual &&
+        spaceAction(fullscreen: true, visible: false, isolate: false) == .write &&
+        spaceAction(fullscreen: false, visible: true, isolate: true) == .write)
+    for desired in [true, false] {
+        var writes = 0, reads = 0
+        var ticks: UInt64 = 0
+        let (err, confirmed) = changeFullScreenOnce(desired, write: {
+            writes += 1
+            return .attributeUnsupported
+        }, poll: { condition in
+            for _ in 0..<5 {
+                ticks += 500_000_000
+                if condition() { return true }
+            }
+            return false
+        }, read: { reads += 1; return reads == 1 ? nil : desired }, now: { ticks })
+        waveCheck(desired ? "b4-isolate-once" : "b4-recall-once",
+                  confirmed && err.rawValue == -25205 && writes == 1 && reads == 3)
+    }
+    waveCheck("b4-return", mayReturnToUser(.gemini, activeAllowed: true, matched: true, interacted: false) &&
+        !mayReturnToUser(.other, activeAllowed: true, matched: true, interacted: false) &&
+        !mayReturnToUser(.gemini, activeAllowed: true, matched: false, interacted: false) &&
+        !mayReturnToUser(.gemini, activeAllowed: true, matched: true, interacted: true))
+    exerciseFocus("menu-input", closed: false, typed: true)
+    exerciseFocus("same-app-switch", before: .other)
+    exerciseFocus("third-app", after: .other, expectedRaises: 1)
+    exerciseFocus("during-raise", typedDuringRaise: true, expectedRaises: 1)
+    exerciseFocus("active-gemini", active: true)
+    exerciseFocus("active-focused", before: .gemini, active: true, focused: true, expectedRaises: 0, expectedActivations: 0)
+    exerciseFocus("switch-gemini", switchedToGemini: true, expectedRaises: 1)
+    exerciseFocus("missing-start", start: nil)
+    exerciseFocus("stale-window", stale: true, expectedRaises: 1)
+    exerciseFocus("already-front", before: .original)
+    exerciseFocus("menu-open", closed: false, expectedRaises: 1)
+    exerciseFocus("paste", paste: true, expectedRaises: 1)
+    exerciseFocus("normal", expectedRaises: 1, expectedActivations: 1)
+    if evaluateSessionState(screenLocked: false, onConsole: true, displaySleepStates: [false]) == SessionStateEvaluation(locked: false, displayAsleep: false, onConsole: true, ready: true)
+        && evaluateSessionState(screenLocked: false, onConsole: true, displaySleepStates: [true, false]).displayAsleep == false
+        && evaluateSessionState(screenLocked: false, onConsole: true, displaySleepStates: [true, true]).displayAsleep == true
+        && evaluateSessionState(screenLocked: false, onConsole: true, displaySleepStates: []).displayAsleep == true
+        && evaluateSessionState(screenLocked: true, onConsole: true, displaySleepStates: [false]).ready == false
+        && evaluateSessionState(screenLocked: false, onConsole: false, displaySleepStates: [false]).ready == false {
+        waveAChecks.append("a2-session-state-eval")
+    } else {
+        failures.append("a2-session-state-eval")
+    }
+    if unmeasuredReceipt["folderForegroundMs"] == nil && unmeasuredReceipt["folderMeasurementAvailable"] as? Bool == false {
+        waveAChecks.append("a5-folder-fg-unmeasured-nil")
+    }
+    let sampler = FolderForegroundSampler()
+    var probeHits = 0
+    let timerFired = DispatchSemaphore(value: 0)
+    sampler.start(hasUserWindow: true) {
+        probeHits += 1
+        if probeHits == 2 { timerFired.signal() }
+        return true
+    }
+    _ = timerFired.wait(timeout: .now() + 2)
+    let stoppedSnap = sampler.stopAndJoin()
+    let hitsAfterStop = probeHits
+    Thread.sleep(forTimeInterval: 0.035)
+    if !stoppedSnap.active && (stoppedSnap.totalMs ?? 0) > 0 && stoppedSnap.sampleCount >= 2 && probeHits == hitsAfterStop {
+        waveAChecks.append("a5-folder-fg-sampler-barrier")
+    } else {
+        failures.append("a5-folder-fg-sampler-barrier")
+    }
+    let focusOk = decideFocusRestore(menuClosed: false, isPaste: false, windowIdMatched: true, pidAlive: true, topIsGemini: true, geminiActive: false, userInteracted: false) == .raiseOnly
+        && decideFocusRestore(menuClosed: true, isPaste: true, windowIdMatched: true, pidAlive: true, topIsGemini: true, geminiActive: false, userInteracted: false) == .raiseOnly
+        && decideFocusRestore(menuClosed: true, isPaste: false, windowIdMatched: false, pidAlive: true, topIsGemini: true, geminiActive: false, userInteracted: false) == .none
+        && decideFocusRestore(menuClosed: true, isPaste: false, windowIdMatched: true, pidAlive: false, topIsGemini: true, geminiActive: false, userInteracted: false) == .none
+        && decideFocusRestore(menuClosed: true, isPaste: false, windowIdMatched: true, pidAlive: true, topIsGemini: false, geminiActive: false, userInteracted: false) == .none
+        && decideFocusRestore(menuClosed: true, isPaste: false, windowIdMatched: true, pidAlive: true, topIsGemini: true, geminiActive: true, userInteracted: false) == .none
+        && decideFocusRestore(menuClosed: true, isPaste: false, windowIdMatched: true, pidAlive: true, topIsGemini: true, geminiActive: false, userInteracted: true) == .none
+        && decideFocusRestore(menuClosed: true, isPaste: false, windowIdMatched: true, pidAlive: true, topIsGemini: true, geminiActive: false, userInteracted: false) == .restoreFocus
+    if focusOk {
+        waveAChecks.append("a5-focus-restore-matrix")
+    } else {
+        failures.append("a5-focus-restore-matrix")
+    }
+    if menuOpenTimeout(folder: true) == 0.15 && menuOpenTimeout(folder: false) == 0.35 && folderSettlePause() == 0.15 && folderPressTimeout() == 0.15
+        && menuPollInterval(folder: true) == 0.04 && menuPollInterval(folder: false) == 0.06 {
+        waveAChecks.append("a5-menu-timeout-isolation")
+    } else {
+        failures.append("a5-menu-timeout-isolation")
+    }
 
     // 2A safe New chat retry decision
     let oldSelBtn = NodeInfo(role: "AXButton", label: "Old task", ident: "sidebar.conversation.old1", selected: true)
@@ -5112,7 +5963,111 @@ func selfTest() -> [String: Any] {
     check(isQuotaLimitMenuLabel("已达到使用上限") && isQuotaLimitMenuLabel("额度已用完") && isQuotaLimitMenuLabel("配额已满"), "quota-zh-labels")
 
     let md = nodes.enumerated().map { renderLine($0.offset, $0.element) }.joined(separator: "\n")
-    return ["ok": failures.isEmpty, "failures": failures, "md": md]
+    return ["ok": failures.isEmpty, "failures": failures, "waveAChecks": waveAChecks, "md": md]
+}
+
+// MARK: - Wave A2 Session State & Display Keep-Awake
+
+func sessionBlockCode(_ sample: @autoclosure () -> [String: Any], checkSession: Bool = true) -> String? {
+    guard checkSession else { return nil }
+    let state = sample()
+    guard state["ok"] as? Bool == true else { return "session-state-unknown" }
+    if state["locked"] as? Bool == true || state["onConsole"] as? Bool == false { return "screen-locked" }
+    if state["displayAsleep"] as? Bool == true { return "display-asleep" }
+    return state["ready"] as? Bool == true ? nil : "session-state-unknown"
+}
+
+func readSessionState() -> [String: Any] {
+    let sampledAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+        return ["ok": false, "error": "session-dict-unavailable", "sampledAtMs": sampledAtMs]
+    }
+    let screenLocked = (dict["CGSSessionScreenIsLocked"] as? Bool)
+        ?? ((dict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false)
+    let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool)
+        ?? ((dict[kCGSessionOnConsoleKey as String] as? NSNumber)?.boolValue ?? true)
+    var displayCount: UInt32 = 0
+    var activeIds = [CGDirectDisplayID](repeating: 0, count: 16)
+    let err = CGGetActiveDisplayList(UInt32(activeIds.count), &activeIds, &displayCount)
+    return sessionSnapshot(screenLocked: screenLocked, onConsole: onConsole, displayError: err, sampledAtMs: sampledAtMs) {
+        var sleepStates: [Bool] = []
+        for i in 0..<Int(min(displayCount, UInt32(activeIds.count))) {
+            let did = activeIds[i]
+            if CGDisplayMirrorsDisplay(did) != kCGNullDirectDisplay { continue }
+            sleepStates.append(CGDisplayIsAsleep(did) != 0)
+        }
+        return sleepStates
+    }
+}
+
+func sessionSnapshot(screenLocked: Bool, onConsole: Bool, displayError: CGError, sampledAtMs: Int64,
+                     sampleDisplays: () -> [Bool]) -> [String: Any] {
+    guard displayError == .success else {
+        return ["ok": false, "error": "display-list-unavailable", "sampledAtMs": sampledAtMs]
+    }
+    let sleepStates = sampleDisplays()
+    let eval = evaluateSessionState(screenLocked: screenLocked, onConsole: onConsole, displaySleepStates: sleepStates)
+    return [
+        "ok": true,
+        "locked": eval.locked,
+        "displayAsleep": eval.displayAsleep,
+        "onConsole": eval.onConsole,
+        "ready": eval.ready,
+        "activeDisplays": sleepStates.count,
+        "sampledAtMs": sampledAtMs
+    ]
+}
+
+// All requests, including EOF, run on the same serial queue.
+final class DisplayAssertionEnd {
+    private var ended = false
+    func once(_ release: () -> Void) {
+        guard !ended else { return }
+        ended = true
+        release()
+    }
+}
+
+func runKeepDisplayAwake(maxDurationMs: Int) -> Never {
+    var assertionID: IOPMAssertionID = 0
+    let created = IOPMAssertionCreateWithName(
+        kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+        "Tensa Gemini Desktop active GUI task" as CFString,
+        &assertionID
+    )
+    guard created == kIOReturnSuccess else {
+        out(["ok": false, "held": false, "code": "assertion-failed", "status": Int(created)])
+        exit(1)
+    }
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let sigQueue = DispatchQueue(label: "tensa.keep-awake.signals")
+    let end = DisplayAssertionEnd()
+    let heldID = assertionID
+    let releaseAndExit = {
+        end.once {
+            _ = IOPMAssertionRelease(heldID)
+            exit(0)
+        }
+    }
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+    termSrc.setEventHandler(handler: releaseAndExit)
+    termSrc.resume()
+    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+    intSrc.setEventHandler(handler: releaseAndExit)
+    intSrc.resume()
+    let clampedMs = min(max(maxDurationMs, 1_000), 4 * 60 * 60 * 1_000)
+    let capTimer = DispatchSource.makeTimerSource(queue: sigQueue)
+    capTimer.schedule(deadline: .now() + .milliseconds(clampedMs))
+    capTimer.setEventHandler(handler: releaseAndExit)
+    capTimer.resume()
+    // Block until parent closes stdin (or dies, causing the kernel to deliver EOF).
+    withExtendedLifetime((termSrc, intSrc, capTimer)) {
+        _ = FileHandle.standardInput.readDataToEndOfFile()
+        sigQueue.sync(execute: releaseAndExit)
+    }
+    exit(0)
 }
 
 // MARK: - Entry
@@ -5129,6 +6084,11 @@ if command == "self-test" || command == "--self-test" {
     exit((result["ok"] as? Bool) == true ? 0 : 1)
 }
 if command == "probe" { out(probe()); exit(0) }
+if command == "session-state" { out(readSessionState()); exit(0) }
+if command == "keep-display-awake" {
+    let maxMs = args.count > 2 ? (Int(args[2]) ?? 7_200_000) : 7_200_000
+    runKeepDisplayAwake(maxDurationMs: maxMs)
+}
 if command == "discover" { out(discover(OperationContext(command: command))); exit(0) }
 let input = command == "observe" ? Data((readLine() ?? "").utf8) : FileHandle.standardInput.readDataToEndOfFile()
 let a = ((try? JSONSerialization.jsonObject(with: input.isEmpty ? Data("{}".utf8) : input)) as? [String: Any]) ?? [:]
@@ -5139,6 +6099,7 @@ let preUiFallbackCodes: Set<String> = [
 ]
 do {
     switch command {
+    case "space-status", "isolate-space", "recall-space": out(spaceCommand(command, a, ctx: ctx))
     case "snapshot":
         let window = try DriverWindow(a, ctx: ctx)
         let forWrite = a["forWrite"] as? Bool == true

@@ -142,9 +142,23 @@ export function formatIdleBadge(idleMs, backend) {
   };
 }
 
+export function normalizeQuotaWindowLabel(w) {
+  if (w?.windowMinutes !== undefined) {
+    const minutes = w.windowMinutes;
+    if (!Number.isSafeInteger(minutes) || minutes <= 0) return '';
+    if (minutes % 1440 === 0) return `${minutes / 1440}d`;
+    return minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`;
+  }
+  const label = String(w?.label ?? '').trim();
+  if (/^\d+(?:m|h|d|w)$/i.test(label)) return label.toLowerCase();
+  if (/\p{Script=Han}/u.test(label)) return label;
+  return '';
+}
+
 // A cached snapshot can outlive a reset while the UI stays open.
 export function quotaWindows(quota, now) {
-  const windows = (Array.isArray(quota?.windows) ? quota.windows : []).filter(w => Number.isFinite(w?.usedPercent));
+  const windows = (Array.isArray(quota?.windows) ? quota.windows : []).filter(w => Number.isFinite(w?.usedPercent))
+    .map(w => ({ ...w, label: normalizeQuotaWindowLabel(w) }));
   const live = windows.filter(w => !w.resetAtMs || w.resetAtMs > now);
   const expired = windows.length > 0 && live.length === 0;
   const stale = Boolean(quota?.stale || expired || (quota?.updatedAt && now - quota.updatedAt > 30 * 60_000));
@@ -163,8 +177,9 @@ export function normalizeQuotaDisplayMode(mode) {
 }
 
 function formatQuotaWindow(w, mode, compact = false) {
-  if (mode === 'used') return `${w.label} 已用 ${clampPct(w.usedPercent)}%`;
-  return `${w.label} ${compact ? '剩' : '剩余'} ${clampPct(100 - w.usedPercent)}%`;
+  const prefix = w.label ? w.label + ' ' : '';
+  if (mode === 'used') return `${prefix}已用 ${clampPct(w.usedPercent)}%`;
+  return `${prefix}${compact ? '剩' : '剩余'} ${clampPct(100 - w.usedPercent)}%`;
 }
 
 export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displayMode = 'remaining' } = {}) {

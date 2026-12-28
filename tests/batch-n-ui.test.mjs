@@ -228,8 +228,9 @@ test('N2-1: fullPageTab persistence defaults to workspace while store initial st
 
   // Native index.mjs & styles.mjs structural checks
   const indexSrc = readFileSync(join(REPO_ROOT, 'src/ui/native/index.mjs'), 'utf8');
-  assert.match(indexSrc, /agysub-tab-workspace/);
-  assert.match(indexSrc, /agysub-tab-settings/);
+  assert.doesNotMatch(indexSrc, /agysub-tab-workspace|agysub-tab-settings|asub-header-wrap/);
+  assert.match(indexSrc, /shellNav: \{\s*onSettings: \(\) => handleSwitchTab\('settings'\)/);
+  assert.match(indexSrc, /onHome: openHome,\s*onBack: handleSettingsLeave/);
   assert.match(indexSrc, /agysub-new-run-btn/);
   assert.match(indexSrc, /backGuardRef\.current/);
   assert.match(indexSrc, /SettingsIndex/);

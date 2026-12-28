@@ -40,7 +40,7 @@ async function fixture(t, execute) {
   await db.start();
   const orch = new Orchestrator({ db, paths, settingsStore: new SettingsStore(paths.settingsJson),
     eventBus: new EventBus(db), backends: { codex: { execute } } });
-  const router = new UiRpcRouter({ orchestrator: orch });
+  const router = new UiRpcRouter({ orchestrator: orch, hostKind: 'workbench' });
   t.after(async () => { await orch.shutdown(); await db.close(); });
   async function save(runId, { sessionId = 's', prompt = '目标', status = 'completed', finalText = '完成',
     hasImages = false, worktree, errorCode } = {}) {
@@ -442,7 +442,7 @@ test('#23 context drafts reserve the continuation, use the latest effective cont
   assert.ok(result.summaryPrompt.length <= 12000 && result.summaryPrompt.isWellFormed());
   assert.match(result.summaryPrompt, /原目标[\s\S]*<redacted>[\s\S]*结论2[\s\S]*结论6[\s\S]*65%/);
   assert.doesNotMatch(result.summaryPrompt, /旧结论|hiddenvalue/);
-  for (const re of [/图片/, /截断/, /worktree/]) {
+  for (const re of [/图片/, /截断/, /独立工作区/]) {
     assert.match(result.warnings.join('\n'), re);
     assert.match(result.summaryPrompt, re);
   }

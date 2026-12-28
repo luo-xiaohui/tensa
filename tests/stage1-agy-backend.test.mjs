@@ -269,6 +269,7 @@ test('agy assembles NDJSON deltas, stable events, sanitized tool cards and per-s
   assert.ok(toolDone.payload.output.startsWith('Bearer <redacted>'));
   assert.equal(toolDone.payload.error, 'secret=<redacted>');
   assert.equal(usages.at(-2).inputTokens, 100);
+  assert.equal(usages.at(-1).windowSource, 'persisted');
   assert.deepEqual(usages.at(-1), {
     inputTokens: 110, outputTokens: 7, thinkingTokens: 6, cacheReadTokens: 40, cacheCreateTokens: 0,
     model: MODEL, contextTokens: 50, contextWindow: 299_000, speedTps: 10
@@ -570,6 +571,7 @@ test('agy SQLite dispatch persists actual model and usage, resumes with frozen s
   const usage = (await db.call('getRun', { runId: first.runId })).usage;
   assert.equal(usage.thinkingTokens, 1);
   assert.equal(usage.contextWindow, 1_000_000);
+  assert.equal(usage.windowSource, 'family-table');
   assert.ok(!traces()[0].args.some(arg => /^--model(?:=|$)/.test(arg)));
 
   settingsStore.update({ platforms: { agy: { bin: join(cwd, 'missing'), defaultModel: 'gemini-4-carbon-low', defaultEffort: 'low' } } }, 2);

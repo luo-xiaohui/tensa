@@ -14,7 +14,7 @@ import { createSharedWidgets } from '../src/ui/native/shared.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { createHostSurfaces } from '../src/ui/native/components/overview-and-aux.mjs';
 import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
-import { buildCrossReviewDraft, inferModelFamily, pickCrossFamilyBackend } from '../src/ui/native/components/cross-review.mjs';
+import { buildCrossReviewDraft, inferModelFamily, pickCrossFamilyBackend } from './legacy-review-fixture.mjs';
 import { createNewRunDialog } from '../src/ui/shared/new-run-dialog.mjs';
 import { createMiniReact, findAll, findByTestId, textOf } from './gemini-settings-harness.mjs';
 
@@ -25,7 +25,7 @@ const button = (tree, label) => findAll(tree, n => n.type === 'button' && textOf
 const field = (tree, name) => findAll(tree, n => n.props.name === name)[0];
 const change = (el, value) => el.props.onChange({ target: { value, checked: value, style: {} } });
 const row = (id, status = 'completed') => ({
-  sessionId: id, latestRunId: 'run-' + id, backend: 'codex', title: id, cwd: '/src', status,
+  sessionId: id, backendSessionId: 'native-' + id, latestRunId: 'run-' + id, backend: 'codex', title: id, cwd: '/src', status,
   model: 'gpt-test', effort: 'high', permission: 'read-only', role: '作者', hostKind: 'antigravity', conversationId: 'c'
 });
 const event = () => ({
@@ -66,6 +66,7 @@ function setup(t, { status, pct = 80, web = false } = {}) {
   store.loadHandoffSummary = async (...args) => { calls.push([method, ...args]); return summary; };
   store.request = async (name, params) => {
     calls.push([name, params]);
+    if (name === 'worktree.inspect' && params.reviewProject) return { sessionId: params.sessionId, projectScope: 'non-git' };
     return { sessionId: params.sessionId || 'fresh', runId: 'next' };
   };
   const render = (props = {}) => expand(R.createElement(SubagentWorkspaceView, {
@@ -231,7 +232,7 @@ test('#23 context popover is available below 80% and without usage, dismissals a
   }
   const { get, session, run, store, select } = setup(t);
   const banner = () => get('ctx-handoff-banner');
-  assert.match(textOf(banner()), /上下文已达 80%，建议换新会话交接/);
+  assert.match(textOf(banner()), /已接近自动整理（当前上下文 40%），建议换新会话交接/);
   button(banner(), '×').props.onClick();
   assert.equal(banner(), null);
   select('other');
@@ -357,7 +358,7 @@ test('#23 context entry respects capability, busy and quota states', t => {
 
 test('#23 family selection uses configured AGY model, probes, cooldown expiry, tier and stable order', () => {
   assert.deepEqual(['codex', 'claude', 'gemini-desktop', 'agy'].map(b => inferModelFamily(b)),
-    ['openai', 'anthropic', 'google', 'google']);
+    ['openai', 'anthropic', 'google', '']);
   assert.equal(inferModelFamily('agy', 'Claude-opus'), 'anthropic');
   const settings = createDefaultSettings();
   const p = settings.platforms;
@@ -388,56 +389,6 @@ test('#23 family selection uses configured AGY model, probes, cooldown expiry, t
   assert.equal(pick('unknown').targetBackend, '');
 });
 
-for (const web of [false, true]) {
-  test('#23 completed turn opens an editable read-only review with original cwd and visible cost, web=' + web, async t => {
-    const { get, drafts, store, session, run, dialog, calls } = setup(t, { web });
-    Object.assign(session, { permission: 'full-access', worktreePath: '/old', effectiveCwd: '/old', worktreeStatus: 'active' });
-    store.state.settings.platforms.claude.quotaTier = 'abundant';
-    run.finalText = '核验'.repeat(2000) + '越界';
-    await get('turn-cross-review').props.onClick();
-    const [draft] = drafts;
-    assert.equal(draft.title, '另一家模型复核 · a');
-    assert.equal(draft.role, 'Cross-Family Blind Reviewer');
-    assert.match(draft.prompt, /严格只读.*禁止修改文件.*磁盘独立核验[\s\S]*独立 worktree[\s\S]*核对代码[\s\S]*核验[\s\S]*P0\/P1.*file:line.*根因.*最小精确修复.*验证方法/);
-    assert.doesNotMatch(draft.prompt, /越界/);
-    const notice = byId(dialog(), 'new-run-notice');
-    assert.equal(notice.props.role, 'status');
-    assert.match(textOf(notice), /codex → claude.*默认只读.*额度充裕.*独立 worktree/);
-    for (const [name, value] of Object.entries({ permission: 'read-only', cwd: '/src', backend: 'claude', prompt: draft.prompt })) {
-      assert.equal(field(dialog(), name).props.value, value);
-    }
-    change(field(dialog(), 'prompt'), '人工核验');
-    assert.deepEqual(calls, []);
-    byId(dialog(), 'new-run-dialog').props.onSubmit({ preventDefault() {} });
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0][1].permission, 'read-only');
-    assert.equal(calls[0][1].prompt, '人工核验');
-    assert.equal(calls[0][1].role, draft.role);
-    assert.equal(calls[0][1].title, draft.title);
-    assert.ok(!('notice' in calls[0][1]));
-  });
-}
-
-test('#23 no same-family fallback, no active checkout cwd, only completed turns with replies', async t => {
-  const { get, render, drafts, store, session, run } = setup(t);
-  session.backend = 'gemini-desktop';
-  for (const b of ['claude', 'codex']) store.state.settings.platforms[b].enabled = false;
-  await get('turn-cross-review').props.onClick();
-  assert.match(textOf(render()), /没有可用的另一家模型复核后端/);
-  assert.deepEqual(drafts, []);
-  session.worktreePath = '/checkout';
-  session.cwd = '';
-  assert.throws(() => buildCrossReviewDraft({ session, run, resumeCwd: '/checkout/sub', targetBackend: 'claude' }), /源目录/);
-  assert.throws(() => buildCrossReviewDraft({ session, run, resumeCwd: '/Checkout/sub', targetBackend: 'claude' }), /源目录/);
-  delete session.worktreePath;
-  assert.throws(() => buildCrossReviewDraft({ session, run, resumeCwd: '/plugin_data/agy-subagents/worktrees/old', targetBackend: 'claude' }), /源目录/);
-  run.status = 'failed';
-  assert.equal(get('turn-cross-review'), null);
-  run.status = 'completed';
-  run.finalText = '   ';
-  assert.equal(get('turn-cross-review'), null);
-});
-
 test('read-only, embedded, and host-native views expose no new actions', t => {
   const { render, session, adapter, run } = setup(t);
   for (const [obj, key] of [[adapter, 'readOnly'], [adapter, 'embedded'], [session, 'origin']]) {
@@ -451,24 +402,6 @@ test('read-only, embedded, and host-native views expose no new actions', t => {
   }
 });
 
-test('#23 cold workspace waits for settings and probes and ignores stale review requests', async t => {
-  const { store, get, select, drafts } = setup(t);
-  store.state.status.supportedMethods.push('probes.get');
-  store.state.probes = store.state.settings = null;
-  store.loadSettings = async () => {
-    store.state.settings = createDefaultSettings();
-    store.state.settings.platforms.claude.quotaTier = 'abundant';
-  };
-  const gate = Promise.withResolvers();
-  store.loadProbes = async () => { store.state.probes = await gate.promise; };
-  const pending = get('turn-cross-review').props.onClick();
-  select('other');
-  gate.resolve({ claude: { available: false }, agy: { available: true } });
-  await pending;
-  assert.deepEqual(drafts, []);
-  await get('turn-cross-review').props.onClick();
-  assert.equal(drafts[0].backend, 'agy');
-});
 
 test('context handoff through the store, UI router and SQLite starts only the reviewed prompt', async t => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'wave5b-ui-')));
@@ -485,7 +418,7 @@ test('context handoff through the store, UI router and SQLite starts only the re
       return { status: 'completed', finalText: '核心结论' };
     } } }
   });
-  const router = new UiRpcRouter({ orchestrator: orch, settingsStore,
+  const router = new UiRpcRouter({ orchestrator: orch, settingsStore, hostKind: 'workbench',
     buildStatusPayload: () => ({ supportedMethods: SUPPORTED_UI_RPC_METHODS }) });
   const store = createRpcStore({ transport(wire) {
     const req = JSON.parse(wire);
@@ -513,8 +446,9 @@ test('context handoff through the store, UI router and SQLite starts only the re
     adapter: { currentConversationId: () => 'c' } });
   const render = () => expand(R.createElement(SubagentWorkspaceView, { initialSessionId: first.sessionId, conversationId: 'c' }));
   const get = id => byId(render(), id);
+  assert.match(textOf(get('ctx-handoff-banner')), /已接近自动整理（当前上下文 42\.5%）/);
   await open(get);
-  assert.match(get(textarea).props.value, /原始目标[\s\S]*核心结论[\s\S]*85%/);
+  assert.match(get(textarea).props.value, /原始目标[\s\S]*核心结论[\s\S]*85%（850 \/ 1000 tokens）/);
   change(get(textarea), '人工审阅后继续');
   assert.equal(executed.length, 1);
   await get(submit).props.onClick();
@@ -562,9 +496,65 @@ test('source and built native, standalone and embedded UI have no raw HTML, nati
     const rule = name === 'native-ui.js' || name === 'ui/app.css' ? forbidden : webBundleForbidden;
     assert.equal(content.match(rule)?.[0], undefined, name);
     if (!name.endsWith('.css')) {
-      for (const id of ['blocker-card', 'context-handoff-panel', 'turn-cross-review', 'new-run-notice']) {
+      for (const id of ['blocker-card', 'context-handoff-panel', 'workspace-model', 'new-run-notice']) {
         assert.ok(content.includes('agysub-' + id), name + ' missing ' + id);
       }
     }
   }
+});
+
+test('keyboard activation restores permission focus and transfers context focus to the mounted handoff panel', async t => {
+  const { get, render } = setup(t);
+  const document = { activeElement: null };
+  const focusable = () => ({
+    focus(options) {
+      assert.equal(options.preventScroll, true);
+      document.activeElement = this;
+    }
+  });
+  assert.ok(get('wake-parent-toggle').props.className.includes('no-focus-ring'));
+  const trigger = get('perm-trigger');
+  const button = focusable();
+  trigger.props.ref(button);
+  trigger.props.onClick();
+  const option = get('perm-opt-workspace-exec');
+  assert.equal(option.type, 'button');
+  assert.ok(!option.props.disabled);
+  document.activeElement = option;
+  // Native buttons dispatch click with detail 0 for keyboard activation.
+  option.props.onClick({ detail: 0 });
+  assert.equal(document.activeElement, button);
+  assert.equal(get('perm-trigger').props['aria-expanded'], false);
+  assert.equal(get('perm-trigger').props['aria-label'], '编辑与命令');
+
+  const action = popover(render);
+  document.activeElement = action;
+  const pending = action.props.onClick({ detail: 0 });
+  const loading = findAll(render(), n => n.props.role === 'status' && textOf(n).includes('正在生成交接草稿'))[0];
+  const section = focusable();
+  loading.props.ref(section);
+  assert.equal(document.activeElement, section);
+  await pending;
+  const ready = get(panel);
+  assert.equal(ready.type, loading.type);
+  assert.equal(ready.props.ref, loading.props.ref);
+  assert.equal(ready.props.tabIndex, -1);
+  assert.equal(get('ctx-handoff-btn'), null);
+  assert.equal(document.activeElement, section);
+});
+
+test('unified context handoff keeps its focus target through loading and does not refocus on edits', async t => {
+  const { render, store, get } = setup(t);
+  store.state.status.supportedMethods.push('runs.handoff');
+  store.loadHandoffPackage = async () => ({ ...summary, mode: 'context' });
+  const pending = popover(render).props.onClick();
+  const loading = findAll(render(), n => n.props.role === 'status' && textOf(n).includes('正在读取交接信息'))[0];
+  assert.equal(loading.props.tabIndex, -1);
+  assert.equal(typeof loading.props.ref, 'function');
+  await pending;
+  const ready = get(panel);
+  assert.equal(ready.type, loading.type);
+  assert.equal(ready.props.ref, loading.props.ref);
+  change(get(textarea), '补充说明');
+  assert.equal(get(panel).props.ref, ready.props.ref);
 });

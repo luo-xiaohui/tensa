@@ -1,10 +1,8 @@
-import { effortOptionLabel } from '../../shared/model-catalog.mjs';
+import { createUnifiedModelPicker, shortBackend } from './unified-model-picker.mjs';
 import { lineIcon } from './line-icon.mjs';
 import { createNewRunForm } from './new-run-dialog.mjs';
-import { BACKEND_LABEL } from './status-meta.mjs';
-import { HOST_CHOICES, PERMISSION_DESCRIPTIONS, PERMISSION_LABELS, WORKTREE_DESCRIPTION, isPlainEscape } from '../web/dispatch-form.mjs';
+import { HOST_CHOICES, PERMISSION_DESCRIPTIONS, PERMISSION_LABELS, WORKTREE_DESCRIPTION } from '../web/dispatch-form.mjs';
 
-const CUSTOM_MODEL = '__custom__';
 const HOST_SHORT = { workbench: '工作台', antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex' };
 const HOST_NOTE = {
   workbench: '只在 Tensa 里看得到',
@@ -12,11 +10,6 @@ const HOST_NOTE = {
   claude: '也会出现在 Claude 面板的「全部」里',
   codex: '也会出现在 Codex 面板的「全部」里'
 };
-const shortBackend = key => key === 'agy' ? 'AGY' : BACKEND_LABEL[key] || key || '';
-// The menu has room for one word: "超高 (xhigh)" → "超高".
-// Enough for the tabs, a few models and the reasoning levels; the list scrolls for the rest.
-const MENU_MIN_BELOW = 300;
-const effortShort = key => { const text = effortOptionLabel(key).replace(/\s*[（(].*$/, ''); return text === key ? key[0].toUpperCase() + key.slice(1) : text; };
 const folderName = path => String(path || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || path;
 const tildePath = path => String(path || '').replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
 
@@ -25,122 +18,23 @@ export function createHomeComposer({ UI, Widgets }) {
   const useNewRunForm = createNewRunForm({ React: R });
   // Text typed here survives opening a session and coming back.
   let saved = null;
-  const mark = (backend, size = 14) => Widgets?.BackendMark
-    ? h(Widgets.BackendMark, { backend, size })
-    : h('span', { className: 'asub-backend-dot', 'data-backend': backend, 'aria-hidden': true });
-
-  /** A pill that opens a menu. The menu opens downward and scrolls if it has to; it only flips up when there is little room below. */
-  function Picker({ label, ariaLabel, title, icon, tone, width = 260, testId, content }) {
-    const [open, setOpen] = R.useState(false);
-    const wrap = R.useRef(null);
-    const menu = R.useRef(null);
-    const trigger = R.useRef(null);
-    const close = (focus = true) => { setOpen(false); if (focus) trigger.current?.focus?.(); };
-    R.useEffect(() => {
-      if (!open) return undefined;
-      const doc = globalThis.document;
-      const box = menu.current;
-      const page = box?.closest?.('.asub-home');
-      if (box?.getBoundingClientRect && page) {
-        const edge = page.getBoundingClientRect();
-        const at = trigger.current.getBoundingClientRect();
-        const rect = box.getBoundingClientRect();
-        const below = edge.bottom - at.bottom - 18;
-        const above = at.top - edge.top - 18;
-        const up = below < Math.min(rect.height, MENU_MIN_BELOW) && above > below;
-        if (up) { box.style.top = 'auto'; box.style.bottom = 'calc(100% + 6px)'; }
-        box.style.maxHeight = `${Math.max(180, up ? above : below)}px`;
-        const over = rect.right - edge.right + 12;
-        if (over > 0) box.style.left = `${-over}px`;
-      }
-      (box?.querySelector?.('[aria-checked="true"]') || box?.querySelector?.('button,input'))?.focus?.({ preventScroll: true });
-      const outside = e => { if (!wrap.current?.contains?.(e.target)) setOpen(false); };
-      doc?.addEventListener?.('pointerdown', outside, true);
-      return () => doc?.removeEventListener?.('pointerdown', outside, true);
-    }, [open]);
-    function onKeyDown(e) {
-      if (!open) return;
-      if (isPlainEscape(e)) { e.preventDefault(); e.stopPropagation(); close(); return; }
-      if (!['ArrowDown', 'ArrowUp'].includes(e.key) || e.target?.tagName === 'INPUT') return;
-      const items = [...(menu.current?.querySelectorAll?.('.asub-pick-row') || [])];
-      if (!items.length) return;
-      e.preventDefault();
-      const at = items.indexOf(globalThis.document?.activeElement);
-      items[(at + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus?.();
-    }
-    return h('span', { className: 'asub-pick', ref: wrap, onKeyDown },
-      h('button', {
-        ref: trigger, type: 'button', className: 'asub-pick-btn', 'data-testid': testId, 'data-tone': tone || undefined,
-        'aria-haspopup': 'dialog', 'aria-expanded': open, 'aria-label': ariaLabel, title,
-        onClick: () => setOpen(v => !v)
-      }, icon, h('span', { className: 'asub-pick-label' }, label), lineIcon(h, 'chevron', 13)),
-      open && h('div', { ref: menu, className: 'asub-pick-menu', role: 'dialog', 'aria-label': ariaLabel, style: { width: `${width}px` } },
-        content(close))
-    );
-  }
-
-  const picker = (props, content) => h(Picker, { ...props, content });
-
-  const row = ({ key, active, title, note, icon, onClick, disabled, tone }) => h('button', {
-    key, type: 'button', className: 'asub-pick-row', role: 'menuitemradio', 'aria-checked': active ? 'true' : 'false',
-    'data-tone': tone || undefined, disabled, onClick
-  },
-    icon,
-    h('span', { className: 'asub-pick-copy' }, h('span', { className: 'asub-pick-title' }, title), note && h('small', null, note)),
-    active && lineIcon(h, 'check', 15));
-
-  const segmented = (label, options, active, choose) => h('div', {
-    className: 'asub-seg', role: 'group', 'aria-label': label, 'data-many': options.length > 7 ? 'true' : undefined
-  },
-    ...options.map(o => h('button', {
-      key: o.key, type: 'button', 'aria-pressed': o.key === active, disabled: o.disabled, title: o.title, onClick: () => choose(o.key)
-    }, o.icon, o.label)));
-
-  function ModelPicker({ form }) {
-    const { backend, choices, profile, traffic, modelSelect, isCustomModel, customModel, modelOptions, defaultModelText,
-      effortOptions, effectiveEffort } = form;
-    const known = modelOptions.some(m => m.id === profile.model);
-    const chosen = isCustomModel ? customModel.trim() || '自定义模型'
-      : modelOptions.find(m => m.id === modelSelect)?.label || defaultModelText;
-    const isActive = id => !isCustomModel && (modelSelect ? modelSelect === id : profile.model === id);
-    return picker({
-      testId: 'agysub-home-model', width: 320, ariaLabel: '后端、模型和推理强度', icon: mark(backend),
-      label: [shortBackend(backend) || '选择后端', chosen, effectiveEffort && effortShort(effectiveEffort)].filter(Boolean).join(' · ')
-    }, close => h(R.Fragment, null,
-      segmented('后端', choices.map(c => ({
-        key: c.key, label: shortBackend(c.key), icon: mark(c.key, 13), disabled: !c.enabled,
-        title: c.enabled ? c.label : `${c.label}（已停用，可在设置里启用）`
-      })), backend, key => form.chooseBackend(key)),
-      (traffic.tone !== 'ok' || traffic.detail) && h('p', { className: 'asub-pick-status', 'data-tone': traffic.tone },
-        traffic.label, traffic.detail && ` · ${traffic.detail}`),
-      profile.modelOverride
-        ? h('div', { className: 'asub-pick-list', role: 'menu', 'aria-label': '模型' },
-            !known && row({ key: 'default', active: !modelSelect, title: defaultModelText, note: '设置里的默认模型', onClick: () => { form.chooseModel(''); close(); } }),
-            ...modelOptions.map(m => row({
-              key: m.id, active: isActive(m.id), title: m.label, note: m.id === profile.model ? '默认' : '',
-              onClick: () => { form.chooseModel(m.id === profile.model ? '' : m.id); close(); }
-            })),
-            row({ key: CUSTOM_MODEL, active: isCustomModel, title: '自定义模型 ID…', onClick: () => form.chooseModel(CUSTOM_MODEL) }))
-        : h('p', { className: 'asub-pick-status' }, '设置里锁定了默认模型。'),
-      profile.modelOverride && isCustomModel && h('input', {
-        className: 'asub-pick-input', value: customModel, placeholder: '输入模型 ID', 'aria-label': '自定义模型 ID',
-        onChange: e => form.editCustomModel(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); close(); } }
-      }),
-      effortOptions.length > 0 && h('div', { className: 'asub-pick-foot' },
-        h('span', null, '推理强度'),
-        segmented('推理强度', [{ key: '', label: '默认' }, ...effortOptions.map(key => ({ key, label: effortShort(key) }))],
-          effectiveEffort, form.chooseEffort))
-    ));
-  }
+  let revision = 0;
+  const { UnifiedModelPicker, picker, row, mark } = createUnifiedModelPicker({ UI, Widgets });
 
   return function HomeComposer({ focusSignal = 0, attention = [], onOpenSession, firstRun, ...props }) {
     const { store, surface, returnConvId, pickDirectory } = props;
     const [initial] = R.useState(() => saved);
     const form = useNewRunForm({
       ...props, draft: initial, autoFocus: false,
+      // Acceptance can arrive after unmount. Only navigation needs a live form.
+      captureDraftCleanup: () => {
+        const submitted = revision;
+        return () => {
+          if (revision === submitted) saved = null;
+        };
+      },
       onSubmitted: (result, payload) => {
-        saved = null;
+        if (props.isHomeCurrent && !props.isHomeCurrent()) return;
         form.editPrompt('');
         props.onSubmitted?.(result, payload);
       }
@@ -149,14 +43,16 @@ export function createHomeComposer({ UI, Widgets }) {
       promptInputRef, touchedRef, recentWorkspaces, firstRecentPath, effectiveLoadingConfig } = form;
     const touched = touchedRef.current;
 
-    R.useEffect(() => {
+    R.useLayoutEffect(() => {
+      revision++;
       saved = {
-        prompt,
+        prompt, hostKind, linkConversation: form.linkConversation, allowWebSearch: form.allowWebSearch,
+        ...(touched.permission ? { permission: effectivePermission } : {}),
         ...(touched.cwd ? { cwd } : {}), ...(touched.backend ? { backend } : {}),
         ...(touched.model && form.effectiveModel ? { model: form.effectiveModel } : {}),
         ...(touched.effort ? { effort: form.effectiveEffort } : {}), ...(worktree ? { worktree } : {})
       };
-    }, [prompt, cwd, backend, form.effectiveModel, form.effectiveEffort, worktree]);
+    }, [prompt, cwd, backend, form.effectiveModel, form.effectiveEffort, worktree, hostKind, effectivePermission, form.linkConversation, form.allowWebSearch]);
     // The folder used last is almost always the one wanted next; it stays visible below the input.
     R.useEffect(() => {
       if (!touched.cwd && !cwd && firstRecentPath) form.chooseCwd(firstRecentPath);
@@ -193,7 +89,7 @@ export function createHomeComposer({ UI, Widgets }) {
             }
           }),
           h('div', { className: 'asub-home-bar' },
-            h(ModelPicker, { form }),
+            h(UnifiedModelPicker, { form }),
             picker({
               testId: 'agysub-home-host', ariaLabel: '归属平台', icon: lineIcon(h, 'layers', 15), width: 300,
               label: `归属 ${HOST_SHORT[hostKind] || hostKind}`

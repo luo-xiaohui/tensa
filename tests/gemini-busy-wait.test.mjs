@@ -140,7 +140,7 @@ async function album(t, { sidebar, reply, over = {} }) {
       }
     }
   });
-  const result = await backend.execute({ sessionId: 'gd', runId: 'run', turn: 1, prompt: '看图', permission: 'read-only', settings: { platforms: { 'gemini-desktop': {} } },
+  const result = await backend.execute({ sessionId: 'gd', runId: 'run', turn: 1, prompt: '看图', permission: 'read-only', settings: { platforms: { 'gemini-desktop': { folderAccess:'workspace', tempImageView:false } } },
     model: 'neon', effectiveCwd: root, images: ['shots/'], registerAbortHandler: fn => { seen.stop = fn; }, async onBackendSessionId() {}, async onUsage() {},
     onEvent: ev => seen.events.push(ev), onStatusLine: (text, phase) => { seen.lines.push([text, phase]); seen.onLine?.(text); }, ...over(seen) });
   return { result, seen, inPlace: existsSync(join(out, 'DONE.json')) && nonce() === seen.nonce };

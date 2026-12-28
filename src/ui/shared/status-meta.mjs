@@ -6,16 +6,18 @@
 export const STATUS_META = Object.freeze({
   queued: { label: '排队中', cls: 'pill-muted' },
   starting: { label: '启动中', cls: 'pill-running' },
+  verifying: { label: '正在验证改动', cls: 'pill-running' },
   running: { label: '运行中', cls: 'pill-running' },
   cancelling: { label: '中止中', cls: 'pill-warn' },
   completed: { label: '已完成', cls: 'pill-ok' },
   idle: { label: '就绪', cls: 'pill-ok' },
   paused_quota: { label: '限额暂停', cls: 'pill-warn' },
   failed: { label: '失败', cls: 'pill-err' },
+  cancelled: { label: '已取消', cls: 'pill-warn' },
   interrupted: { label: '已中止', cls: 'pill-warn' },
   input_required: { label: '待补充输入', cls: 'pill-warn' },
   auth_required: { label: '需要登录', cls: 'pill-warn' },
-  cancel_unconfirmed: { label: '未确认取消', cls: 'pill-err' },
+  cancel_unconfirmed: { label: '停止未响应', cls: 'pill-err' },
   archived: { label: '已归档', cls: 'pill-muted' }
 });
 
@@ -53,6 +55,7 @@ export function classifyStatusLane(session) {
   if (
     st === 'paused_quota'
     || st === 'failed'
+    || st === 'cancelled'
     || st === 'interrupted'
     || st === 'cancel_unconfirmed'
     || st === 'input_required'

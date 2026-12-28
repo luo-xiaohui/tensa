@@ -182,22 +182,8 @@ test('2. Multiline queue textarea & Composer P1/P2 polish', async t => {
     }
   });
   let tree = render();
-  // Model pill carries data-backend
-  const modelPill = byClass(tree, 'asub-model-pill').find(n => n.props['data-backend'] === 'codex');
-  assert.ok(modelPill, 'composer model pill has data-backend');
-
-  // Composer title reflects !canSteer
-  const composerInput = byClass(tree, 'asub-input')[0];
-  assert.match(composerInput.props.title, /当前不支持立即切入/);
-
-  // Pressing Cmd+Enter when !canSteer shows visible notice
-  let prevented = false;
-  composerInput.props.onKeyDown({
-    key: 'Enter', metaKey: true, preventDefault() { prevented = true; }
-  });
-  assert.ok(prevented);
-  tree = render();
-  assert.match(textOf(tree), /当前会话不支持立即切入/);
+  assert.ok(byId(tree, 'agysub-workspace-model'));
+  assert.match(byClass(tree, 'asub-input')[0].props.title, /排队追问.*不支持立即切入/);
 
   // Enter queue inline edit -> textarea rows=2 className=asub-queue-textarea
   byId(tree, 'agysub-queue-edit').props.onClick();
@@ -498,13 +484,13 @@ test('5c. Header: effort label prefers latestRun.effort, archive re-entrancy loc
     return { ok: true };
   };
   let tree = render();
-  assert.equal(textOf(byClass(tree, 'asub-effort-chip')[0]), '超高');
+  assert.match(textOf(byId(tree, 'agysub-workspace-model')), /超高/);
 
   // Re-entrancy lock on archive button
-  const archBtn = buttons(tree).find(b => b.props['aria-label'] === '归档会话');
+  const archBtn = buttons(tree).find(b => b.props['aria-label'] === '清理会话');
   const p1 = archBtn.props.onClick();
   const midTree = render();
-  const archBtnBusy = buttons(midTree).find(b => /归档中/.test(b.props['aria-label'] || ''));
+  const archBtnBusy = buttons(midTree).find(b => /清理中/.test(b.props['aria-label'] || ''));
   assert.equal(archBtnBusy.props.disabled, true);
   archBtnBusy.props.onClick();
   assert.equal(archiveCalls, 1, 'second click blocked while archiving');
@@ -549,7 +535,7 @@ test('5d. TurnView / Helpers / Markdown: copiedKey local memo, last text fallbac
   store.state.runEvents.set('r1', [{ seq: 1, type: 'text_delta', payload: { text: '来自流式末段的回复内容' } }]);
   const tree = render();
   assert.ok(byClass(tree, 'asub-turn-copy')[0], 'copy reply button rendered from last text segment');
-  assert.ok(byId(tree, 'agysub-turn-cross-review'), 'cross-review button rendered from last text segment');
+  assert.ok(!byId(tree, 'agysub-turn-cross-review'));
 
   // SafeMarkdown: ~~~ / 4-backtick fences, h1-h6, table escaped & backtick pipes, CJK newline join, onCopy
   replaceGlobal(t, 'document', makeFakeDoc());

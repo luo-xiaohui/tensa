@@ -19,11 +19,12 @@ import {
   useStoreSlices,
   writeRememberedFullPageTab
 } from './rpc-store.mjs';
-import { createSharedWidgets } from './shared.mjs';
+import { BACKEND_LABEL, createSharedWidgets } from './shared.mjs';
 import { createWorkspaceView } from './components/workspace.mjs';
 import { createHostSurfaces } from './components/overview-and-aux.mjs';
 import { createSettingsView } from './components/settings-view.mjs';
-import { createSettingsIndex } from '../shared/settings-index.mjs';
+import { PLUGIN_VERSION } from '../../shared/release.mjs';
+import { createSettingsIndex, settingsPage } from '../shared/settings-index.mjs';
 import { createNewRunDialog, parseConversationIdFromPath } from '../shared/new-run-dialog.mjs';
 import { createHomeComposer } from '../shared/home-composer.mjs';
 import { createSubmission } from '../web/dispatch.mjs';
@@ -39,6 +40,12 @@ function closestOwnRoot(node) {
 
 function isTextLike(node) {
   return node?.nodeType === 3 || node?.nodeType === 8; // text / comment
+}
+
+export function createNativeSubmission(store, notifyUi) {
+  const submit = createSubmission(store);
+  submit.subscribe(() => notifyUi('ui:nav'));
+  return submit;
 }
 
 /**
@@ -245,7 +252,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
   let auxTabStripEl = null;
   let auxNativeObserver = null;
   let routeInstalled = false;
-  let pendingDock = null; // { sessionId, until } -> re-open docked Aux Pane once the conversation route renders
+  let pendingDock = null; // { sessionId, conversationId, until } -> re-open docked Aux Pane once the conversation route renders
 
   const { R, h } = UI;
   const SurfaceErrorBoundary = createSurfaceErrorBoundary(R, h);
@@ -389,23 +396,46 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     }
   }
 
+  function commitOpenFullPage(pageTab, { tab, settingsSection, sessionId = '', draft = null } = {}) {
+    const curPath = `${location.pathname || ''}${location.search || ''}`;
+    if (curPath && location.pathname !== '/subagents') {
+      store.state.returnPath = curPath;
+    }
+    if (tab != null) writeRememberedFullPageTab(pageTab);
+    if (pageTab === 'settings' && settingsSection) settingsPage.open(settingsSection);
+    if (location.pathname === '/subagents' && pageTab === 'settings' && store.state.fullPageTab === pageTab && !draft) return;
+    store.state.fullPageTab = pageTab;
+    store.state.fullPageSessionId = pageTab === 'workspace' ? (sessionId || '') : '';
+    store.state.fullPageConvId = pageTab === 'workspace' ? (store.state.auxConvId || adapter.currentConversationId() || '') : '';
+    if (draft && typeof draft === 'object') {
+      store.state.pendingNewRunDraft = draft;
+    }
+    pendingDock = null;
+    notifyUi('ui:nav');
+    adapter.navigateToSubagents();
+  }
+
+  function commitDock(sessionId = '') {
+    // Fullscreen workspace -> back to the owning conversation with the session docked in the Aux Pane
+    const sid = sessionId || store.state.fullPageSessionId || store.state.auxSessionId || '';
+    const conversationId = parseConversationIdFromPath(store.state.returnPath);
+    pendingDock = sid && conversationId ? { sessionId: sid, conversationId, until: Date.now() + 5000 } : null;
+    actions.exitFullPage();
+    scheduleMount();
+  }
+
+  function leaveSettings(commit) {
+    if (location.pathname === '/subagents' && store.state.fullPageTab === 'settings' && fullPageLeaveGuard) {
+      return fullPageLeaveGuard(commit);
+    }
+    return commit();
+  }
+
   const actions = {
-    openFullPage({ tab, sessionId = '', draft = null } = {}) {
-      const curPath = `${location.pathname || ''}${location.search || ''}`;
-      if (curPath && location.pathname !== '/subagents') {
-        store.state.returnPath = curPath;
-      }
-      const pageTab = tab != null ? normalizeFullPageTab(tab) : readRememberedFullPageTab();
-      if (tab != null) writeRememberedFullPageTab(pageTab);
-      store.state.fullPageTab = pageTab;
-      store.state.fullPageSessionId = pageTab === 'workspace' ? (sessionId || '') : '';
-      store.state.fullPageConvId = pageTab === 'workspace' ? (store.state.auxConvId || adapter.currentConversationId() || '') : '';
-      if (draft && typeof draft === 'object') {
-        store.state.pendingNewRunDraft = draft;
-      }
-      pendingDock = null;
-      notifyUi('ui:nav');
-      adapter.navigateToSubagents();
+    openFullPage(options = {}) {
+      const tab = options.tab != null ? normalizeFullPageTab(options.tab) : readRememberedFullPageTab();
+      const commit = () => commitOpenFullPage(tab, options);
+      return tab === 'settings' ? commit() : leaveSettings(commit);
     },
     exitFullPage() {
       const target = store.state.returnPath || '';
@@ -414,13 +444,11 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       adapter.navigateBack(target);
     },
     dockToAuxPane(sessionId = '') {
-      // Fullscreen workspace -> back to the owning conversation with the session docked in the Aux Pane
-      const sid = sessionId || store.state.fullPageSessionId || store.state.auxSessionId || '';
-      pendingDock = sid ? { sessionId: sid, until: Date.now() + 5000 } : null;
-      actions.exitFullPage();
-      scheduleMount();
+      return leaveSettings(() => commitDock(sessionId));
     },
-    openInAuxPane(sessionId, { role = '', status = 'completed' } = {}) {
+    openInAuxPane(sessionId, { role = '', status = 'completed', conversationId } = {}) {
+      const convId = adapter.currentConversationId();
+      if (conversationId && conversationId !== convId) return;
       // Prefetch session detail immediately so the docked workspace renders without a loading flash
       if (sessionId && !store.state.details.has(sessionId) && !store.isDetailLoading?.(sessionId)) {
         void store.loadSessionDetail(sessionId).catch(() => {});
@@ -429,13 +457,13 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       if (
         sessionId
         && store.state.auxSessionId === sessionId
+        && store.state.auxConvId === convId
         && store.state.auxSelected
         && roots.has('aux-pane')
       ) {
         return;
       }
 
-      const convId = adapter.currentConversationId();
       store.state.auxSessionId = sessionId;
       store.state.auxSelected = true;
       store.state.auxConvId = convId;
@@ -527,17 +555,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     }
   };
   let fullPageLeaveGuard = null;
-  const rawNativeSubmission = createSubmission(store);
-  const nativeSubmission = Object.assign(
-    data => Promise.resolve(rawNativeSubmission(data)).finally(() => {
-      notifyUi('ui:nav');
-    }),
-    {
-      unconfirmed: () => rawNativeSubmission.unconfirmed(),
-      needsReceipt: data => rawNativeSubmission.needsReceipt(data),
-      hasPendingReceipt: data => rawNativeSubmission.hasPendingReceipt(data)
-    }
-  );
+  const nativeSubmission = createNativeSubmission(store, notifyUi);
 
   const { SidebarNavLink, OverviewSubagents, AuxSubagentTab, DockedSubagentPane } = createHostSurfaces({
     UI, Widgets, store, adapter, SubagentWorkspaceView, actions
@@ -566,7 +584,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
   // Full-Page `/subagents` Component: dual-view (会话 | 设置) + shared NewRunDialog & SettingsIndex
   function SubagentsPage() {
     useStoreSlices(R, store, ['probes', 'settings']);
-    useStoreSlices(R, store, ['ui:nav']);
+    useStoreSlices(R, store, ['ui:nav', 'status']);
     const mode = normalizeFullPageTab(store.state.fullPageTab);
     const [newRunDraft, setNewRunDraft] = R.useState(() => {
       const initial = store.state.pendingNewRunDraft;
@@ -599,7 +617,9 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
 
     const hasConvReturn = /^\/c\//.test(store.state.returnPath || '');
     const returnConvId = parseConversationIdFromPath(store.state.returnPath || '');
-    const backLabel = hasConvReturn ? '返回对话' : '返回';
+    const backLabel = hasConvReturn ? '返回对话' : '返回宿主';
+    const ok = store.state.daemonReady && !store.state.reconnecting;
+    const status = { ok, text: ok ? '已连接' : store.state.reconnecting ? '正在重连' : '正在连接' };
     const isWorkspace = mode === 'workspace';
     const backGuardRef = R.useRef(null);
     const pendingExitRef = R.useRef(null);
@@ -622,8 +642,11 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       next();
     };
 
-    const handleSettingsLeave = () => {
-      const fn = pendingExitRef.current || actions.exitFullPage;
+    const handleSwitchTab = nextTab => requestLeaveSettings(() => applyTab(nextTab));
+    const handleSettingsLeave = () => handleSwitchTab('workspace');
+
+    const finishSettingsLeave = () => {
+      const fn = pendingExitRef.current || (() => applyTab('workspace'));
       pendingExitRef.current = null;
       fn();
     };
@@ -642,23 +665,11 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       requestLeaveSettings(actions.exitFullPage);
     };
 
-    const openHome = () => {
-      const home = () => { applyTab('workspace'); goHome(n => n + 1); };
-      if (isWorkspace) home(); else requestLeaveSettings(home);
-    };
-
-    const handleSwitchTab = nextTab => {
-      const normalized = normalizeFullPageTab(nextTab);
-      if (normalized === mode) {
-        if (isWorkspace) goHome(n => n + 1);
-        return;
-      }
-      if (!isWorkspace && normalized === 'workspace') {
-        requestLeaveSettings(() => applyTab('workspace'));
-        return;
-      }
-      applyTab(normalized);
-    };
+    const openHome = () => requestLeaveSettings(() => {
+      store.state.fullPageSessionId = '';
+      applyTab('workspace');
+      goHome(n => n + 1);
+    });
 
     const leaveGuardRef = R.useRef(requestLeaveSettings);
     leaveGuardRef.current = requestLeaveSettings;
@@ -680,52 +691,6 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     const unconfirmedDrafts = nativeSubmission.unconfirmed();
 
     return h('div', { className: 'asub-page', 'data-testid': 'agysub-page', 'data-page-mode': mode },
-      h('div', { className: 'asub-header-wrap' },
-        h('header', { className: 'asub-header' },
-          h('div', { className: 'asub-brand' },
-            h('button', {
-              type: 'button',
-              className: 'asub-back-pill',
-              'data-testid': 'agysub-page-back',
-              title: backLabel,
-              onClick: handlePageBack
-            }, h(UI.Icon, { name: 'arrow_back', size: 14 }), backLabel),
-            h('span', { className: 'asub-header-sep', 'aria-hidden': true }),
-            h('button', { type: 'button', className: 'asub-brand-home', title: '回到主页', 'data-testid': 'agysub-page-home', onClick: openHome },
-              h('span', { className: 'asub-brand-icon', 'aria-hidden': true }, h(UI.Icon, { name: 'subagents', size: 22 })),
-              h('h1', null, 'Tensa')),
-            h('div', { className: 'asub-page-tabs', role: 'tablist', 'aria-label': 'Tensa 视图' },
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                className: 'asub-page-tab',
-                'aria-selected': isWorkspace,
-                'data-active': isWorkspace ? 'true' : undefined,
-                'data-testid': 'agysub-tab-workspace',
-                onClick: () => handleSwitchTab('workspace')
-              }, '会话'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                className: 'asub-page-tab',
-                'aria-selected': !isWorkspace,
-                'data-active': !isWorkspace ? 'true' : undefined,
-                'data-testid': 'agysub-tab-settings',
-                onClick: () => handleSwitchTab('settings')
-              }, '设置')
-            )
-          ),
-          h('div', { className: 'asub-toolbar' },
-            isWorkspace && hasConvReturn && store.state.fullPageSessionId && h(UI.Button, {
-              variant: 'ghost',
-              size: 'sm',
-              'data-testid': 'agysub-page-dock',
-              title: '收回到当前对话的右侧侧栏',
-              onClick: () => actions.dockToAuxPane()
-            }, h(UI.Icon, { name: 'close_fullscreen', size: 14 }), '收回到侧栏')
-          )
-        )
-      ),
       isWorkspace && !newRunOpen && unconfirmedDrafts.length > 0 && h('div', {
         className: 'asub-receipts',
         role: 'status',
@@ -736,7 +701,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
           key: i,
           type: 'button',
           onClick: () => setNewRunDraft(draft)
-        }, `恢复填写 · ${draft.backend || 'default'} · ${String(draft.prompt || '').slice(0, 28)}`))
+        }, `恢复填写 · ${BACKEND_LABEL[draft.backend] || '默认后端'} · ${String(draft.prompt || '').slice(0, 28)}`))
       ),
       h('div', { className: 'asub-page-content' },
         isWorkspace
@@ -745,12 +710,19 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
               homeSignal,
               conversationId: store.state.fullPageConvId,
               mode: 'fullscreen',
+              shellNav: {
+                onSettings: () => handleSwitchTab('settings'),
+                status,
+                onBack: handlePageBack,
+                backLabel,
+                onDock: hasConvReturn && store.state.fullPageSessionId ? () => actions.dockToAuxPane() : null
+              },
               dialogOpen: newRunOpen,
               onOpenNewRunDraft: openDraft,
               renderHome: extra => h(NativeHomeComposer, {
                 ...extra, returnConvId,
                 onSubmitted: result => {
-                  if (!result?.sessionId) return;
+                  if (!result?.sessionId || store.state.fullPageSessionId || store.state.fullPageTab !== 'workspace') return;
                   store.state.fullPageSessionId = result.sessionId;
                   notifyUi('ui:nav');
                 }
@@ -764,9 +736,16 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
               }
             })
           : h('div', { className: 'asub-settings-layout' },
-              h(SettingsIndex, {}),
-              h(SettingsView, {
+              h(SettingsIndex, {
+                brandIcon: h(UI.Icon, { name: 'subagents', size: 18 }),
+                onHome: openHome,
                 onBack: handleSettingsLeave,
+                onReturnHost: handlePageBack,
+                backLabel,
+                status: { ok, text: ok ? `v${PLUGIN_VERSION}` : status.text }
+              }),
+              h(SettingsView, {
+                onBack: finishSettingsLeave,
                 onCancelLeave: handleSettingsCancelLeave,
                 onNavigateSession: handleNavigateSession,
                 registerBackGuard: fn => { backGuardRef.current = fn; }
@@ -803,12 +782,13 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
 
     // Finish a pending "收回到侧栏" once the owning conversation's Aux Pane split is back in the DOM
     if (pendingDock && location.pathname !== '/subagents') {
-      if (Date.now() > pendingDock.until) {
+      const { sessionId, conversationId, until } = pendingDock;
+      const current = adapter.currentConversationId();
+      if (Date.now() > until || (current && current !== conversationId)) {
         pendingDock = null;
-      } else if (adapter.queryCached('aux-pane-split', '[data-testid="aux-pane-split"]')) {
-        const sid = pendingDock.sessionId;
+      } else if (current === conversationId && adapter.queryCached('aux-pane-split', '[data-testid="aux-pane-split"]')) {
         pendingDock = null;
-        actions.openInAuxPane(sid);
+        actions.openInAuxPane(sessionId, { conversationId });
         return;
       }
     }

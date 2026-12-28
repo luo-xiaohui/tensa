@@ -164,7 +164,7 @@ export function PanelSettings({send,openSettings,mark}){
     h('div',{className:'preferences'},
       h('div',{className:'pref-open'},
         h('span',null,'这里只能看，修改要到工作台'),
-        canOpen&&h('button',{type:'button',className:'primary utility',disabled:launchState==='opening',onClick:launch},icon('external',13),launchState==='opening'?'正在打开…':'去修改')),
+        canOpen&&h('button',{type:'button',className:'primary utility',disabled:launchState==='opening',onClick:launch},icon('external',13),launchState==='opening'?'正在打开…':'在 Tensa 中打开设置')),
       launchState==='sent'&&h('p',{role:'status'},'已经请求打开。请在浏览器里点「启动 Tensa 设置」。'),
       launchState==='manual'&&h('p',{role:'status'},'没能打开页面，请用下面的其他办法。'),
       config===null?h('p',{role:'status'},'正在读取设置…'):!g?h('p',{role:'status'},'暂时读不到设置。',h('button',{type:'button',className:'utility',onClick:()=>reload(x=>x+1)},'重试')):h(React.Fragment,null,

@@ -38,6 +38,10 @@ test('every failure seen in real use has an explanation and a next step', () => 
 const evidence = (sent, extra = {}) => [{ type: 'delivery_warning', payload: { code: FAILURE_EVIDENCE, sent, ...extra } }];
 const gemini = (errorCode, events, status = 'failed') => explainFailure({ backend: 'gemini-desktop', status, errorCode }, events);
 
+test('a refused delivery rollback tells the user why image retries stopped', () => {
+  assert.match(failureHint('delivery-rollback-unavailable'), /补图/);
+});
+
 test('advice depends on whether the message went out, and only recorded evidence can say so', () => {
   const clean = gemini('composer-not-mounted', evidence('not-sent', { causeCode: 'x-cause', geminiVersion: '1.2' }));
   assert.deepEqual([clean.sent, clean.action, clean.retrySafe, clean.causeCode, clean.geminiVersion], ['not-sent', 'retry', true, 'x-cause', '1.2']);
@@ -103,8 +107,9 @@ test('every code the Gemini drivers can give is a known category', () => {
   const read = name => readFileSync(new URL('../src/backends/gemini-desktop/' + name, import.meta.url), 'utf8');
   const word = '"([a-z]+(?:-[a-z]+)+)"', found = new Set();
   const swift = read('gemini-native-driver.swift');
-  for (const pattern of [`(?:[fF]ailure|fail|refuse|\\.code|menuFailure)\\((?:[^"\\n]{0,60}\\? )?${word}(?: : ${word})?`, `return ${word}`, `code = ${word}`])
+  for (const pattern of [`(?:[fF]ailure|fail|refuse|result|\\.code|menuFailure)\\((?:[^"\\n]{0,60}\\? )?${word}(?: : ${word})?`, `return ${word}`, `code = ${word}`, `"code": ${word}`])
     for (const m of swift.matchAll(new RegExp(pattern, 'g'))) for (const code of m.slice(1)) if (code) found.add(code);
+  for (const m of read('native-driver.mjs').matchAll(/code: [^,}\n]*?\|\| '([a-z]+(?:-[a-z]+)+)'/g)) found.add(m[1]);
   for (const name of ['native-driver', 'native-media', 'native-attach', 'window-state', 'cua-driver', 'cua-scripts', 'cua-images', 'cua-attachment-scripts', 'cua-ax-parsers', 'memory-pasteboard'])
     for (const m of read(name + '.mjs').matchAll(/code: ?['"]([a-z]+(?:-[a-z]+)+)['"]/g)) found.add(m[1]);
   assert.ok(found.size > 60, 'the scan still finds the codes');
@@ -178,7 +183,7 @@ test('a picture that did not stick is reported as not sent, with its real cause'
     ? { ok: true, phase: 'prepared', folderConnected: false, folderState: 'absent', baselineAttachments: 0, baselineAttachmentKeys: [] }
     : { ok: false, code: 'paste-count-unexpected', phase: 'after-paste', pasteState: 'unknown', pasteAttempted: true, uiMutated: true }) });
   const png = Buffer.from('89504e470d0a1a0a00000000', 'hex');
-  const out = await turn(t, { driver, prepare: root => writeFileSync(join(root, 'a.png'), png), over: { images: ['a.png'] } });
+  const out = await turn(t, { driver, prepare: root => writeFileSync(join(root, 'a.png'), png), over: { images: ['a.png'], settings: { platforms: { 'gemini-desktop': { tempImageView: false } } } } });
   assert.deepEqual([out.code, out.evidence.sent, out.evidence.causeCode], ['composer-cleanup-required', 'not-sent', 'paste-count-unexpected']);
 });
 
@@ -336,4 +341,16 @@ test('stored interrupted run with legacy cancelling status_line resolves to 已�
   const listed = await db.call('listSessions', { limit: 10 });
   assert.equal(run.statusLine, '已停止');
   assert.equal(listed.sessions[0].latestStatusLine, '已停止');
+});
+
+test('Gemini picture and desktop failures provide plain Chinese instructions', () => {
+  for (const code of ['image-temp-tampered', 'gemini-space-window-unreachable', 'window-inventory-incomplete',
+    'gemini-busy', 'gemini-hidden', 'window-ambiguous', 'space-operation-failed', 'gemini-space-busy', 'gemini-space-manual-desktop', 'gemini-space-fullscreen-unsupported',
+    'gemini-space-transition-timeout', 'gemini-space-ax-recovery-timeout', 'gemini-space-return-unconfirmed', 'gemini-minimized']) {
+    assert.ok(knownFailureCodes().includes(code), code);
+    const hint = failureHint(code);
+    assert.match(hint, /。.+。$/);
+    assert.doesNotMatch(hint, /mac-agent-host|\/private\/tmp|AXMainWindow|NSOpenPanel|AXFullScreen|Connected Folders|RPC|UDS|MCP/);
+  }
+  assert.match(failureHint('gemini-space-window-unreachable'), /切到 Gemini 所在桌面.*点击一次主窗口再重试/);
 });

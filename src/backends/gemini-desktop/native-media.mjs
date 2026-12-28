@@ -200,6 +200,7 @@ export async function runNativeMediaTransaction({
   runtime,
   run,
   locked,
+  checkSessionGate,
   resolveWindow,
   windowTargetPayload,
   clearCachedWindowIfLost,
@@ -258,7 +259,9 @@ export async function runNativeMediaTransaction({
   const dropLeftover = async err => {
     if (!leftover.length || tx.submitted || tx.submissionUnconfirmed || err?.submissionUnconfirmed || tx.pasteAttempted) return;
     // The helper only acts on an empty new-chat page whose folder matches.
-    const res = await run('detach-folder', { ...windowTargetPayload(usedWindow), mode: 'new', folders: leftover, allowFocus: false },
+    const blocked = ['gemini-space-window-unreachable', 'window-inventory-incomplete', 'screen-locked', 'display-asleep', 'session-state-unknown'].includes(err?.code)
+      || await checkSessionGate?.(null);
+    const res = blocked ? null : await run('detach-folder', { ...windowTargetPayload(usedWindow), mode: 'new', folders: leftover, allowFocus: false },
       { timeoutMs: 15_000, signal: null }).catch(() => null);
     // If that failed too, the next new task takes the folder off once it is on the blank page.
     runtime.leftoverFolders = res?.ok === true ? null : { folders: leftover, window: windowIdentityKey(usedWindow), at: Date.now() };
@@ -267,6 +270,8 @@ export async function runNativeMediaTransaction({
   const transact = async st => {
     if (mode === 'reply') args.checkBeforeFollowup?.();
     await runtime.ensureIpPreflight();
+    const refusal = await checkSessionGate?.(signal);
+    if (refusal) return { res: refusal, errRes: refusal };
     if (signal?.aborted) throw decorateAbort(abortError(`Cancelled before Gemini native ${mode}`), tx);
 
     const findWindow = () => resolveWindow({ launchIfMissing: true, autoLaunch, signal, onStatus });
@@ -294,6 +299,15 @@ export async function runNativeMediaTransaction({
     const context = dispatchContext.getStore();
     let prep;
     const prepFreshReq = mode === 'new' ? getFreshConversationReq(runtime, win) : null;
+    let prepForegroundMs = null;
+    const withPrepForeground = obj => (
+      prepForegroundMs !== null && obj?.folderForegroundMs == null
+        ? { ...obj, folderForegroundMs: prepForegroundMs }
+        : obj
+    );
+    const sessionRefusal = denied => ({ res: withPrepForeground({
+      ...denied, uiMutated: tx.uiMutated, pastedCount: tx.pastedCount, pasteAttempted: tx.pasteAttempted
+    }) });
     const prepare = () => run('prepare', {
         ...windowTargetPayload(win),
         mode,
@@ -312,14 +326,22 @@ export async function runNativeMediaTransaction({
         requireFolder
         // Interrupting a folder selection would lose the receipt that tells whose folder is connected.
       }, { timeoutMs: PREPARE_TIMEOUT_MS, signal: candidates ? null : signal });
+    const beforePrep = await checkSessionGate?.(signal);
+    if (beforePrep) return sessionRefusal(beforePrep);
     try {
       prep = await prepare();
       // Gemini was reopened since the last task: the remembered window is gone and nothing was touched.
-      if (!prep?.ok && prep?.uiMutated === false && clearCachedWindowIfLost(prep, win) && !signal?.aborted) {
-        const fresh = await findWindow().catch(() => null);
+      if (!prep?.ok && prep?.code !== 'gemini-space-window-unreachable'
+          && prep?.uiMutated === false && clearCachedWindowIfLost(prep, win) && !signal?.aborted) {
+        const fresh = await findWindow().catch(err => {
+          if (err?.code === 'gemini-space-window-unreachable' || err?.code === 'window-inventory-incomplete') throw err;
+          return null;
+        });
         if (fresh) {
           win = usedWindow = fresh;
           windowVersion = runtime.cachedWindowVersion;
+          const beforeRetry = await checkSessionGate?.(signal);
+          if (beforeRetry) return sessionRefusal(beforeRetry);
           prep = await prepare();
         }
       }
@@ -370,14 +392,7 @@ export async function runNativeMediaTransaction({
     let expectFolder = '';
     let visionConnected = false;
     let connectedFolder = '';
-    const prepForegroundMs = Number.isInteger(prep?.folderForegroundMs) && prep.folderForegroundMs >= 0
-      ? prep.folderForegroundMs
-      : tx.folderForegroundMs;
-    const withPrepForeground = obj => (
-      prepForegroundMs !== null && obj?.folderForegroundMs == null
-        ? { ...obj, folderForegroundMs: prepForegroundMs }
-        : obj
-    );
+    prepForegroundMs = tx.folderForegroundMs;
 
     if (prep?.ok === true) {
       visionConnected = Boolean(prep.folderConnected);
@@ -504,6 +519,8 @@ export async function runNativeMediaTransaction({
         if (signal?.aborted) {
           throw decorateAbort(abortError('Cancelled before native image paste'), tx);
         }
+        const denied = await checkSessionGate?.(signal);
+        if (denied) return sessionRefusal(denied);
         let pasteRes;
         let lastPasteState = null;
         let lastPasteRes = null;
@@ -653,7 +670,8 @@ export async function runNativeMediaTransaction({
     // Clear prior paste observation once Phase 3 Send begins so any Send error reports Send's own observation.
     tx.lastPasteEvidence = null;
     initialBeforeIds = extractSidebarIds(prep?.sidebarBefore);
-    const sent = await nativeSend(win, sendPayload, st, signal, initialBeforeIds);
+    const sent = await nativeSend(win, sendPayload, st, signal, initialBeforeIds,
+      mode === 'reply' ? args.checkBeforeFollowup : undefined);
     absorbTxState(tx, sent);
 
     if (!sent?.ok) {
@@ -711,6 +729,7 @@ export async function runNativeMediaTransaction({
     const foreignIds = new Set();
     let started = sent.started === true;
     let picked = evaluateSendIdentityProof(sent, foreignIds);
+    let identityRefusalCode = '';
     const buildResult = () => withPrepForeground({
       ok: true,
       submitted: true,
@@ -728,7 +747,8 @@ export async function runNativeMediaTransaction({
       connectedFolder,
       attachedInUi: visionConnected || tx.pastedCount > 0,
       attachedImages: tx.pastedCount,
-      identityPending: !picked
+      identityPending: !picked,
+      ...(identityRefusalCode ? { identityRefusalCode } : {})
     });
 
     st.confirmed = buildResult();
@@ -736,6 +756,11 @@ export async function runNativeMediaTransaction({
     try {
       while (!picked && Date.now() < deadline && !signal?.aborted) {
         const snap = await snapshotUnlocked(win, signal, { retry: false }).catch(() => null);
+        if (snap?.code === 'gemini-space-window-unreachable' || snap?.code === 'window-inventory-incomplete') {
+          identityRefusalCode = snap.code;
+          st.confirmed = buildResult();
+          return { res: st.confirmed };
+        }
         if (snap?.ok) {
           started ||= snap.hasStop === true;
           const rows = parseSidebar(snap.md);
@@ -748,6 +773,11 @@ export async function runNativeMediaTransaction({
       }
       if (!picked && signal?.aborted) {
         const snap = await snapshotUnlocked(win, null, { retry: false }).catch(() => null);
+        if (snap?.code === 'gemini-space-window-unreachable' || snap?.code === 'window-inventory-incomplete') {
+          identityRefusalCode = snap.code;
+          st.confirmed = buildResult();
+          return { res: st.confirmed };
+        }
         if (snap?.ok) {
           const rows = parseSidebar(snap.md);
           for (const r of rows) if (!beforeSet.has(r.convId)) observed.add(r.convId);

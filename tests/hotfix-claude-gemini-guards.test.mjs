@@ -329,6 +329,7 @@ function geminiFixture(t, { driver: overrides, revokeState = 'drained' } = {}) {
   };
   const wakeOutboxes = new Map();
   const backend = createGeminiDesktopBackend({
+    budgetClock: { nowMono: () => Date.now() },
     paths: getDataPaths(root), driver,
     isScreenLocked: async () => false,
     adminClient: {

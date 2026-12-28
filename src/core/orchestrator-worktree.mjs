@@ -1,6 +1,10 @@
+import { REQUEST_IDENTITY_SYM } from './request-identity.mjs';
+import { lookupRunAfterAcceptError } from '../db/client.mjs';
+import { sessionOwnerKey } from './orchestrator-helpers.mjs';
+import { verificationPlan } from './orchestrator-start.mjs';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { LIMITS } from '../shared/constants.mjs';
+import { LIMITS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 
 export const WRITABLE_PERMISSIONS = new Set(['workspace-write', 'workspace-exec', 'full-access']);
 
@@ -189,6 +193,23 @@ export async function refreshWorktreeReviewSummary(orch, sessionId) {
   await sealForReview(orch, sessionId, session, false);
 }
 
+async function latestReview(orch, session, currentSnapshotHash, currentWorkspaceAvailable = true) {
+  const runId = session.latestRunId;
+  if (!runId) return null;
+  // A review read must not turn an already-landed apply into a retryable failure.
+  const verificationSummary = await orch.db.call('getVerificationSummary', { runId }).catch(() => ({
+    status: 'failed', passed: 0, total: 0, failedIndex: null, reason: 'evidence-incomplete',
+    executionMode: null, evidenceState: 'unavailable'
+  }));
+  return orch.buildVerificationReview({ runId, verificationSummary, currentSnapshotHash, currentWorkspaceAvailable });
+}
+
+async function readonlyReview(orch, session) {
+  // The session is the latest permission. The DB also checks every prior turn.
+  if (session.permission !== 'read-only') return null;
+  return orch.db.call('readSessionOrigin', { sessionId: session.sessionId });
+}
+
 export async function inspectWorktree(orch, {
   sessionId,
   offset = 0,
@@ -222,6 +243,7 @@ export async function inspectWorktree(orch, {
       worktree: wt,
       landing,
       cleaned: true,
+      verification: await latestReview(orch, session, null, false),
       activeRunInSession,
       files,
       diffText: slice,
@@ -229,10 +251,12 @@ export async function inspectWorktree(orch, {
       nextOffset: off + slice.length < diffText.length ? off + slice.length : null
     };
   }
-  const page = (review, diffText, targetRoot, repoCommonDir) => {
+  const page = async (review, diffText, targetRoot, repoCommonDir) => {
     const slice = diffText.slice(off, off + cap);
     return {
       ...review,
+      readonlyReview: await readonlyReview(orch, session),
+      verification: await latestReview(orch, session, review.snapshotHash),
       sessionId,
       worktree: wt,
       landing,
@@ -331,6 +355,9 @@ export async function applyWorktree(orch, {
       err.code = 'worktree-not-found';
       throw err;
     }
+    if (await readonlyReview(orch, session)) {
+      throw Object.assign(new Error('这是只读复核用的临时副本，不能直接应用或合并。'), { code: 'worktree-readonly-review' });
+    }
     await orch._assertSessionHasNoLiveRuns(sessionId);
     const repo = await orch.worktrees.inspectRepoIdentity(session.worktree.source_cwd);
     const releaseApply = orch._holdApplyRepo(repo);
@@ -356,7 +383,7 @@ export async function applyWorktree(orch, {
         });
         orch.eventBus.notifyRunStatus(`wt_${sessionId}`, res.outcome, sessionId);
       }
-      return { sessionId, ...res };
+      return { sessionId, ...res, verification: await latestReview(orch, session, res.snapshotHash) };
     } finally {
       releaseApply();
     }
@@ -427,9 +454,13 @@ export async function cleanupWorktree(orch, {
 
 export async function dispatchWorktreeOperation(orch, params = {}) {
   const op = params.operation;
+  verificationPlan(op, params);
   const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
   if (!sessionId || !['worktree_apply', 'worktree_cleanup'].includes(op)) {
     throw Object.assign(new Error('A valid worktree operation and sessionId are required.'), { code: 'invalid-worktree-op' });
+  }
+  if (orch.activeRuns?.get(orch.activeSessionRuns?.get(sessionId))?.executionPhase === 'verifying') {
+    throw Object.assign(new Error('Worktree verification is running.'), { code: 'session-busy' });
   }
   if (op === 'worktree_cleanup') {
     let inspected;
@@ -506,4 +537,77 @@ export async function dispatchWorktreeOperation(orch, params = {}) {
     }
   }
   return result;
+}
+
+function deny(code) {
+  throw Object.assign(new Error(code), { code });
+}
+
+export async function reserveDerivation(orch, params, sessionId, ownerKey) {
+  const { worktreeFromSessionId: sourceSessionId, worktreeFromRunId: sourceRunId, expectedSnapshotHash } = params;
+  const crossOwner = params[REQUEST_IDENTITY_SYM]?.allowCrossOwnerHandoff === true;
+  if (!crossOwner && !await orch.db.call('ownsTargets', { ownerKey, sessionId: sourceSessionId,
+    runIds: [sourceRunId], requireRunInSession: true })) deny('host-scope-denied');
+  function assertIdle() {
+    if ([...orch.unconfirmedRunsMeta.values()].some(row => row.sessionId === sourceSessionId))
+      deny('handoff-source-unconfirmed');
+    if (orch.activeSessionRuns.has(sourceSessionId) || orch.startingSessionRuns.has(sourceSessionId))
+      deny('handoff-source-busy');
+  }
+  assertIdle();
+  if (orch.worktreeOpsInFlight.has(sourceSessionId)) deny('handoff-source-busy');
+  orch.worktreeOpsInFlight.add(sourceSessionId);
+  orch.startingSessionRuns.add(sessionId);
+  let released = false;
+  return {
+    sessionId,
+    release() {
+      if (released) return;
+      released = true;
+      orch.startingSessionRuns.delete(sessionId);
+      orch.worktreeOpsInFlight.delete(sourceSessionId);
+      orch._scheduleFollowUp(sourceSessionId);
+    },
+    async load() {
+      const session = await orch.db.call('getSession', { sessionId: sourceSessionId, includeOwnerKey: true });
+      if (!session || (!crossOwner && sessionOwnerKey(session) !== ownerKey))
+        deny('host-scope-denied');
+      const detail = await orch.db.call('getSessionDetail', { sessionId: sourceSessionId });
+      const run = detail?.runs.find(r => r.runId === sourceRunId);
+      if (!run) deny('host-scope-denied');
+      if (detail.runs.some(r => r.status === 'cancel_unconfirmed')) deny('handoff-source-unconfirmed');
+      if (detail.runs.some(r => !TERMINAL_RUN_STATUSES.has(r.status)) || detail.queuedFollowUp)
+        deny('handoff-source-busy');
+      if (session.latestRunId !== sourceRunId || detail.runs.at(-1) !== run) deny('handoff-snapshot-drifted');
+      if (session.status === 'archived' || session.worktree?.status !== 'active') deny('handoff-worktree-unavailable');
+      const evidence = await orch.db.call('readHandoff', { runId: sourceRunId });
+      if (evidence.evidenceState !== 'complete' || evidence.scope !== 'worktree' || run.verification?.incomplete)
+        deny('handoff-evidence-incomplete');
+      if (evidence.snapshot?.snapshotHash !== expectedSnapshotHash) deny('handoff-snapshot-drifted');
+      if (evidence.snapshot.hasUniqueStagedChanges) deny('worktree-unique-staged-changes');
+      if (evidence.hazard) deny('handoff-derive-failed');
+      if (!evidence.sealedEvidence?.cleanupHash || !Array.isArray(evidence.sealedEvidence.changedDependencyPaths))
+        deny('handoff-evidence-incomplete');
+      return { session, run, sealedEvidence: evidence.sealedEvidence };
+    },
+    async derive(options, accept, submitted) {
+      const { runId, backend } = options;
+      return orch.worktrees.deriveWorktree({ ...options, sessionId, sourceSessionId, sourceRunId, expectedSnapshotHash }, {
+        assertSourceIdle: async () => { assertIdle(); await this.load(); },
+        accept, submitted,
+        async lookupAccepted() {
+          // A failed lookup leaves the transaction uncertain. Only confirmed absence permits rollback.
+          const saved = await lookupRunAfterAcceptError(orch.db, runId);
+          if (saved === null) return null;
+          if (!saved || saved.sessionId !== sessionId || saved.backend !== backend || saved.status !== 'queued' ||
+              saved.pid || saved.pgid || orch.stopping) deny('handoff-derive-failed');
+          const target = await orch.db.call('getSession', { sessionId });
+          return { ...saved.wakeTransfer, response: { runId, sessionId, backend, turn: saved.turn,
+            status: saved.status, effectivePermission: saved.permission, worktreePath: target.worktreePath,
+            ...(saved.clampedFrom && { clampedFrom: saved.clampedFrom }),
+            ...(saved.overridden && { overridden: saved.overridden }) } };
+        }
+      });
+    }
+  };
 }

@@ -1,3 +1,9 @@
+import { statusPhaseForRunStatus } from '../shared/status-phase.mjs';
+import { isCompactBoundary } from './event-bus.mjs';
+import { handoffLifecycle } from './handoff-lifecycle.mjs';
+import { captureWorkspaceIdentity } from '../shared/verification-process.mjs';
+import { enterVerification, verifyAgentResult } from './verification-lifecycle.mjs';
+import { computeVerificationFreshness, buildVerificationReview } from './verification-snapshot.mjs';
 import { resolveCodexTransport } from '../backends/codex/index.mjs';
 import { CODEX_AUTH_MESSAGE, redactCodexDiagnostic, redactText } from '../shared/redact.mjs';
 import { Admission } from './admission.mjs';
@@ -11,13 +17,13 @@ import { join, resolve } from 'node:path';
 import { CODEX_ACCOUNT_SYNC, LIMITS, TERMINAL_RUN_STATUSES, getDataPaths } from '../shared/constants.mjs';
 import { ModelWindowRegistry } from '../shared/context-window.mjs';
 import { kernelProcessInfo, readProcessStartTime } from '../shared/peer-auth.mjs';
-import { assertRunNotAborted } from '../shared/process-group.mjs';
+import { assertRunNotAborted, within } from '../shared/process-group.mjs';
 import { assertWebSearchPolicy, resolveEffectivePermission } from '../shared/profiles.mjs';
 import { StorageCleanup } from './storage-cleanup.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import { makeId, sessionOwnerKey, newConversationId, releaseReservation, onRequestAccepted } from './orchestrator-helpers.mjs';
-import { assertLiveLaunchPolicy, prepareRun, prepareFork } from './orchestrator-start.mjs';
-import { REQUEST_IDENTITY_SYM } from './request-identity.mjs';
+import { assertLiveLaunchPolicy, prepareRun, prepareFork, verificationPlan, validateRoute } from './orchestrator-start.mjs';
+import { REVIEW_MODEL, HANDOFF_LINEAGE, REQUEST_IDENTITY_SYM } from './request-identity.mjs';
 import { resolveQuotaRetry } from './quota-retry.mjs';
 import * as slotOps from './orchestrator-slots.mjs';
 import * as queries from './orchestrator-queries.mjs';
@@ -79,12 +85,14 @@ export class Orchestrator {
       }
     };
     this.startingSourceWriters = new Map();
+    this.codexThreadLocks = new Map();
     this.startingSessionRuns = new Set(); // sessionIds reserving run startup before _launchRunAsync
     this.slotWaiters = [];
     this.activeSessionRuns = new Map(); // sessionId -> runId
     this.activeRuns = new Map();        // runId -> { sessionId, backend, abortController, abortFn, status }
     this.admission = new Admission();
     this.idempotentRequests = new Map();
+    this.pendingDerivations = new Map();
     this.quotaRetriesInFlight = new Map();
     this.followUpDrains = new Map();
     this.runPromises = new Map();       // runId -> Promise settled after finalizeRun completes
@@ -165,6 +173,7 @@ export class Orchestrator {
 
   _commitCooldownBypass(backend, bypass) {
     if (!bypass) return;
+    if (bypass.temporaryId) return this.quotaGuard.clearTemporaryIfCurrent(backend, bypass.temporaryId);
     const reading = this.checkBackendAccount(backend, { force: true, reason: 'commit' });
     if (reading && (reading.state !== 'known' || reading.fp !== bypass.accountFp
         || (backend === 'codex' && this.codexQuotaSync.accountEpoch !== bypass.accountEpoch))) return;
@@ -181,10 +190,18 @@ export class Orchestrator {
   }
 
   async _writeFinalRun(payload) {
+    // Recovery and early unconfirmed cancellation have no trustworthy endpoint.
+    payload.handoff ??= { evidenceState: 'incomplete', reason: 'evidence-incomplete' };
     for (const waitMs of [0, 50, 150, 450]) {
       if (waitMs) await delay(waitMs);
       try {
         const result = await this.db.call('finalizeRun', payload);
+        if (result?.status === 'failed' && result.errorCode === 'verify-persistence-failed') {
+          payload.status = result.status;
+          payload.errorCode = result.errorCode;
+        }
+        if (result?.queuePaused) payload.queuePaused = true;
+        if (result?.transfer) this._syncWakeTransfer(result.transfer);
         if (result?.deferredForFollowUp) this._deferWake(result.wakeHoldFromRunId);
         if (result?.releasedWakeFromRunId) this._releaseWakeTransfer(result.releasedWakeFromRunId);
         return result?.ok !== false && (payload.expectedStatus ? result?.updated === true : result?.updated !== false);
@@ -219,7 +236,8 @@ export class Orchestrator {
     const payload = entry.pendingFinalization;
     // A follow-up that arrived while the run was being stopped belongs to what the user stopped.
     const stopQueue = entry.holdQueue === true;
-    const persisted = await this._writeFinalRun(stopQueue ? { ...payload, stopQueue } : payload);
+    if (stopQueue) payload.stopQueue = true;
+    const persisted = await this._writeFinalRun(payload);
     entry.finalizing = false;
     if (!persisted) return;
 
@@ -229,7 +247,7 @@ export class Orchestrator {
     this.activeRuns.delete(runId);
     // Record quota cooldown BEFORE releasing the backend slot so waiting queued runs immediately observe the cooldown!
     // The account captured at launch keeps a late report from landing on an account switched to since.
-    if (payload.status === 'completed') {
+    if ((payload.agentStatus ?? payload.status) === 'completed') {
       this.quotaGuard.recordSuccess(entry.backend, {
         startedAtMs: entry.startedAtMs,
         accountFp: entry.accountFp,
@@ -280,13 +298,13 @@ export class Orchestrator {
       void this.refreshWorktreeReviewSummary(entry.sessionId).catch(() => {});
     }
     if (entry.cleanupConfirmed) this.reclaimIsolatedSlot(runId);
-    if (stopQueue) this.eventBus.notifyFollowUpChange(entry.sessionId);
+    if (stopQueue || payload.queuePaused) this.eventBus.notifyFollowUpChange(entry.sessionId);
     if (payload.status !== 'paused_quota') this._scheduleFollowUp(entry.sessionId);
     if (entry.backend === 'codex') this.codexQuotaSync?.onBackendIdle();
   }
 
   _requestCancellation(runId, entry) {
-    entry.abortPromise ??= Promise.resolve().then(() => entry.abortFn()).catch(err => ({
+    entry.abortPromise ??= Promise.resolve().then(() => entry.abortFn?.()).catch(err => ({
       status: 'cancel_unconfirmed',
       error: err?.message || String(err)
     })).then(async result => {
@@ -364,18 +382,55 @@ export class Orchestrator {
 
   _reserve(operation, params) { return followUps._reserve(this, operation, params); }
   _idempotent(operation, params, execute) { return followUps._idempotent(this, operation, params, execute); }
-  enqueue(params = {}) { return followUps.enqueue(this, params); }
+  // Serialize maintenance with admission. After admission the DB / activeRuns take over.
+  async reserveCodexThread(id) {
+    if (!id) return () => {};
+    const previous = this.codexThreadLocks.get(id);
+    const gate = Promise.withResolvers();
+    this.codexThreadLocks.set(id, gate.promise);
+    if (previous) await previous;
+    return () => {
+      if (this.codexThreadLocks.get(id) === gate.promise) this.codexThreadLocks.delete(id);
+      gate.resolve();
+    };
+  }
+
+  async busyCodexThreads(exceptRunId) {
+    const ids = new Set(await this.db.call('activeCodexThreads'));
+    for (const sessionId of this.startingSessionRuns) {
+      const session = await this.db.call('getSession', { sessionId });
+      if (session?.backend === 'codex' && session.backendSessionId) ids.add(session.backendSessionId);
+    }
+    // The child has a distinct DB identity, but its in-memory entry also protects the parent.
+    for (const [id, run] of this.activeRuns) {
+      if (id !== exceptRunId && run.backend === 'codex' && run.backendSessionId) ids.add(run.backendSessionId);
+    }
+    return ids;
+  }
+
+  async restoreForkParent(parent, forkRunId, archive) {
+    const id = parent.backendSessionId;
+    const release = await this.reserveCodexThread(id);
+    try {
+      const current = await this.db.call('getSession', { sessionId: parent.sessionId });
+      if (current?.backendSessionId !== id || current.latestRunId !== parent.latestRunId) return;
+      if ((await this.busyCodexThreads(forkRunId)).has(id)) return;
+      await archive();
+    } finally { release(); }
+  }
+
+  async enqueue(params = {}) { verificationPlan('enqueue', params); return followUps.enqueue(this, params); }
   getQueuedFollowUp(params = {}) { return followUps.getQueuedFollowUp(this, params); }
-  steer(params = {}) { return followUps.steer(this, params); }
+  async steer(params = {}) { verificationPlan('steer', params); return followUps.steer(this, params); }
   _deliveryResponse(d) { return followUps._deliveryResponse(d); }
   _nativeSteer(target, input, session) { return followUps._nativeSteer(this, target, input, session); }
   _steer(params = {}, target) { return followUps._steer(this, params, target); }
   _interruptSteer(sessionId, activeRunId, queued, commandId) {
     return followUps._interruptSteer(this, sessionId, activeRunId, queued, commandId);
   }
-  cancelQueuedFollowUp(params = {}) { return followUps.cancelQueuedFollowUp(this, params); }
+  async cancelQueuedFollowUp(params = {}) { verificationPlan('enqueue_cancel', params); return followUps.cancelQueuedFollowUp(this, params); }
   updateQueuedFollowUp(params = {}) { return followUps.updateQueuedFollowUp(this, params); }
-  retryQueuedFollowUp(params = {}) { return followUps.retryQueuedFollowUp(this, params); }
+  async retryQueuedFollowUp(params = {}) { verificationPlan('enqueue_resume', params); return followUps.retryQueuedFollowUp(this, params); }
   _scheduleFollowUp(sessionId) { return followUps._scheduleFollowUp(this, sessionId); }
   _dispatchFollowUp(sessionId) { return followUps._dispatchFollowUp(this, sessionId); }
   _uiWakeSource(params, session, ownerKey, fork = false) {
@@ -386,6 +441,10 @@ export class Orchestrator {
   async _withQuotaRetry(operation, params, fn) {
     while (true) {
       const qr = await resolveQuotaRetry(this, operation, params);
+      if (qr.deduplicated && this.pendingDerivations.has(qr.runId)) {
+        await this._waitForDerivation(this.pendingDerivations.get(qr.runId));
+        continue;
+      }
       if (qr.deduplicated) {
         return qr.response;
       }
@@ -418,15 +477,23 @@ export class Orchestrator {
     }
   }
 
+  computeVerificationFreshness(options) { return computeVerificationFreshness(options); }
+  buildVerificationReview(options) { return buildVerificationReview(options); }
+
   async run(params = {}) {
+    if (params.sessionId) validateRoute(params);
+    // Object spreads during identity resolution intentionally omit private symbols.
+    const reviewModel = params[REVIEW_MODEL];
+    const plan = verificationPlan(params.operation === undefined ? 'run' : params.operation, params);
+    if (plan) params = { ...params, verifyCommands: plan.commands.map(({ index, ...command }) => command) };
     return this._withQuotaRetry('run', params, (resolvedParams, releaseQuotaRetryLock) =>
       this._idempotent('run', resolvedParams, (key, digest, request) =>
-        this._runRequest(request, key, digest, '', '', releaseQuotaRetryLock)
+        this._runRequest(request, key, digest, '', '', releaseQuotaRetryLock, reviewModel)
       )
     );
   }
 
-  async _runRequest(params, idempotencyKey, idempotencyRequestDigest, queuedFollowUpRevision = '', queuedFollowUpItemId = '', releaseQuotaRetryLock = null) {
+  async _runRequest(params, idempotencyKey, idempotencyRequestDigest, queuedFollowUpRevision = '', queuedFollowUpItemId = '', releaseQuotaRetryLock = null, reviewModel = null) {
     if (this.stopping) {
       const err = new Error('Daemon is shutting down; refusing new subagent run.');
       err.code = 'daemon-stopping';
@@ -442,10 +509,14 @@ export class Orchestrator {
 
     const requestedSessionId = (params.sessionId && String(params.sessionId).trim()) || '';
     const isResume = Boolean(requestedSessionId);
+    const derivation = params.worktreeFromSessionId && await worktree.reserveDerivation(this, params,
+      makeId(params.backend), params[REQUEST_IDENTITY_SYM]?.ownerKey ?? '');
+    let unlock;
     let ownsStarting = false;
     const releaseStarting = () => {
       if (!ownsStarting) return;
       ownsStarting = false;
+      unlock?.();
       this.startingSessionRuns.delete(requestedSessionId);
     };
     if (isResume) {
@@ -464,11 +535,16 @@ export class Orchestrator {
     }
 
     try {
+      if (isResume) {
+        const source = params[REQUEST_IDENTITY_SYM]?.sourceSession || await this.db.call('getSession', { sessionId: requestedSessionId });
+        if (source?.backend === 'codex') unlock = await this.reserveCodexThread(source.backendSessionId);
+      }
       return await this._runInner({
-        params, settings, idempotencyKey, idempotencyRequestDigest, prompt, requestedSessionId, isResume,
+        params, settings, idempotencyKey, idempotencyRequestDigest, prompt, requestedSessionId, isResume, derivation, reviewModel,
         queuedFollowUpRevision, queuedFollowUpItemId, releaseStarting, releaseQuotaRetryLock
       });
     } finally {
+      derivation?.release();
       if (ownsStarting) {
         releaseStarting();
       }
@@ -476,6 +552,55 @@ export class Orchestrator {
         this._scheduleFollowUp(requestedSessionId);
       }
     }
+  }
+
+  async _waitForDerivation(pending) {
+    // Bound each caller's wait even if the worker remains offline. Recovery owns the retry loop.
+    if (await within(pending.done, 2000) === false)
+      throw Object.assign(new Error('正在核对交接结果。'), { code: 'outcome-unknown' });
+  }
+
+  _recoverDerivation(pending) {
+    const { runId, sessionId, backend, startCtx, settle, bypass } = pending;
+    this.pendingDerivations.set(runId, pending);
+    // Keep the target reserved until the committed row has an executor or is interrupted.
+    this.startingSessionRuns.add(sessionId);
+    pending.done = (async () => {
+      // A single owner of the saved context retries reads only, never acceptRun or execute.
+      for (let wait = 25; ; wait = Math.min(2000, wait * 2)) {
+        await delay(wait);
+        const saved = await lookupRunAfterAcceptError(this.db, runId);
+        if (saved === false) {
+          if (this.stopping) return; // Startup reconciliation owns the journal.
+          continue;
+        }
+        if (saved === null) return settle(false);
+        if (saved.runId !== runId || saved.sessionId !== sessionId || saved.backend !== backend) return;
+        if (saved.status === 'queued' && !saved.pid && !saved.pgid && !this.activeRuns.has(runId)) {
+          const target = await this.db.call('getSession', { sessionId }).catch(() => false);
+          if (target === false && !this.stopping) continue;
+          if (startCtx && target?.latestRunId === runId && target.worktreePath === startCtx.worktreePath &&
+              target.worktreeStatus === 'active' && !this.stopping &&
+              !this.activeSessionRuns.has(sessionId)) {
+            this._commitCooldownBypass(backend, bypass);
+            this._syncWakeTransfer({ ...saved.wakeTransfer, response: { runId } });
+            this._launchRunAsync({ ...startCtx, turn: saved.turn });
+          } else {
+            await this.db.call('finalizeRun', { runId, sessionId, status: 'interrupted', expectedStatus: 'queued' });
+          }
+        }
+        return settle(true);
+      }
+    })().catch(async error => {
+      this.logger?.warn?.('derive_recovery_failed', { runId, code: error.code });
+      if (!this.activeRuns.has(runId)) await this._writeFinalRun({
+        runId, sessionId, expectedStatus: 'queued', status: 'interrupted'
+      });
+    }).finally(() => {
+      this.pendingDerivations.delete(runId);
+      this.startingSessionRuns.delete(sessionId);
+      this.startingSourceWriters.delete(runId);
+    });
   }
 
   async _acceptRun(payload) {
@@ -500,8 +625,13 @@ export class Orchestrator {
     }
   }
 
-  async _runInner({ params, settings, idempotencyKey, idempotencyRequestDigest, prompt, requestedSessionId, isResume, queuedFollowUpRevision, queuedFollowUpItemId, releaseStarting = null, releaseQuotaRetryLock = null }) {
+  async _runInner({ params, derivation, reviewModel, settings, idempotencyKey, idempotencyRequestDigest, prompt, requestedSessionId, isResume, queuedFollowUpRevision, queuedFollowUpItemId, releaseStarting = null, releaseQuotaRetryLock = null }) {
     const identity = params[REQUEST_IDENTITY_SYM] || null;
+    const source = derivation && await derivation.load();
+    if (source) {
+      params = { ...params, cwd: params.cwd || source.session.cwd };
+      settings = this.settingsStore.get();
+    }
     let existingSession = null;
     if (isResume) {
       existingSession = identity?.sourceSession || await this.db.call('getSession', { sessionId: requestedSessionId, includeOwnerKey: true });
@@ -509,9 +639,9 @@ export class Orchestrator {
     const {
       backend, effectiveAllowWebSearch, bypass,
       rawCwd, permRes, willUseWorktree, model, effort, overridden
-    } = prepareRun(this, { params, settings, requestedSessionId, isResume, existingSession });
+    } = prepareRun(this, { params, settings, reviewModel, requestedSessionId, isResume, existingSession, sourceRun: source?.run });
 
-    const sessionId = isResume ? existingSession.sessionId : makeId(backend === 'gemini-desktop' ? 'gd' : backend);
+    const sessionId = isResume ? existingSession.sessionId : derivation?.sessionId ?? makeId(backend === 'gemini-desktop' ? 'gd' : backend);
     const runId = makeId('run');
 
     // Host-verified conversation ownership via PreToolUse hook (for native wakeup)
@@ -548,7 +678,7 @@ export class Orchestrator {
     try {
       let worktreeRecord = null;
       let effectiveCwd = isResume ? existingSession.effectiveCwd : rawCwd;
-      if (!isResume && params.worktree) {
+      if (!isResume && params.worktree && !derivation) {
         worktreeRecord = await this.worktrees.createWorktree({
           sessionId,
           backend,
@@ -566,114 +696,176 @@ export class Orchestrator {
       const persistedBackendSessionId = isResume ? existingSession.backendSessionId : '';
       const launchBackendSessionId = isResume
         ? existingSession.backendSessionId
-        : (backend === 'claude' && !params.ephemeral ? randomUUID() : '');
+        : (backend === 'claude' && params.ephemeral !== true ? randomUUID() : '');
 
-      // Freeze full prompt-cache-sensitive startFingerprint on new session & lock on resume!
-      const platformCfg = settings.platforms[backend] || {};
-      const backendAdapter = this.backends[backend];
-      const startFingerprint = isResume
-        ? existingSession.startFingerprint
-        : {
-            ...(() => {
-              if (typeof backendAdapter.buildFingerprintExtras !== 'function') return {};
-              try { return backendAdapter.buildFingerprintExtras({ settings, effectiveCwd }) || {}; }
-              catch { return {}; }
-            })(),
-            explicitCacheTtl: Boolean(params.cacheTtl),
+      let startCtx;
+      const acceptPrepared = async (record, origin) => {
+        worktreeRecord = record;
+        if (record) effectiveCwd = record.effectiveCwd;
+        // Freeze full prompt-cache-sensitive startFingerprint on new session & lock on resume!
+        const platformCfg = settings.platforms[backend] || {};
+        const backendAdapter = this.backends[backend];
+        const ephemeral = !isResume && (params.ephemeral === true || (backend === 'codex' && platformCfg.historyMode === 'ephemeral'));
+        const startFingerprint = isResume
+          ? existingSession.startFingerprint
+          : {
+              ...(() => {
+                if (typeof backendAdapter.buildFingerprintExtras !== 'function') return {};
+                try { return backendAdapter.buildFingerprintExtras({ settings, effectiveCwd }) || {}; }
+                catch { return {}; }
+              })(),
+              explicitCacheTtl: Boolean(params.cacheTtl),
+              backend,
+              model,
+              effort,
+              permission: permRes.effectivePermission,
+              allowWebSearch: effectiveAllowWebSearch,
+              systemPrompt: params.systemPrompt || '',
+              mcpProfile: params.mcpProfile || platformCfg.mcpProfile || 'minimal',
+              cacheTtl: params.cacheTtl || platformCfg.cacheTtl || 'native-1h',
+              excludeDynamicSystemPrompt: platformCfg.excludeDynamicSystemPrompt !== false,
+              strictSeatbelt: Boolean(platformCfg.strictSeatbelt),
+              autoCompactWindow: platformCfg.autoCompactWindow || 500_000,
+              ...(backend === 'agy' ? { agyBin: platformCfg.bin || '', transport: platformCfg.transport || 'stream-json' } : {}),
+              ...(backend === 'codex' ? { transport: resolveCodexTransport({ settings }) } : {}),
+              cwd: rawCwd,
+              effectiveCwd,
+              worktreePath: worktreeRecord?.worktreePath || '',
+              worktreeBase: willUseWorktree ? (params.worktreeBase || worktreeRecord?.baseMode || '') : '',
+              includeUntracked: Array.isArray(params.includeUntracked)
+                ? params.includeUntracked.filter(p => typeof p === 'string' && p.trim())
+                : [],
+              ephemeral,
+              oneShot: Boolean(params.oneShot),
+              hasImages: Array.isArray(params.images) && params.images.length > 0,
+              backendIdDeferred: true,
+              createdAt: new Date().toISOString()
+            };
+
+        const priorTotals = isResume
+          ? await this.db.call('getSessionPriorUsageTotals', { sessionId })
+          : { inputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 0, costUsd: 0 };
+        if (isResume && backend === 'claude' && startFingerprint?.forkCostBaseUsd) {
+          priorTotals.costUsd += startFingerprint.forkCostBaseUsd;
+        }
+
+        // Leave title empty on resume unless the caller explicitly overrides it.
+        const redactedPrompt = redactText(prompt);
+        const title = isResume
+          ? (typeof params.title === 'string' ? params.title.trim() : '')
+          : (params.title || params.role || redactedPrompt.slice(0, 80));
+        const sourceRepo = await this._reserveSourceWriter(runId, effectiveCwd, willUseWorktree, backend,
+          permRes.effectivePermission, queuedFollowUpRevision ? sessionId : '', {
+            sessionId,
+            ownerKey,
+            worktreePath: worktreeRecord?.worktreePath || existingSession?.worktreePath || ''
+          });
+        const writerMeta = this.startingSourceWriters.get(runId);
+        const canonicalKey = writerMeta?.canonicalKey || '';
+        const plan = verificationPlan('run', params);
+        const launchEffectiveCwd = writerMeta?.effectiveCwd || effectiveCwd;
+        const payload = {
+          origin,
+          lineage: params[HANDOFF_LINEAGE],
+          session: {
+            sessionId,
             backend,
+            role: params.role || existingSession?.role || '',
+            title,
+            conversationId: effectiveConvId,
+            ownerKey,
+            cwd: rawCwd,
+            effectiveCwd: launchEffectiveCwd,
             model,
             effort,
             permission: permRes.effectivePermission,
-            allowWebSearch: effectiveAllowWebSearch,
-            systemPrompt: params.systemPrompt || '',
-            mcpProfile: params.mcpProfile || platformCfg.mcpProfile || 'minimal',
-            cacheTtl: params.cacheTtl || platformCfg.cacheTtl || 'native-1h',
-            excludeDynamicSystemPrompt: platformCfg.excludeDynamicSystemPrompt !== false,
-            strictSeatbelt: Boolean(platformCfg.strictSeatbelt),
-            autoCompactWindow: platformCfg.autoCompactWindow || 500_000,
-            ...(backend === 'agy' ? { agyBin: platformCfg.bin || '', transport: platformCfg.transport || 'stream-json' } : {}),
-            ...(backend === 'codex' ? { transport: resolveCodexTransport({ settings }) } : {}),
-            cwd: rawCwd,
-            effectiveCwd,
-            worktreePath: worktreeRecord?.worktreePath || '',
-            worktreeBase: willUseWorktree ? (params.worktreeBase || worktreeRecord?.baseMode || '') : '',
-            includeUntracked: Array.isArray(params.includeUntracked)
-              ? params.includeUntracked.filter(p => typeof p === 'string' && p.trim())
-              : [],
-            ephemeral: Boolean(params.ephemeral),
-            oneShot: Boolean(params.oneShot),
+            backendSessionId: persistedBackendSessionId,
+            startFingerprint,
+            worktreePath: worktreeRecord?.worktreePath || existingSession?.worktreePath || ''
+          },
+          run: {
+            runId,
+            ...(plan && { verificationPlan: plan.commands }),
+            turn: isResume ? existingSession.turnCount + 1 : 1,
+            status: 'queued',
+            promptSummary: redactedPrompt.slice(0, 500),
+            promptFull: prompt,
+            permission: permRes.effectivePermission,
+            clampedFrom: permRes.clampedFrom,
+            overridden,
             hasImages: Array.isArray(params.images) && params.images.length > 0,
-            backendIdDeferred: true,
-            createdAt: new Date().toISOString()
-          };
-
-      const priorTotals = isResume
-        ? await this.db.call('getSessionPriorUsageTotals', { sessionId })
-        : { inputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 0, costUsd: 0 };
-      if (isResume && backend === 'claude' && startFingerprint?.forkCostBaseUsd) {
-        priorTotals.costUsd += startFingerprint.forkCostBaseUsd;
-      }
-
-      // Leave title empty on resume unless the caller explicitly overrides it.
-      const redactedPrompt = redactText(prompt);
-      const title = isResume
-        ? (typeof params.title === 'string' ? params.title.trim() : '')
-        : (params.title || params.role || redactedPrompt.slice(0, 80));
-      const sourceRepo = await this._reserveSourceWriter(runId, effectiveCwd, willUseWorktree, backend,
-        permRes.effectivePermission, queuedFollowUpRevision ? sessionId : '', {
+            settingsVersion: settings.version
+          },
+          idempotencyKey,
+          idempotencyOperation: 'run',
+          idempotencyRequestDigest,
+          queuedFollowUpRevision, queuedFollowUpItemId,
+          ...retryLink,
+          quotaRetry: params._quotaRetry || null,
+          worktree: worktreeRecord,
+          isResume
+        };
+        startCtx = {
+          ...(origin && { targetInitialSnapshotHash: origin.targetInitialSnapshotHash,
+            targetManifestHash: worktreeRecord.targetManifestHash }),
+          verificationPlan: plan,
           sessionId,
-          ownerKey,
-          worktreePath: worktreeRecord?.worktreePath || existingSession?.worktreePath || ''
-        });
-      const writerMeta = this.startingSourceWriters.get(runId);
-      const canonicalKey = writerMeta?.canonicalKey || '';
-      const launchEffectiveCwd = writerMeta?.effectiveCwd || effectiveCwd;
-      accept = await this._acceptRun({
-        session: {
-          sessionId,
+          runId,
+          turn: payload.run.turn,
+          isResume,
           backend,
-          role: params.role || existingSession?.role || '',
-          title,
-          conversationId: effectiveConvId,
           ownerKey,
+          hostKind: ownerKey || 'antigravity',
+          conversationId: effectiveConvId || '',
+          prompt,
+          systemPrompt: startFingerprint.systemPrompt || '',
+          role: params.role || existingSession?.role || '',
+          title: title || existingSession?.title,
           cwd: rawCwd,
           effectiveCwd: launchEffectiveCwd,
+          canonicalKey,
+          reservedCanonicalKey: worktree.isWritablePermission(permRes.effectivePermission) ? canonicalKey : '',
+          worktreePath: worktreeRecord?.worktreePath || existingSession?.worktreePath || '',
+          sourceRepo,
           model,
           effort,
           permission: permRes.effectivePermission,
-          backendSessionId: persistedBackendSessionId,
+          backendSessionId: launchBackendSessionId,
           startFingerprint,
-          worktreePath: worktreeRecord?.worktreePath || existingSession?.worktreePath || ''
-        },
-        run: {
-          runId,
-          turn: isResume ? existingSession.turnCount + 1 : 1,
-          status: 'queued',
-          promptSummary: redactedPrompt.slice(0, 500),
-          promptFull: prompt,
-          permission: permRes.effectivePermission,
-          clampedFrom: permRes.clampedFrom,
-          overridden,
-          hasImages: Array.isArray(params.images) && params.images.length > 0,
-          settingsVersion: settings.version
-        },
-        idempotencyKey,
-        idempotencyOperation: 'run',
-        idempotencyRequestDigest,
-        queuedFollowUpRevision, queuedFollowUpItemId,
-        ...retryLink,
-        quotaRetry: params._quotaRetry || null,
-        worktree: worktreeRecord,
-        isResume
-      });
+          priorTotals,
+          oneShot: Boolean(params.oneShot),
+          ephemeral,
+          allowWebSearch: effectiveAllowWebSearch,
+          images: Array.isArray(params.images) ? params.images : [],
+          cacheTtl: startFingerprint.cacheTtl || 'native-1h',
+          mcpProfile: startFingerprint.mcpProfile || 'minimal',
+          settings
+        };
+        return derivation ? this.db.call('acceptRun', payload) : this._acceptRun(payload);
+      };
+      if (derivation) {
+        try {
+          ({ accept } = await derivation.derive({ runId, backend, sourceRecord: source.session.worktree,
+            sealedEvidence: source.sealedEvidence, sourceCwd: rawCwd,
+            copyDependencies: settings?.worktree?.copyDependencies || [] }, acceptPrepared, () => !!startCtx));
+        } catch (error) {
+          if (error.settleDerivation) {
+            derivation.release();
+            this._recoverDerivation({ runId, sessionId, backend, startCtx, idempotencyKey, bypass,
+              settle: error.settleDerivation });
+          }
+          throw error;
+        }
+      } else accept = await acceptPrepared(worktreeRecord);
 
       if (accept.deduplicated) {
         // Clean up speculative worktree if another concurrent request won the idempotencyKey
-        if (worktreeRecord) {
+        if (worktreeRecord && !derivation) {
           await this.worktrees.cleanupWorktree(worktreeRecord, { force: true, skipHashCheck: true }).catch(() => {});
         }
         params[onRequestAccepted]?.(accept.response);
         releaseQuotaRetryLock?.();
+        derivation?.release();
         return await followUps.replayAcceptedRequest(this, 'run', params, accept.response, identity);
       }
 
@@ -684,47 +876,19 @@ export class Orchestrator {
 
       this._syncWakeTransfer(accept);
       params[releaseReservation]?.();
-      this._launchRunAsync({
-        sessionId,
-        runId,
-        turn: assignedTurn,
-        isResume,
-        backend,
-        ownerKey,
-        hostKind: ownerKey || 'antigravity',
-        conversationId: effectiveConvId || '',
-        prompt,
-        systemPrompt: startFingerprint.systemPrompt || '',
-        role: params.role || existingSession?.role || '',
-        title: title || existingSession?.title,
-        cwd: rawCwd,
-        effectiveCwd: launchEffectiveCwd,
-        canonicalKey,
-        reservedCanonicalKey: worktree.isWritablePermission(permRes.effectivePermission) ? canonicalKey : '',
-        worktreePath: worktreeRecord?.worktreePath || existingSession?.worktreePath || '',
-        sourceRepo,
-        model,
-        effort,
-        permission: permRes.effectivePermission,
-        backendSessionId: launchBackendSessionId,
-        startFingerprint,
-        priorTotals,
-        oneShot: Boolean(params.oneShot),
-        ephemeral: Boolean(params.ephemeral),
-        allowWebSearch: effectiveAllowWebSearch,
-        images: Array.isArray(params.images) ? params.images : [],
-        cacheTtl: startFingerprint.cacheTtl || 'native-1h',
-        mcpProfile: startFingerprint.mcpProfile || 'minimal',
-        settings
-      });
+      const launchReady = this._launchRunAsync({ ...startCtx, turn: assignedTurn });
       // Synchronously release startingSessionRuns after activeSessionRuns + activeRuns are registered
       // so a blocking wait(waitMs > 0) does not deadlock queued follow-ups or next-turn dispatches.
       releaseStarting?.();
+      // Immediate quota retries used to reach execute before a concurrent retry could replay.
+      // Keep that ordering across the new asynchronous workspace scan, without waiting for a slot.
+      if (releaseQuotaRetryLock) await launchReady;
       params[onRequestAccepted]?.(accept.response);
       releaseQuotaRetryLock?.();
     } finally {
       if (addedStarting) this.startingSessionRuns.delete(sessionId);
-      this.startingSourceWriters.delete(runId);
+      derivation?.release();
+      if (!this.pendingDerivations.has(runId)) this.startingSourceWriters.delete(runId);
     }
 
     // Arm auto-single native wakeup if running async / notifyOnComplete !== false
@@ -754,6 +918,7 @@ export class Orchestrator {
   }
 
   async fork(params = {}) {
+    verificationPlan('fork', params);
     return this._withQuotaRetry('fork', params, (resolvedParams, releaseQuotaRetryLock) =>
       this._idempotent('fork', resolvedParams, (key, digest, request) =>
         this._forkRequest(request, key, digest, releaseQuotaRetryLock)
@@ -778,6 +943,15 @@ export class Orchestrator {
     const identity = params[REQUEST_IDENTITY_SYM] || null;
     const parent = identity?.sourceSession || await this.db.call('getSession', { sessionId: parentSessionId, includeOwnerKey: true });
     const { settings, bypass } = prepareFork(this, params, parentSessionId, parent);
+    const release = parent.backend === 'codex' ? await this.reserveCodexThread(parent.backendSessionId) : null;
+    try {
+      return await this._launchFork({ params, prompt, parent, parentSessionId, identity, settings, bypass,
+        idempotencyKey, idempotencyRequestDigest, releaseQuotaRetryLock });
+    } finally { release?.(); }
+  }
+
+  async _launchFork({ params, prompt, parent, parentSessionId, identity, settings, bypass,
+    idempotencyKey, idempotencyRequestDigest, releaseQuotaRetryLock }) {
     const newSessionId = makeId(`${parent.backend}_fork`);
     const runId = makeId('run');
     const fp = parent.startFingerprint || {};
@@ -794,14 +968,17 @@ export class Orchestrator {
     const forkCostBaseUsd = parent.backend === 'claude'
       ? (fp.forkCostBaseUsd || 0) + (await this.db.call('getSessionPriorUsageTotals', { sessionId: parentSessionId })).costUsd
       : 0;
+    const forkEphemeral = parent.backend === 'codex' && settings.platforms.codex.historyMode === 'ephemeral';
     const forkFingerprint = {
       ...fp,
+      model: parent.model ?? fp.model ?? '',
+      effort: parent.effort ?? fp.effort ?? '',
       forkedFrom: parentSessionId,
       ...(parent.backend === 'claude' && { forkCostBaseUsd }),
       // Fork Turn 1 runs with its own clean execution attributes rather than inheriting parent Turn-1 flags.
       hasImages: false,
       backendIdDeferred: true,
-      ephemeral: false,
+      ephemeral: forkEphemeral,
       oneShot: false,
       permission: permRes.effectivePermission,
       allowWebSearch: effectiveAllowWebSearch
@@ -846,8 +1023,8 @@ export class Orchestrator {
           ownerKey,
           cwd: parent.cwd,
           effectiveCwd: forkEffectiveCwd,
-          model: fp.model || parent.model,
-          effort: fp.effort || parent.effort || '',
+          model: parent.model ?? fp.model ?? '',
+          effort: parent.effort ?? fp.effort ?? '',
           permission: permRes.effectivePermission,
           backendSessionId: '',
           startFingerprint: forkFingerprint,
@@ -889,6 +1066,9 @@ export class Orchestrator {
         isResume: false,
         isFork: true,
         forkFromBackendSessionId: parent.backendSessionId,
+        ...(parent.backend === 'codex' && {
+          restoreForkParent: archive => this.restoreForkParent(parent, runId, archive)
+        }),
         backend: parent.backend,
         ownerKey,
         hostKind: ownerKey || 'antigravity',
@@ -903,14 +1083,14 @@ export class Orchestrator {
         reservedCanonicalKey: worktree.isWritablePermission(permRes.effectivePermission) ? canonicalKey : '',
         worktreePath: '',
         sourceRepo,
-        model: fp.model || parent.model,
-        effort: fp.effort || parent.effort || '',
+        model: parent.model ?? fp.model ?? '',
+        effort: parent.effort ?? fp.effort ?? '',
         permission: permRes.effectivePermission,
         backendSessionId: '',
         startFingerprint: forkFingerprint,
         priorTotals: { inputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 0, costUsd: forkCostBaseUsd },
         oneShot: false,
-        ephemeral: false,
+        ephemeral: forkEphemeral,
         allowWebSearch: effectiveAllowWebSearch,
         images: [],
         cacheTtl: fp.cacheTtl || 'native-1h',
@@ -928,7 +1108,7 @@ export class Orchestrator {
     return { ...accept.response, ...wakeInfo };
   }
 
-  _launchRunAsync(ctx) {
+  _launchRunAsync({ verificationPlan: plan, ...ctx }) {
     const abortController = new AbortController();
     const runEntry = {
       notice: {
@@ -951,6 +1131,8 @@ export class Orchestrator {
       permission: ctx.permission || 'workspace-exec',
       abortController,
       abortFn: null,
+      compactCount: 0,
+      backendSessionId: ctx.forkFromBackendSessionId || ctx.backendSessionId,
       nativeCapable: ctx.backend === 'codex' && resolveCodexTransport(ctx) === 'app-server',
       startedAtMs: 0,
       accountFp: '',
@@ -961,8 +1143,11 @@ export class Orchestrator {
     this.activeRuns.set(ctx.runId, runEntry);
     this.eventBus.notifyRunStatus(ctx.runId, 'queued', ctx.sessionId);
 
+    const handoff = handoffLifecycle(this, ctx);
+    const ready = Promise.withResolvers();
+    const heldBefore = this.heldSlots;
     const runPromise = (async () => {
-      let result;
+      let result, workspace, launched = false;
       const toolsSeen = new Set();
       try {
         this.eventBus.emitStatusLine(ctx.runId, '等待并发槽位…', 'queued');
@@ -1017,6 +1202,20 @@ export class Orchestrator {
           : this.quotaGuard.currentAccountFp(ctx.backend);
         runEntry.accountVerified = reading ? reading.state === 'known' : true;
         assertNotQuotaBlocked();
+        if (ctx.turn > 1) {
+          const prior = await this.db.call('getCompactionBaseline', { sessionId: ctx.sessionId });
+          runEntry.sessionCompactCount = prior.count;
+          runEntry.priorCompactUuids = new Set(prior.uuids);
+        } else {
+          runEntry.sessionCompactCount = 0;
+        }
+        const publishUsage = () => this.eventBus.emit(ctx.runId, {
+          itemId: 'usage_summary', type: 'usage_update', status: 'ok',
+          payload: { ...runEntry.usage, compactCount: runEntry.sessionCompactCount }
+        });
+        await handoff.start();
+        assertRunNotAborted(abortController.signal);
+        assertNotQuotaBlocked();
         const liveSettings = this.settingsStore.get();
         assertLiveLaunchPolicy(ctx, liveSettings);
         if (ctx.reservedCanonicalKey && worktree.isWritablePermission(ctx.permission)) {
@@ -1038,6 +1237,11 @@ export class Orchestrator {
         this.eventBus.emitStatusLine(ctx.runId, `正在启动 ${ctx.backend}…`, 'running');
 
         const adapter = this.backends[ctx.backend];
+        const promoteRoute = ctx.isResume && ['codex', 'claude'].includes(ctx.backend);
+        let routeConfirmed = false;
+        if (plan) workspace = captureWorkspaceIdentity(ctx.effectiveCwd);
+        ready.resolve();
+        launched = true;
         result = await adapter.execute({
           ...ctx,
           settings: liveSettings,
@@ -1061,21 +1265,24 @@ export class Orchestrator {
             }
           },
           registerSteerHandler: handle => {
-            if (!handle?.turnId || typeof handle.steer !== 'function' || runEntry.settling ||
+            if (runEntry.executionPhase || !handle?.turnId || typeof handle.steer !== 'function' || runEntry.settling ||
                 abortController.signal.aborted || this.activeRuns.get(ctx.runId) !== runEntry) return () => {};
             runEntry.nativeCapable = true;
             runEntry.steerHandle = handle;
             return () => { if (runEntry.steerHandle === handle) runEntry.steerHandle = null; };
           },
           registerAbortHandler: fn => {
+            if (runEntry.executionPhase) return;
             runEntry.abortFn = fn;
             if (abortController.signal.aborted) void this._requestCancellation(ctx.runId, runEntry);
           },
           onIsolatedSlotReclaimed: () => {
+            if (runEntry.executionPhase) return;
             runEntry.cleanupConfirmed = true;
             this.reclaimIsolatedSlot(ctx.runId);
           },
           onProcessLaunched: async ({ pid, pgid, procStartTime }) => {
+            if (runEntry.executionPhase) return;
             runEntry.pid = pid || 0;
             runEntry.pgid = pgid || pid || 0;
             const startUs = pid && kernelProcessInfo(pid)?.startUs;
@@ -1103,17 +1310,33 @@ export class Orchestrator {
               expectedRunId: ctx.runId,
               sessionId: ctx.sessionId,
               backendSessionId: newBackendId,
-              model: observedModel || '',
+              model: observedModel || (promoteRoute ? ctx.model : ''),
+              effort: promoteRoute ? ctx.effort : undefined,
               freezeModel: ctx.backend === 'agy' && ctx.turn === 1
             });
+            routeConfirmed = true;
           },
           onEvent: ev => {
+            if (isCompactBoundary(ev)) {
+              runEntry.compactIds ??= new Set();
+              if (runEntry.compactIds.has(ev.itemId)) return;
+              runEntry.compactIds.add(ev.itemId);
+              runEntry.compactCount = runEntry.compactIds.size;
+              this.eventBus.emit(ctx.runId, ev);
+              if (!runEntry.priorCompactUuids?.has(ev.itemId)) {
+                runEntry.sessionCompactCount++;
+                publishUsage();
+              }
+              return;
+            }
             if (ev?.type === 'tool_call' || ev?.type === 'tool_call_update') {
               if (ev.payload?.name) toolsSeen.add(ev.payload.name);
             }
             this.eventBus.emit(ctx.runId, ev);
           },
           onStatusLine: (text, phase = 'running') => {
+            if (phase === 'compacting' && (abortController.signal.aborted || runEntry.settling || runEntry.finalized)) return;
+            runEntry.compacting = phase === 'compacting';
             const line = ctx.backend === 'codex' && phase === 'error' ? redactCodexDiagnostic(text) : text;
             this.eventBus.emitStatusLine(ctx.runId, line, phase);
             this.desktopNotifier?.notify({ ...runEntry.notice, runId: ctx.runId, status: phase });
@@ -1125,15 +1348,17 @@ export class Orchestrator {
               backend: ctx.backend,
               ...usage
             });
-            this.eventBus.emit(ctx.runId, {
-              itemId: 'usage_summary',
-              type: 'usage_update',
-              status: 'ok',
-              payload: usage
-            });
+            runEntry.usage = usage;
+            publishUsage();
           }
         });
-
+        // Some transports only acknowledge the resume by returning the completed turn.
+        if (promoteRoute && !routeConfirmed && result?.status === 'completed') {
+          await this.db.call('updateSessionBackendId', {
+            sessionId: ctx.sessionId, expectedRunId: ctx.runId, backendSessionId: ctx.backendSessionId,
+            model: ctx.model, effort: ctx.effort
+          });
+        }
       } catch (err) {
         const aborted = abortController.signal.aborted || ['aborted', 'ABORT_ERR'].includes(err?.code);
         const authRequired = err?.authRequired || err?.code === 'auth-required' || /-auth-required$/i.test(String(err?.code || ''));
@@ -1149,6 +1374,25 @@ export class Orchestrator {
         };
       }
 
+      ready.resolve();
+      // Adapter callbacks are no longer live during E capture. Await an in-flight cancellation
+      // before trusting an exit, and never signal a stale backend process during the scan.
+      runEntry.abortFn = null;
+      runEntry.steerHandle = null;
+      const cancelled = runEntry.abortPromise && await runEntry.abortPromise;
+      const beforeSnapshot = launched && result?.status !== 'cancel_unconfirmed' && cancelled?.status !== 'cancel_unconfirmed'
+        ? await handoff.agentEnd() : undefined;
+      if (plan && result && !result.status) result = { ...result, status: 'completed' };
+      if (plan && result?.status === 'completed' && !runEntry.abortPromise) {
+        enterVerification(runEntry);
+        if (runEntry.steerPending) await runEntry.steerPending;
+        if (!runEntry.deliveryUnknown) {
+          result = await verifyAgentResult(this, ctx, runEntry, plan, workspace, result, { beforeSnapshot });
+        }
+      }
+      if (plan && !runEntry.executionPhase && result?.status === 'completed' && abortController.signal.aborted) {
+        result = { ...result, status: 'interrupted', errorCode: 'aborted' };
+      }
       runEntry.settling = true;
       runEntry.steerHandle = null;
       if (runEntry.steerPending) await runEntry.steerPending;
@@ -1163,8 +1407,10 @@ export class Orchestrator {
       const unconfirmed = result?.status === 'cancel_unconfirmed' || (!staleAbort && abortResult?.status === 'cancel_unconfirmed');
       const quotaExceeded = result?.status === 'failed' && result.errorCode === 'quota-exceeded';
       const finalStatus = unconfirmed ? 'cancel_unconfirmed' : quotaExceeded ? 'paused_quota' : result?.status || 'completed';
-      if (finalStatus === 'interrupted') {
-        this.eventBus.emitStatusLine(ctx.runId, '已停止', 'error');
+      if (TERMINAL_RUN_STATUSES.has(finalStatus) && (runEntry.compacting || finalStatus === 'interrupted')) {
+        runEntry.compacting = false;
+        const text = finalStatus === 'interrupted' ? '已停止' : finalStatus === 'completed' ? '已完成' : '';
+        this.eventBus.emitStatusLine(ctx.runId, text, statusPhaseForRunStatus(finalStatus));
       }
       // Store cancellation before potentially slow event writes when the backend is still alive.
       if (!unconfirmed) {
@@ -1185,21 +1431,29 @@ export class Orchestrator {
       if (ctx.backend === 'codex' && errorMessage) {
         errorMessage = result?.status === 'auth_required' ? CODEX_AUTH_MESSAGE : redactCodexDiagnostic(errorMessage);
       }
-      runEntry.pendingFinalization = {
+      const finalization = {
+        handoff: await handoff.finish(runEntry.executionPhase === 'verifying' ? result : null, unconfirmed),
         runId: ctx.runId,
         sessionId: ctx.sessionId,
         status: finalStatus,
+        ...(runEntry.executionPhase && result.verification && {
+          verification: result.verification, agentStatus: 'completed', retrySafe: false
+        }),
         finalText: result?.finalText || '',
         errorCode: unconfirmed ? 'cancel-unconfirmed' : result?.errorCode || null,
         errorMessage,
         quotaInfo: result?.quotaInfo || null,
         toolsMeta: [...toolsSeen].join(' ')
       };
+      await handoff.release();
+      runEntry.pendingFinalization = finalization;
       await this._finishRun(ctx.runId, runEntry);
-    })().finally(() => {
+    })().finally(async () => {
+      await handoff.release();
       this.runPromises.delete(ctx.runId);
     });
     this.runPromises.set(ctx.runId, runPromise);
+    if (this.heldSlots > heldBefore) return ready.promise;
   }
 
   wait(params) {
@@ -1224,10 +1478,15 @@ export class Orchestrator {
   refreshWorktreeReviewSummary(sessionId) { return worktree.refreshWorktreeReviewSummary(this, sessionId); }
   inspectWorktree(params) { return worktree.inspectWorktree(this, params); }
   _assertSessionHasNoLiveRuns(sessionId) { return worktree._assertSessionHasNoLiveRuns(this, sessionId); }
-  applyWorktree(params, options) { return worktree.applyWorktree(this, params, options); }
-  cleanupWorktree(params, guard = null) { return worktree.cleanupWorktree(this, params, guard); }
+  async applyWorktree(params, options) { verificationPlan('worktree_apply', params); return worktree.applyWorktree(this, params, options); }
+  async cleanupWorktree(params, guard = null) { verificationPlan('worktree_cleanup', params); return worktree.cleanupWorktree(this, params, guard); }
 
   async abort({ runId, statusMessage = '', pauseQueue = false }) {
+    const verifying = this.activeRuns.get(runId);
+    if (pauseQueue && verifying?.executionPhase === 'verifying' && !verifying.settling) {
+      verifying.status = 'cancelling';
+      verifying.abortController.abort();
+    }
     if (pauseQueue && this.activeRuns.has(runId)) {
       // Shown as paused at once. What this misses is paused in the same write that ends the run.
       const stopped = this.activeRuns.get(runId), { sessionId } = stopped;
@@ -1275,6 +1534,7 @@ export class Orchestrator {
     }
     if (!entry.abortController.signal.aborted) {
       entry.status = 'cancelling';
+      entry.compacting = false;
       this.eventBus.emitStatusLine(runId, statusMessage || '正在中止运行…', 'cancelling');
       entry.abortController.abort(new Error('Aborted by subagent_abort'));
     }
@@ -1287,6 +1547,7 @@ export class Orchestrator {
 
   async shutdown() {
     this.stopping = true;
+    await Promise.allSettled([...this.pendingDerivations.values()].map(p => p.done));
     this.quotaGuard.dispose();
     this.codexAuthWatch?.close();
     this.codexAuthWatch = null;

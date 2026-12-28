@@ -12,13 +12,13 @@ export const isInsideFolder = (path, folder) => {
 
 /**
  * Decides how Gemini may reach the workspace with its own file tools.
- * - `off`: only through the MCP host, images as attachments.
+ * - `off`: only through the MCP host, images via private snapshots.
  * - `scratch`: the system temp directory, which Gemini can use without a connection.
  * - `connect`: connect the first candidate the user has already authorised.
  */
 export function planFolderAccess({ cwd, settings = {}, permission, home = homedir(), tmp = '/private/tmp' }) {
   const off = reason => ({ mode: 'off', reason, candidates: [] });
-  const access = settings.folderAccess ?? 'workspace';
+  const access = settings.folderAccess ?? 'off';
   if (!FOLDER_ACCESS_MODES.includes(access) || access === 'off') return off('disabled');
   if (permission === 'read-only' && settings.folderAccessReadOnly !== true) return off('read-only');
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return off('no-workspace');

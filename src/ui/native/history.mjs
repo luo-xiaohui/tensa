@@ -6,7 +6,7 @@ export function matchesHistoryFilters(row, backend, status, pageHit) {
   switch (status) {
     case 'active': return ['queued', 'starting', 'running', 'cancelling'].includes(row.status);
     case 'attention':
-      return ['failed', 'interrupted', 'input_required', 'auth_required', 'cancel_unconfirmed', 'paused_quota'].includes(row.status)
+      return ['failed', 'cancelled', 'interrupted', 'input_required', 'auth_required', 'cancel_unconfirmed', 'paused_quota'].includes(row.status)
         || ['waiting_approval', 'input_required', 'auth_required'].includes(row.latestStatusPhase);
     case 'completed': return row.status === 'idle' && row.turnCount > 0;
     case 'paused_quota': {

@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 // Native folder access is broader than an image attachment. Only consider an
 // explicitly registered, unambiguous, image-only tree. Bound sync traversal.
 export function inspectVisionFolder({cwd, settings, images, prompt}) {
-  if (settings?.visionAutoConnect === false || !Array.isArray(settings?.visionFolders) ||
+  if (settings?.folderAccess === 'off' || settings?.visionAutoConnect === false || !Array.isArray(settings?.visionFolders) ||
       !settings.visionFolders.length || !cwd || !isAbsolute(cwd) || images?.length || typeof prompt !== 'string' ||
       !/(?:截图|看图|读图|图片|图像|视觉验收|界面配色|\.(?:png|jpe?g|webp)\b|\b(?:screenshots?|images?|photos?|visual review)\b)/iu.test(prompt) ||
       /(?:不要|无需|禁止|不用|不必).{0,10}(?:看图|图片|截图|读图|目录|文件夹)|\b(?:no|without|do not|don't)\b.{0,24}\b(?:images?|screenshots?|folders?)\b/iu.test(prompt)) return null;

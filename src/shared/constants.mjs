@@ -92,6 +92,7 @@ export const TERMINAL_RUN_STATUSES = new Set([
   'failed',
   'paused_quota',
   'interrupted',
+  'cancelled',
   'input_required',
   'auth_required',
   'cancel_unconfirmed'

@@ -285,7 +285,7 @@ test('Wave 3.5 UI: Workspace shows clickable fork lineage, per-turn permission b
     updatedAt: Date.now() - 1000
   };
   const forkedSession = {
-    sessionId: 'codex_fork_002',
+    sessionId: 'codex_fork_002', backendSessionId: 'forked',
     conversationId: 'conv_1',
     title: 'Codex 分支修复',
     backend: 'codex',

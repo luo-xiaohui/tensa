@@ -6,8 +6,8 @@ export const SETTINGS_PAGES = Object.freeze([
   { id: 'usage', label: '用量', icon: 'chart', desc: 'Token、费用和耗时，可以按模型、后端或会话看。' },
   { id: 'global', label: '默认策略', icon: 'sliders', desc: '派任务时没有写明的选项，按这里来。' },
   { id: 'backends', label: '后端配置', icon: 'layers', desc: '每个后端自己的默认模型、推理强度和权限。' },
-  { id: 'storage', label: '磁盘空间', icon: 'disk', desc: '数据库、备份和 Worktree 占了多少，哪些可以清掉。' },
-  { id: 'advanced', label: '高级', icon: 'terminal', desc: 'Claude 的缓存、压缩窗口和沙箱，以及 Codex 的服务档位。' }
+  { id: 'storage', label: '磁盘空间', icon: 'disk', desc: '数据库、备份和独立工作区 占了多少，哪些可以清掉。' },
+  { id: 'advanced', label: '高级', icon: 'terminal', desc: 'Claude 的缓存、自动整理上限和沙箱，以及 Codex 的服务档位。' }
 ].map(page => Object.freeze(page)));
 
 const listeners = new Set();
@@ -40,17 +40,24 @@ export function useSettingsPage(R) {
   return settingsPage.id;
 }
 
+export function renderSideBrand(h, { brandIcon, onHome, onReturnHost, backLabel = '返回对话' }) {
+  return h('div', { className: 'asub-side-brand' },
+    h('button', { type: 'button', title: '回到主页', 'data-testid': 'agysub-page-home', onClick: onHome }, brandIcon, 'Tensa'),
+    onReturnHost && h('button', {
+      type: 'button', className: 'asub-return-host', 'data-testid': 'agysub-page-back', onClick: onReturnHost
+    }, lineIcon(h, 'back', 14), backLabel));
+}
+
 /**
  * Settings sidebar, the same shape as the one next to a session (Web Console & Native /subagents).
  * Accepts React as a factory dependency so Native builds reuse the host's React instance.
  */
 export function createSettingsIndex(React) {
   const h = React.createElement;
-  return function SettingsIndex({ brandIcon = null, onHome, onBack, status = null }) {
+  return function SettingsIndex({ brandIcon = null, onHome, onBack, onReturnHost, backLabel, status = null }) {
     const current = useSettingsPage(React);
     return h('aside', { className: 'asub-settings-side', 'aria-label': 'Tensa 设置', 'data-testid': 'agysub-settings-index' },
-      onHome && h('div', { className: 'asub-side-brand' },
-        h('button', { type: 'button', title: '回到主页', onClick: onHome }, brandIcon, 'Tensa')),
+      onHome && renderSideBrand(h, { brandIcon, onHome, onReturnHost, backLabel }),
       onBack && h('button', { type: 'button', className: 'asub-side-item', 'data-testid': 'agysub-settings-back', onClick: onBack },
         lineIcon(h, 'back', 17), '返回'),
       h('nav', { 'aria-label': '设置栏目' },

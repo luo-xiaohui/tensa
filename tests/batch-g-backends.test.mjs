@@ -647,6 +647,7 @@ test('G-B5: approval banner clears immediately on a fresh tool event or outbox s
   let outboxDir;
   const controller = new AbortController();
   const backend = createGeminiDesktopBackend({
+    budgetClock: { nowMono: () => Date.now() },
     paths: getDataPaths(dir),
     adminClient: stubAdmin(dir, {
       paths: { eventsJsonl: eventsPath },

@@ -199,7 +199,7 @@ test('agy metadata, emerald brand anchor, @container 2x2 health grid, and orbita
   assert.deepEqual(BACKEND_KEYS, ['claude', 'codex', 'agy', 'gemini-desktop']);
 
   // Brand token reuses emerald (--asub-brand-gemini)
-  assert.match(NATIVE_STYLES, /--asub-brand-agy:#0e7490/);
+  assert.match(NATIVE_STYLES, /--asub-brand-agy:var\(--asub-brand-gemini\)/);
   assert.match(NATIVE_STYLES, /\[class\*="asub-"\]\[data-backend="agy"\]\{--asub-brand:var\(--asub-brand-agy\)\}/);
 
   // @container 2x2 grid + .asub-health-sub + collapsible card header styles
@@ -355,8 +355,8 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   assert.match(textOf(agyCardExpanded), /最大并发数（1–32）/);
   const agyHelper = findByTestId(agyCardExpanded, 'agysub-agy-helper-note');
   assert.ok(agyHelper);
-  assert.match(textOf(agyHelper), /无头 CLI/);
-  assert.match(textOf(agyHelper), /权限在会话启动时锁定/);
+  assert.match(textOf(agyHelper), /纯后台命令行运行/);
+  assert.match(textOf(agyHelper), /权限在任务开始时锁定/);
 
   agyEffortSelect.props.onChange({ target: { value: 'none' } });
   tree = renderSettings();
@@ -478,8 +478,7 @@ test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked 
   // Docked header must NOT contain 展开全屏
   const header = findByTestId(tree, 'agysub-ws-header');
   assert.doesNotMatch(textOf(header), /展开全屏/);
-  // Identity strip shows Antigravity + orbital SVG
-  assert.match(textOf(tree), /Antigravity/);
+  assert.match(textOf(findByTestId(tree, 'agysub-workspace-model')), /AGY/);
   // Unified activity trace summary + output render; expanding reveals thinking & tool details
   assert.match(textOf(tree), /已完成 1 项操作（读 1）/);
   assert.match(textOf(tree), /全部检查通过/);
@@ -503,7 +502,7 @@ test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked 
   const forkItem = findByTestId(tree, 'agysub-ws-more-fork');
   assert.ok(forkItem);
   assert.equal(forkItem.props.disabled, true);
-  assert.match(textOf(forkItem), /Antigravity CLI 会话暂不支持分支/);
+  assert.match(textOf(forkItem), /Antigravity CLI 会话暂不支持分叉/);
 
   // Open permission popover and verify agy caption
   const permTrigger = findByTestId(tree, 'agysub-perm-trigger');
@@ -571,9 +570,9 @@ test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked 
     key: 'gd-fullscreen', initialSessionId: 'gd_sess_1', mode: 'fullscreen'
   }));
   const archiveButton = (view, label) => findAll(view, n => n.props?.['aria-label'] === label)[0];
-  archiveButton(fullscreen(), '归档会话').props.onClick();
+  archiveButton(fullscreen(), '清理会话').props.onClick();
   assert.deepEqual(archiveCalls, []);
-  archiveButton(fullscreen(), '再次点击确认归档').props.onClick();
+  archiveButton(fullscreen(), '再次点击确认清理').props.onClick();
   assert.deepEqual(archiveCalls, [['sessions.archive', { sessionId: 'gd_sess_1', archived: true }]]);
 });
 

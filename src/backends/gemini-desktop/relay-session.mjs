@@ -24,7 +24,7 @@ export function canFallbackRelay(res) {
 
 // A slot lives for the entire logical run, including all image requests.
 // The client can see only the random names for the current batch.
-export function relaySession({permission, settings, cwd, stateDir, runId, driver, shortTag, taskRoot, notify}) {
+export function relaySession({permission, settings, allowRelay = false, accessMode = settings.folderAccess ?? 'off', cwd, stateDir, runId, driver, shortTag, taskRoot, notify}) {
   let slot, closing, invalid = false, attachedInUi = false;
   const validPermission = ['read-only', 'workspace-write', 'workspace-exec', 'full-access'].includes(permission);
   const canonical = path => {
@@ -38,6 +38,8 @@ export function relaySession({permission, settings, cwd, stateDir, runId, driver
     get files() { return slot?.files; },
     markAttached() { attachedInUi = true; },
     prepare(images, exclude=[]) {
+      if (allowRelay !== true || accessMode === 'off' || accessMode === 'temp-view' ||
+          settings.folderAccess === 'off') return;
       if (closing) return;
       if (invalid) throw new Error('中转目录已停用');
       if (!validPermission || !images.length || settings.visionAutoConnect === false ||

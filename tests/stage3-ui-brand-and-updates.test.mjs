@@ -376,7 +376,7 @@ test('handoff-params blocks Tensa and legacy managed worktree directories', () =
     '/var/tmp/tensa/worktrees/sess-4'
   ];
   for (const cwd of blocked) {
-    assert.throws(() => sourceDirectory({ cwd }), /避免使用旧工作树/, `must block ${cwd}`);
+    assert.throws(() => sourceDirectory({ cwd }), /避免使用旧独立工作区/, `must block ${cwd}`);
   }
   assert.equal(sourceDirectory({ cwd: '/Users/alice/workspace/my-repo' }), '/Users/alice/workspace/my-repo');
 });

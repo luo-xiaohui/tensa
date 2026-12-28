@@ -1,3 +1,6 @@
+import { QUOTA_SOURCE_BACKEND } from './quota-retry.mjs';
+import { inferModelFamily, validateHandoffOperation } from '../shared/handoff-contract.mjs';
+import { normalizeVerifyCommands, validateVerificationOperation } from '../shared/verification-contract.mjs';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { pickBackend } from '../shared/backend-fallback.mjs';
@@ -8,7 +11,7 @@ import {
   minPermission,
   checkResumePermissionTransition,
   resolveEffectivePermission,
-  resolveModelAndEffort
+  compatibleEffort, resolveModelAndEffort
 } from '../shared/profiles.mjs';
 import { assertWorktreeCwdBoundary } from './worktree-manager.mjs';
 
@@ -37,6 +40,14 @@ function checkCooldown(orch, backend, params) {
   const guard = orch.quotaGuard;
   const cooldown = guard.getActive(backend);
   if (!cooldown || params.bypassCooldown !== true) return { cooldown };
+  if (cooldown.temporary || params.expectedTemporaryCooldownId !== undefined) {
+    // Only a verified retry on this backend may consume the exact temporary hit the user reviewed.
+    if (!cooldown.temporaryId || params[QUOTA_SOURCE_BACKEND] !== backend ||
+        params.expectedTemporaryCooldownId !== cooldown.temporaryId ||
+        params.expectedCooldownHitAt !== cooldown.hitAt ||
+        (params.expectedCooldownRunId ?? '') !== cooldown.lastRunId) return { cooldown };
+    return { bypass: { temporaryId: cooldown.temporaryId } };
+  }
   if (reading && reading.state !== 'known') return { cooldown };
   const explicit = params.expectedCooldownHitAt != null || params.expectedCooldownRunId != null;
   const hitAt = explicit ? Number(params.expectedCooldownHitAt) : cooldown.hitAt;
@@ -48,8 +59,15 @@ function checkCooldown(orch, backend, params) {
   return { bypass: { hitAt, lastRunId, accountFp, accountEpoch } };
 }
 
+export function validateRoute({ model, effort }) {
+  if ((model !== undefined && (typeof model !== 'string' || !/^(?:[\w.][\w.\[\]-]{0,127})?$/.test(model))) ||
+      (effort !== undefined && (typeof effort !== 'string' || !/^[\w-]{0,32}$/.test(effort)))) {
+    throw Object.assign(new Error('请检查模型名称和推理强度。'), { code: 'invalid-params' });
+  }
+}
+
 // Keep preparation synchronous between loading a session and reserving its resources.
-export function prepareRun(orch, { params, settings, requestedSessionId, isResume, existingSession }) {
+export function prepareRun(orch, { params, settings, reviewModel, requestedSessionId, isResume, existingSession, sourceRun }) {
   if (isResume) {
     if (!existingSession) {
       const err = new Error(`Session "${requestedSessionId}" not found.`);
@@ -181,6 +199,10 @@ export function prepareRun(orch, { params, settings, requestedSessionId, isResum
   }
 
   let requested = params.permission || null;
+  if (sourceRun && !requested) {
+    requested = minPermission(sourceRun.permission, resolveEffectivePermission({ backend, settings }).effectivePermission);
+    if (backend === 'codex' && requested === 'workspace-write') requested = 'read-only';
+  }
   if (backendFallback && !requested) {
     const original = settings.platforms[backendFallback.from];
     const defaultLevel = settings.global.defaultPermission || 'workspace-exec';
@@ -219,9 +241,21 @@ export function prepareRun(orch, { params, settings, requestedSessionId, isResum
   let model;
   let effort;
   let overridden = null;
+  const adaptable = backend === 'codex' || backend === 'claude';
+  if (adaptable) validateRoute(params);
+  const catalog = backend === 'codex' ? orch.backends?.[backend]?.getModels?.(settings) : undefined;
   if (isResume) {
     model = existingSession.startFingerprint?.model || existingSession.model;
     effort = existingSession.startFingerprint?.effort || existingSession.effort || '';
+    if (adaptable) {
+      model = existingSession.model ?? model;
+      effort = existingSession.effort ?? effort;
+      if (settings.global.allowCallerModelOverride !== false) {
+        if (params.model !== undefined) model = params.model === 'default' ? settings.platforms[backend].defaultModel : params.model;
+        effort = params.effort ?? effort;
+      }
+      effort = compatibleEffort(backend, model, effort, catalog);
+    }
     if (backend === 'agy' && !isAgyConcreteModel(model) && existingSession.startFingerprint?.model !== 'default') {
       throw Object.assign(new Error('Antigravity CLI resume requires the observed model from the first turn.'), {
         code: 'missing-conversation-model'
@@ -231,12 +265,20 @@ export function prepareRun(orch, { params, settings, requestedSessionId, isResum
     const me = resolveModelAndEffort({
       backend,
       requestedModel: params.model || null,
-      requestedEffort: params.effort || null,
+      requestedEffort: params.effort ?? null, catalog,
       settings
     });
     model = me.model;
     effort = me.effort;
     overridden = backendFallback ? { ...me.overridden, backendFallback } : me.overridden;
+  }
+
+  if (reviewModel) {
+    const family = inferModelFamily(backend, model);
+    if (backend !== 'agy' || !isAgyConcreteModel(model) || model !== reviewModel.expectedModel ||
+        !family || !reviewModel.sourceFamily || family === reviewModel.sourceFamily) {
+      throw Object.assign(new Error('复核型号设置已变化，请重新确认。'), { code:'invalid-params' });
+    }
   }
 
   return {
@@ -300,4 +342,14 @@ export function prepareFork(orch, params, parentSessionId, parent) {
     throw err;
   }
   return { settings, bypass };
+}
+
+export function verificationPlan(operation, params) {
+  const { verifyCommands } = params;
+  const handoff = validateHandoffOperation({ ...params, operation });
+  if (!handoff.ok) throw Object.assign(new Error(handoff.errorCode), { code: handoff.errorCode });
+  const check = validateVerificationOperation({ operation, verifyCommands });
+  const plan = check.ok ? normalizeVerifyCommands(verifyCommands) : check;
+  if (!plan.ok) throw Object.assign(new Error(plan.errorCode), { code: plan.errorCode });
+  return plan.configured ? plan : null;
 }

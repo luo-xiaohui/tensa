@@ -1,9 +1,10 @@
+import { asExecutableCommand, resolveToolCommand } from '../base.mjs';
 import { parseSemver, meetsMinVersion } from '../../shared/semver.mjs';
 import { probeAcp, executeAcp } from './acp.mjs';
 import { execFile, spawn } from 'node:child_process';
-import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { isClaudeAuthFailure } from '../claude/index.mjs';
 import { isSubPath, pathForms, protectedHomeRoots } from '../claude/guard-policy.mjs';
@@ -14,8 +15,8 @@ import { LIMITS, getDataPaths, getPluginRoot } from '../../shared/constants.mjs'
 import { isSyntheticModelName } from '../../shared/context-window.mjs';
 import { buildSanitizedChildEnv, buildSubagentRecursionEnv } from '../../shared/env.mjs';
 import { AGY_DEFAULT_MODEL, AGY_EFFORTS, MODEL_CATALOG } from '../../shared/model-catalog.mjs';
-import { readNdjsonLines } from '../../shared/ndjson.mjs';
-import { assertRunNotAborted, isProcessGroupAlive, monitorProcessCancellation } from '../../shared/process-group.mjs';
+import { readCliOutput } from '../../shared/ndjson.mjs';
+import { assertRunNotAborted, monitorProcessCancellation, observeProcessExit } from '../../shared/process-group.mjs';
 import { SAFE_IDENT_RE, SAFE_TOKEN_RE, assertWebSearchPolicy, resolveBackendEnvPolicy, resolveBackendTimeouts, startBackendWatchdog } from '../../shared/profiles.mjs';
 import { redactText, sanitizeToolArgs, truncateHeadTail } from '../../shared/redact.mjs';
 import { statusPhaseForRunStatus } from '../../shared/status-phase.mjs';
@@ -26,7 +27,6 @@ const MODEL_CATALOG_TTL_MS = 60_000;
 // `agy models` takes about eight seconds (1.6.4) and its answer rarely changes.
 const MODELS_TIMEOUT_MS = 20_000;
 const MODELS_FRESH_MS = 10 * 60_000;
-const STDOUT_DRAIN_MS = 250;
 const RECURSIVE_TOOL = /subagent_|tensa_core|agy-subagents(?:_core)?|^tensa(?:[:/_-]|$)/i;
 const MODEL_LIST_HEADERS = new Set(['default', 'id', 'model', 'model-id', 'model_id']);
 const MCP_DENY = ['tensa', 'tensa_core', 'agy-subagents', 'agy-subagents_core', 'agy-powertools_external', 'cua-computer-use', 'kimi-cu'];
@@ -78,23 +78,13 @@ export function isAgyConcreteModel(model) {
     && !isSyntheticModelName(model);
 }
 
-export function detectAgyBin(configuredBin = '', { home = homedir(), path = process.env.PATH || '' } = {}) {
-  const candidates = [
-    configuredBin.startsWith('~/') ? join(home, configuredBin.slice(2)) : configuredBin,
-    join(home, '.local', 'bin', 'agy'),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
-    ...path.split(delimiter).filter(Boolean).map(dir => resolve(dir, 'agy'))
-  ];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    try {
-      if (!statSync(candidate).isFile()) continue;
-      accessSync(candidate, constants.X_OK);
-      return resolve(candidate);
-    } catch {}
-  }
-  return '';
+export function resolveAgyCommand(configuredBin = '', opts = {}) {
+  if (typeof configuredBin === 'object' && configuredBin) return resolveToolCommand('agy', configuredBin);
+  return resolveToolCommand('agy', { ...opts, configured: configuredBin });
+}
+
+export function detectAgyBin(configuredBin = '', opts) {
+  return resolveAgyCommand(configuredBin, opts?.home ? { env: {}, ...opts } : opts)?.command || '';
 }
 
 export function buildAgySettings({
@@ -340,6 +330,7 @@ export function createAgyStreamParser({
       usageSource, lastUsage,
       model: state.model,
       contextTokens,
+      windowSource: window?.windowSource,
       contextWindow: window?.contextWindow ?? null,
       speedTps: genSeconds > 0 ? Math.round(genTokens / genSeconds * 10) / 10 : null
     });
@@ -616,11 +607,13 @@ function terminalOutcome(result, stderr, finalText, { openTools = [], waitingToo
 }
 
 export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPluginRoot(), agyBin, acpReplayFactory, modelsWaitMs = PROBE_TIMEOUT_MS } = {}) {
-  const findBin = settings => detectAgyBin(agyBin ?? settings?.platforms?.agy?.bin ?? '');
-  const runQuery = (bin, args, settings, timeout = PROBE_TIMEOUT_MS) => execFileAsync(bin, args, {
-    cwd: homedir(), env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy')), encoding: 'utf8',
-    timeout, killSignal: 'SIGKILL', maxBuffer: 512 * 1024
-  });
+  const findBin = (settings, configured = settings?.platforms?.agy?.bin) =>
+    agyBin?.command ? asExecutableCommand(agyBin) : resolveAgyCommand(agyBin ?? configured ?? '');
+  const runQuery = ({ command, prefixArgs }, args, settings, timeout = PROBE_TIMEOUT_MS) =>
+    execFileAsync(command, [...prefixArgs, ...args], {
+      cwd: homedir(), env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy')), encoding: 'utf8',
+      timeout, killSignal: 'SIGKILL', maxBuffer: 512 * 1024
+    });
   let modelsCache, acpCache;
   let snapshot;
   let catalogStale = false;
@@ -629,21 +622,22 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
     name: 'agy',
 
     async probe(settings) {
-      const bin = findBin(settings);
+      const executable = findBin(settings);
+      const bin = executable?.command;
       if (!bin) return { available: false, error: 'Antigravity CLI binary not found.' };
       try {
-        const { stdout } = await runQuery(bin, ['--version'], settings);
+        const { stdout } = await runQuery(executable, ['--version'], settings);
         const version = stdout.trim();
         const semver = parseSemver(version);
         const capabilities = { acpProbe: meetsMinVersion(semver, '1.6.0') };
         const base = { available: true, bin, version, semver, capabilities };
         // Preserve passive probing for unversioned wrappers.
         if (!semver || !capabilities.acpProbe) return base;
-        const key = JSON.stringify([bin, version, statSync(bin).mtimeMs]);
+        const key = JSON.stringify([bin, executable.prefixArgs, version, statSync(bin).mtimeMs]);
         const ACP_PROBE_FAIL_TTL_MS = 30_000;
         if (acpCache?.key !== key || acpCache.expires <= Date.now()) {
           const entry = { key, expires: Date.now() + MODEL_CATALOG_TTL_MS, promise: null };
-          entry.promise = probeAcp(bin, undefined, settings).catch(err => {
+          entry.promise = probeAcp(executable, undefined, settings).catch(err => {
             if (acpCache === entry) entry.expires = Date.now() + ACP_PROBE_FAIL_TTL_MS;
             return { available: false, error: redactText(err.message) };
           });
@@ -669,7 +663,8 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
      */
     async getModels(settings, { force = false, wait = true } = {}) {
       if (settings?.platforms?.agy?.enabled === false) return MODEL_CATALOG.agy;
-      const bin = findBin(settings);
+      const executable = findBin(settings);
+      const bin = executable?.command;
       if (!bin) {
         modelsCache = undefined;
         catalogStale = Boolean(snapshot);
@@ -682,12 +677,13 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         const late = new Promise(resolve => { timer = setTimeout(() => resolve(known()), modelsWaitMs); });
         return Promise.race([entry.promise, late]).finally(() => clearTimeout(timer));
       };
-      if (modelsCache?.bin === bin && (!modelsCache.expiresAt || (!force && Date.now() < modelsCache.expiresAt))) {
+      const key = JSON.stringify([bin, executable.prefixArgs]);
+      if (modelsCache?.key === key && (!modelsCache.expiresAt || (!force && Date.now() < modelsCache.expiresAt))) {
         return current(modelsCache);
       }
-      const entry = { bin, expiresAt: 0 };
+      const entry = { key, expiresAt: 0 };
       entry.promise = (async () => {
-        const result = await runQuery(bin, ['models'], settings, MODELS_TIMEOUT_MS).catch(() => null);
+        const result = await runQuery(executable, ['models'], settings, MODELS_TIMEOUT_MS).catch(() => null);
         entry.expiresAt = Date.now() + MODEL_CATALOG_TTL_MS;
         const entries = parseAgyModelsOutput(result?.stdout);
         if (entries.length) {
@@ -726,9 +722,9 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
       }
       const { hardTimeoutMs, idleTimeoutMs } = resolveBackendTimeouts(settings, 'agy');
       const args = buildAgyArgs({ ...ctx, settingsFile, hardTimeoutMs });
-      const bin = Object.hasOwn(startFingerprint || {}, 'agyBin')
-        ? detectAgyBin(agyBin ?? startFingerprint.agyBin) : findBin(settings);
-      if (!bin) throw agyError('agy-not-found', 'Antigravity CLI binary not found.');
+      const executable = Object.hasOwn(startFingerprint || {}, 'agyBin')
+        ? findBin(settings, startFingerprint.agyBin ?? '') : findBin(settings);
+      if (!executable) throw agyError('agy-not-found', 'Antigravity CLI binary not found.');
       const env = buildSanitizedChildEnv(buildSubagentRecursionEnv(runId, 1),
         process.env, resolveBackendEnvPolicy(settings, 'agy'));
       const resume = ctx.isResume || ctx.turn > 1;
@@ -737,27 +733,14 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
       try {
         writeFileSync(settingsFile, JSON.stringify(policy, null, 2) + '\n', { mode: 0o400, flag: 'wx' });
         assertRunNotAborted(signal);
-        const proc = spawn(bin, args, { cwd: effectiveCwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-        proc.stdin.on('error', () => {});
-        let spawnError;
-        let didClose = false;
-        const closed = new Promise(resolveClose => {
-          proc.once('error', err => { spawnError = err; });
-          proc.once('close', () => {
-            didClose = true;
-            resolveClose();
-          });
+        const proc = spawn(executable.command, [...executable.prefixArgs, ...args], {
+          cwd: effectiveCwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe']
         });
+        proc.stdin.on('error', () => {});
         const cancellation = monitorProcessCancellation(proc, signal);
+        const exit = observeProcessExit(proc, { cancellation });
         const abort = cancellation.abort;
         let userCancelled = false;
-        let cleaningResidualGroup = false;
-        proc.once('exit', () => {
-          if (isProcessGroupAlive(proc.pid)) {
-            cleaningResidualGroup = true;
-            void abort();
-          }
-        });
         let failure;
         function stopWithError(err) {
           if (failure) return;
@@ -768,7 +751,6 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
           stopWithError(kind === 'idle' ? agyError('agy-idle-timeout', 'Antigravity CLI idle timeout.')
             : agyError('agy-timeout', 'Antigravity CLI did not exit within its run timeout.'));
         });
-        proc.stdout.on('data', watchdog.activity);
         const writes = new Set();
         function persist(write) {
           const pending = Promise.resolve().then(write).catch(stopWithError);
@@ -788,23 +770,28 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
             // Unversioned embedders rely on the original enumerable shape.
             // SettingsStore always supplies a version, including for old files.
             if (settings?.version == null) {
-              Object.defineProperties(usage, { usageSource: { enumerable: false }, lastUsage: { enumerable: false } });
+              Object.defineProperties(usage, {
+                usageSource: { enumerable: false }, lastUsage: { enumerable: false }, windowSource: { enumerable: false }
+              });
             }
             persist(() => onUsage?.(usage));
           },
           onStatusLine: (text, phase) => onStatusLine?.(text, phase)
         });
-        const finishStdout = readNdjsonLines(proc.stdout, line => {
+        const onLine = line => {
           watchdog.activity();
           if (failure || signal?.aborted) return;
           let frame;
           try { frame = JSON.parse(line); } catch { return; }
           try { parser.processMessage(frame); } catch (err) { stopWithError(err); }
-        }, stopWithError);
+        };
         let stderr = '';
-        proc.stderr.setEncoding('utf8').on('data', chunk => {
+        const onStderr = chunk => {
           watchdog.activity();
           stderr = (stderr + chunk).slice(-8192);
+        };
+        const output = readCliOutput(proc, {
+          exit, cancellation, watchdog, onLine, onStderr, onFrameError: stopWithError, flush: () => parser.finish()
         });
 
         try {
@@ -817,21 +804,13 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
             const content = !resume && systemPrompt?.trim() ? `${systemPrompt.trim()}\n\n${prompt}` : prompt;
             proc.stdin.end(JSON.stringify({ event: 'user', message: { content } }) + '\n');
           }
-          await Promise.race([closed, cancellation.finished]);
-          if (cleaningResidualGroup && !didClose) {
-            // Killing a residual group can finish before the pipes deliver the last result frame.
-            let timer;
-            const drainDeadline = new Promise(resolveDrain => { timer = setTimeout(resolveDrain, STDOUT_DRAIN_MS); });
-            await Promise.race([closed, drainDeadline]);
-            clearTimeout(timer);
-          }
-          finishStdout();
-          const finalText = parser.finish();
+          const { outcome, finalText } = await output.finished;
           await Promise.all(writes);
-          const cancelled = cancellation.requested ? await abort() : null;
-          if (cancelled?.status === 'cancel_unconfirmed') return { ...cancelled, finalText };
+          const residualDead = await exit.waitResidualCleanup();
+        const cancelled = cancellation.requested ? await abort() : null;
+          if (!residualDead || cancelled?.status === 'cancel_unconfirmed') return { status: 'cancel_unconfirmed', finalText };
           if (signal?.aborted || userCancelled) return { status: 'interrupted', finalText };
-          if (spawnError) throw spawnError;
+          if (outcome?.spawnError) throw outcome.spawnError;
           const result = failure
             ? { status: 'failed', finalText, errorCode: failure.code || 'agy-stream-error', errorMessage: redactText(failure.message) }
             : terminalOutcome(parser.state.result, stderr, finalText, {
@@ -851,7 +830,7 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
           if (cancelled.status === 'cancel_unconfirmed') err.cancelUnconfirmed = true;
           throw err;
         } finally {
-          watchdog.dispose();
+          output.dispose();
           cancellation.dispose();
           if (cancellation.requested) {
             for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) pipe.destroy();

@@ -5,13 +5,28 @@ import { redactText } from '../shared/redact.mjs';
 import { isHostNativeRunId, isHostNativeSessionId } from './host-native-subagents.mjs';
 import { SAFE_CONV_ID_RE } from './orchestrator-helpers.mjs';
 
+export const validManagedTarget = id => typeof id === 'string' && /^[^\s\p{Cc}]+$/u.test(id) && !/^(native|nativerun):/i.test(id);
 const deny = () => { throw Object.assign(new Error('Session or run is unavailable to this host.'), { code: 'host-scope-denied' }); };
+
+export const isQueueRpc = method => method === 'runs.enqueue' || method === 'runs.steer' || method.startsWith('runs.queue.');
+
+export async function checkQueueScope(db, host, params, forwarding = false) {
+  if (!['antigravity', 'agy', 'codex', 'claude', 'workbench'].includes(host)) deny();
+  const { sessionId, expectedRunId } = params || {};
+  if (!validManagedTarget(sessionId)) deny();
+  if (forwarding || host === 'workbench') return;
+  const ownerKey = ['antigravity', 'agy'].includes(host) ? '' : host;
+  if (!await db?.call?.('ownsTargets', { ownerKey, sessionId,
+    runIds: expectedRunId ? [expectedRunId] : [], requireRunInSession: true })) deny();
+}
 
 export const SCOPED_IDEMPOTENCY_KEY_SYM = Symbol.for('tensa.scopedIdempotencyKey');
 export const MCP_SCOPED_SYM = Symbol.for('tensa.mcpScoped');
 
 // Only the local UI router can inherit ownership from SQLite. Attribution is set by MCP scoping.
 export function externalRunParams({
+  ownerKey,
+  allowCrossOwnerHandoff,
   trustedUiWake,
   _fromUi,
   retryOfSessionId,
@@ -81,6 +96,11 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId, { fi
   } else if (p.idempotencyKey?.trim().length > 128) {
     deny();
   }
+  if (p.worktreeFromSessionId !== undefined || p.worktreeFromRunId !== undefined) {
+    if (method !== 'subagent_run' || !validManagedTarget(p.worktreeFromSessionId) || !validManagedTarget(p.worktreeFromRunId)
+        || !await db.call('ownsTargets', { ownerKey, sessionId: p.worktreeFromSessionId,
+          runIds: [p.worktreeFromRunId], requireRunInSession: true })) deny();
+  }
   let sessionId = '', runIds = [];
   switch (method) {
     case 'panel.read': return scopePanel(db, peer, p, p._verifiedAttribution);
@@ -94,6 +114,9 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId, { fi
       runIds = p.runIds;
       break;
     case 'subagent_read':
+      if (['verify', 'handoff'].includes(p.section) && !validManagedTarget(p.runId)) deny();
+      runIds = [p.runId];
+      break;
     case 'subagent_abort':
       runIds = [p.runId];
       break;
@@ -177,6 +200,11 @@ export async function scopePanel(db, peer, {method,params={}}, verifiedAttributi
     }
     return {method,params:scoped};
   }
+  if (method === 'runs.handoff') {
+    if (!validManagedTarget(runId)) deny();
+    if (!await db.call('ownsTargets', { ownerKey: peer.ownerKey, sessionId: '', runIds: [runId] })) deny();
+    return { method, params: { runId, offset: params.offset, limit: params.limit } };
+  }
   const peerNativeHost = peer.hostKind === 'agy' ? 'antigravity' : peer.hostKind;
   if(['sessions.detail','worktree.inspect','runs.queue.get'].includes(method)){
     if(typeof sessionId!=='string'||!sessionId||sessionId!==sessionId.trim())deny();
@@ -187,11 +215,12 @@ export async function scopePanel(db, peer, {method,params={}}, verifiedAttributi
     if(!await db.call('ownsTargets',{ownerKey:peer.ownerKey,sessionId,runIds:[]}))deny();
     return {method,params:{sessionId,offset:params.offset,limit:params.limit,expectedSnapshotHash:params.expectedSnapshotHash}};
   }
-  if(['runs.events','runs.prompt'].includes(method)){
+  if(['runs.events','runs.prompt','runs.verify'].includes(method)){
     if(typeof runId!=='string'||!runId||runId!==runId.trim())deny();
     if(runId.startsWith('nativerun:')){
-      if(!isHostNativeRunId(runId)||runId.split(':')[2]!==peerNativeHost)deny();
+      if(method==='runs.verify'||!isHostNativeRunId(runId)||runId.split(':')[2]!==peerNativeHost)deny();
     }else if(!await db.call('ownsTargets',{ownerKey:peer.ownerKey,sessionId:'',runIds:[runId]}))deny();
+    if(method==='runs.verify')return {method,params:{runId,offset:params.offset,limit:params.limit,output:params.output===true}};
     return {method,params:{runId,sinceSeq:params.sinceSeq}};
   }
   deny();
@@ -201,8 +230,12 @@ export function summarizeModels(catalog) {
   return Object.fromEntries(ACTIVE_BACKENDS.map(backend => [backend,
     (Array.isArray(catalog?.[backend]) ? catalog[backend] : [])
       .filter(model => typeof model?.id === 'string' && SAFE_IDENT_RE.test(model.id))
-      .map(({ id, efforts }) => ({ id, efforts: Array.isArray(efforts)
-        ? efforts.filter(value => typeof value === 'string' && SAFE_TOKEN_RE.test(value)) : [] }))
+      .map(({ id, efforts, supportsImages }) => ({
+        id,
+        ...(typeof supportsImages === 'boolean' ? { supportsImages } : {}),
+        efforts: Array.isArray(efforts)
+          ? efforts.filter(value => typeof value === 'string' && SAFE_TOKEN_RE.test(value)) : []
+      }))
   ]));
 }
 

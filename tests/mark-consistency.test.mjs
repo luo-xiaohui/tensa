@@ -100,8 +100,8 @@ test('createUiKit subagents SVG renders three brand-colored dots matching logo.s
     assert.match(webCss, new RegExp(`${token}:\\s*light-dark\\(${hex},`), `web styles.css defines ${token} with light-mode ${hex}`);
     assert.match(NATIVE_STYLES, new RegExp(`${token}:`), `native styles.mjs defines ${token}`);
   }
-  assert.match(webCss, /--asub-brand-agy:\s*light-dark\(#0e7490,/, 'web styles.css defines distinct teal --asub-brand-agy');
-  assert.match(NATIVE_STYLES, /--asub-brand-agy:#0e7490;/, 'native styles.mjs defines distinct teal --asub-brand-agy');
+  assert.match(webCss, /--asub-brand-agy:var\(--asub-brand-gemini\);/, 'web styles.css aliases Gemini for --asub-brand-agy');
+  assert.match(NATIVE_STYLES, /--asub-brand-agy:var\(--asub-brand-gemini\);/, 'native styles.mjs aliases Gemini for --asub-brand-agy');
 });
 
 test('brand mark is frameless in rendered SVG, logo.svg, and native/web containers', () => {

@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
+import { requiresHandoffV1 } from './handoff-contract.mjs';
+import { requiresVerificationV1, VERIFICATION_STATUSES, VERIFICATION_LIMITS, toVerificationSummary } from './verification-contract.mjs';
 import { getDataPaths, LIMITS } from './constants.mjs';
 
 const exec = promisify(execFile);
@@ -35,9 +37,33 @@ export async function activate(paths, { platform = process.platform, execFile: r
 const disconnected = message => Object.assign(new Error(message), {code:'connection-lost'});
 const queries = new Set(['panel.read','subagent_list','subagent_read','daemon_status','get_settings','get_session_detail','get_run_events','ui.snapshot']);
 
+function publicSignal(signal) {
+  return typeof signal === 'string' && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : null;
+}
+
+// Both ends of the public read protocol use this allowlist. Only text may contain command content.
+export function publicVerificationPage(page) {
+  if (!page?.found) return { found: false, section: 'verify' };
+  const { configured, agentStatus, verification, snapshot, text, nextOffset, totalChars } = page;
+  const commands = (page.commands ?? []).slice(0, VERIFICATION_LIMITS.maxCommands).map((row, index) => ({
+    index: Number.isInteger(row.index) && row.index >= 0 && row.index < VERIFICATION_LIMITS.maxCommands ? row.index : index,
+    status: VERIFICATION_STATUSES.includes(row.status) ? row.status : 'failed',
+    exitCode: Number.isSafeInteger(row.exitCode) ? row.exitCode : null,
+    signal: publicSignal(row.signal ?? row.exitSignal ?? null),
+    timedOut: row.timedOut === true || row.status === 'timed_out',
+    durationMs: Number.isSafeInteger(row.durationMs) ? row.durationMs : 0,
+    truncated: row.truncated === true, incomplete: row.incomplete === true
+  }));
+  return { found: true, configured, section: 'verify', agentStatus,
+    verification: toVerificationSummary(verification), snapshot, commands, text, nextOffset, totalChars };
+}
+
 export class DaemonUdsClient {
-  constructor(paths = getDataPaths(), { onPush, onClose } = {}) {
+  constructor(paths = getDataPaths(), { onPush, onClose, autoActivate = true, handshakeTimeoutMs = 10_000, role } = {}) {
     this.paths = paths;
+    this.autoActivate = autoActivate;
+    this.handshakeTimeoutMs = handshakeTimeoutMs;
+    this.role = role;
     this.socketPath = paths.daemonSock;
     this.onPush = onPush;
     this.onClose = onClose;
@@ -49,6 +75,8 @@ export class DaemonUdsClient {
     this.ownerEpoch = 0;
   }
 
+  connect() { return this._ensureConnected(); }
+
   async _ensureConnected() {
     if (this.closed) throw disconnected('Connection closed.');
     if (this.conn && !this.conn.sock.destroyed) return this.conn;
@@ -59,6 +87,10 @@ export class DaemonUdsClient {
   async _connectOrStart() {
     try { return await this._connect(); }
     catch (err) {
+      if (!this.autoActivate) {
+        if (['ENOENT','ECONNREFUSED'].includes(err.code)) err.code = 'daemon-unavailable';
+        throw err;
+      }
       if (this.closed || !['ENOENT','ECONNREFUSED'].includes(err.code) || !await activate(this.paths)) throw err;
     }
     let last;
@@ -93,9 +125,9 @@ export class DaemonUdsClient {
       const handshakeTimer = setTimeout(() => {
         if (!helloSettled) {
           sock.destroy();
-          failConn(new Error(`Handshake timeout connecting to tensad (${this.socketPath}).`));
+          failConn(Object.assign(new Error(`Handshake timeout connecting to tensad (${this.socketPath}).`), { code: 'daemon-unavailable' }));
         }
-      }, 10_000);
+      }, this.handshakeTimeoutMs);
       if (typeof handshakeTimer.unref === 'function') handshakeTimer.unref();
 
       const failConn = err => {
@@ -119,7 +151,7 @@ export class DaemonUdsClient {
       sock.on('error', failConn);
       sock.on('close', () => failConn(disconnected('Disconnected from tensad.')));
       sock.on('connect', () => {
-        sock.write(JSON.stringify({ type: 'hello' }) + '\n');
+        sock.write(JSON.stringify({ type: 'hello', role: this.role }) + '\n');
       });
 
       sock.on('data', chunk => {
@@ -149,10 +181,11 @@ export class DaemonUdsClient {
                 this.conn = state;
                 state.epoch = this.ownerEpoch;
                 state.role = msg.role;
+                state.capabilities = msg.capabilities ?? {};
                 resolveConn(state);
               } else {
                 sock.destroy();
-                rejectConn(new Error(`tensad rejected peer authentication: ${msg.error}`));
+                rejectConn(Object.assign(new Error(`tensad rejected peer authentication: ${msg.error}`), { code: 'peer-denied' }));
               }
             }
             continue;
@@ -207,17 +240,25 @@ export class DaemonUdsClient {
 
   async request(state, method, params = {}, { onProgress, timeout } = {}) {
     if (this.conn !== state || state.sock.destroyed) throw disconnected('Stale connection.');
+    // Check the actual connection, including a retry after an owner change.
+    if (state.capabilities?.handoffV1 !== true && requiresHandoffV1(method, params)) {
+      throw Object.assign(new Error('当前服务版本不支持交接，请更新并重启服务。'), { code: 'handoff-backend-incompatible' });
+    }
+    if (state.capabilities?.verificationV1 !== true &&
+        requiresVerificationV1(method, params)) {
+      throw Object.assign(new Error('当前服务版本不支持验证，请更新并重启服务。'), { code: 'verify-backend-incompatible' });
+    }
     const id = this.nextId++;
     const waitCap = method === 'subagent_wait' && params.waitMs == null ? 240000 : Number(params?.waitMs || 0);
     const timeoutMs = timeout || Math.max(60_000, waitCap + 30_000);
     return await new Promise((resolveCall, rejectCall) => {
-      const timer = setTimeout(() => {
+      const timer = timeout === null ? null : setTimeout(() => {
         state.pending.delete(id);
         const err = new Error(`Daemon RPC "${method}" timed out after ${timeoutMs}ms.`);
         err.code = 'rpc-timeout';
         rejectCall(err);
       }, timeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
+      timer?.unref?.();
       state.pending.set(id, { resolve: resolveCall, reject: rejectCall, timer, onProgress });
       state.sock.write(JSON.stringify({ id, method, params }) + '\n');
     });

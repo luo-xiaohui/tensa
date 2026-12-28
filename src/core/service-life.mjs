@@ -3,7 +3,7 @@ export function busy(d, { idle = false, admin = false, excludeRpc = null, exclud
   const otherRpcs = excludeRpc && d.inFlightRpcs?.has?.(excludeRpc) ? d.inFlightRpcs.size - 1 : (d.inFlightRpcs?.size || 0);
   const otherWeb = excludeWeb && d.webRequests?.has?.(excludeWeb) ? d.webRequests.size - 1 : (d.webRequests?.size || 0);
   if (!o || d.stopping || d.backupInFlight || otherRpcs > (idle || admin || excludeRpc ? 0 : 1)
-    || otherWeb > 0 || d.eventBus?.waits?.size || d.hosts?.pending?.size || o.admission?.pending) return true;
+    || otherWeb > 0 || (d.eventBus?.activeBlockingWaitCount?.() ?? d.eventBus?.waits?.size) || d.hosts?.pending?.size || o.admission?.pending) return true;
   if (d.macAgentHost?.hasBlockingWork?.()) return true;
   if (o.quotaGuard?.isProbing?.()) return true;
   if (Object.values(o.backends || {}).some(backend => backend?.hasPendingWork?.())) return true;

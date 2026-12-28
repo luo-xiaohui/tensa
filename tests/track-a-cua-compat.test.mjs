@@ -445,6 +445,7 @@ test('backend shares the report, resets window/cursor after daemon change and re
   d.callCua = f.callCua;
   const create = hooks => createGeminiDesktopBackend({
     driver: d, paths: getDataPaths(root), adminClient: { health: async () => ({ ok: true }) },
+    isScreenLocked: async () => false,
     probeServices: {
       desktopVersion: async () => '1', verifyHelper: () => ({ ok: false, reason: 'fixture' }),
       guardOptions: { launcherAppPath: root, aiTzFile: join(root, 'tz'), exec: async () => '' },

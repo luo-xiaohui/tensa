@@ -533,12 +533,12 @@ test('P1-3: Web styles.css aliases --asub-brand-agy to var(--asub-brand-gemini) 
   }
   assert.equal(
     decls.get('--asub-brand-agy'),
-    'light-dark(#0e7490,#22d3ee)',
-    'Web styles.css --asub-brand-agy defines distinct teal brand color matching Native styles.mjs'
+    'var(--asub-brand-gemini)',
+    'Web styles.css --asub-brand-agy defines Gemini alias matching Native styles.mjs'
   );
   assert.ok(
-    NATIVE_STYLES.includes('--asub-brand-agy:#0e7490;'),
-    'Native styles.mjs defines matching distinct teal brand color for agy'
+    NATIVE_STYLES.includes('--asub-brand-agy:var(--asub-brand-gemini);'),
+    'Native styles.mjs defines matching Gemini alias for agy'
   );
 });
 

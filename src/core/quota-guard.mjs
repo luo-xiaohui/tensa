@@ -425,11 +425,11 @@ export function normalizeRateLimits(raw, { source = '', nowMs = Date.now(), loca
     const percent = w?.usedPercent ?? w?.used_percent;
     if (!Number.isFinite(percent)) continue;
     const usedPercent = Math.min(100, Math.max(0, percent));
-    const minutes = w.windowDurationMins ?? w.window_minutes;
-    const windowMinutes = Number.isFinite(minutes) && minutes > 0 ? minutes : id === 'primary' ? 300 : 10080;
-    const label = windowMinutes < 60 ? `${Math.round(windowMinutes)}m`
-      : windowMinutes <= 360 ? `${Math.round(windowMinutes / 60)}h`
-      : windowMinutes >= 1440 ? `${Math.round(windowMinutes / 1440)}d` : `${Math.round(windowMinutes)}m`;
+    const minutes = w.windowDurationMins ?? w.window_minutes ?? w.windowMinutes;
+    const windowMinutes = Number.isFinite(minutes) && minutes > 0 ? minutes : null;
+    const label = !windowMinutes ? ''
+      : windowMinutes % 1440 === 0 ? `${windowMinutes / 1440}d`
+      : windowMinutes % 60 === 0 ? `${windowMinutes / 60}h` : `${windowMinutes}m`;
     const reset = w.resetsAt ?? w.resets_at;
     const resetAtMs = validTime(reset) ? (reset < 1e12 ? reset * 1000 : reset) : null;
     windows.push({ id, label, usedPercent, remainingPercent: Math.max(0, Math.round((100 - usedPercent) * 10) / 10),
@@ -874,6 +874,7 @@ export class QuotaGuard {
     if (this._isUnknownAccount(backend, accountVerified)) {
       const existing = this.unknownCooldowns.get(backend);
       if (preserveExact(existing)) {
+        existing.temporaryId = randomUUID();
         existing.hitAt = nowMs;
         if (runId) existing.lastRunId = runId;
         if (sessionId) existing.lastSessionId = sessionId;
@@ -892,7 +893,7 @@ export class QuotaGuard {
         lastSessionId: sessionId || '',
         accountFp: '',
         accountVerified: false,
-        temporary: true
+        temporary: true, temporaryId: randomUUID()
       };
       this.unknownCooldowns.set(backend, tempRecord);
       this._changed({ persist: false });
@@ -970,6 +971,13 @@ export class QuotaGuard {
     return this.clearIfAtMost(backend, rec.hitAt, rec.lastRunId);
   }
 
+  clearTemporaryIfCurrent(backend, temporaryId) {
+    if (!temporaryId || this.getActive(backend)?.temporaryId !== temporaryId) return false;
+    this.unknownCooldowns.delete(backend);
+    this._changed({ persist: false });
+    return true;
+  }
+
   // A retry authorizes one exact cooldown, never an earlier hit restored from the shelf.
   canBypass(backend, hitAt, lastRunId = '', nowMs = Date.now(), accountFp = this.currentAccountFp(backend)) {
     const rec = this.cooldowns.get(backend);
@@ -1044,7 +1052,7 @@ export class QuotaGuard {
       hitAt: rec.hitAt,
       lastRunId: rec.lastRunId,
       lastSessionId: rec.lastSessionId,
-      ...(rec.temporary ? { temporary: true } : {}),
+      ...(rec.temporary ? { temporary: true, temporaryId: rec.temporaryId } : {}),
       remindAtMs: rec.remindAtMs || null,
       reminderScheduled: Boolean(rec.remindAtMs && rec.remindAtMs > nowMs),
       remainingMs: Math.max(0, rec.resetAtMs - nowMs),

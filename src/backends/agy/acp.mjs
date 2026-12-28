@@ -1,3 +1,4 @@
+import { asExecutableCommand } from '../base.mjs';
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { buildSanitizedChildEnv } from '../../shared/env.mjs';
@@ -28,7 +29,8 @@ function capabilities(result) {
 
 // The only real ACP child path. No session or prompt request can reach this process.
 export async function probeAcp(bin, timeoutMs = 3000, settings) {
-  const proc = spawn(bin, ['acp', '--stdio', '--disable-telemetry', '--log-file=/dev/null',
+  const { command, prefixArgs } = asExecutableCommand(bin);
+  const proc = spawn(command, [...prefixArgs, 'acp', '--stdio', '--disable-telemetry', '--log-file=/dev/null',
     '--include-default-customizations=false', '--sandbox'], {
     env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy')),
     cwd: homedir(), stdio: 'pipe', detached: true
@@ -191,9 +193,10 @@ export async function executeAcp(ctx, replayFactory, policy) {
         cacheReadTokens: u.cachedReadTokens ?? u.cacheReadTokens ?? 0,
         cacheCreateTokens: u.cachedWriteTokens ?? u.cacheCreateTokens ?? 0
       });
+      const window = ctx.modelWindows?.resolve('agy', model);
       await ctx.onUsage?.({ model, ...counters(usage), usageSource: 'reported',
         lastUsage: usage.lastUsage ? counters(usage.lastUsage) : null,
-        contextWindow: ctx.modelWindows?.resolve('agy', model)?.contextWindow });
+        contextWindow: window?.contextWindow, windowSource: window?.windowSource });
     }
     if (cancelled || result.stopReason === 'cancelled') {
       emitCancelCleanup();

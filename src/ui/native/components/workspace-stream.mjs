@@ -1,5 +1,5 @@
 import { geminiStatusText } from '../gemini-display.mjs';
-import { isRunningStatus, resolveApprovalStatus } from '../shared.mjs';
+import { computeContextPercentages, STATUS_META, isRunningStatus, resolveApprovalStatus } from '../shared.mjs';
 import { getCachedRunSegments } from './workspace-helpers.mjs';
 
 export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, maybeEventsGeneration = null) {
@@ -14,6 +14,22 @@ export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, m
     eventsGeneration = isPositional ? maybeEventsGeneration : null
   } = isPositional ? {} : (input || {});
   const liveStatus = currentEvents.find(e => e.itemId === 'status_line')?.payload;
+  const livePhase = liveStatus?.phase || summaryRow?.latestStatusPhase || latestRun?.statusPhase || session?.latestStatusPhase || '';
+  const liveUsage = isRunning ? currentEvents.find(e => e.itemId === 'usage_summary')?.payload : null;
+  if (livePhase === 'compacting') {
+    // The list may already point at a new turn while detail still ends with the previous one.
+    const sameRun = !summaryRow?.latestRunId || summaryRow.latestRunId === latestRun?.runId;
+    const status = [summaryRow?.latestRunStatus || summaryRow?.status, sameRun && latestRun?.status,
+      !summaryRow && (session?.latestRunStatus || session?.status)].find(value => value && !isRunningStatus(value));
+    if (!isRunning || status) {
+      return { showLiveBanner: false, isPaused: false, isWaitingApprovalLive: false,
+        liveStatusLine: STATUS_META[status]?.label || '', liveUsage: null };
+    }
+    return {
+      showLiveBanner: true, liveTone: undefined, isPaused: false, isWaitingApprovalLive: false, isCompacting: true,
+      liveStatusLine: '正在整理上下文…', liveUsage
+    };
+  }
   const rawLiveStatusLine = String(liveStatus?.text || summaryRow?.latestStatusLine || latestRun?.statusLine || session?.latestStatusLine || '');
   const approval = resolveApprovalStatus({
     backend: session?.backend, running: isRunning, liveStatus, summaryRow, session, rawLine: rawLiveStatusLine
@@ -36,7 +52,6 @@ export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, m
       eventsGeneration
     }).some(seg => seg.type === 'activity_trace' && seg.isRunning)
   );
-  const livePhase = String(liveStatus?.phase || summaryRow?.latestStatusPhase || session?.latestStatusPhase || '');
   const isDiagnosticPhase = /^(?:retrying|input_required|auth_required|cancel_unconfirmed|cancelling|waiting_approval|error|warning)$/.test(livePhase);
   const isDiagnosticLiveStatus = /(?:权限拦截|重试|待核实|停止自动|等待补充|失败|异常|错误|拒绝|报错|警告|无法读取|已隐藏|已锁定|补交|未确认|未能确认|校验|超时|中断|阻断|denied|error|fail|timeout|locked)/i.test(
     `${rawLiveStatusLine} ${liveStatusLine}`
@@ -50,7 +65,6 @@ export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, m
     || liveTone === 'warn'
     || liveTone === 'err'
   );
-  const liveUsage = isRunning ? currentEvents.find(e => e.itemId === 'usage_summary')?.payload : null;
   return { showLiveBanner, liveTone, isPaused, isWaitingApprovalLive, liveStatusLine, liveUsage };
 }
 
@@ -221,11 +235,41 @@ export function useWorkspaceQuotes(R, {
   return quoteDiffLine;
 }
 
+function validCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+// A speed-only event says nothing about context. Zero usage and an explicit
+// null trigger, on the other hand, replace the previous snapshot.
+function contextSnapshot(usage, fallback = {}) {
+  if (!usage) return fallback;
+  // Missing fields are deltas. Explicit null clears only the reported field.
+  const usedTokens = usage.contextTokens === undefined ? usage.usedTokens : usage.contextTokens;
+  const maxTokens = usage.contextWindow === undefined ? usage.maxTokens : usage.contextWindow;
+  const hasTokens = usedTokens !== undefined;
+  const hasWindow = maxTokens !== undefined;
+  const compactSource = usage.compactSource || fallback.compactSource;
+  const compactEnabled = usage.compactEnabled ?? (usage.compactWindow > 0 ? true : fallback.compactEnabled);
+  const cleared = usage.compactSource === 'none' && usage.compactWindow == null;
+  const limit = usage.compactWindow === undefined ? fallback.compactWindow : usage.compactWindow;
+  return {
+    usedTokens: hasTokens ? usedTokens : fallback.usedTokens,
+    usedPercent: hasTokens || hasWindow ? usage.usedPercent : usage.usedPercent ?? fallback.usedPercent,
+    maxTokens: hasWindow ? maxTokens : fallback.maxTokens,
+    windowSource: hasWindow ? (maxTokens > 0 ? usage.windowSource : undefined) : fallback.windowSource,
+    compactSource, compactEnabled,
+    compactWindow: cleared || compactSource === 'disabled' || compactEnabled === false ? null : limit
+  };
+}
+
 export function useUsageSummary(R, { runs, liveUsage, session, summaryRow }) {
   // Aggregate telemetry across turns (matching exact DB normalizeUsageRow field names)
   return R.useMemo(() => {
     let inputTokens = 0, cacheRead = 0, cacheCreate = 0, outputTokens = 0, costUsd = 0, totalMs = 0, completedMs = 0;
-    let latestTps = 0, cwUsed = 0, cwMax = 0, cwCompact = 0, compactSource = '', activeRunStartedAt = 0;
+    let latestTps = 0, activeRunStartedAt = 0;
+    let contextRun;
+    const latestRun = runs.at(-1);
+    const ahead = summaryRow?.latestRunId && latestRun?.runId && summaryRow.latestRunId !== latestRun.runId;
     for (const r of runs) {
       const u = r.usage;
       if (u) {
@@ -235,12 +279,11 @@ export function useUsageSummary(R, { runs, liveUsage, session, summaryRow }) {
         outputTokens += Number(u.outputTokens || 0);
         costUsd += Number(u.costUsd || 0);
         if (Number(u.speedTps) > 0) latestTps = Number(u.speedTps);
-        if (Number(u.contextTokens) > 0) cwUsed = Number(u.contextTokens);
-        if (Number(u.contextWindow) > 0) cwMax = Number(u.contextWindow);
-        if (Number(u.compactWindow) > 0) cwCompact = Number(u.compactWindow);
-        if (u.compactSource && u.compactSource !== 'none') compactSource = u.compactSource;
+        if (u.contextCleared || u.contextTokens != null || u.usedTokens != null || u.contextWindow != null || u.maxTokens != null
+            || u.compactSource === 'disabled' || u.compactWindow != null || u.compactEnabled === false) {
+          contextRun = r;
+        }
       }
-      if (!compactSource && r.compactSource && r.compactSource !== 'none') compactSource = r.compactSource;
       const startedAt = r.startedAt || r.createdAt;
       if (isRunningStatus(r.status) && startedAt) {
         activeRunStartedAt = startedAt;
@@ -255,28 +298,36 @@ export function useUsageSummary(R, { runs, liveUsage, session, summaryRow }) {
         }
       }
     }
-    // Fall back to summaryRow.contextWindow while detail is still loading
-    if (!cwUsed && summaryRow?.contextWindow?.usedTokens) cwUsed = Number(summaryRow.contextWindow.usedTokens);
-    if (!cwMax && summaryRow?.contextWindow?.maxTokens) cwMax = Number(summaryRow.contextWindow.maxTokens);
-    if (!cwCompact && summaryRow?.contextWindow?.compactWindow) cwCompact = Number(summaryRow.contextWindow.compactWindow);
-    if (!compactSource && summaryRow?.contextWindow?.compactSource && summaryRow.contextWindow.compactSource !== 'none') {
-      compactSource = summaryRow.contextWindow.compactSource;
-    }
+    const detail = session?.contextWindow;
+    const list = summaryRow?.contextWindow;
+    // Stored turns are independent snapshots. Only patch a live sample onto its own turn.
+    const contextModel = contextRun?.model || contextRun?.usage?.model;
+    const model = latestRun?.model || liveUsage?.model || latestRun?.usage?.model;
+    const changedModel = contextModel && model && contextModel !== model;
+    const newSample = liveUsage && (liveUsage.contextTokens !== undefined || liveUsage.usedTokens !== undefined
+      || liveUsage.contextWindow !== undefined || liveUsage.maxTokens !== undefined);
+    const priorTurn = contextRun && contextRun !== latestRun;
+    let snapshot = ahead || !contextRun ? contextSnapshot(list ?? detail) : contextSnapshot(contextRun.usage);
+    if (!ahead && (changedModel || (priorTurn && newSample))) snapshot = {};
+    const cw = contextSnapshot(liveUsage, snapshot);
+    const cwUsed = cw.usedTokens ?? null;
+    const cwMax = Number(cw.maxTokens) || 0;
+    const cwCompact = Number(cw.compactWindow) || 0;
+    const compactSource = cw.compactSource || '';
+    // Session totals already deduplicate UUIDs replayed across turns.
+    const totals = [detail?.compactCount, list?.compactCount, liveUsage?.compactCount].filter(validCount);
+    const compactCount = totals.length ? Math.max(...totals)
+      : runs.reduce((sum, run) => sum + (validCount(run.compactCount) ? run.compactCount : 0), 0);
     if (!latestTps && Number(summaryRow?.speedTps) > 0) latestTps = Number(summaryRow.speedTps);
 
     const hasLiveSpeed = liveUsage && Object.hasOwn(liveUsage, 'speedTps');
     if (hasLiveSpeed) latestTps = Number(liveUsage.speedTps) || 0;
-    if (liveUsage?.contextTokens != null) cwUsed = Number(liveUsage.contextTokens);
-    if (liveUsage?.contextWindow != null) cwMax = Number(liveUsage.contextWindow);
-    if (liveUsage?.compactWindow != null) cwCompact = Number(liveUsage.compactWindow);
-    if (liveUsage?.compactSource && liveUsage.compactSource !== 'none') compactSource = liveUsage.compactSource;
 
     const totalIn = inputTokens + cacheRead + cacheCreate;
     const cachePct = totalIn > 0
       ? (cacheRead / totalIn) * 100
       : (session?.cacheHitRatio != null ? session.cacheHitRatio * 100 : null);
-    const effMax = cwCompact > 0 && cwMax > 0 ? Math.min(cwCompact, cwMax) : (cwMax || cwCompact);
-    const cwPct = effMax > 0 && (cwUsed > 0 || liveUsage?.contextTokens === 0) ? Math.min(100, (cwUsed / effMax) * 100) : null;
+    const { effMax, tickPct, warningPct, cwPct } = computeContextPercentages(cw);
     const avgTps = !hasLiveSpeed && !latestTps && outputTokens > 0 && totalMs >= 500
       ? outputTokens / (totalMs / 1000)
       : 0;
@@ -291,6 +342,8 @@ export function useUsageSummary(R, { runs, liveUsage, session, summaryRow }) {
       completedMs,
       activeRunStartedAt,
       compactSource,
+      windowSource: cw.windowSource,
+      compactEnabled: cw.compactEnabled,
       latestTps,
       avgTps,
       effectiveTps: latestTps || avgTps,
@@ -298,8 +351,11 @@ export function useUsageSummary(R, { runs, liveUsage, session, summaryRow }) {
       cwUsed,
       cwMax,
       cwCompact,
+      compactCount,
+      tickPct,
+      warningPct,
       effMax,
       cwPct
     };
-  }, [runs, liveUsage, session?.cacheHitRatio, summaryRow?.contextWindow, summaryRow?.speedTps]);
+  }, [runs, liveUsage, session?.cacheHitRatio, session?.contextWindow, summaryRow?.contextWindow, summaryRow?.latestRunId, summaryRow?.speedTps]);
 }

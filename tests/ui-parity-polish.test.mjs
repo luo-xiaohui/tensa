@@ -157,7 +157,7 @@ test('Composer permission popover deduplicates startup lock message on Codex row
   const UI = createUiKit({ React: h.R });
   const Widgets = createSharedWidgets(UI);
   const session = {
-    sessionId: 'codex-1',
+    sessionId: 'codex-1', backendSessionId: 'native',
     conversationId: 'conv-1',
     backend: 'codex',
     title: 'Codex Session',

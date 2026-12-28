@@ -1,3 +1,4 @@
+import { localTransport } from './m3-local-transport.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync,readFileSync,rmSync } from 'node:fs';
@@ -15,12 +16,13 @@ test('first SSE ready does not invalidate initial detail calls, next ready reval
 });
 
 test('web workbench uses v7 views on owner and proxy and requires authentication even for snapshots',async t=>{
+  const {start,fetch}=localTransport(t);
   const dataDir=mkdtempSync(join(tmpdir(),'v7-'));
   const opts={allowTestPeers:true,dataDir,uiToken:'test-ui'};
   const d=new SubagentsDaemon(opts),s=new SubagentsDaemon(opts);
   t.after(async()=>{await s.stop();await d.stop();rmSync(dataDir,{force:true,recursive:true});});
   for(const proc of [d,s]){
-    await proc.start();
+    await start(proc);
     const base='http://127.0.0.1:'+proc.boundPort;
     const request=token=>fetch(base+'/api/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Sidecar-Token':token},body:JSON.stringify({method:'sessions.list'})});
     assert.equal((await request('wrong')).status,401);
@@ -90,10 +92,11 @@ test('panel settings projection contains only display fields, no raw configurati
 });
 
 test('native folder chooser is restricted to a local console session and serialized; cancel returns empty',async t=>{
+  const {start,fetch}=localTransport(t);
   const dataDir=mkdtempSync(join(tmpdir(),'picker-'));
   const d=new SubagentsDaemon({dataDir,allowTestPeers:true,standalone:true,uiToken:'sidecar'});
   t.after(async()=>{await d.stop();rmSync(dataDir,{recursive:true,force:true});});
-  await d.start();
+  await start(d);
   let finish,started;
   const opened=new Promise(resolve=>{started=resolve;});
   d._pickDirectory=()=>new Promise(resolve=>{finish=resolve;started();});

@@ -261,7 +261,7 @@ test('Web styles & history.css remove zoom:0.9 and attr(data-short) hack, add br
 
   assert.doesNotMatch(stylesCss, /zoom\s*:\s*0\.9/, 'web/styles.css must not use zoom: 0.9');
   assert.doesNotMatch(stylesCss, /calc\(\s*100dvh\s*\/\s*0\.9\s*\)/, 'web/styles.css must not use calc(100dvh / 0.9)');
-  assert.match(stylesCss, /--asub-brand-agy\s*:\s*light-dark\(/, '--asub-brand-agy must have its own distinct brand color');
+  assert.match(stylesCss, /--asub-brand-agy:var\(--asub-brand-gemini\)/, '--asub-brand-agy must follow Gemini in both themes');
   assert.match(stylesCss, /--asub-ctx-warn\s*:/, 'web/styles.css must define --asub-ctx-warn');
   assert.match(stylesCss, /:focus-visible/, 'web/styles.css must define :focus-visible styles');
   assert.match(stylesCss, /list-style\s*:\s*none/, 'custom <details> summary must hide native marker');

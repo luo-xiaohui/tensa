@@ -1,6 +1,5 @@
-import { effortLabel } from '../../../shared/model-catalog.mjs';
 import {
-  BACKEND_FULL_LABEL, BACKEND_LABEL, STATUS_META, fmtCompactNum, fmtPct, formatModelLabel, getEffectiveStatus, isRunningStatus, statusTone
+  BACKEND_FULL_LABEL, BACKEND_LABEL, STATUS_META, fmtCompactNum, fmtPct, getEffectiveStatus, isRunningStatus, statusTone
 } from '../shared.mjs';
 import { buildRunDiagnostics, CONFIRM_WINDOW_MS, describeSessionOrigin } from './workspace-helpers.mjs';
 import { ownedWorktreeState } from './worktree-inspector.mjs';
@@ -53,24 +52,26 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
   function getSessionLabels({ session, summaryRow, effectiveStatus }) {
     const headOrigin = session ? describeSessionOrigin({ hostKind: summaryRow?.hostKind || session.hostKind, backend: session.backend }) : null;
     const titleText = session?.title || session?.role || (session ? `${BACKEND_LABEL[session.backend] || session.backend}` : 'Tensa 工作台');
-    const sessionModelLabel = formatModelLabel(session?.backend, session?.model);
     const stMeta = STATUS_META[effectiveStatus] || { label: effectiveStatus };
-    return { headOrigin, titleText, sessionModelLabel, stMeta };
+    return { headOrigin, titleText, stMeta };
   }
 
   function prepareHeader({
     panel,
     view, scroll, effectiveStatus, resumeCwd, usageSummary, copyText, copiedKey,
-    labels: { headOrigin, titleText, sessionModelLabel, stMeta },
+    labels: { headOrigin, titleText, stMeta },
     nativeTab, onClose, onToggleFullscreen, onSelectionChange, selectSession, loadDetailSafe,
     menu: { moreRef, moreBtnRef, moreOpen, setMoreOpen, moreArchiveArmed, setMoreArchiveArmed, dockedSwitchSessions },
     worktree: { hasWorktree, wtView, setWtView, wtStatus, wtOwner, wtLanding, renderWorktreeButton },
     diagnostics: { diagOpen, setDiagOpen, diagTick },
-    fork: { forkDisabledReason, forkArmed, composeWithQuotes, draft, handleFork },
+    fork: { forkDisabledReason, forkArmed, handleFork },
     archive: { archived, archiving, archiveArmed, archiveKey, isCancelUnconfirmed, setArmedAction, handleArchiveToggle }
   }) {
     const { session, latestRun, selectedId, isDocked, isReadOnlyNative, isRunning, sending } = view;
     const { stickRef, setStickToBottom, setUnseenCount } = scroll;
+
+    const cleanupLabel = archiving ? (archived ? '恢复会话中…' : '清理中…')
+      : archived ? '恢复会话' : archiveArmed ? '再次点击确认清理' : '清理会话';
 
     const dockedMoreMenu = (isDocked || panel) && selectedId && h('div', { ref: moreRef, className: 'asub-more-wrap' },
       h('button', {
@@ -100,8 +101,10 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
             setMoreOpen(false);
           }
         },
-          h('span', { className: 'asub-more-item-label' }, wtView ? '返回对话流' : wtOwner ? '看改动' : '审阅 Worktree'),
-          h('span', { className: 'asub-more-item-sub' }, wtOwner
+          h('span', { className: 'asub-more-item-label' }, wtView ? '返回对话流' : wtOwner ? '看改动' : '审阅独立工作区'),
+          h('span', { className: 'asub-more-item-sub' }, session?.readonlyReview
+            ? (isRunning ? '只读复核中' : '只读复核完成，可清理临时副本')
+            : wtOwner
             ? ownedWorktreeState({ owner: wtOwner, status: wtStatus, landing: wtLanding, files: session?.worktreeReview?.files,
               current: Boolean(wtLanding), running: isRunning }).label
             : wtStatus === 'active' ? '待审阅' : wtStatus === 'applied' ? '已应用' : wtStatus === 'merged' ? '已合并' : wtStatus)
@@ -124,12 +127,11 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
           disabled: sending || Boolean(forkDisabledReason),
           title: forkDisabledReason || '复制当前上下文开一个新会话，原会话不受影响',
           onClick: async () => {
-            const wasArmed = forkArmed || Boolean(composeWithQuotes(draft));
+            setMoreOpen(false);
             await handleFork();
-            if (wasArmed) setMoreOpen(false);
           }
         },
-          h('span', { className: 'asub-more-item-label' }, forkArmed ? '再次点击确认分支' : '分支（Fork）'),
+          h('span', { className: 'asub-more-item-label' }, forkArmed ? '再次点击确认分叉' : '分叉'),
           forkDisabledReason && h('span', { className: 'asub-more-item-sub' }, forkDisabledReason)
         ),
         !adapter?.embedded && !isRunning && h('button', {
@@ -152,10 +154,10 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
         },
           h('span', { className: 'asub-more-item-label' },
             archiving
-              ? (archived ? '取消归档中…' : '归档中…')
+              ? (archived ? '恢复会话中…' : '清理中…')
               : moreArchiveArmed
-                ? (archived ? '再次点击确认取消归档' : '再次点击确认归档')
-                : (archived ? '取消归档' : '归档会话')
+                ? (archived ? '再次点击确认恢复会话' : '再次点击确认清理')
+                : (archived ? '恢复会话' : '清理会话')
           )
         ),
         panel?.actions.map(({ id, label, onClick }) => h('button', {
@@ -271,20 +273,20 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
                 disabled: sending || Boolean(forkDisabledReason),
                 className: 'asub-confirm-action',
                 'data-armed': forkArmed ? 'true' : undefined,
-                title: forkDisabledReason || (forkArmed ? '再次点击沿用上下文分支' : '复制当前上下文开一个新会话，原会话不受影响'),
-                'aria-label': forkArmed ? '再次点击沿用上下文分支' : '分支',
+                title: forkDisabledReason || (forkArmed ? '再次点击沿用上下文分叉' : '复制当前上下文开一个新会话，原会话不受影响'),
+                'aria-label': forkArmed ? '再次点击沿用上下文分叉' : '分叉',
                 onClick: () => { void handleFork(); }
               }, h(UI.Icon, { name: 'fork_right', size: 14 }), h('span', { className: 'asub-fork-label' },
-                h('span', { className: 'is-full' }, forkArmed ? '再次点击沿用上下文分支' : '分支'),
-                forkArmed && h('span', { className: 'is-short' }, '确认分支'))),
+                h('span', { className: 'is-full' }, forkArmed ? '再次点击沿用上下文分叉' : '分叉'),
+                forkArmed && h('span', { className: 'is-short' }, '确认分叉'))),
               !adapter?.embedded && !isRunning && h(UI.Button, {
                 variant: 'ghost',
                 size: 'icon',
                 className: 'asub-confirm-action',
                 'data-armed': archiveArmed ? 'true' : undefined,
                 disabled: Boolean(archiving),
-                title: archiving ? (archived ? '取消归档中…' : '归档中…') : archived ? '取消归档' : archiveArmed ? '再次点击确认归档' : '归档会话',
-                'aria-label': archiving ? (archived ? '取消归档中…' : '归档中…') : archived ? '取消归档' : archiveArmed ? '再次点击确认归档' : '归档会话',
+                title: cleanupLabel,
+                'aria-label': cleanupLabel,
                 onClick: () => {
                   if (archiving) return;
                   if (isCancelUnconfirmed && !archived && !archiveArmed) {
@@ -313,25 +315,6 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
     const renderSummary = () => h('div', { className: 'asub-ws-summary' },
       h('div', { className: 'asub-ws-ident' },
         ...[
-          // Web header already shows 来源 → 执行端; don't repeat the backend here.
-          adapter?.web && headOrigin ? null : Widgets.BackendChip
-            ? h(Widgets.BackendChip, {
-                key: 'backend',
-                backend: session.backend,
-                title: BACKEND_FULL_LABEL[session.backend] || session.backend
-              })
-            : h('span', {
-                key: 'backend',
-                className: 'asub-backend-chip',
-                'data-backend': session.backend,
-                title: BACKEND_FULL_LABEL[session.backend] || session.backend
-              }, BACKEND_LABEL[session.backend] || session.backend),
-          sessionModelLabel && h('span', { key: 'model', className: 'asub-model-pill', title: sessionModelLabel }, h('span', { className: 'asub-model-pill-txt' }, sessionModelLabel)),
-          (latestRun?.effort || session.effort) && h('span', {
-            key: 'effort',
-            className: 'asub-chip asub-effort-chip',
-            title: `推理档位：${effortLabel(latestRun?.effort || session.effort)}`
-          }, effortLabel(latestRun?.effort || session.effort)),
           resumeCwd && h('span', { key: 'cwd', className: 'asub-chip asub-cwd-chip', title: resumeCwd }, resumeCwd.split(/[\\/]+/).filter(Boolean).at(-1) || resumeCwd),
           (() => {
             const forkedFromId = session?.forkedFromSessionId || session?.startFingerprint?.forkedFrom || '';
@@ -411,7 +394,7 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
           h('div', { className: 'asub-diag-item' }, h('span', { className: 'asub-diag-k' }, '最近事件间隔'), h('span', { className: 'asub-diag-v' }, diag.idleLabel)),
           h('div', { className: 'asub-diag-item' }, h('span', { className: 'asub-diag-k' }, '联网检索'), h('span', { className: 'asub-diag-v' }, diag.allowWebSearch)),
           h('div', { className: 'asub-diag-item' }, h('span', { className: 'asub-diag-k' }, '缓存命中来源'), h('span', { className: 'asub-diag-v' }, diag.cacheProvenance)),
-          h('div', { className: 'asub-diag-item' }, h('span', { className: 'asub-diag-k' }, '隔离槽位状态'), h('span', { className: 'asub-diag-v', 'data-tone': diag.holdingIsolatedSlot ? 'warn' : undefined }, diag.holdingIsolatedSlot ? '已占用隔离槽位（需手动归档）' : '正常'))
+          h('div', { className: 'asub-diag-item' }, h('span', { className: 'asub-diag-k' }, '并发名额状态'), h('span', { className: 'asub-diag-v', 'data-tone': diag.holdingIsolatedSlot ? 'warn' : undefined }, diag.holdingIsolatedSlot ? '正占用并发名额（需手动清理）' : '正常'))
         )
       );
     })();

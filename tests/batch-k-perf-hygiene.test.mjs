@@ -365,8 +365,8 @@ test('GC shares a four-batch budget, yields to locks and never exposes partial o
     assert.deepEqual(db.prepare(`SELECT run_id FROM ${table} ORDER BY run_id`).all().map(row => row.run_id), ['live', 'pending']);
   }
   const finalText = 'z'.repeat(80_000);
-  await client.call('finalizeRun', { runId: 'old', sessionId: 'session', status: 'completed', finalText });
-  const restored = await client.call('readRunSection', { runId: 'old', section: 'output', offset: 79_990 });
+  await client.call('finalizeRun', { runId: 'live', sessionId: 'session', status: 'completed', finalText });
+  const restored = await client.call('readRunSection', { runId: 'live', section: 'output', offset: 79_990 });
   assert.equal(restored.text, 'z'.repeat(10));
   assert.equal(restored.totalChars, finalText.length);
 });

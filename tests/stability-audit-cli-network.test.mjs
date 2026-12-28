@@ -73,8 +73,10 @@ test('URL authority, signed queries and short Basic values are safe in shared an
 
 function manifest(version) {
   return { schemaVersion: 1, epoch: 1, version, buildId: 'deadbeef', assets: {
-    signed: { file: 'a', url: 'https://github.com/a?part=1&X-Amz-Signature=privateValue' },
-    plain: { file: 'b', url: 'https://github.com/b?keep=ok' }
+    'darwin-arm64': { file: `tensa-v${version}-darwin-arm64.tar.gz`, sha256: 'a'.repeat(64), size: 1024,
+      url: `https://github.com/tensa-v${version}-darwin-arm64.tar.gz?part=1&X-Amz-Signature=privateValue` },
+    'darwin-x64': { file: `tensa-v${version}-darwin-x64.tar.gz`, sha256: 'a'.repeat(64), size: 1024,
+      url: `https://github.com/tensa-v${version}-darwin-x64.tar.gz?keep=ok` }
   } };
 }
 
@@ -89,12 +91,12 @@ test('automatic and manual requests coalesce by priority and late automatic resu
   const again = svc.check({ now: 201 });
   assert.equal(requests.length, 2);
   const fresh = manifest('2.0.0');
-  assert.equal(validateUpdateManifest(fresh).assets.signed.url, fresh.assets.signed.url);
+  assert.equal(validateUpdateManifest(fresh).assets['darwin-arm64'].url, fresh.assets['darwin-arm64'].url);
   requests[1](Response.json(fresh, { headers: { etag: 'new' } }));
   const result = await manual;
   assert.deepEqual(await again, result);
-  assert.equal(result.latest.assets.signed.url, 'https://github.com/a');
-  assert.equal(result.latest.assets.plain.url, fresh.assets.plain.url);
+  assert.equal(result.latest.assets['darwin-arm64'].url, 'https://github.com/tensa-v2.0.0-darwin-arm64.tar.gz');
+  assert.equal(result.latest.assets['darwin-x64'].url, fresh.assets['darwin-x64'].url);
   requests[0](Response.json(manifest('1.0.0'), { headers: { etag: 'old' } }));
   await Promise.all([auto, duplicate]);
   const saved = readFileSync(cachePath, 'utf8');

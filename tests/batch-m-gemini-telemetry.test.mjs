@@ -48,6 +48,7 @@ function fixture(context, options = {}) {
     return { state: 'drained', still_alive: [], in_flight_calls: 0 };
   });
   const backend = createGeminiDesktopBackend({
+    budgetClock: { nowMono: () => Date.now() },
     paths: getDataPaths(root), thinkingReader: options.thinkingReader ?? null,
     isScreenLocked: async () => false, notify() {},
     driver: {

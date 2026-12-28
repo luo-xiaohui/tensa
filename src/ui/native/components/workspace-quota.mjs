@@ -62,7 +62,7 @@ export function getQuotaState({
 
 // Bind the same render snapshot as the cooldown banner, keeping the receipt ledger shared with manual sends.
 export function useQuotaRecovery(R, {
-  latestRunId, setQuotaResume,
+  latestRunId, setQuotaResume, openHandoff,
   store, adapter, receipts, view, quota, scroll, resumeCwd, selectedIdRef, effectiveWakeParent,
   setSending, setActionError, failAction, setWsNotice, pendingPermBySession, clearPendingPermission,
   selectSession, loadDetailSafe
@@ -105,10 +105,14 @@ export function useQuotaRecovery(R, {
     const bypassSnapshotFields = clickedInCooldown
       ? {
           bypassCooldown: true,
+          ...(sessionBackendHealth.temporary ? { expectedTemporaryCooldownId: sessionBackendHealth.temporaryId } : {}),
           ...(clickedCooldownHitAt > 0 ? { expectedCooldownHitAt: clickedCooldownHitAt } : {}),
           ...(clickedCooldownRunId ? { expectedCooldownRunId: clickedCooldownRunId } : {})
         }
       : {};
+    if (preview && openHandoff) {
+      return openHandoff(latestRun, 'quota', bypassSnapshotFields);
+    }
     if (needsLock && !store.beginQuotaRetry(retryLockKey)) return;
     busy.current = true;
     setSending(true);
@@ -247,15 +251,13 @@ export function useQuotaRecovery(R, {
 
       // Bind receipt digest to stable task params + retryOfRunId; attach transient cooldown bypass snapshot
       // only at transport time so a lost-receipt retry after cooldown clears reuses the exact idempotencyKey.
-      // A cooldown without a known account cannot be bypassed by its account, only lifted.
-      if (sessionBackendHealth?.temporary && supportsClearCooldown) await store.clearBackendCooldown(session.backend);
       const accepted = await sendWithReceipt(
         receipts,
         rpcMethod,
         startParams,
         ({ idempotencyKey }) => store.request(rpcMethod, {
           ...startParams,
-          ...(sessionBackendHealth?.temporary ? {} : submit ? activeDraft.bypassSnapshotFields : bypassSnapshotFields),
+          ...(submit ? activeDraft.bypassSnapshotFields : bypassSnapshotFields),
           idempotencyKey
         }),
         isReceipt

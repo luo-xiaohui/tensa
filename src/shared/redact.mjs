@@ -12,7 +12,12 @@ function isJsonObjectSegment(seg) {
   if (seg.length < 3) return false;
   let decoded;
   try {
-    decoded = Buffer.from(seg, 'base64url').toString('utf8');
+    if (typeof Buffer !== 'undefined') decoded = Buffer.from(seg, 'base64url').toString('utf8');
+    else {
+      const base64 = seg.replace(/-/g, '+').replace(/_/g, '/');
+      const bytes = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
+      decoded = new TextDecoder().decode(Uint8Array.from(bytes, ch => ch.charCodeAt(0)));
+    }
   } catch {
     return false;
   }
@@ -85,6 +90,80 @@ export function redactManifestAssets(manifest) {
   return { ...manifest, assets };
 }
 
+const TOKEN_HEADER_RE = /(?<![\w-])(x-(?!amz-security-)[a-z0-9-]+-token\b(?:\\*["'])?[ \t]*[:=][ \t]*)/gi;
+
+function scanQuotedToken(text, start) {
+  let bs = 0;
+  while (start + bs < text.length && text[start + bs] === '\\') bs++;
+  const quote = text[start + bs];
+  if (quote !== '"' && quote !== "'") return null;
+  const open = text.slice(start, start + bs + 1);
+  const mod = 2 * (bs + 1);
+  let i = start + bs + 1;
+  let closed = false;
+  while (i < text.length && text[i] !== '\r' && text[i] !== '\n') {
+    if (text[i] === '\\') {
+      let run = 0;
+      while (i + run < text.length && text[i + run] === '\\') run++;
+      if (text[i + run] === quote) {
+        if (run >= bs && run % mod === bs) {
+          i += run + 1;
+          closed = true;
+          break;
+        }
+        if (run < bs) break;
+      }
+      i += run + (i + run < text.length ? 1 : 0);
+      continue;
+    }
+    if (text[i] === quote) {
+      if (bs === 0) {
+        i += 1;
+        closed = true;
+      }
+      break;
+    }
+    i++;
+  }
+  return { end: i, replacement: open + '<redacted>' + (closed ? open : '') };
+}
+
+function redactTokenHeaders(text) {
+  if (!/-token\b/i.test(text)) return text;
+  let out = '';
+  let last = 0;
+  TOKEN_HEADER_RE.lastIndex = 0;
+  for (let m; (m = TOKEN_HEADER_RE.exec(text)) !== null;) {
+    const start = m.index;
+    if (start < last) continue;
+    const valStart = start + m[0].length;
+    const quoted = scanQuotedToken(text, valStart);
+    if (quoted) {
+      out += text.slice(last, valStart) + quoted.replacement;
+      last = quoted.end;
+      TOKEN_HEADER_RE.lastIndex = last;
+      continue;
+    }
+    let i = valStart;
+    const scheme = /^(?:Bearer|Basic|Digest)[ \t]+/i.exec(text.slice(i));
+    if (scheme) i += scheme[0].length;
+    const afterScheme = scanQuotedToken(text, i);
+    if (afterScheme) {
+      out += text.slice(last, valStart) + afterScheme.replacement;
+      last = afterScheme.end;
+      TOKEN_HEADER_RE.lastIndex = last;
+      continue;
+    }
+    while (i < text.length && !/[\s,;}\]]/.test(text[i])) i++;
+    if (i > valStart) {
+      out += text.slice(last, valStart) + '<redacted>';
+      last = i;
+      TOKEN_HEADER_RE.lastIndex = last;
+    }
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
 const SECRET_PATTERNS = [
   { re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, rep: '$1<redacted>' },
   { re: /(\bauthorization\b\\?["']?[ \t]*[:=][ \t]*\\?["']?Basic[ \t]+)[A-Za-z0-9+/=_-]+/gi, rep: '$1<redacted>' },
@@ -103,24 +182,24 @@ const SECRET_PATTERNS = [
   { re: /\bnpm_[0-9A-Za-z]{20,}\b/g, rep: '<redacted-npm-token>' },
   { re: JWT_RUN_RE, rep: redactJwtRun },
   { re: /\b(AccountKey\s*=\s*)([^"'\s;]{16,})/gi, rep: '$1<redacted>' },
-  { re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*")([^"\r\n]{6,})(")/gi, rep: '$1<redacted>$3' },
-  { re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*')([^'\r\n]{6,})(')/gi, rep: '$1<redacted>$3' },
+  { re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|(?<!-)x-(?!amz-security-)[a-z0-9-]+-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*")([^"\r\n]{6,})(")/gi, rep: '$1<redacted>$3' },
+  { re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|(?<!-)x-(?!amz-security-)[a-z0-9-]+-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*')([^'\r\n]{6,})(')/gi, rep: '$1<redacted>$3' },
   {
-    re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*")([^"\r\n]{6,})$/gim,
+    re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|(?<!-)x-(?!amz-security-)[a-z0-9-]+-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*")([^"\r\n]{6,})$/gim,
     rep: (match, prefix, val) => (val === '<redacted>' ? match : `${prefix}<redacted>`)
   },
   {
-    re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*')([^'\r\n]{6,})$/gim,
+    re: /(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|(?<!-)x-(?!amz-security-)[a-z0-9-]+-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*')([^'\r\n]{6,})$/gim,
     rep: (match, prefix, val) => (val === '<redacted>' ? match : `${prefix}<redacted>`)
   },
   {
-    re: /(?<![?&]X-Amz-Security-)(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*)([^"'\s,}]{6,})/gi,
+    re: /(?<![?&]X-Amz-Security-)(["']?\b(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|(?<!-)x-(?!amz-security-)[a-z0-9-]+-token|aws_secret_access_key|authorization|password|secret|token)\b["']?\s*[:=]\s*)([^"'\s,}]{6,})/gi,
     rep: (match, prefix, val) => (val === '<redacted>' || /^(?:Bearer|Basic|Digest)$/i.test(val) ? match : `${prefix}<redacted>`)
   },
   { re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, rep: '<redacted-private-key>' }
 ];
 
-const EXACT_KEY_RE = /^(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-sidecar-token|aws_secret_access_key|AccountKey|authorization|password|secret|token)$/i;
+const EXACT_KEY_RE = /^(?:_run_token|run_token|runToken|run_secret|runSecret|authToken|admin_token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|x-api-key|x-[a-z0-9-]+-token|aws_secret_access_key|AccountKey|authorization|password|secret|token)$/i;
 const COMPOUND_NAME_RE = /(?:password|passwd|passphrase)$|(?:^|_)(?:secret|token|credentials?|cookie|authorization)$|_pwd$|(?:^|_)(?:api|secret|private|access|auth|signing|encryption|master)_?key$/;
 const PAGING_TOKEN_RE = /(?:^|_)(?:page|progress|next|continuation|sync|cursor)_token$/;
 
@@ -180,9 +259,67 @@ function redactNamedValues(text) {
   return last ? out + text.slice(last) : text;
 }
 
+const AUTH_COMMAND = /^(?:curl|wget|http|https|httpie|htpasswd|mysql|mariadb|psql|ftp|lftp|sshpass)(?:\.exe)?$/i;
+const SHELL_BREAK = /[;|&\r\n\u2028\u2029]/;
+
+// A shell word can concatenate plain, escaped, single- and double-quoted pieces.
+// Walk each value once, including a partially typed final argument.
+function argumentEnd(text, start) {
+  let quote = '', i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && quote !== "'") {
+      i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (/\s/.test(ch) || SHELL_BREAK.test(ch)) break;
+    i++;
+  }
+  return Math.min(i, text.length);
+}
+
+function redactShellCredentials(text) {
+  if (!/-u|--password/.test(text)) return text;
+  const parts = [];
+  let auth = false, last = 0, i = 0;
+  while (i < text.length) {
+    if (SHELL_BREAK.test(text[i])) { auth = false; i++; continue; }
+    if (/\s/.test(text[i])) { i++; continue; }
+    const short = text.startsWith('-u', i);
+    const flag = short ? '-u' : text.startsWith('--user', i) ? '--user'
+      : text.startsWith('--password', i) ? '--password' : '';
+    let start = i + flag.length;
+    if (!flag || (!short && !/[= \t]/.test(text[start] || ''))) {
+      const begin = i++;
+      while (i < text.length && !/[\s;|&]/.test(text[i])) i++;
+      const word = text.slice(begin, i).split('/').at(-1);
+      if (AUTH_COMMAND.test(word)) auth = true;
+      if (word === 'git') auth = false;
+      continue;
+    }
+    if (text[start] === '=') start++;
+    while (start < text.length) {
+      if (text[start] === ' ' || text[start] === '\t') start++;
+      else if (text.startsWith('\\\r\n', start)) start += 3;
+      else if (text.startsWith('\\\n', start)) start += 2;
+      else break;
+    }
+    const end = argumentEnd(text, start);
+    if (end > start && (!short || auth || text.slice(start, end).includes(':'))) {
+      parts.push(text.slice(last, start), '<redacted>');
+      last = end;
+    }
+    i = end;
+  }
+  return last ? parts.join('') + text.slice(last) : text;
+}
+
 export function redactText(input) {
   if (typeof input !== 'string' || !input) return '';
-  let out = redactUrlSecrets(input);
+  let out = redactTokenHeaders(redactUrlSecrets(redactShellCredentials(input)));
   for (const { re, rep } of SECRET_PATTERNS) {
     out = out.replace(re, rep);
   }

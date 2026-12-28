@@ -45,7 +45,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   text-rendering:optimizeLegibility;
   --asub-brand-claude:light-dark(#d97757,#e58d6e);
   --asub-brand-codex:light-dark(#2563eb,#60a5fa);
-  --asub-brand-agy:light-dark(#0e7490,#22d3ee);
+  --asub-brand-agy:var(--asub-brand-gemini);
   --asub-brand-gemini:light-dark(#10a37f,#34d399);
   --asub-hairline:var(--border);
   --asub-hairline-soft:var(--hairline);
@@ -696,9 +696,11 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
 #app .asub-dialog-card button.asub-cwd-chip{display:inline-flex;align-items:center;height:24px;min-height:24px;max-width:190px;padding:0 9px;border-radius:9999px;border:1px solid var(--border);background:var(--rail);color:var(--foreground);font-size:11.5px;font-weight:450;line-height:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 #app .asub-dialog-card button.asub-cwd-chip:hover{background:var(--hover);border-color:var(--border-strong)}
 #app .asub-dialog-card button.asub-cwd-chip[data-active=true]{border-color:var(--primary);color:var(--primary);background:color-mix(in srgb,var(--primary) 10%,transparent)}
-.asub-form-perm-row{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.asub-form-perm-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .asub-form-perm-field{flex:1 1 180px}
-.asub-form-flags{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding-bottom:6px}
+.asub-worktree-hint{display:block;line-height:1.5;overflow-wrap:anywhere}
+.asub-form-options{flex:1 1 200px;min-width:0}
+.asub-form-flags{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
 .asub-form-check{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:450;color:var(--foreground);white-space:nowrap;cursor:pointer;user-select:none}
 .asub-form-check input[type="checkbox"]{width:15px;height:15px;margin:0;padding:0;flex:none;accent-color:var(--primary);cursor:pointer}
 .asub-dialog-card .note{margin:0;padding:6px 10px;border-radius:8px;font-size:12px;background:var(--rail);color:var(--muted-foreground);border:1px solid var(--hairline)}

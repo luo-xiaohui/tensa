@@ -1,6 +1,7 @@
 import { DaemonUdsClient } from '../shared/service-client.mjs';
 import { BUILD_ID } from '../shared/release.mjs';
 import { CdpHostBridge } from './cdp-bridge.mjs';
+import { spaceRpcTimeout } from './ui-router.mjs';
 import { WakeupManager } from './wakeup.mjs';
 
 const fault = (code, message) => Object.assign(new Error(message), {code});
@@ -108,9 +109,13 @@ export class SidecarLink {
       if (this.current === state) return;
       this.current = state;
       if (this.d.enableCdpBridge) {
-        const remote = (method,p) => this.client.request(state,method,p,
-          method === 'ui.rpc' && p?.method === 'workspaces.pickDirectory' ? { timeout: 305000 } :
-          method === 'ui.rpc' && p?.method?.startsWith?.('storage.') ? { timeout: 180000 } : undefined);
+        const remote = (method,p) => {
+          const timeout = method === 'ui.rpc' && (spaceRpcTimeout(p) ??
+            (p?.method === 'gemini.space.status' ? 10_000 :
+              p?.method === 'workspaces.pickDirectory' ? 305000 :
+              p?.method?.startsWith?.('storage.') ? 180000 : undefined));
+          return this.client.request(state, method, p, timeout ? { timeout } : undefined);
+        };
         const bridge = new CdpHostBridge({remote, dataDir:this.d.paths.root, excludePort:this.d.boundPort,
           issueEmbedTicket: opts => this.d._issueConsoleTicket({path:'/embed',...opts}),
           navigateNativeUi: nav => this.d.navigateNativeUi(nav),

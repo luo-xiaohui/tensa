@@ -6,15 +6,40 @@ import { dirname, join } from 'node:path';
 import { suggestFolders } from '../backends/gemini-desktop/folder-authorization.mjs';
 import { OVERVIEW_LIMIT } from '../shared/overview.mjs';
 import { MODEL_CATALOG } from '../shared/profiles.mjs';
+import { REVIEW_MODEL, HANDOFF_LINEAGE, WORKBENCH_HANDOFF } from './request-identity.mjs';
+import { inferModelFamily, validateHandoffOperation } from '../shared/handoff-contract.mjs';
+import { toVerificationSummary, VERIFICATION_LIMITS } from '../shared/verification-contract.mjs';
 import { LIMITS } from '../shared/constants.mjs';
 import { compareOverview, compareRecent, isHostNativeRunId, isHostNativeSessionId } from './host-native-subagents.mjs';
-import { panelPreferences } from './host-scope.mjs';
+import { readVerificationPage, verificationForDiff } from './orchestrator-queries.mjs';
+import { panelPreferences, externalRunParams, validManagedTarget, checkQueueScope, isQueueRpc } from './host-scope.mjs';
 import { collectRecentWorkspaces } from './recent-workspaces.mjs';
 import { readConversationTitles } from './conversation-titles.mjs';
 import { sendMacNotification } from './notifications.mjs';
 import { AttentionDismissals } from './attention-dismissals.mjs';
+import { gitExec } from './worktree-manager.mjs';
+import { captureRunSnapshot } from './handoff-snapshot.mjs';
 import { ModelPricingService } from './model-pricing.mjs';
 import { UpdateCheckService } from './update-check-service.mjs';
+
+// Review snapshots are transient and always use the directory recorded for the source session.
+async function reviewProjectState(orch, cwd, { shared = false, state } = {}) {
+  try {
+    state ??= await orch.worktrees.inspectSourceState(cwd);
+  } catch (err) {
+    if (!shared || err.code !== 'not-git-repo') throw err;
+    // inspectRepoIdentity maps all discovery failures to not-git-repo, including unavailable directories.
+    try {
+      await gitExec(['rev-parse', '--show-toplevel'], { cwd, env: { LC_ALL: 'C' } });
+    } catch (probe) {
+      if (probe.code === 128 && /^fatal: not a git repository/i.test(probe.stderr)) return { projectScope: 'non-git' };
+    }
+    throw err;
+  }
+  const { targetHead, targetRef, targetBranch } = state;
+  const project = await captureRunSnapshot(orch, { effectiveCwd: cwd });
+  return { targetHead, targetRef, targetBranch, projectTree: project.treeHash, projectIndex: project.realIndexTree };
+}
 
 export const VALID_UI_HOST_KINDS = Object.freeze(['workbench', 'antigravity', 'claude', 'codex']);
 
@@ -28,6 +53,7 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'notifications.test',
   'sessions.list',
   'sessions.detail',
+  'codex.history.inspect', 'codex.history.organize',
   'sessions.handoffSummary',
   'sessions.archive',
   'sessions.clearFinished',
@@ -43,6 +69,8 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'runs.queue.update',
   'runs.events',
   'runs.prompt',
+  'runs.verify',
+  'runs.handoff',
   'runs.abort',
   'worktree.inspect',
   'worktree.apply',
@@ -60,6 +88,9 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'backend.scheduleQuotaReminder',
   'backend.cancelQuotaReminder',
   'backend.refreshQuota',
+  'gemini.space.status',
+  'gemini.space.isolate',
+  'gemini.space.recall',
   'gemini.authorizeFolder',
   'gemini.folderAuthorization',
   'slots.releaseIsolated',
@@ -68,7 +99,16 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'update.check'
 ]);
 
-export const isMutation = method => /^(sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.authorizeFolder|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
+const isSpaceWrite = method => method === 'gemini.space.isolate' || method === 'gemini.space.recall';
+
+// Forward the original absolute deadline. Leave time for a refusal to travel back on an expired request.
+export function spaceRpcTimeout(request) {
+  if (!isSpaceWrite(request?.method)) return undefined;
+  return Number.isFinite(request.deadlineMs)
+    ? Math.max(1000, Math.min(30_000, request.deadlineMs - Date.now())) : 30_000;
+}
+
+export const isMutation = method => method === 'codex.history.organize' || /^(sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|space\.(isolate|recall))|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
 
 export function sanitizeConflict(conflict) {
   if (!conflict || typeof conflict !== 'object' || Array.isArray(conflict)) return null;
@@ -130,6 +170,22 @@ function runParams(method, { hostKind, ownerKey, conversationId, trustedUiWake, 
   return markFromUi({ ...request, ownerKey: hostKind, noNativeWake: true, conversationId: '' });
 }
 
+// Called only after the source id has passed the host ownership checks.
+async function bindReviewModel(orch, request, sourceRunId) {
+  if (!validManagedTarget(sourceRunId)) throw Object.assign(new Error('请重新选择复核来源。'), { code:'invalid-params' });
+  const db = orch.db ?? orch._db;
+  const source = await db.call('getRun', { runId:sourceRunId });
+  const session = source && await db.call('getSession', { sessionId:source.sessionId });
+  const sourceFamily = inferModelFamily(source?.backend, session?.model);
+  const expectedModel = request.model;
+  if (!session || session.latestRunId !== sourceRunId || source.status !== 'completed' ||
+      (request.worktreeFromSessionId && request.worktreeFromSessionId !== source.sessionId) ||
+      !sourceFamily || sourceFamily === inferModelFamily('agy', expectedModel)) {
+    throw Object.assign(new Error('请从最新轮次选择不同家族的复核型号。'), { code:'invalid-params' });
+  }
+  Object.defineProperty(request, REVIEW_MODEL, { value:Object.freeze({ expectedModel, sourceFamily }) });
+}
+
 // NSRunningApplication operates on an existing process handle. Even if it exits
 // during activation, macOS never receives a request to launch an application.
 export async function activateRunningGemini(execute = promisify(execFile)) {
@@ -167,9 +223,9 @@ export class UiRpcRouter {
     return this.updateCheckService;
   }
 
-  async invoke({method,params}, callContext = {}) {
+  async invoke({method,params,deadlineMs}, callContext = {}) {
     let reply;
-    await this._handleRpc({sendRpcReply: (_id, value) => { reply = value; }, ...callContext}, {id:1,method,params});
+    await this._handleRpc({sendRpcReply: (_id, value) => { reply = value; }, ...callContext}, {id:1,method,params,deadlineMs});
     if (!reply) throw new Error('Missing UI response.');
     return reply;
   }
@@ -263,13 +319,49 @@ export class UiRpcRouter {
 
   async _handleRpc(sess, payload, contextId) {
     if (this.stopped || !payload?.id || !payload?.method) return;
-    const { id, method, params = {} } = payload;
+    const { id, method, params = {}, deadlineMs } = payload;
+    const timing = isSpaceWrite(method) && Number.isFinite(deadlineMs) ? { deadlineMs } : undefined;
     let reply;
     try {
-      if ((isMutation(method) || method.startsWith('worktree.') || method === 'runs.queue.get') &&
+      const history = method === 'codex.history.inspect' || method === 'codex.history.organize';
+      if (history) {
+        if (sess.isConsoleSession === false || !['workbench', 'antigravity', 'agy'].includes(sess.hostKind ?? this.hostKind)) {
+          throw Object.assign(new Error('请在本机工作台整理历史记录。'), { code: 'forbidden-method' });
+        }
+        const inspect = method === 'codex.history.inspect';
+        if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== (inspect ? 0 : 1)
+            || (!inspect && (!Object.hasOwn(params, 'action') || !['archive_completed', 'move_to_section'].includes(params.action)))) {
+          throw Object.assign(new Error('请重新选择整理方式。'), { code: 'invalid-params' });
+        }
+      }
+      if (method.startsWith('gemini.space.')) {
+        if (sess.isConsoleSession === false || (sess.hostKind && sess.hostKind !== 'workbench')) {
+          throw Object.assign(new Error('请在本机工作台执行此操作。'), { code: 'forbidden-method' });
+        }
+        if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length) {
+          throw Object.assign(new Error('切换桌面无需额外参数。'), { code: 'invalid-params' });
+        }
+      }
+      const derived = params?.worktreeFromSessionId !== undefined || params?.worktreeFromRunId !== undefined;
+      const handoff = method === 'runs.handoff' || method === 'sessions.handoffSummary' || derived;
+      const authenticatedHost = sess.hostKind ?? this.hostKind ?? '';
+      if ((handoff || isMutation(method) || method.startsWith('worktree.') || method === 'runs.queue.get' || method === 'runs.verify') &&
           method !== 'sessions.archive' &&
-          [params.sessionId, params.runId, params.parentSessionId, params.sourceSessionId, params.retryOfSessionId, params.queueId].some(nativeTarget)) {
+          [params.sessionId, params.runId, params.parentSessionId, params.sourceSessionId, params.retryOfSessionId, params.worktreeFromSessionId, params.worktreeFromRunId, params.queueId].some(nativeTarget)) {
         throw Object.assign(new Error('Host-native subagent sessions are read-only.'), { code: 'host-native-read-only' });
+      }
+      const agyReview = method === 'runs.start' && params.role === 'Cross-Family Blind Reviewer' && params.backend === 'agy';
+      if (agyReview) {
+        const settings = this.settingsStore?.get?.();
+        if (typeof params.model !== 'string' || !inferModelFamily('agy', params.model)
+            || (settings?.global?.allowCallerModelOverride === false && settings.platforms.agy.defaultModel !== params.model)) {
+          throw Object.assign(new Error('请重新选择明确的复核型号。'), { code: 'invalid-params' });
+        }
+      }
+      const queue = isQueueRpc(method);
+      if (queue) await checkQueueScope(this.orchestrator?.db ?? this.orchestrator?._db, authenticatedHost, params, Boolean(this.remote));
+      if (handoff && !authenticatedHost) {
+        throw Object.assign(new Error('当前宿主无法使用这条记录。'), { code: 'host-scope-denied' });
       }
       if (method === 'sessions.archive' && nativeTarget(params.sessionId) && !isHostNativeSessionId(String(params.sessionId ?? ''))) {
         throw Object.assign(new Error('Host-native subagent sessions are read-only.'), { code: 'host-native-read-only' });
@@ -286,10 +378,15 @@ export class UiRpcRouter {
             sess.includeArchived = !!params.includeArchived;
           }
         }
-        reply = await this.remote('ui.rpc', {method, params});
+        const scope = history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
+        reply = await this.remote('ui.rpc', {method, params, ...scope, ...timing});
         if (method === 'sessions.list') reply = this._withConversationTitles(reply);
         if (revision) reply.revision = revision;
         if (isMutation(method) || (method === 'nativeSubagents.report' && reply?.changed)) this.scheduleSnapshotPush();
+      } else if (history) {
+        const orch = this.orchestrator;
+        reply = await orch.backends.codex.history(this.settingsStore.get(), params.action,
+          () => orch.busyCodexThreads(), id => orch.reserveCodexThread(id));
       } else if (method === 'nativeSubagents.report') {
         const changed = !!(await this.hostNativeSubagents?.reportAntigravity(params.conversationId, params.items));
         if (changed) this.scheduleSnapshotPush();
@@ -352,10 +449,46 @@ export class UiRpcRouter {
           });
         }
         reply = { ...reply, revision };
-      } else if (method === 'sessions.handoffSummary') {
-        reply = await this.orchestrator.buildQuotaHandoffSummary({
-          sessionId: params.sessionId, mode: params?.mode === 'context' ? 'context' : 'quota'
-        });
+      } else if (handoff) {
+        const host = authenticatedHost;
+        const db = this.orchestrator.db ?? this.orchestrator._db;
+        const summary = method === 'sessions.handoffSummary';
+        const sessionId = derived ? params.worktreeFromSessionId : summary ? params.sessionId : '';
+        const runId = derived ? params.worktreeFromRunId : params.runId;
+        if ((derived && method !== 'runs.start') || ((summary || derived) && !validManagedTarget(sessionId))
+            || ((!summary || runId !== undefined) && !validManagedTarget(runId))
+            || (host !== 'workbench' && !await db?.call?.('ownsTargets', {
+              ownerKey: ['agy', 'antigravity'].includes(host) ? '' : host, sessionId, runIds: runId ? [runId] : [],
+              ...(sessionId && runId ? { requireRunInSession: true } : {})
+            }))) {
+          throw Object.assign(new Error('当前宿主无法使用这条记录。'), { code: 'host-scope-denied' });
+        }
+        const { offset, limit } = params;
+        if (derived) {
+          const check = validateHandoffOperation(params);
+          if (!check.ok) throw Object.assign(new Error('请检查交接选项。'), { code: check.errorCode });
+          const request = runParams(method, {
+            ...externalRunParams(params), hostKind: host === 'agy' ? 'antigravity' : host,
+            conversationId: '', notifyOnComplete: false, noNativeWake: true
+          });
+          if (host === 'workbench') request[WORKBENCH_HANDOFF] = true;
+          if (params.retryMode === 'handoff' && params.quotaOriginRunId) {
+            Object.assign(request, { retryMode: 'handoff', quotaOriginRunId: params.quotaOriginRunId,
+              retryOfSessionId: sessionId, retryOfRunId: runId, handoffSourceRunId: runId });
+          }
+          if (agyReview) await bindReviewModel(this.orchestrator, request, runId);
+          reply = await this.orchestrator.run(request);
+          this.scheduleSnapshotPush();
+        } else if (summary) {
+          const mode = ['context', 'handoff', 'quota'].includes(params.mode) ? params.mode : runId ? 'handoff' : 'quota';
+          reply = await this.orchestrator.buildQuotaHandoffSummary({ sessionId, runId, mode, offset, limit });
+        } else {
+          reply = await this.orchestrator.read({ runId, section: 'handoff', offset, limit });
+        }
+        if (reply?.version === 1 && reply.changes) {
+          const changes = Object.fromEntries(Object.entries(reply.changes).filter(([,v]) => !Array.isArray(v)));
+          reply = { ...reply, changes };
+        }
       } else if (method === 'sessions.detail') {
         reply = await this._reader(params.sessionId, isHostNativeSessionId).getSessionDetail({ sessionId: params.sessionId });
       } else if (method === 'sessions.dismissAttention') {
@@ -437,7 +570,28 @@ export class UiRpcRouter {
         }
         if (method==='sessions.clearFinished') this.scheduleSnapshotPush();
       } else if (method === 'runs.start' || method === 'runs.fork') {
-        const request = runParams(method, params);
+        const reviewed = params.handoffSourceRunId;
+        const reviewRunId = agyReview && (params.reviewSourceRunId || reviewed);
+        const scoped = authenticatedHost && authenticatedHost !== 'workbench';
+        if (scoped && (reviewRunId || reviewed || params.retryOfSessionId || params.retryOfRunId || params.quotaOriginRunId || params.sessionId)) {
+          const ownerKey = ['agy','antigravity'].includes(authenticatedHost) ? '' : authenticatedHost;
+          const db = this.orchestrator.db ?? this.orchestrator._db;
+          for (const sessionId of new Set([params.sessionId, params.retryOfSessionId].filter(Boolean).concat(''))) {
+            const runIds = [...new Set([reviewRunId,reviewed,params.retryOfRunId,params.quotaOriginRunId].filter(Boolean))];
+            if (!sessionId && !runIds.length) continue;
+            if (!db?.call || !await db.call('ownsTargets', { ownerKey, sessionId, runIds }))
+              throw Object.assign(new Error('当前宿主无法使用这条记录。'), { code: 'host-scope-denied' });
+          }
+        }
+        const { _inheritedOwner, _verifiedAttribution, _verifiedOwner, _quotaRetry, ...input } = params;
+        if (scoped) input.hostKind = authenticatedHost === 'agy' ? 'antigravity' : authenticatedHost;
+        const request = runParams(method, input);
+        if (reviewed) {
+          const pkg = await this.orchestrator.buildQuotaHandoffSummary({ runId: reviewed, mode: 'handoff' });
+          if (!request.sessionId) request[HANDOFF_LINEAGE] = reviewed;
+          if (!pkg.continuation?.canStartWritable) request.permission = 'read-only';
+        }
+        if (agyReview) await bindReviewModel(this.orchestrator, request, reviewRunId);
         reply = method === 'runs.fork' ? await this.orchestrator.fork(request) : await this.orchestrator.run(request);
         this.scheduleSnapshotPush();
       } else if (method === 'runs.enqueue') {
@@ -458,19 +612,58 @@ export class UiRpcRouter {
           sinceSeq: Number(params.sinceSeq || 0)
         });
         reply = { runId: params.runId, events };
+      } else if (method === 'runs.verify') {
+        const { runId, output = false } = params;
+        const host = authenticatedHost;
+        const db = this.orchestrator.db ?? this.orchestrator._db;
+        if (typeof runId !== 'string' || !runId || runId.trim() !== runId ||
+            !host || (host !== 'workbench' && !await db.call('ownsTargets', {
+              ownerKey: ['agy', 'antigravity'].includes(host) ? '' : host, sessionId: '', runIds: [runId]
+            }))) {
+          throw Object.assign(new Error('当前宿主无法查看这条记录。'), { code: 'host-scope-denied' });
+        }
+        const offset = Number.isSafeInteger(params.offset) && params.offset >= 0 ? params.offset : 0;
+        const limit = Number.isSafeInteger(params.limit) && params.limit > 0 ? Math.min(params.limit, 16384) : 16384;
+        // Names are available in the detailed DB view. Keep output local until explicitly requested.
+        const page = await readVerificationPage(this.orchestrator, {
+          runId, offset, limit: output === true ? limit : 1, includeCommandOutputs: output !== true
+        });
+        const verification = page.verification && { ...toVerificationSummary(page.verification),
+          workspaceScope: page.verification.workspaceScope, evidenceState: page.verification.evidenceState };
+        reply = { found: page.found, configured: page.configured, verification,
+          snapshot: page.snapshot, commands: (page.commands ?? []).slice(0, VERIFICATION_LIMITS.maxCommands).map(
+            ({ index, label, commandPreview, status, durationMs, incomplete, truncated }) =>
+              ({ index, label, commandPreview, status, durationMs, incomplete, truncated })),
+          ...(output === true ? { text: page.text, nextOffset: page.nextOffset, totalChars: page.totalChars } : {}) };
       } else if (method === 'runs.prompt') {
         reply = await this._reader(params.runId, isHostNativeRunId).getRunPrompt({ runId: typeof params.runId === 'string' ? params.runId : '' });
       } else if (method === 'runs.abort') {
         reply = await this.orchestrator.abort({ runId: params.runId, pauseQueue: true });
         this.scheduleSnapshotPush();
       } else if (method === 'worktree.inspect') {
-        reply = await this.orchestrator.inspectWorktree({
-          sessionId: params.sessionId,
-          offset: Number(params.offset || 0),
-          limit: Number(params.limit || 65536),
-          expectedSnapshotHash: params.expectedSnapshotHash,
-          maxLimit: 131_072
-        });
+        const { sessionId, reviewProject } = params;
+        const orch = this.orchestrator;
+        let session = reviewProject === true ? await orch.db.call('getSession', { sessionId }) : null;
+        if (session && !session.worktree) {
+          reply = { sessionId, ...await reviewProjectState(orch, session.cwd, { shared: true }),
+            activeRunInSession: orch.activeSessionRuns.has(sessionId) };
+        } else {
+          reply = await orch.inspectWorktree({
+            sessionId,
+            offset: Number(params.offset || 0),
+            limit: Number(params.limit || 65536),
+            expectedSnapshotHash: params.expectedSnapshotHash,
+            maxLimit: 131_072
+          });
+          if (reviewProject === true && ['applied','merged','cleaned'].includes(reply.worktree?.status) && (!reply.cleaned || reply.landing)) {
+            const state = reply.cleaned ? undefined : reply;
+            reply = { ...reply, ...await reviewProjectState(orch, reply.worktree.source_cwd, { state }) };
+          }
+          if (!params.offset && !reply.verification && orch.db?.call) {
+            session ??= await orch.db.call('getSession', { sessionId });
+            reply = { ...reply, ...await verificationForDiff(orch, session?.latestRunId, reply) };
+          }
+        }
       } else if (method === 'worktree.apply') {
         reply = await this.orchestrator.applyWorktree(params);
         this.scheduleSnapshotPush();
@@ -524,6 +717,18 @@ export class UiRpcRouter {
           ? this.orchestrator.clearBackendCooldown(typeof params.backend === 'string' ? params.backend.trim() : '')
           : { ok: true, cleared: false, backendHealth: {} };
         this.scheduleSnapshotPush();
+      } else if (method.startsWith('gemini.space.')) {
+        const backend = this.orchestrator?.backends?.['gemini-desktop'];
+        const enabled = backend?.enabled !== false && this.settingsStore?.get?.()?.platforms?.['gemini-desktop']?.enabled !== false;
+        if (enabled && method === 'gemini.space.status' && typeof backend?.spaceStatus === 'function') {
+          reply = await backend.spaceStatus();
+        } else if (enabled && method === 'gemini.space.isolate' && typeof backend?.isolateSpace === 'function') {
+          reply = timing ? await backend.isolateSpace(timing) : await backend.isolateSpace();
+        } else if (enabled && method === 'gemini.space.recall' && typeof backend?.recallSpace === 'function') {
+          reply = timing ? await backend.recallSpace(timing) : await backend.recallSpace();
+        } else {
+          reply = { ok: false, code: 'not-supported', message: '当前环境不支持 Gemini 桌面空间切换。' };
+        }
       } else if (method === 'gemini.authorizeFolder' || method === 'gemini.folderAuthorization') {
         const gemini = this.orchestrator?.backends?.['gemini-desktop'];
         if (typeof gemini?.authorizeFolder !== 'function') {

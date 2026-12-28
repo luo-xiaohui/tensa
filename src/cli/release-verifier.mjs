@@ -124,21 +124,48 @@ export function compareReleaseVersion(a, b) {
   return comparePrerelease(left.prerelease, right.prerelease);
 }
 
+export const REQUIRED_MAC_PLATFORMS = Object.freeze(['darwin-arm64', 'darwin-x64']);
+export const ALLOWED_MANIFEST_PLATFORMS = Object.freeze({
+  'darwin-arm64': Object.freeze(['.tar.gz']),
+  'darwin-x64': Object.freeze(['.tar.gz']),
+  'win32-x64': Object.freeze(['.zip', '.tar.gz']),
+  'win32-arm64': Object.freeze(['.zip', '.tar.gz'])
+});
+
 // Matrix jobs emit one fragment each. Only the merged manifest is accepted by clients.
-export function validateReleaseManifest(obj, { localOrigin, fragmentArch } = {}) {
-  const platforms = fragmentArch ? ['darwin-' + fragmentArch] : ['darwin-arm64', 'darwin-x64'];
+export function validateReleaseManifest(obj, {
+  localOrigin, fragmentArch, fragmentPlatform, requiredPlatforms = REQUIRED_MAC_PLATFORMS
+} = {}) {
   if (obj?.schemaVersion !== 1 || !positive(obj.epoch) || obj.tag !== 'v' + releaseVersion(obj.version)
       || typeof obj.buildId !== 'string' || !/^[a-f0-9]{8}$/i.test(obj.buildId)
       || ![obj.minNode, obj.minMacOS].every(x => typeof x === 'string' && /^[1-9]\d*(?:\.(?:0|[1-9]\d*)){0,2}$/.test(x))
       || !positive(obj.hostsysAbi) || !positive(obj.minSchemaVersion)
-      || Object.keys(obj.assets ?? {}).length !== platforms.length) throw Error('Invalid release manifest');
-  for (const platform of platforms) {
+      || !obj.assets || typeof obj.assets !== 'object' || Array.isArray(obj.assets)
+      || ![Object.prototype, null].includes(Object.getPrototypeOf(obj.assets))) throw Error('Invalid release manifest');
+  const assetKeys = Object.keys(obj.assets);
+  if (!assetKeys.length || assetKeys.some(k => !Object.hasOwn(ALLOWED_MANIFEST_PLATFORMS, k))) {
+    throw Error('Invalid release manifest');
+  }
+  const frag = fragmentPlatform || (fragmentArch ? 'darwin-' + fragmentArch : null);
+  if (frag) {
+    if (!Object.hasOwn(ALLOWED_MANIFEST_PLATFORMS, frag) || assetKeys.length !== 1 || assetKeys[0] !== frag) {
+      throw Error('Invalid release manifest');
+    }
+  } else if (!requiredPlatforms.every(p => Object.hasOwn(obj.assets, p))) {
+    throw Error('Invalid release manifest');
+  }
+
+  let origin;
+  for (const platform of assetKeys) {
     const asset = obj.assets[platform];
-    if (asset?.file !== 'tensa-' + obj.tag + '-' + platform + '.tar.gz' ||
+    const stem = 'tensa-' + obj.tag + '-' + platform;
+    if (!ALLOWED_MANIFEST_PLATFORMS[platform].some(ext => asset?.file === stem + ext) ||
         !digest(asset.sha256) || !positive(asset.size) || asset.size > MAX_ARCHIVE ||
         typeof asset.url !== 'string') throw Error('Invalid release asset ' + platform);
     const url = new URL(asset.url);
     checkURL(url, localOrigin);
+    origin ??= url.origin;
+    if (url.origin !== origin) throw Error('Release asset origin mismatch');
     if (basename(url.pathname) !== asset.file) throw Error('Asset URL mismatch');
   }
   return obj;

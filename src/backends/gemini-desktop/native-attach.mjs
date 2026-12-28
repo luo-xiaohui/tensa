@@ -43,7 +43,7 @@ export function sha256Hex(buf) {
 
 // Darwin rejects O_NOFOLLOW_ANY combined with O_NOFOLLOW (EINVAL).
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
-const noFollow = process.platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : fsConstants.O_NOFOLLOW;
+export const noFollow = process.platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : fsConstants.O_NOFOLLOW;
 const readFlags = fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK || 0);
 
 // Resolve only Apple's system aliases. Resolving a user-controlled suffix would

@@ -1,8 +1,11 @@
+import { normalizeVerifyCommands } from '../shared/verification-contract.mjs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { sessionOwnerKey } from './orchestrator-helpers.mjs';
+import { WORKBENCH_HANDOFF } from './request-identity.mjs';
 import { MCP_SCOPED_SYM } from './host-scope.mjs';
 
+export const QUOTA_SOURCE_BACKEND = Symbol('quotaSourceBackend');
 export const VERIFIED_QUOTA_HANDOFF_SYM = Symbol.for('tensa.verifiedQuotaHandoff');
 
 const QUOTA_ERROR_CODES = new Set([
@@ -27,12 +30,12 @@ const ACCOUNT_RECOVERY_FAILURE_CODES = new Set([
 const ACCOUNT_RECOVERY_FAILURE_RE = /session-not-found|thread-not-found|missing-thread-id|no conversation found|auth[-_]required|codex-turn-failed/i;
 
 function isQuotaInterruptedRun(run) {
-  if (!run) return false;
+  if (!run || run.agentStatus === 'completed') return false;
   return run.status === 'paused_quota' || QUOTA_ERROR_CODES.has(run.errorCode);
 }
 
 export function isAccountRecoveryFailure(run) {
-  if (!run) return false;
+  if (!run || run.agentStatus === 'completed') return false;
   if (run.status === 'paused_quota' || run.status === 'auth_required') return true;
   if (run.status === 'failed' && ACCOUNT_RECOVERY_FAILURE_CODES.has(run.errorCode)) return true;
   if (run.status === 'failed' && ACCOUNT_RECOVERY_FAILURE_RE.test([run.errorCode, run.errorMessage].join(' '))) return true;
@@ -47,12 +50,17 @@ function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sour
     sourceRunId,
     sourceSessionId,
     backend: String(params?.backend || sourceSession?.backend || ''),
+    ...(params?.sessionId && params.model === '' && { clearModel: true }),
+    ...(params?.sessionId && params.effort === '' && { clearEffort: true }),
     model: String(params?.model || ''),
     effort: String(params?.effort || ''),
     permission: String(params?.permission || ''),
     cwd: normalizedCwd,
     prompt: String(params?.prompt || '').trim(),
     retryMode: retryMode || 'retry',
+    ...(params?.verifyCommands !== undefined && { verifyCommands: normalizeVerifyCommands(params.verifyCommands).digestPayload }),
+    ...(params.worktreeFromSessionId && { worktreeFromSessionId: params.worktreeFromSessionId,
+      worktreeFromRunId: params.worktreeFromRunId, expectedSnapshotHash: params.expectedSnapshotHash }),
     worktree: Boolean(params?.worktree)
   })).digest('hex');
 }
@@ -117,6 +125,14 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
     });
   }
 
+  // Verify the original caller before resolving a receipt or inheriting any source identity.
+  if (params.worktreeFromSessionId && params[WORKBENCH_HANDOFF] !== true) {
+    const ownerKey = params.ownerKey ?? '';
+    if (!await orch.db.call('ownsTargets', { ownerKey, sessionId: params.worktreeFromSessionId,
+      runIds: [params.worktreeFromRunId], requireRunInSession: true }) ||
+        (quotaOriginRunId && !await orch.db.call('ownsTargets', { ownerKey, sessionId: '', runIds: [quotaOriginRunId] })))
+      throw Object.assign(new Error('当前宿主无法使用这条记录。'), { code: 'host-scope-denied' });
+  }
   let sourceRun = null;
   let sourceSession = null;
   let isQuotaRetry = false;
@@ -131,13 +147,17 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
       });
     }
     const origin = chain[0];
-    const latest = chain[chain.length - 1];
+    // A retry after a lost receipt must address the reviewed turn, even after the chain advanced.
+    const latest = params.handoffSourceRunId
+      ? chain.find(row => row.runId === params.handoffSourceRunId) : chain.at(-1);
+    if (!latest || (params.handoffSourceRunId && latest.sessionId !== retryOfSessionId))
+      throw Object.assign(new Error('交接来源不匹配。'), { code: 'invalid-retry-source' });
     if (!isQuotaInterruptedRun(origin)) {
       throw Object.assign(new Error('Origin run is not a quota-interrupted run.'), {
         code: 'quota-retry-invalid'
       });
     }
-    if (chain.length >= 2 && !isAccountRecoveryFailure(latest)) {
+    if (latest !== origin && !isAccountRecoveryFailure(latest)) {
       throw Object.assign(new Error('Latest run in quota retry chain is not an account recovery failure.'), {
         code: 'quota-retry-invalid'
       });
@@ -176,6 +196,10 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
     }
   }
 
+  if (params.worktreeFromSessionId && (!isQuotaRetry || retryMode !== 'handoff' || !quotaOriginRunId ||
+      params.worktreeFromSessionId !== sourceSession?.sessionId || params.worktreeFromRunId !== sourceRun?.runId ||
+      params.handoffSourceRunId !== sourceRun.runId))
+    throw Object.assign(new Error('交接来源不匹配。'), { code: 'host-scope-denied' });
   const inheritedParams = inheritOwnerParams(params, sourceSession);
   if (retryMode === 'handoff' && quotaOriginRunId && sourceRun && sourceSession) {
     inheritedParams.retryOfRunId = sourceRun.runId;
@@ -276,6 +300,7 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
     sourceRun,
     params: {
       ...inheritedParams,
+      [QUOTA_SOURCE_BACKEND]: sourceSession.backend,
       _quotaRetry: quotaRetry
     }
   };

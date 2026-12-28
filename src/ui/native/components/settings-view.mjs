@@ -13,18 +13,19 @@ import {
 } from '../shared.mjs';
 import { formatQuotaHealthPills } from '../../shared/attention-inbox.mjs';
 import { createQuotaReminder } from './quota-reminder.mjs';
-import {folderCompareKey, foldersOverlap} from '../../../shared/relay-folders.mjs';
+import { folderCompareKey, foldersOverlap } from '../../../shared/relay-folders.mjs';
 import { AGY_DEFAULT_MODEL, effortLabel, effortOptionLabel } from '../../../shared/model-catalog.mjs';
 import { renderReleaseInfo } from '../../shared/release-info.mjs';
 import { createStorageCleanupPanel } from './storage-cleanup-panel.mjs';
 import { createUsageInsightsPanel } from './usage-insights-panel.mjs';
 import { createIsolatedSlotsNotice } from './isolated-slots.mjs';
-import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails, formatMacAgentHostSummary, healthLabels, geminiChecks, cooldownLabel } from '../../shared/diagnostics-model.mjs';
+import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails, healthLabels, geminiChecks, cooldownLabel } from '../../shared/diagnostics-model.mjs';
 import { SETTINGS_PAGES, settingsPage, useSettingsPage } from '../../shared/settings-index.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
 import { quotaWindows } from '../../shared/attention-inbox.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
 import { versionCheckText } from '../../../shared/gemini-version.mjs';
+import { createGeminiSpace, useGeminiSpace } from './gemini-space.mjs';
 import { createFolderAuthorize } from './folder-authorize.mjs';
 
 // The daemon redacts credentials before publishing maintenance health. Also hide
@@ -99,18 +100,25 @@ export const BACKEND_KEYS = ['claude', 'codex', 'agy', 'gemini-desktop'];
 export const GEMINI_VISION_FOLDERS_MAX = 12;
 export const GEMINI_RELAY_FOLDERS_MAX = 2;
 export const GEMINI_DESKTOP_DRIVER_OPTIONS = Object.freeze([
-  { value: 'auto', label: '自动（原生优先，CUA 可选辅助）' },
-  { value: 'cua', label: 'CUA' },
+  { value: 'auto', label: '自动（原生优先，可选屏幕辅助模式）' },
+  { value: 'cua', label: '屏幕辅助模式' },
   { value: 'native', label: '原生驱动' }
 ]);
 const GEMINI_DESKTOP_DRIVER_SET = new Set(GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => option.value));
 export const GEMINI_HOST_MODE_OPTIONS = Object.freeze([
-  { value: 'auto', label: '自动（存量保持外部，全新启用内置）' },
-  { value: 'builtin', label: '内置（Node.js 守护进程直连）' },
-  { value: 'external', label: '外部（兼容 ~/.mac-agent-mcp）' }
+  { value: 'auto', label: '自动（保留已有连接，新安装使用内置工具）' },
+  { value: 'builtin', label: '使用内置工具' },
+  { value: 'external', label: '使用已安装的外部工具' }
 ]);
 const GEMINI_HOST_MODE_SET = new Set(GEMINI_HOST_MODE_OPTIONS.map(option => option.value));
 const DEFAULT_GEMINI_HOST_CONNECTOR_ID = 'mac-agent-host';
+
+// Diagnostics and copied values come from the local service. Keep the original for copying.
+function geminiDisplayText(text, fallback = '请检查 Gemini 连接后重试。') {
+  if (text === DEFAULT_GEMINI_HOST_CONNECTOR_ID) return '默认名称';
+  return /mac-agent-host|\/private\/tmp|AXMainWindow|NSOpenPanel|AXFullScreen|Connected Folders|RPC|UDS|MCP/.test(text)
+    ? fallback : text;
+}
 const AGY_DEFAULT_CONCURRENCY = 3;
 const AGY_MAX_CONCURRENCY = 32;
 const BACKEND_TIMEOUT_DEFAULT_LABEL = Object.freeze({
@@ -162,7 +170,7 @@ const DEFAULT_PLATFORM_POLICY = Object.freeze({
     visionFolders: [],
     relayFolders: [],
     visionAutoConnect: true,
-    folderAccess: 'workspace',
+    folderAccess: 'off',
     folderAccessReadOnly: false,
     launchGuards: { ...DEFAULT_LAUNCH_GUARDS }
   }
@@ -245,12 +253,12 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
 
   const macHost = probe?.checks?.macAgentHost;
   if (macHost && typeof macHost === 'object') {
-    let hostLabel = 'MCP 主机 · 未连接';
+    let hostLabel = '本机工具 · 未连接';
     let hostTone = 'warn';
     if (macHost.ok === false) {
       hostLabel = macHost.mode === 'builtin' && macHost.armed === false
         ? '内置主机 · 未连接桥接'
-        : 'MCP 主机 · 未就绪';
+        : '本机工具 · 未就绪';
       hostTone = 'warn';
     } else if (macHost.mode === 'builtin') {
       if (macHost.armed === false) {
@@ -299,7 +307,7 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
     && probe?.checks?.nativeBinary?.ok === true
     && probe?.checks?.accessibility?.axTrusted === true
     && driver !== 'native';
-  const fallbackGuide = '可将桌面驱动切至 Native 以继续运行';
+  const fallbackGuide = '可将桌面驱动切至原生驱动以继续运行';
   let detail = probeError
     ? String(probeError)
     : (!probe?.available && probe?.error ? String(probe.error) : summary);
@@ -311,11 +319,11 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
       notices.push('cua-driver CLI 与守护进程版本不一致，建议重启守护进程');
     }
     if (Array.isArray(cuaCompat.deprecatedTools) && cuaCompat.deprecatedTools.length > 0) {
-      notices.push(`检测到已弃用 CUA 工具：${cuaCompat.deprecatedTools.join(', ')}`);
+      notices.push(`检测到已弃用的屏幕辅助工具：${cuaCompat.deprecatedTools.join(', ')}`);
     }
     if (notices.length > 0) detail = notices.join('；');
   } else if (!probeError && probe?.available && !detail && probe?.checks?.cuaOptional && probe.checks.cuaOptional.active !== true) {
-    detail = '原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）';
+    detail = '原生驱动已完整就绪（极长历史会话定位可用屏幕辅助模式）';
   }
 
   const versionLine = [versionCheckText(probe?.versionCheck),
@@ -363,15 +371,17 @@ export function normalizeRelayFolders(raw) {
   return out;
 }
 
+function quotaPeriodTitle(label) {
+  return label.replace(/^(\d+)([mhdw])$/, (_, n, unit) =>
+    n + ' ' + ({ m: '分钟', h: '小时', d: '天', w: '周' })[unit]);
+}
+
 function resolvePlatformPolicy(draft, bk) {
   const base = DEFAULT_PLATFORM_POLICY[bk] || {};
   const raw = draft?.platforms?.[bk] || draft?.backends?.[bk] || null;
   const merged = raw && typeof raw === 'object' ? { ...base, ...raw } : { ...base };
   if (bk === 'gemini-desktop') {
-    merged.visionFolders = normalizeVisionFolders(merged.visionFolders);
-    merged.relayFolders = normalizeRelayFolders(merged.relayFolders);
-    merged.visionAutoConnect = merged.visionAutoConnect !== false;
-    merged.folderAccess = ['workspace', 'home', 'off'].includes(merged.folderAccess) ? merged.folderAccess : 'workspace';
+    merged.folderAccess = ['workspace', 'home', 'off'].includes(merged.folderAccess) ? merged.folderAccess : 'off';
     merged.folderAccessReadOnly = merged.folderAccessReadOnly === true;
     merged.desktopDriver = normalizeGeminiDesktopDriver(merged.desktopDriver);
     merged.hostMode = normalizeGeminiHostMode(merged.hostMode);
@@ -396,9 +406,6 @@ function ensurePlatformPolicy(draft, bk) {
       ...(legacy && typeof legacy === 'object' ? legacy : {})
     };
     if (bk === 'gemini-desktop') {
-      draft.platforms[bk].visionFolders = normalizeVisionFolders(draft.platforms[bk].visionFolders);
-      draft.platforms[bk].relayFolders = normalizeRelayFolders(draft.platforms[bk].relayFolders);
-      draft.platforms[bk].visionAutoConnect = draft.platforms[bk].visionAutoConnect !== false;
       draft.platforms[bk].desktopDriver = normalizeGeminiDesktopDriver(draft.platforms[bk].desktopDriver);
       draft.platforms[bk].hostMode = normalizeGeminiHostMode(draft.platforms[bk].hostMode);
       draft.platforms[bk].hostPort = normalizeGeminiHostPort(draft.platforms[bk].hostPort);
@@ -451,6 +458,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
   const { R, h } = UI;
   const StorageCleanupPanel = createStorageCleanupPanel({ R, h, store });
   const IsolatedSlotsNotice = createIsolatedSlotsNotice({ UI, store });
+  const GeminiSpace = createGeminiSpace({ UI, store });
   const FolderAuthorize = createFolderAuthorize({ UI, store, pickDirectory });
   const UsageInsightsPanel = createUsageInsightsPanel({ R, h, store });
 
@@ -467,6 +475,91 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       ),
       rightElement && h('div', { className: 'asub-setting-ctrl' }, rightElement)
     );
+  }
+
+  function HistoryActions({ sectionName }) {
+    const [info, setInfo] = R.useState(null);
+    const [pending, setPending] = R.useState('');
+    const [feedback, setFeedback] = R.useState('');
+    const busy = R.useRef(false);
+
+    const mounted = R.useRef(false);
+    async function inspect() {
+      try {
+        const result = await store.request('codex.history.inspect', {});
+        return result?.ok && result.available && result.total > 0 ? result : null;
+      } catch {
+        return null;
+      }
+    }
+
+    R.useEffect(() => {
+      let active = true;
+      mounted.current = true;
+      void inspect().then(result => { if (active) setInfo(result); });
+      return () => { active = mounted.current = false; };
+    }, []);
+
+    async function organize(action) {
+      if (busy.current) return;
+      busy.current = true;
+      setPending(action);
+      setFeedback('');
+      try {
+        const result = await store.request('codex.history.organize', { action });
+        if (!mounted.current) return;
+        if (result?.ok) {
+          setFeedback(`已处理 ${result.processed} 条，跳过 ${result.skipped} 条，失败 ${result.failed} 条`
+            + (result.uncertain ? `，${result.uncertain} 条结果未确认，整理已停止，请刷新核对。` : ''));
+          const next = await inspect();
+          if (mounted.current) setInfo(next);
+        } else {
+          setFeedback('整理失败，请稍后重试。');
+        }
+      } catch {
+        if (mounted.current) setFeedback('整理失败，请稍后重试。');
+      } finally {
+        busy.current = false;
+        if (mounted.current) setPending('');
+      }
+    }
+
+    if (!info && !feedback) return null;
+    const button = (action, label) => h(UI.Button, {
+      type: 'button', variant: 'secondary', size: 'sm',
+      'data-testid': 'agysub-codex-history-' + action,
+      disabled: Boolean(pending), onClick: () => organize(action)
+    }, pending === action ? '整理中…' : label);
+    return h('div', { className: 'asub-setting-helper asub-history-actions', 'data-testid': 'agysub-codex-history-actions' },
+      h('span', { role: 'status' }, feedback || `检测到 ${info.total} 条 Tensa 历史对话`),
+      info?.ungroupedCount > 0 && button('move_to_section', `移入 ${info.sectionName || sectionName} 分组`),
+      info?.archivableCount > 0 && button('archive_completed', '归档已完成'));
+  }
+
+  function CodexHistory({ policy, patchDraft }) {
+    const sectionName = String(policy.historySectionName || '').trim() || 'Tensa';
+    const modes = [
+      ['section', `归入 ${sectionName} 分组（推荐）`, `新对话会集中放在 Codex 的「${sectionName}」分组里，方便查找。`],
+      ['archive', '完成后自动归档', '任务完成后，对话会从列表移到归档里，以后仍能查到。'],
+      ['ephemeral', '不写入历史（无痕）', 'Codex 不保存这些新对话，以后无法从 Codex 历史记录里找回。'],
+      ['normal', '按当前项目照常显示', '新对话会和你在当前项目里的其他 Codex 对话一起显示。']
+    ];
+    const [mode, , description] = modes.find(([value]) => value === policy.historyMode) || modes[0];
+    const supported = store.supportsMethod?.('codex.history.inspect') === true
+      && store.supportsMethod?.('codex.history.organize') === true && typeof store.request === 'function';
+    return h(R.Fragment, null,
+      h('div', { className: 'asub-history-mode' },
+        h('label', { className: 'asub-setting-label' }, 'Codex 历史记录',
+          h('select', {
+            className: 'asub-field', value: mode, 'aria-label': 'Codex 历史记录',
+            'data-testid': 'agysub-codex-history-mode',
+            onChange: e => {
+              const value = e.target.value;
+              patchDraft(d => { ensurePlatformPolicy(d, 'codex').historyMode = value; });
+            }
+          }, ...modes.map(([value, label]) => h('option', { key: value, value }, label)))),
+        h('div', { className: 'asub-setting-desc', 'aria-live': 'polite' }, description)),
+      supported && h(HistoryActions, { key: sectionName, sectionName }));
   }
 
   function Group({ anchor, title, desc, children }) {
@@ -576,6 +669,10 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const [relayFolderError, setRelayFolderError] = R.useState('');
     const [pickingFolderKind, setPickingFolderKind] = R.useState('');
     const pickingFolderRef = R.useRef(false);
+    const [showImageFolders, setShowImageFolders] = R.useState(false);
+    const [editingConnector, setEditingConnector] = R.useState(false);
+    const lastFolderScope = R.useRef('workspace');
+    const [customTier, setCustomTier] = R.useState(false);
     const [compactWindowText, setCompactWindowText] = R.useState(null);
     const [collapsedOverrides, setCollapsedOverrides] = R.useState({});
     const [showDaemonDetails, setShowDaemonDetails] = R.useState(false);
@@ -601,6 +698,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     }, [msg]);
     const [loadError, setLoadError] = R.useState('');
     const page = useSettingsPage(R);
+    const supportsSpace = page === 'health' && Boolean(liveSettings) && resolvePlatformPolicy(liveSettings, 'gemini-desktop').enabled !== false
+      && ['gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall'].every(m => store.supportsMethod?.(m));
+    const space = useGeminiSpace(R, store, supportsSpace, { compact: true });
     const [seenWarningSig, setSeenWarningSig] = R.useState(() => store.state.dismissedDiagnosticsSig || '');
     const pendingJumpRef = R.useRef(null);
     const draftRef = R.useRef(draft);
@@ -738,20 +838,20 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             ? '内置主机'
             : (normalized.mode === 'external' ? '外部主机' : (normalized.mode || '未知模式'));
           const parts = [
-            `MCP 主机连通正常（${modeLabel}）`,
+            `本机工具连通正常（${modeLabel}）`,
             Number.isFinite(normalized.port) && normalized.port > 0 ? `端口 ${normalized.port}` : '',
             Number.isFinite(normalized.rttMs) ? `RTT ${Math.round(normalized.rttMs)} ms` : '',
             normalized.armed === false ? '未连接桥接' : (normalized.armed === true ? '桥接已就绪' : '')
           ].filter(Boolean);
           setMsg({ tone: normalized.armed === false ? 'warn' : 'ok', text: parts.join(' · ') });
         } else {
-          setMsg({ tone: 'err', text: normalized.error || 'MCP 主机连通性验证失败' });
+          setMsg({ tone: 'err', text: geminiDisplayText(normalized.error) || '本机工具连通性验证失败' });
         }
       } catch (err) {
         const raw = String(err?.message || '');
         const text = (err?.code === 'method-not-found' || raw.startsWith('Unsupported RPC method:'))
-          ? '后台守护进程尚在旧版本，暂不支持 MCP 主机连通性验证。'
-          : (raw || 'MCP 主机连通性验证失败');
+          ? '后台守护进程尚在旧版本，暂不支持本机工具连通性验证。'
+          : (geminiDisplayText(raw) || '本机工具连通性验证失败');
         setHostVerifyResult({ ok: false, error: text });
         setMsg({ tone: 'err', text });
       } finally {
@@ -759,7 +859,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         setVerifyingHost(false);
       }
     };
-    const alerts = [maintenanceAlert && '维护异常', buildDrift && '构建漂移', isolatedSlots.length && '槽位隔离',
+    const alerts = [maintenanceAlert && '维护异常', buildDrift && '后台有新版本，重启后生效', isolatedSlots.length && '有未响应任务占着并发名额',
       BACKEND_KEYS.some(bk => backendHealth?.[bk]?.state === 'cooldown') && '限额冷却'].filter(Boolean);
     const unavailableBackends = BACKEND_KEYS.filter(bk =>
       resolvePlatformPolicy(liveSettings, bk).enabled !== false && probes?.[bk]?.available === false
@@ -905,6 +1005,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       setVisionFolderError('');
       setRelayFolderInput('');
       setRelayFolderError('');
+      setEditingConnector(false);
+      lastFolderScope.current = 'workspace';
+      setCustomTier(false);
       setCompactWindowText(null);
       setDirty(false);
       setConfirmBack(false);
@@ -1233,12 +1336,6 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       }
       const geminiDraft = next.platforms?.['gemini-desktop'];
       if (geminiDraft) {
-        if (Object.hasOwn(geminiDraft, 'visionFolders')) {
-          geminiDraft.visionFolders = normalizeVisionFolders(geminiDraft.visionFolders);
-        }
-        if (Object.hasOwn(geminiDraft, 'relayFolders')) {
-          geminiDraft.relayFolders = normalizeRelayFolders(geminiDraft.relayFolders);
-        }
         if (Object.hasOwn(geminiDraft, 'desktopDriver')) {
           geminiDraft.desktopDriver = normalizeGeminiDesktopDriver(geminiDraft.desktopDriver);
         }
@@ -1289,6 +1386,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           liveSettings?.version
         );
         setDirty(false);
+        setCustomTier(false);
         setConfirmBack(false);
         pendingLeaveRef.current = null;
         onCancelLeave?.();
@@ -1387,6 +1485,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const geminiMaxStr = geminiMaxText ?? String(resolvePlatformPolicy(draft, 'gemini-desktop').maxConcurrent ?? 2);
     const claudeCfg = resolvePlatformPolicy(draft, 'claude');
     const codexCfg = resolvePlatformPolicy(draft, 'codex');
+    const tier = codexCfg.serviceTier || '';
+    const isCustomTier = customTier || !['', 'flex', 'priority'].includes(tier);
+    const changeTier = value => patchDraft(d => { ensurePlatformPolicy(d, 'codex').serviceTier = value; });
     const compactWindowStr = compactWindowText ?? (claudeCfg.autoCompactWindow != null ? String(claudeCfg.autoCompactWindow) : '');
     const bindingSummary = typeof adapter?.getBindingSummary === 'function' ? adapter.getBindingSummary() : null;
 
@@ -1426,7 +1527,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     if (isolatedSlots.length > 0) {
       coreStatusItems.push({
         key: 'isolated',
-        label: `隔离槽位 ${isolatedSlots.length}`,
+        label: `未响应任务占用 ${isolatedSlots.length} 个并发名额`,
         tone: 'warn'
       });
     }
@@ -1516,6 +1617,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             ...BACKEND_KEYS.map(bk => {
               const info = probes?.[bk];
               const health = backendHealth?.[bk];
+              const showSpace = bk === 'gemini-desktop' && supportsSpace && space.status?.code !== 'not-supported';
               const cooling = health?.state === 'cooldown';
               const quota = !cooling && quotaPills.find(p => p.backend === bk);
               const ok = !probeError && Boolean(info?.available);
@@ -1524,7 +1626,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               const sub = HEALTH_SUBTITLES[bk] || '';
               const [permission, ...transport] = healthLabels(bk, liveSettings, info, PERMISSION_OPTIONS);
               const limits = health?.quota ? quotaWindows(health.quota, quotaNow) : null;
-              const bars = limits && !limits.stale ? limits.windows.map(w => ({ ...w, used: Math.max(0, Math.min(100, Math.round(w.usedPercent))) })) : [];
+              const bars = limits ? limits.windows.map(w => ({ ...w, used: Math.max(0, Math.min(100, Math.round(w.usedPercent))) })) : [];
+              const noLabel = bars.every(w => !w.label);
               const agyUnavailableHint = bk === 'agy' && !ok && !probing && !missing && !probeError
                 ? (info?.error
                     ? (/安装|登录/.test(String(info.error)) ? String(info.error) : `${info.error}（请先安装并登录 agy）`)
@@ -1557,11 +1660,31 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 ),
                 h('div', { className: 'asub-health-sub', title: transport.join(' · ') }, sub),
                 quota && (bars.length > 0
-                  ? h('div', { className: 'asub-health-bars', 'aria-label': quota.detail }, ...bars.map(w => h('div', { key: w.id || w.label, 'data-tone': w.used >= 80 ? 'warn' : undefined },
-                      h('span', null, w.label), h('i', { 'aria-hidden': true }, h('b', { style: { width: `${quotaDisplayMode === 'used' ? w.used : 100 - w.used}%` } })),
-                      h('span', null, quotaDisplayMode === 'used' ? `已用 ${w.used}%` : `剩 ${100 - w.used}%`))))
+                  ? h('div', {
+                      className: 'asub-health-bars asub-health-quotas', 'data-no-label': noLabel ? 'true' : undefined,
+                      'data-stale': limits.stale || undefined,
+                      'aria-label': quota.detail.replace(/\b\d+[mhdw]\b/g, quotaPeriodTitle)
+                    },
+                      limits.stale && h('small', null, '参考（已过期）'),
+                      ...bars.map(w => {
+                        const used = quotaDisplayMode === 'used';
+                        const pct = used ? w.used : 100 - w.used;
+                        const title = quotaPeriodTitle(w.label);
+                        const label = w.label === '5h' || w.label === '7d' ? title : w.label;
+                        return h('div', { key: w.id || w.label, className: 'asub-health-quota-row', 'data-tone': !limits.stale && w.used >= 80 ? 'warn' : undefined },
+                          h('span', { title }, label),
+                          h('i', { 'aria-hidden': true }, h('b', { style: { width: `${pct}%` } })),
+                          h('span', null, `${used ? '已用' : '剩'} ${pct}%`),
+                          h('small', { title: w.resetLabel || undefined }, w.resetLabel ? `${w.resetLabel} 重置` : ''));
+                      }))
                   : h('div', { className: 'asub-health-quota', 'data-tone': quota.tone }, quota.detail)),
+                showSpace && h('div', { className: 'asub-health-space', role: 'status' },
+                  h('i', { className: 'asub-status-dot', 'aria-hidden': true, 'data-tone': space.isolated ? 'ok' : 'muted' }),
+                  space.isolated ? '独立桌面空间' : space.status?.state === 'shared-space' ? '普通桌面' : space.summary),
                 h('div', { className: 'asub-health-perm' }, permission),
+                showSpace && space.error && h('div', {
+                  className: 'asub-health-space-error', role: 'alert', title: space.error
+                }, space.error),
                 h('div', { className: 'asub-health-foot' },
                   cooling
                     ? h(R.Fragment, null,
@@ -1604,6 +1727,18 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       return h('span', { className: 'asub-health-ver', title: `版本 ${verText}` }, verText);
                     })()
                     : h('span', { className: 'asub-health-err' }, agyUnavailableHint || probeError || info?.error || (probing || missing ? '等待探测结果' : '暂无版本信息')),
+                  showSpace && (space.isolated || space.status?.state === 'shared-space') && h('button', {
+                    type: 'button', className: 'asub-daemon-chip asub-daemon-chip-btn',
+                    'data-testid': 'agysub-health-gemini-space',
+                    title: space.isolated ? '召回桌面' : '移到独立空间',
+                    disabled: space.locked || space.status.ok === false || !(space.isolated ? space.status.canRecall : space.status.canIsolate),
+                    onClick: e => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      return space.run(space.isolated ? 'recall' : 'isolate');
+                    }
+                  }, space.busyAction === 'recall' ? '召回中…' : space.busyAction === 'isolate' ? '移动中…'
+                    : space.isolated ? '召回桌面' : '移到独立空间'),
                   bk === 'codex' && supportsRefreshQuota && h('button', {
                     type: 'button',
                     className: 'asub-daemon-chip asub-daemon-chip-btn',
@@ -1639,11 +1774,11 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   'data-tone': tone
                 },
                   h('span', { className: 'asub-status-dot', 'data-tone': tone, 'aria-hidden': 'true' }),
-                  h('span', { className: 'asub-check-label', title: item.meta || undefined }, item.label),
+                  h('span', { className: 'asub-check-label', title: item.meta || undefined }, item.key === 'macAgentHost' ? '本机工具' : item.label),
                   h('span', { className: 'asub-check-detail' },
-                    h('span', { className: 'asub-check-conclusion' }, item.detail),
+                    h('span', { className: 'asub-check-conclusion' }, geminiDisplayText(item.detail)),
                     item.meta && h('span', { className: 'asub-check-meta', title: item.meta }, item.meta),
-                    item.hint && h('span', { className: 'asub-check-hint' }, item.hint)
+                    item.hint && h('span', { className: 'asub-check-hint' }, item.key === 'macAgentHost' ? '请在 Gemini 高级设置中检查本机工具连接。' : item.hint)
                   )
                 );
               }),
@@ -1657,7 +1792,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
                 h('span', { className: 'asub-check-label' }, '运行提示'),
                 h('span', { className: 'asub-check-detail' },
-                  h('span', { className: 'asub-check-conclusion' }, String(warning))
+                  h('span', { className: 'asub-check-conclusion' }, geminiDisplayText(String(warning)))
                 )
               ))
             )
@@ -1718,7 +1853,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               )
             ),
             h('div', { className: 'asub-daemon-strip-row' },
-              '超过 7 天的日常备份自动滚动，Worktree 与历史迁移备份仅手动清理',
+              '超过 7 天的日常备份自动滚动，独立工作区与历史迁移备份仅支持手动清理（不会删除你的项目代码）',
               daemonStatus?.logPath && h('button', {
                 type: 'button', className: 'asub-daemon-chip asub-daemon-chip-btn', title: daemonStatus.logPath,
                 onClick: async () => {
@@ -1804,6 +1939,21 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         ),
 
         page === 'health' && renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
+        page === 'health' && (supportsUpdateStatus || updateInfo !== null) && h(InsetCard, null,
+          h(Row, {
+            label: h('span', { className: 'asub-label-with-badge' },
+              h('span', null, '每日自动检查更新'),
+              h('span', { className: 'asub-inline-badge', 'data-testid': 'agysub-immediate-badge' }, '立即生效')
+            ),
+            description: '每天看一次 GitHub 上有没有新版本，不会自动安装。',
+            rightElement: h(UI.Switch, {
+              'aria-label': '每日自动检查更新',
+              'data-testid': 'agysub-toggle-auto-check-daily',
+              checked: updateInfo ? updateInfo.autoCheckDaily !== false : true,
+              onCheckedChange: val => { void handleToggleAutoCheckDaily(val); }
+            })
+          })
+        ),
 
         page === 'storage' && h(Group, { anchor: 'storage' }, h(StorageCleanupPanel, { focused: true })),
 
@@ -1952,22 +2102,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               h('option', { value: 'used' }, '显示已用')
             )
           }),
-          (supportsUpdateStatus || updateInfo !== null) && h(Row, {
-            label: h('span', { className: 'asub-label-with-badge' },
-              h('span', null, '每日自动检查更新'),
-              h('span', { className: 'asub-inline-badge', 'data-testid': 'agysub-immediate-badge' }, '即时生效')
-            ),
-            description: '每天看一次 GitHub 上有没有新版本，不会自动安装。',
-            rightElement: h(UI.Switch, {
-              'aria-label': '每日自动检查更新',
-              'data-testid': 'agysub-toggle-auto-check-daily',
-              checked: updateInfo ? updateInfo.autoCheckDaily !== false : true,
-              onCheckedChange: val => { void handleToggleAutoCheckDaily(val); }
-            })
-          }),
           h(Row, {
-            label: '显示宿主自带的子代理',
-            description: 'Antigravity、Claude Code 和 Codex 自己启动的子代理也列出来，标「内置」，只能看。',
+            label: '显示宿主内置子智能体',
+            description: 'Antigravity、Claude Code 和 Codex 自己启动的子智能体也列出来，标「内置」，只能看。',
             rightElement: h(UI.Switch, {
               'aria-label': '显示宿主内置子智能体',
               'data-testid': 'agysub-toggle-host-native',
@@ -2119,6 +2256,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             }),
             h(Row, {
               label: '默认权限和上限',
+              description: '实际不会超过顶部「默认策略」里的全局上限。',
               rightElement: h('div', { className: 'asub-row-inline' },
                 h('select', {
                   className: 'asub-field',
@@ -2157,15 +2295,15 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               )
             }),
             bk === 'claude' && h(Row, {
-              label: '子代理能用的 MCP',
-              description: '极简模式不加载其他 MCP 服务，提示词更短，缓存命中率更高。',
+              label: '子智能体能用的工具',
+              description: '极简模式不加载其他工具，提示词更短，缓存命中率更高。',
               rightElement: h('select', {
                 className: 'asub-field',
                 value: p.mcpProfile || 'minimal',
                 onChange: e => patchDraft(d => { ensurePlatformPolicy(d, 'claude').mcpProfile = e.target.value; })
               },
                 h('option', { value: 'minimal' }, '极简模式（高缓存推荐）'),
-                h('option', { value: 'custom' }, '继承本机 MCP'),
+                h('option', { value: 'custom' }, '继承本机工具'),
                 p.mcpProfile && p.mcpProfile !== 'minimal' && p.mcpProfile !== 'custom'
                   && h('option', { value: p.mcpProfile }, p.mcpProfile)
               )
@@ -2188,6 +2326,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'codex').disablePlugins = val; })
               })
             }),
+            bk === 'codex' && h(CodexHistory, { policy: p, patchDraft }),
             bk === 'agy' && h(Row, {
               label: `最大并发数（1–${AGY_MAX_CONCURRENCY}）`,
               description: '同时运行的 Antigravity CLI 任务数。',
@@ -2212,19 +2351,48 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               })
             }),
             bk === 'agy' && h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-agy-helper-note' },
-              '无头 CLI 模式自动执行工具并上报完整 Token / 思考链遥测，无需桌面弹窗审批；权限在会话启动时锁定。'
+              '纯后台命令行运行，无需弹窗确认，可完整统计用量；权限在任务开始时锁定。'
             ),
             bk === 'gemini-desktop' && geminiDiag?.versionProblem && h('div', { className: 'asub-setting-helper' },
               h('div', { className: 'asub-alert', 'data-tone': 'warn', role: 'status', 'data-testid': 'agysub-gemini-version-problem' },
                 geminiDiag.versionProblem,
                 h('small', { className: 'asub-error-detail' }, '先确认 Gemini 停在聊天页面，再点“重新探测”。仍然这样，请把 Gemini 版本反馈给 Tensa。'))),
-            bk === 'gemini-desktop' && h(Row, {
+            bk === 'gemini-desktop' && h('div', {
+              className: 'asub-setting-helper asub-gemini-modes', role: 'radiogroup',
+              'aria-label': 'Gemini 工作模式', 'data-testid': 'agysub-gemini-mode-group'
+            },
+              ...[
+                ['off', '后台中转模式（默认）', [
+                  ['日常使用', '无需给 Gemini 授权文件夹。Tensa 在后台代为读写文本、中转图片，打扰最少，只读隔离更严。'],
+                  ['使用限制', '单次最多看 8 张图，更多需分批。Gemini 无法直接查看本地 PDF、文档或临时浏览未预传的图片。大项目文件往返更多。'],
+                  ['前台打扰', '首次启动、登录、点击「允许」、恢复窗口或极少数退回剪贴板贴图时，Gemini 仍可能短暂出现在前台。']
+                ]],
+                ['connected', '直连文件夹模式（可选）', [
+                  ['原生访问', '一次授权即可使用 Gemini 原生文件与多模态能力。大项目读写、搜索更快，看图不限数量，新截图、本地 PDF 和文档都能直接查看。'],
+                  ['授权与只读', '首次授权或切换项目文件夹时，Gemini 会短暂切到前台弹出目录菜单。只读任务若也直连，Tensa 无法从底层禁止 Gemini 原生工具写入。'],
+                  ['减少打扰', '推荐搭配下方「Gemini 桌面空间」，减少对主桌面的打扰。']
+                ]]
+              ].map(([mode, title, lines]) => h('label', { key: mode, className: 'asub-gemini-mode' },
+                h('input', {
+                  type: 'radio', name: 'gemini-mode', value: mode,
+                  'data-testid': 'agysub-gemini-mode-' + mode,
+                  checked: mode === 'off' ? p.folderAccess === 'off' : p.folderAccess !== 'off',
+                  onChange: () => {
+                    if (p.folderAccess !== 'off') lastFolderScope.current = p.folderAccess;
+                    const scope = mode === 'off' ? 'off' : lastFolderScope.current;
+                    patchDraft(d => { ensurePlatformPolicy(d, bk).folderAccess = scope; });
+                  }
+                }),
+                h('span', null, h('strong', null, title),
+                  ...lines.map(([label, detail]) => h('span', { key: label, className: 'asub-setting-desc' },
+                    h('b', null, label), detail)))
+              ))
+            ),
+            bk === 'gemini-desktop' && p.folderAccess !== 'off' && h(Row, {
               label: '可以访问的文件夹',
-              description: ({
-                workspace: '连接包含当前项目的已授权文件夹，图片和文件由 Gemini 直接读取。没授权时不连接，图片改为粘贴发送。',
-                home: '每个任务都能读写主目录里的大部分文件，包括其他项目。',
-                off: '不连接文件夹。文件通过本机 MCP 主机读写，图片粘贴发送。临时目录 /tmp 始终可读写。'
-              })[p.folderAccess] || '',
+              description: p.folderAccess === 'home'
+                ? '每个任务都能读写主目录里的大部分文件，包括其他项目。'
+                : '只连接包含当前项目的已授权文件夹。未授权时，Gemini 会在后台直接查看图片，不占用剪贴板。',
               rightElement: h('div', { className: 'asub-folder-access' },
                 h('select', {
                   className: 'asub-field',
@@ -2234,8 +2402,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   onChange: e => patchDraft(d => {
                     ensurePlatformPolicy(d, 'gemini-desktop').folderAccess = e.target.value;
                   })
-                }, h('option', { value: 'workspace' }, '当前项目'), h('option', { value: 'home' }, '整个主目录'), h('option', { value: 'off' }, '不连接')),
-                p.folderAccess !== 'off' && store.supportsMethod?.('gemini.authorizeFolder') === true && h(FolderAuthorize,
+                }, h('option', { value: 'workspace' }, '当前项目'), h('option', { value: 'home' }, '整个主目录')),
+                store.supportsMethod?.('gemini.authorizeFolder') === true && h(FolderAuthorize,
                   p.folderAccess === 'home' ? { key: 'home', folders: ['home'], suggest: true } : { key: 'workspace', suggest: true })
               )
             }),
@@ -2252,6 +2420,10 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 })
               })
             }),
+            bk === 'gemini-desktop' && h('div', {
+              className: 'asub-setting-helper', 'data-testid': 'agysub-gemini-minimize-tip'
+            }, '请勿把 Gemini 最小化到程序坞（Dock）。留在其他窗口后面或移到独立桌面空间，就能在后台工作。'),
+            bk === 'gemini-desktop' && h(GeminiSpace, { key: 'gemini-space' }),
             bk === 'gemini-desktop' && h(Row, {
               label: '同时运行的任务数（1–8）',
               rightElement: h('input', {
@@ -2309,7 +2481,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 return bridgePath ? 'node' : bridgeCmd;
               })();
               const endpointDir = typeof macHost?.endpointDir === 'string' ? macHost.endpointDir.trim() : '';
-              const connectorName = normalizeGeminiHostConnectorId(p.hostConnectorId, { trim: true }) || 'mac-agent-host';
+              const connectorName = normalizeGeminiHostConnectorId(p.hostConnectorId, { trim: true });
               const readinessSteps = buildGeminiMcpReadiness({ macHost, hostVerifyResult, connectorId: connectorName });
               const mcpFields = [
                 { key: 'name', label: '名称', value: connectorName, testId: 'agysub-copy-field-name', ok: '连接器名称已复制' },
@@ -2336,7 +2508,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       Number.isFinite(hostVerifyResult.rttMs) ? `RTT ${Math.round(hostVerifyResult.rttMs)} ms` : '',
                       hostVerifyResult.armed === false ? '未连接桥接' : ''
                     ].filter(Boolean).join(' · ')
-                  : `验证失败 · ${hostVerifyResult.error || '未知错误'}`)
+                  : `验证失败 · ${geminiDisplayText(hostVerifyResult.error) || '未知错误'}`)
                 : '';
               const stepTone = step => {
                 if (step.ready) return 'ok';
@@ -2361,12 +2533,12 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
                   h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
                   h('span', null, '高级'),
-                  h('span', { className: 'asub-advanced-hint' }, isUnarmedBuiltin ? '待配置 MCP 桥接' : hostDetails.summary)
+                  h('span', { className: 'asub-advanced-hint' }, isUnarmedBuiltin ? '待连接本机工具' : geminiDisplayText(hostDetails.summary))
                 ),
                 h('div', { className: 'asub-advanced-body' },
                   h(Row, {
                     label: '允许 Gemini 索要更多图片',
-                    description: '只在图片需要粘贴时有用，例如图片不在已连接的文件夹里。关闭后，仍会发送任务里指定的图片，最多 8 张。',
+                    description: '允许 Gemini 在任务中请求补充图片，也支持分批查看图集。关闭后，只发送任务中明确指定的图片，最多 8 张。',
                     rightElement: h(UI.Switch, {
                       checked: p.autoImages !== false,
                       'aria-label': '允许 Gemini 索要更多图片',
@@ -2390,7 +2562,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   }),
                   h(Row, {
                     label: '操作 Gemini 的方式',
-                    description: '自动会优先用原生驱动。装了 CUA 时，只在很长的旧会话里用它帮忙定位。',
+                    description: '自动模式优先使用原生驱动，需要定位很长的旧会话时可用屏幕辅助模式。',
                     rightElement: h('select', {
                       className: 'asub-field',
                       'aria-label': 'Gemini Desktop 桌面驱动',
@@ -2417,17 +2589,17 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     geminiDiag.detail && h('div', {
                       className: 'asub-gemini-diag-detail',
                       'data-testid': 'agysub-gemini-diag-detail'
-                    }, geminiDiag.detail),
+                    }, geminiDisplayText(geminiDiag.detail)),
                     geminiDiag.versionLine && h('div', {
                       className: 'asub-gemini-diag-detail', 'data-testid': 'agysub-gemini-version-line'
                     }, geminiDiag.versionLine)
                   ),
                   h(Row, {
-                    label: '本机 MCP 主机模式',
+                    label: '本机工具连接方式',
                     description: 'Gemini 桌面端靠它在本机执行命令。一般用内置的就行。',
                     rightElement: h('select', {
                       className: 'asub-field',
-                      'aria-label': '本机 MCP 主机模式',
+                      'aria-label': '本机工具连接方式',
                       'data-testid': 'agysub-gemini-host-mode',
                       value: p.hostMode,
                       onChange: e => patchDraft(d => {
@@ -2436,27 +2608,34 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     }, ...GEMINI_HOST_MODE_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)))
                   }),
                   h(Row, {
-                    label: 'MCP 连接器 ID',
-                    description: '要和 Gemini 设置里填的连接器名字一致。默认是 mac-agent-host。',
-                    rightElement: h('input', {
-                      type: 'text',
-                      className: 'asub-field asub-field-lg asub-field-mono',
-                      'aria-label': 'MCP 连接器 ID',
-                      'data-testid': 'agysub-gemini-host-connector',
-                      placeholder: DEFAULT_GEMINI_HOST_CONNECTOR_ID,
-                      value: p.hostConnectorId,
-                      onChange: e => patchDraft(d => {
-                        ensurePlatformPolicy(d, 'gemini-desktop').hostConnectorId = e.target.value;
-                      }),
-                      onBlur: e => {
-                        const normalized = normalizeGeminiHostConnectorId(e.target.value, { trim: true });
-                        if (normalized !== e.target.value) {
-                          patchDraft(d => {
-                            ensurePlatformPolicy(d, 'gemini-desktop').hostConnectorId = normalized;
-                          });
+                    label: '连接器名称',
+                    description: '要和 Gemini 设置里填的连接器名字一致。留空使用默认名称。',
+                    rightElement: h('div', { className: 'asub-space-line' },
+                      h('select', {
+                        className: 'asub-field',
+                        'aria-label': '连接器名称',
+                        'data-testid': 'agysub-gemini-host-connector',
+                        value: !editingConnector && p.hostConnectorId === DEFAULT_GEMINI_HOST_CONNECTOR_ID ? DEFAULT_GEMINI_HOST_CONNECTOR_ID : '',
+                        onChange: e => {
+                          const name = e.target.value;
+                          setEditingConnector(name === '');
+                          patchDraft(d => { ensurePlatformPolicy(d, bk).hostConnectorId = name; });
                         }
-                      }
-                    })
+                      }, h('option', { value: DEFAULT_GEMINI_HOST_CONNECTOR_ID }, '默认名称'),
+                      h('option', { value: '' }, '自定义名称')),
+                      (editingConnector || p.hostConnectorId !== DEFAULT_GEMINI_HOST_CONNECTOR_ID) && h('input', {
+                        type: 'text',
+                        className: 'asub-field asub-field-lg asub-field-mono',
+                        'aria-label': '自定义连接器名称',
+                        value: p.hostConnectorId,
+                        onFocus: () => setEditingConnector(true),
+                        onBlur: () => setEditingConnector(false),
+                        onChange: e => {
+                          const name = e.target.value;
+                          patchDraft(d => { ensurePlatformPolicy(d, bk).hostConnectorId = name; });
+                        }
+                      })
+                    )
                   }),
                   h('details', {
                     className: 'asub-disclosure asub-advanced-details',
@@ -2464,7 +2643,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   },
                     h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
                       h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
-                      h('span', null, 'Gemini.app MCP 扩展接入配置'),
+                      h('span', null, 'Gemini.app 扩展设置'),
                       h('span', {
                         className: 'asub-advanced-hint',
                         'data-testid': 'agysub-gemini-host-guide-summary'
@@ -2474,7 +2653,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       h('div', {
                         className: 'asub-mcp-readiness',
                         role: 'list',
-                        'aria-label': 'Gemini MCP 就绪状态',
+                        'aria-label': 'Gemini 连接状态',
                         'data-testid': 'agysub-gemini-mcp-readiness'
                       },
                         ...readinessSteps.map(step => {
@@ -2501,7 +2680,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       },
                         h('div', { className: 'asub-host-card-head' },
                           h('span', { className: 'asub-status-dot', 'data-tone': hostDetails.tone, 'aria-hidden': 'true' }),
-                          h('span', { className: 'asub-host-card-summary' }, hostDetails.summary),
+                          h('span', { className: 'asub-host-card-summary' }, geminiDisplayText(hostDetails.summary)),
                           modeHint && h('span', { className: 'asub-host-card-mode' }, modeHint)
                         ),
                         hostDetails.kpis.length > 0 && h('div', { className: 'asub-host-kpis' },
@@ -2518,7 +2697,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                           h('div', { className: 'asub-host-tech-list' },
                             ...hostDetails.techItems.map(ti => h('div', { key: ti.key, className: 'asub-host-tech-row' },
                               h('span', { className: 'asub-host-tech-key' }, ti.label),
-                              h('span', { className: 'asub-host-tech-val' }, ti.value)
+                              h('span', { className: 'asub-host-tech-val' }, geminiDisplayText(ti.value, '请复制下方的配置参数'))
                             ))
                           )
                         )
@@ -2529,7 +2708,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                         'data-testid': 'agysub-gemini-host-unarmed'
                       },
                         h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
-                        h('span', null, '未连接桥接：内置主机已就绪，但 Gemini 桌面端尚未挂载 stdio 桥接命令；请在扩展设置中填入下方参数并点击「验证连通性」。')
+                        h('span', null, hostDetails.bridgeLabel, '。请在 Gemini 扩展设置中填入下方参数，再点击「验证连通性」。')
                       ),
                       p.useLegacyBridgeDir === true && h('div', {
                         role: 'status',
@@ -2584,7 +2763,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                             'data-testid': `agysub-gemini-mcp-field-${field.key}`
                           },
                             h('span', { className: 'asub-mcp-field-label' }, field.label),
-                            h('code', { className: 'asub-mcp-field-value' }, field.value || '（等待探测）'),
+                            h('code', { className: 'asub-mcp-field-value' }, geminiDisplayText(field.value, '点击复制后粘贴到 Gemini') || '（等待探测）'),
                             h('button', {
                               type: 'button',
                               className: 'asub-mcp-copy-btn',
@@ -2610,7 +2789,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                               }),
                               h('span', null, verifySummary)
                             )
-                          : h('span', { className: 'asub-mcp-footer-hint' }, '在 Gemini.app 自定义 MCP 中填入上方参数后，可点击右侧验证连通性'),
+                          : h('span', { className: 'asub-mcp-footer-hint' }, '在 Gemini.app 自定义扩展中填入上方参数后，可点击右侧验证连通性'),
                         h(UI.Button, {
                           type: 'button',
                           variant: 'secondary',
@@ -2622,54 +2801,67 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       )
                     )
                   ),
-                  h(Row, {
-                    label: '自动连接图片目录',
-                    description: '同时控制图片目录与中转目录，仅在看图时连接已登记目录。',
-                    rightElement: h(UI.Switch, {
-                      checked: p.visionAutoConnect !== false,
-                      'aria-label': '自动连接图片目录',
-                      'data-testid': 'agysub-gemini-vision-autoconnect',
-                      onCheckedChange: val => patchDraft(d => {
-                        ensurePlatformPolicy(d, 'gemini-desktop').visionAutoConnect = Boolean(val);
+                  p.folderAccess !== 'off' && h('div', null,
+                    h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-gemini-approval-note' },
+                      '原生连接允许 Gemini 修改目录内容。移除登记只停止自动连接，如需撤销授权，请在 Gemini 中管理。'
+                    ),
+                    h(Row, {
+                      label: '旧版图片目录',
+                      rightElement: h(UI.Button, {
+                        type: 'button', variant: 'secondary', size: 'sm',
+                        'data-testid': 'agysub-gemini-image-folders-toggle',
+                        'aria-expanded': showImageFolders,
+                        onClick: () => setShowImageFolders(open => !open)
+                      }, showImageFolders ? '收起旧版图片目录设置' : '管理旧版图片目录')
+                    }),
+                    showImageFolders && h('div', null,
+                      h(Row, {
+                        label: '自动连接图片目录',
+                        description: '同时控制图片目录与中转目录，仅在看图时连接已登记目录。',
+                        rightElement: h(UI.Switch, {
+                          checked: p.visionAutoConnect !== false,
+                          'aria-label': '自动连接图片目录',
+                          'data-testid': 'agysub-gemini-vision-autoconnect',
+                          onCheckedChange: val => patchDraft(d => {
+                            ensurePlatformPolicy(d, 'gemini-desktop').visionAutoConnect = Boolean(val);
+                          })
+                        })
+                      }),
+                      renderFolderListSection({
+                        kind: 'vision',
+                        folders: normalizeVisionFolders(p.visionFolders),
+                        max: GEMINI_VISION_FOLDERS_MAX,
+                        label: '可选图片目录',
+                        description: '请先在 Gemini Task → Folders 中允许访问，再添加同一图片专用目录。',
+                        emptyText: '日常看图直接随任务附图，无需添加目录。',
+                        manualAriaLabel: '手动输入图片目录绝对路径',
+                        manualPlaceholder: '/Users/.../Pictures/screenshots',
+                        removeAriaPrefix: '移除图片目录',
+                        testIdPrefix: 'agysub-gemini-vision',
+                        input: visionFolderInput,
+                        setInput: setVisionFolderInput,
+                        error: visionFolderError,
+                        setError: setVisionFolderError,
+                        handlers: visionFolderHandlers
+                      }),
+                      renderFolderListSection({
+                        kind: 'relay',
+                        folders: normalizeRelayFolders(p.relayFolders),
+                        max: GEMINI_RELAY_FOLDERS_MAX,
+                        label: '图片中转目录',
+                        description: '选择项目外已在 Gemini 中授权的专用空目录。每个目录一次只供一个任务使用，完成后清理副本。',
+                        emptyText: '日常看图无需设置中转目录。',
+                        manualAriaLabel: '手动输入图片中转目录绝对路径',
+                        manualPlaceholder: '/Users/.../gemini-relay-1',
+                        removeAriaPrefix: '移除图片中转目录',
+                        testIdPrefix: 'agysub-gemini-relay',
+                        input: relayFolderInput,
+                        setInput: setRelayFolderInput,
+                        error: relayFolderError,
+                        setError: setRelayFolderError,
+                        handlers: relayFolderHandlers
                       })
-                    })
-                  }),
-                  renderFolderListSection({
-                    kind: 'vision',
-                    folders: p.visionFolders,
-                    max: GEMINI_VISION_FOLDERS_MAX,
-                    label: '可选图片目录',
-                    description: '请先在 Gemini Task → Folders 中允许访问，再添加同一图片专用目录。',
-                    emptyText: '日常看图直接随任务附图，无需添加目录。',
-                    manualAriaLabel: '手动输入图片目录绝对路径',
-                    manualPlaceholder: '/Users/.../Pictures/screenshots',
-                    removeAriaPrefix: '移除图片目录',
-                    testIdPrefix: 'agysub-gemini-vision',
-                    input: visionFolderInput,
-                    setInput: setVisionFolderInput,
-                    error: visionFolderError,
-                    setError: setVisionFolderError,
-                    handlers: visionFolderHandlers
-                  }),
-                  renderFolderListSection({
-                    kind: 'relay',
-                    folders: p.relayFolders,
-                    max: GEMINI_RELAY_FOLDERS_MAX,
-                    label: '图片中转目录',
-                    description: '选择项目外已在 Gemini 中授权的专用空目录。每个目录一次只供一个任务使用，完成后清理副本。',
-                    emptyText: '未设置或目录不可用时，回退到原生附件。',
-                    manualAriaLabel: '手动输入图片中转目录绝对路径',
-                    manualPlaceholder: '/Users/.../gemini-relay-1',
-                    removeAriaPrefix: '移除图片中转目录',
-                    testIdPrefix: 'agysub-gemini-relay',
-                    input: relayFolderInput,
-                    setInput: setRelayFolderInput,
-                    error: relayFolderError,
-                    setError: setRelayFolderError,
-                    handlers: relayFolderHandlers
-                  }),
-                  h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-gemini-approval-note' },
-                    '原生连接允许 Gemini 修改目录内容。移除登记只停止自动连接，如需撤销授权，请在 Gemini 中管理。'
+                    )
                   ),
                   h('details', {
                     className: 'asub-disclosure asub-advanced-details',
@@ -2704,11 +2896,11 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                         })
                       }),
                       h(Row, {
-                        label: '虚拟网卡 IPv4 前缀',
+                        label: '代理虚拟网段（一般无需修改）',
                         rightElement: h('input', {
                           type: 'text',
                           className: 'asub-field asub-field-lg asub-field-mono',
-                          'aria-label': '虚拟网卡 IPv4 前缀',
+                          'aria-label': '代理虚拟网段（一般无需修改）',
                           'data-testid': 'agysub-gemini-guard-tun',
                           placeholder: '留空关闭，如 198.18.',
                           value: guards.requireTunPrefix,
@@ -2758,7 +2950,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
                       h('span', null, '超时与环境隔离'),
                       h('span', { className: 'asub-advanced-hint' }, [
-                        p.hardTimeoutMs ? `硬超时 ${formatTimeoutPresetLabel(p.hardTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard,
+                        p.hardTimeoutMs ? `最长等待 ${formatTimeoutPresetLabel(p.hardTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard,
                         p.idleTimeoutMs ? `空闲 ${formatTimeoutPresetLabel(p.idleTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].idle,
                         p.inheritProxy === false ? '不继承代理' : '',
                         p.isolateEnv === false ? '未隔离密钥' : ''
@@ -2766,12 +2958,12 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     ),
                     h('div', { className: 'asub-advanced-body' },
                       h(Row, {
-                        label: '最长运行时间和最长静默时间',
+                        label: '单次回复最长等待时间和最长静默时间',
                         description: '超过任何一个就停止任务，免得卡死了没人知道。',
                         rightElement: h('div', { className: 'asub-row-inline' },
                           h('select', {
                             className: 'asub-field',
-                            'aria-label': `${BACKEND_FULL_LABEL[bk]} 单轮硬超时`,
+                            'aria-label': `${BACKEND_FULL_LABEL[bk]} 单次回复最长等待时间`,
                             'data-testid': `agysub-hard-timeout-${bk}`,
                             value: p.hardTimeoutMs ? String(p.hardTimeoutMs) : '',
                             onChange: e => patchDraft(d => {
@@ -2779,9 +2971,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                             })
                           },
                             h('option', { value: '' }, BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard),
-                            ...HARD_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `硬超时 · ${formatTimeoutPresetLabel(ms)}`)),
+                            ...HARD_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `最长等待 · ${formatTimeoutPresetLabel(ms)}`)),
                             p.hardTimeoutMs && !HARD_TIMEOUT_PRESETS_MS.includes(p.hardTimeoutMs)
-                              && h('option', { value: String(p.hardTimeoutMs) }, `硬超时 · ${formatTimeoutPresetLabel(p.hardTimeoutMs)}（自定义）`)
+                              && h('option', { value: String(p.hardTimeoutMs) }, `最长等待 · ${formatTimeoutPresetLabel(p.hardTimeoutMs)}（自定义）`)
                           ),
                           h('select', {
                             className: 'asub-field',
@@ -2829,7 +3021,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
                 h('span', null, '超时与环境隔离'),
                 h('span', { className: 'asub-advanced-hint' }, [
-                  p.hardTimeoutMs ? `硬超时 ${formatTimeoutPresetLabel(p.hardTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard,
+                  p.hardTimeoutMs ? `最长等待 ${formatTimeoutPresetLabel(p.hardTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard,
                   p.idleTimeoutMs ? `空闲 ${formatTimeoutPresetLabel(p.idleTimeoutMs)}` : BACKEND_TIMEOUT_DEFAULT_LABEL[bk].idle,
                   p.inheritProxy === false ? '不继承代理' : '',
                   p.isolateEnv === false ? '未隔离密钥' : ''
@@ -2837,12 +3029,12 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               ),
               h('div', { className: 'asub-advanced-body' },
                 h(Row, {
-                  label: '最长运行时间和最长静默时间',
+                  label: '单次回复最长等待时间和最长静默时间',
                   description: '超过任何一个就停止任务，免得卡死了没人知道。',
                   rightElement: h('div', { className: 'asub-row-inline' },
                     h('select', {
                       className: 'asub-field',
-                      'aria-label': `${BACKEND_FULL_LABEL[bk]} 单轮硬超时`,
+                      'aria-label': `${BACKEND_FULL_LABEL[bk]} 单次回复最长等待时间`,
                       'data-testid': `agysub-hard-timeout-${bk}`,
                       value: p.hardTimeoutMs ? String(p.hardTimeoutMs) : '',
                       onChange: e => patchDraft(d => {
@@ -2850,9 +3042,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       })
                     },
                       h('option', { value: '' }, BACKEND_TIMEOUT_DEFAULT_LABEL[bk].hard),
-                      ...HARD_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `硬超时 · ${formatTimeoutPresetLabel(ms)}`)),
+                      ...HARD_TIMEOUT_PRESETS_MS.map(ms => h('option', { key: ms, value: String(ms) }, `最长等待 · ${formatTimeoutPresetLabel(ms)}`)),
                       p.hardTimeoutMs && !HARD_TIMEOUT_PRESETS_MS.includes(p.hardTimeoutMs)
-                        && h('option', { value: String(p.hardTimeoutMs) }, `硬超时 · ${formatTimeoutPresetLabel(p.hardTimeoutMs)}（自定义）`)
+                        && h('option', { value: String(p.hardTimeoutMs) }, `最长等待 · ${formatTimeoutPresetLabel(p.hardTimeoutMs)}（自定义）`)
                     ),
                     h('select', {
                       className: 'asub-field',
@@ -2933,13 +3125,13 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 )
               }),
               h(Row, {
-                label: 'Claude 自动压缩上限',
-                description: '上下文到这么多 Token 时自动压缩，50000 到 2000000。',
+                label: 'Claude 自动整理上限',
+                description: '上下文到这么多 Token 时自动整理，50000 到 2000000。',
                 rightElement: h('input', {
                   type: 'text',
                   inputMode: 'numeric',
                   className: 'asub-field asub-field-md',
-                  'aria-label': 'Claude 自动压缩窗口阈值',
+                  'aria-label': 'Claude 自动整理窗口阈值',
                   'data-testid': 'agysub-claude-compact-window',
                   placeholder: '500000',
                   value: compactWindowStr,
@@ -2962,7 +3154,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               }),
               h(Row, {
                 label: 'Claude 严格沙箱',
-                description: '用 macOS 的 Seatbelt 限制它读写工作目录以外的地方。',
+                description: '用系统沙箱限制 Claude 读写工作目录之外的文件。',
                 rightElement: h(UI.Switch, {
                   checked: Boolean(claudeCfg.strictSeatbelt),
                   onCheckedChange: val => patchDraft(d => { d.platforms.claude.strictSeatbelt = val; })
@@ -2970,16 +3162,29 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               }),
               h(Row, {
                 label: 'Codex 服务档位',
-                description: '例如 flex 或 priority。留空就用账号默认。',
-                rightElement: h('input', {
-                  type: 'text',
-                  className: 'asub-field asub-field-md',
-                  'aria-label': 'Codex 服务档位',
-                  'data-testid': 'agysub-codex-service-tier',
-                  placeholder: '默认（留空）',
-                  value: codexCfg.serviceTier || '',
-                  onChange: e => patchDraft(d => { d.platforms.codex.serviceTier = e.target.value; })
-                })
+                description: '默认跟随账号设置。选择自定义后可填写其他档位名称。',
+                rightElement: h('div', { className: 'asub-row-stack' },
+                  h('select', {
+                    className: 'asub-field asub-field-md',
+                    'aria-label': 'Codex 服务档位',
+                    'data-testid': 'agysub-codex-service-tier',
+                    value: isCustomTier ? 'custom' : tier,
+                    onChange: e => {
+                      const value = e.target.value;
+                      setCustomTier(value === 'custom');
+                      if (value !== 'custom') changeTier(value);
+                    }
+                  },
+                    h('option', { value: '' }, '默认'),
+                    h('option', { value: 'flex' }, '灵活（flex）'),
+                    h('option', { value: 'priority' }, '优先（priority）'),
+                    h('option', { value: 'custom' }, '自定义')),
+                  isCustomTier && h('input', {
+                    type: 'text', className: 'asub-field asub-field-md',
+                    'aria-label': '自定义 Codex 服务档位', value: tier,
+                    onChange: e => { setCustomTier(true); changeTier(e.target.value); }
+                  })
+                )
               })
             )
         ),

@@ -153,6 +153,7 @@ async function runFixture(t, mode) {
   const watcher = new EventEmitter();
   watcher.close = () => {};
   const backend = createGeminiDesktopBackend({
+    budgetClock: { nowMono: () => Date.now() },
     paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
     submissionVerify: { liveVerifyMs: 4500, totalVerifyMs: 10_000, axProbeTimeoutMs: 2500 },
     adminClient: {

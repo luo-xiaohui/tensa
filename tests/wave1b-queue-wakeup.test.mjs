@@ -114,7 +114,7 @@ async function fixture(t) {
     const store = createRpcStore({ transport(raw) {
       const msg = JSON.parse(raw);
       requests.push(msg);
-      void router.invoke(msg).then(reply => store.receive(msg.id, reply));
+      void router.invoke(msg, { hostKind: 'workbench' }).then(reply => store.receive(msg.id, reply));
     } });
     Object.assign(h, { store, wake, orch, daemon });
     const status = await store.loadStatus();

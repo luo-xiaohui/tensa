@@ -140,6 +140,80 @@ struct BatchedAXNode {
     var children: [AXUIElement] = []
 }
 
+
+// App-level AX reads have their own error classification. Never feed them to a node breaker.
+struct GeminiInventory {
+    var windows: [AXUIElement] = []
+    var complete = true
+    var blocked = false
+    var readable: Bool { complete && !windows.isEmpty }
+
+    // These reads describe the whole application, not consecutive failures on tree nodes.
+    mutating func recordInventoryRead(_ error: AXError, hasValue: Bool) {
+        if error == .noValue || error == .attributeUnsupported { return }
+        if error != .success || !hasValue { complete = false }
+    }
+}
+
+func sameAXWindow(_ equal: Bool, _ pid: pid_t, _ id: UInt32?, _ other: pid_t, _ otherId: UInt32?) -> Bool {
+    equal || (pid == other && (id ?? 0) > 0 && id == otherId)
+}
+
+func blockingWindow(_ role: String, _ subrole: String, _ ident: String) -> Bool {
+    ident == "open-panel" || [role, subrole].contains { ["axdialog", "axsheet", "axsystemdialog"].contains($0.lowercased()) }
+}
+
+func geminiInventory(_ pid: pid_t, deadline: DispatchTime, using fn: AXUIElementGetWindowFn?) -> GeminiInventory {
+    let app = AXUIElementCreateApplication(pid)
+    var result = GeminiInventory()
+    func read(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        let error: AXError = prepareAX(el, until: deadline)
+            ? AXUIElementCopyAttributeValue(el, key as CFString, &value) : .cannotComplete
+        result.recordInventoryRead(error, hasValue: value != nil)
+        return error == .success ? value : nil
+    }
+    func single(_ key: String) -> AXUIElement? {
+        guard let value = read(app, key) else { return nil }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else { result.complete = false; return nil }
+        return (value as! AXUIElement)
+    }
+    let raw = read(app, kAXWindowsAttribute)
+    var all = raw as? [AXUIElement] ?? []
+    if raw != nil && !(raw is [AXUIElement]) { result.complete = false }
+    all += [single(kAXMainWindowAttribute), single(kAXFocusedWindowAttribute)].compactMap { $0 }
+    var ids: [UInt32?] = []
+    for w in all {
+        var owner: pid_t = 0
+        guard prepareAX(w, until: deadline), AXUIElementGetPid(w, &owner) == .success, owner == pid else {
+            result.complete = false
+            continue
+        }
+        let id = resolveWindowId(w, using: fn)
+        if result.windows.indices.contains(where: { sameAXWindow(CFEqual(result.windows[$0], w), pid, ids[$0], owner, id) }) { continue }
+        let subrole = read(w, kAXSubroleAttribute) as? String ?? ""
+        if subrole.lowercased() == "axtooltip" { continue }
+        result.windows.append(w)
+        ids.append(id)
+        if read(w, kAXMinimizedAttribute) as? Bool != false { result.blocked = true }
+        let role = read(w, kAXRoleAttribute) as? String ?? ""
+        let ident = read(w, kAXIdentifierAttribute) as? String ?? ""
+        let sheets = read(w, "AXSheets") as? [AXUIElement] ?? []
+        let modal = read(w, kAXModalAttribute) as? Bool
+        if blockingWindow(role, subrole, ident) || !sheets.isEmpty || modal == true { result.blocked = true }
+        // Some AX providers expose a sheet only as a child of the parent window.
+        if !result.blocked {
+            let children = read(w, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            for child in children {
+                guard let childRole = read(child, kAXRoleAttribute) as? String else { result.complete = false; break }
+                if blockingWindow(childRole, "", "") { result.blocked = true; break }
+            }
+        }
+        if role.isEmpty || subrole.isEmpty { result.complete = false }
+    }
+    return result
+}
+
 final class LiveAXSession {
     let deadline: DispatchTime
     let breaker = AXCircuitBreaker()
@@ -391,7 +465,7 @@ final class Scanner<Node> {
         return hit
     }
 
-    func scan(windows: [Node], readWindows: Bool = true) -> Snapshot {
+    func scan(windows: [Node], readWindows: Bool = true, blocked: Bool = false) -> Snapshot {
         if options.windowId != nil && !tree.windowIdSupported {
             result = Snapshot()
             result.windowIdSupported = false
@@ -450,7 +524,7 @@ final class Scanner<Node> {
             if result.matched {
                 result.found = true
                 result.windowId = wid
-                if options.autoExpand && result.hasStop && !result.expanded && result.steps.isEmpty,
+                if readWindows && !blocked && options.autoExpand && result.hasStop && !result.expanded && result.steps.isEmpty,
                    let target = collapsedThinkingNode, withinBudget {
                     result.autoExpanded = tree.press(target)
                 }
@@ -793,7 +867,7 @@ final class Scanner<Node> {
             return false
         }
         let subrole = tree.text(window, kAXSubroleAttribute)
-        if subrole == kAXDialogSubrole || subrole == kAXFloatingWindowSubrole { return false }
+        if subrole.lowercased() == "axtooltip" || blockingWindow("", subrole, tree.text(window, kAXIdentifierAttribute)) || subrole == kAXFloatingWindowSubrole { return false }
         if let size = tree.size(window), size.width < 60 || size.height < 60 { return false }
         return true
     }
@@ -1028,7 +1102,9 @@ enum CLI {
             }.map(\.processIdentifier)
         }
         let session = LiveAXSession(deadline: deadline)
-        let windows = pids.compactMap { session.attribute(AXUIElementCreateApplication($0), kAXWindowsAttribute) as? [AXUIElement] }
+        let inventories = pids.map { geminiInventory($0, deadline: deadline, using: getWindowIdFn) }
+        let windows = inventories.flatMap { $0.windows }
+        let blocked = inventories.contains { $0.blocked }
         let tree = AXTree(
             text: { session.text($0, $1) },
             children: { session.children($0) },
@@ -1046,11 +1122,11 @@ enum CLI {
             isAxBusy: { session.breaker.tripped }
         )
         let scanner = Scanner(tree: tree, options: options, deadline: deadline)
-        let readWindows = pids.isEmpty || !windows.isEmpty
+        let readWindows = inventories.allSatisfy { $0.readable }
         if options.selectedConversation {
-            emit(scanner.scanSelectedConversation(windows: windows.flatMap { $0 }, readWindows: readWindows))
+            emit(scanner.scanSelectedConversation(windows: windows, readWindows: readWindows))
         } else {
-            emit(scanner.scan(windows: windows.flatMap { $0 }, readWindows: readWindows))
+            emit(scanner.scan(windows: windows, readWindows: readWindows, blocked: blocked))
         }
     }
 
@@ -1150,6 +1226,31 @@ enum CLI {
         let snapExpand = Scanner(tree: makeTree(), options: optsExpand, deadline: .now() + .seconds(2)).scan(windows: [winCollapsed])
         check(snapExpand.matched && snapExpand.autoExpanded && curCollapsed.pressed == 1 && oldCollapsed.pressed == 0,
               "collapsed-only-current-turn")
+
+        for (complete, blocked) in [(false, false), (true, true)] {
+            let guarded = Scanner(tree: makeTree(), options: optsExpand, deadline: .now() + .seconds(2))
+                .scan(windows: [winCollapsed], readWindows: complete, blocked: blocked)
+            check(!guarded.autoExpanded && curCollapsed.pressed == 1, "b4-press-guard")
+        }
+        let tip = MockNode(kAXWindowRole, attrs: [kAXSubroleAttribute: "AXToolTip"], children: winCollapsed.children)
+        let tipScan = Scanner(tree: makeTree(), options: optsExpand, deadline: .now() + .seconds(2)).scan(windows: [tip])
+        check(!tipScan.matched && curCollapsed.pressed == 1, "b4-tooltip")
+        check(sameAXWindow(false, 1, 4, 1, 4) && !sameAXWindow(false, 1, 0, 1, 0)
+              && !sameAXWindow(false, 2, 4, 1, 4), "b4-window-dedup")
+        var empty = GeminiInventory()
+        let isolated = AXCircuitBreaker()
+        isolated.record(.cannotComplete)
+        for error: AXError in [.noValue, .noValue, .attributeUnsupported] {
+            empty.recordInventoryRead(error, hasValue: false)
+        }
+        let absent = Scanner(tree: makeTree(breaker: isolated), options: optsExpand, deadline: .now() + .seconds(2))
+            .scan(windows: [], readWindows: empty.readable)
+        check(empty.complete && !absent.ok && absent.code != "ax-busy" &&
+              isolated.consecutiveCannotComplete == 1, "b4-empty-inventory")
+        empty.recordInventoryRead(.cannotComplete, hasValue: false)
+        check(!empty.complete && !isolated.tripped, "b4-app-io-isolated")
+        check(blockingWindow("AXSheet", "", "") && blockingWindow("", "AXDialog", "") &&
+              blockingWindow("", "", "open-panel"), "b4-dialog-block")
 
         // 3. Circuit breaker: 2 consecutive cannotComplete -> ok=false, code="ax-busy"
         let breaker = AXCircuitBreaker()

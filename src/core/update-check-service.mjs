@@ -13,6 +13,8 @@ import {
 } from '../shared/constants.mjs';
 import {
   ALLOWED_RELEASE_HOSTS,
+  ALLOWED_MANIFEST_PLATFORMS,
+  MAX_ARCHIVE,
   compareReleaseVersion,
   releaseVersion
 } from '../cli/release-verifier.mjs';
@@ -27,7 +29,6 @@ const AUTO_FAILURE_BACKOFF_MS = 60_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const STRIPPED_HEADERS = Object.freeze(['authorization', 'cookie', 'proxy-authorization', 'host']);
 const SAFE_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const SEMVER_PRERELEASE_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 function isLoopbackHost(url) {
   return LOOPBACK_HOSTS.has(url.hostname);
@@ -100,38 +101,51 @@ export function validateUpdateManifest(obj, { localOrigin, repo, env } = {}) {
   if (!Number.isSafeInteger(obj.epoch) || obj.epoch <= 0) {
     throw Object.assign(new Error('Invalid manifest epoch'), { code: 'invalid-manifest' });
   }
-  const version = releaseVersion(obj.version);
+  let version;
+  try { version = releaseVersion(obj.version); }
+  catch { throw Object.assign(new Error('Invalid manifest version'), { code: 'invalid-manifest' }); }
   if (typeof obj.buildId !== 'string' || !/^[a-f0-9]{8,}$/i.test(obj.buildId.trim())) {
     throw Object.assign(new Error('Invalid manifest buildId'), { code: 'invalid-manifest' });
   }
-  if (!obj.assets || typeof obj.assets !== 'object' || Array.isArray(obj.assets)) {
+  if (!obj.assets || typeof obj.assets !== 'object' || Array.isArray(obj.assets)
+      || ![Object.prototype, null].includes(Object.getPrototypeOf(obj.assets))) {
     throw Object.assign(new Error('Invalid manifest assets'), { code: 'invalid-manifest' });
   }
   const assetEntries = Object.entries(obj.assets);
   if (assetEntries.length === 0) {
     throw Object.assign(new Error('Empty manifest assets'), { code: 'invalid-manifest' });
   }
+  // UI metadata can be partial. Check every URL, including optional Windows downloads.
   const cleanAssets = {};
+  let origin;
   for (const [platform, asset] of assetEntries) {
-    if (!asset || typeof asset !== 'object' || Array.isArray(asset)) {
+    if (!Object.hasOwn(ALLOWED_MANIFEST_PLATFORMS, platform) || !asset || typeof asset !== 'object' || Array.isArray(asset)) {
       throw Object.assign(new Error(`Invalid asset entry: ${platform}`), { code: 'invalid-manifest' });
     }
-    if (typeof asset.file !== 'string' || !asset.file.trim()) {
-      throw Object.assign(new Error(`Missing asset file: ${platform}`), { code: 'invalid-manifest' });
+    const stem = `tensa-v${version}-${platform}`;
+    if (!ALLOWED_MANIFEST_PLATFORMS[platform].some(ext => asset.file === stem + ext) ||
+        typeof asset.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(asset.sha256) ||
+        !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_ARCHIVE) {
+      throw Object.assign(new Error(`Invalid release asset: ${platform}`), { code: 'invalid-manifest' });
     }
     if (typeof asset.url !== 'string' || !asset.url.trim()) {
       throw Object.assign(new Error(`Missing asset url: ${platform}`), { code: 'invalid-manifest' });
     }
-    const assetUrl = new URL(asset.url.trim());
+    const assetUrl = URL.parse(asset.url.trim());
+    if (!assetUrl || assetUrl.pathname.split('/').at(-1) !== asset.file)
+      throw Object.assign(new Error('Asset URL mismatch'), { code: 'invalid-manifest' });
     assertSafeReleaseUrl(assetUrl, localOrigin);
+    origin ??= assetUrl.origin;
+    if (assetUrl.origin !== origin) {
+      throw Object.assign(new Error('Release asset origin mismatch'), { code: 'invalid-manifest' });
+    }
     cleanAssets[platform] = {
-      file: asset.file.trim(),
-      url: assetUrl.href,
-      ...(typeof asset.sha256 === 'string' ? { sha256: asset.sha256 } : {}),
-      ...(Number.isSafeInteger(asset.size) && asset.size > 0 ? { size: asset.size } : {})
+      file: asset.file, url: assetUrl.href, sha256: asset.sha256, size: asset.size
     };
   }
-  const tag = typeof obj.tag === 'string' && obj.tag.trim() ? obj.tag.trim() : `v${version}`;
+  const tag = `v${version}`;
+  if (obj.tag !== undefined && obj.tag !== tag)
+    throw Object.assign(new Error('Invalid manifest tag'), { code: 'invalid-manifest' });
   const releaseUrl = sanitizeExternalHttpsUrl(obj.releaseUrl || obj.htmlUrl || obj.notesUrl)
     || resolveDefaultReleasePageUrl({ repo, version, env });
   return {

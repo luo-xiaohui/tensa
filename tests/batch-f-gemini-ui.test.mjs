@@ -647,8 +647,8 @@ test('F5: SubagentWorkspaceView isolates draft & quotes across session switches 
   const store = createRpcStore({ actionNonce: 'n1' });
   try {
     store.state.sessions = [
-      { sessionId: 'sess_A', backend: 'claude', status: 'completed', latestRunStatus: 'completed', title: 'Session A', updatedAt: 2 },
-      { sessionId: 'sess_B', backend: 'codex', status: 'completed', latestRunStatus: 'completed', title: 'Session B', updatedAt: 1 }
+      { sessionId: 'sess_A', backendSessionId: 'native-a', backend: 'claude', status: 'completed', latestRunStatus: 'completed', title: 'Session A', updatedAt: 2 },
+      { sessionId: 'sess_B', backendSessionId: 'native-b', backend: 'codex', status: 'completed', latestRunStatus: 'completed', title: 'Session B', updatedAt: 1 }
     ];
     store.state.details.set('sess_A', { session: store.state.sessions[0], runs: [] });
     store.state.details.set('sess_B', { session: store.state.sessions[1], runs: [] });

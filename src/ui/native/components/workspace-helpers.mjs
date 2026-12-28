@@ -83,7 +83,7 @@ export function buildRunDiagnostics({ session, latestRun, status, modelCatalog, 
     `model: ${safeDiagVal(model)} | catalog: ${safeDiagVal(catalogSource)}`,
     `phase: ${safeDiagVal(phase)} | idle: ${safeDiagVal(idleLabel)}`,
     `allowWebSearch: ${allowWebSearch} | cacheProvenance: ${cacheProvenance}`,
-    `isolatedSlot: ${holdingIsolatedSlot ? '是（未确认取消槽位被隔离）' : '否'}`
+    `isolatedSlot: ${holdingIsolatedSlot ? '是（停止未响应，正占用并发名额）' : '否'}`
   ].join('\n');
 
   return {
@@ -143,9 +143,23 @@ export function mergingAgent(session) {
   return '';
 }
 
+export function isVerifying(session) {
+  return session?.latestVerificationStatus === 'running' ||
+    [session?.latestExecutionPhase, session?.latestStatusPhase, session?.statusPhase, session?.executionPhase].includes('verifying');
+}
+
 /** Row status chip: silent for calm states, explicit for running / attention / failures. */
 export function describeHistoryStatus(session) {
   const st = getEffectiveStatus(session);
+  if (st === 'running' && isVerifying(session)) {
+    return { status: st, label: STATUS_META.verifying.label, tone: statusTone(st) };
+  }
+  if (st === 'failed') {
+    const code = session.latestErrorCode || session.latestRunErrorCode || session.errorCode;
+    const result = session.latestVerificationStatus || session.latestVerification?.status || session.verification?.status;
+    if (code === 'verify-timeout' || result === 'timed_out') return { status: st, label: '验证超时', tone: statusTone(st) };
+    if (String(code).startsWith('verify-') || code === 'sandbox-unavailable' || ['failed', 'permission_denied'].includes(result)) return { status: st, label: '验证未通过', tone: statusTone(st) };
+  }
   if (isWaitingApproval(session)) return { status: st, label: '待审批', tone: 'warn' };
   if (HISTORY_CALM_STATUS.has(st)) return { status: st, label: '', tone: '' };
   return { status: st, label: STATUS_META[st]?.label || st, tone: statusTone(st) };
@@ -226,9 +240,16 @@ export function splitStreamingMarkdown(text, threshold = 1500) {
   return { finalized, tail };
 }
 
+// Include only fields displayed by the card. Detailed output is paged separately.
+export function verificationKey(v) {
+  return v && JSON.stringify([v.status, v.total, v.passed, v.failedIndex, v.reason, v.durationMs,
+    v.executionMode, v.workspaceScope, v.freshness, v.freshnessReason, v.evidenceState,
+    v.truncated, v.incomplete, v.snapshot?.scope, v.snapshot?.changedDuringVerify]);
+}
+
 // Run fields a rendered turn depends on (detail reloads recreate run objects for every turn)
-const TURN_RUN_FIELDS = ['runId', 'turn', 'status', 'promptSummary', 'promptTruncated', 'finalText', 'startedAt', 'endedAt', 'errorCode', 'errorMessage'];
-const TURN_VIEW_PROPS = ['isLatest', 'recovery', 'canCrossReview', 'backend', 'cwd', 'events', 'eventsVersion', 'eventsGeneration', 'turnIndex', 'expandedThinking', 'expandedGroups', 'expandedTools', 'expandedPrompts', 'traceOpenRev', 'traceFilters', 'traceLimits', 'promptState'];
+const TURN_RUN_FIELDS = ['model', 'effort', 'executionPhase', 'agentStatus', 'runId', 'turn', 'status', 'promptSummary', 'promptTruncated', 'finalText', 'startedAt', 'endedAt', 'errorCode', 'errorMessage'];
+const TURN_VIEW_PROPS = ['expandedVerify', 'isLatest', 'recovery', 'backend', 'cwd', 'events', 'eventsVersion', 'eventsGeneration', 'turnIndex', 'expandedThinking', 'expandedGroups', 'expandedTools', 'expandedPrompts', 'traceOpenRev', 'traceFilters', 'traceLimits', 'promptState'];
 
 function copiedKeyForRun(copiedKey, runId) {
   if (!copiedKey || !runId) return '';
@@ -272,6 +293,8 @@ export function sameTurnProps(prev, next) {
   const nextCopied = copiedKeyForRun(next.copiedKey, next.run?.runId);
   if (prevCopied !== nextCopied) return false;
   if (prev.run === next.run) return true;
+  if (prev.run?.verification !== next.run?.verification &&
+      verificationKey(prev.run?.verification) !== verificationKey(next.run?.verification)) return false;
   for (const field of TURN_RUN_FIELDS) {
     if (!Object.is(prev.run?.[field], next.run?.[field])) return false;
   }
@@ -295,6 +318,19 @@ export function formatToolError(err) {
 }
 
 export const SESSION_DRAFT_CACHE_MAX = 30;
+
+export function resizeDraft(el, draft) {
+  if (!el?.style || el.isConnected === false) return;
+  if (!draft) {
+    el.style.height = '';
+    return;
+  }
+  if (!('scrollHeight' in el)) return;
+  const previous = el.style.height;
+  el.style.height = 'auto';
+  const height = el.scrollHeight;
+  el.style.height = Number.isFinite(height) && height > 0 ? `${Math.min(160, height)}px` : previous;
+}
 
 /**
  * Bounded per-session LRU store for unsent composer `{ draft, quotes }`.

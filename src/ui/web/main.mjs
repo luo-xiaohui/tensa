@@ -84,9 +84,9 @@ const adapter={
 const base=createUiKit({React});
 const UI={...base,Icon:props=>icon(props.name,props.size,{className:props.className,style:props.style})||h(base.Icon,props)};
 const Widgets=createSharedWidgets(UI);
-const call=(method,params)=>method==='clipboard.copy'
+const call=(method,params,deadlineMs)=>method==='clipboard.copy'
   ? navigator.clipboard.writeText(params.text).then(()=>({ok:true}))
-  : send(method,params);
+  : send(method,params,deadlineMs);
 const toRpcErrorReply=e=>({
   error:e?.message||String(e||'RPC 请求失败'),
   code:e?.code,
@@ -98,8 +98,8 @@ const toRpcErrorReply=e=>({
   targetDirtyCount:e?.targetDirtyCount
 });
 const store=createRpcStore({getConversationId:adapter.currentConversationId,transport:wire=>{
-  const {id,method,params}=JSON.parse(wire);
-  void call(method,params).then(res=>store.receive(id,res),e=>store.receive(id,toRpcErrorReply(e)));
+  const {id,method,params,deadlineMs}=JSON.parse(wire);
+  void call(method,params,deadlineMs).then(res=>store.receive(id,res),e=>store.receive(id,toRpcErrorReply(e)));
 }});
 store.hostScoped=embedded;
 const {SubagentWorkspaceView}=createWorkspaceView({UI,Widgets,store,adapter});
@@ -285,7 +285,7 @@ function Workbench(){
     return ()=>{generation++;hub.dispose();stop?.();stopTitle?.();};
   },[]);
   const connection={text:status,ok:['独立后台','内置连接','已连接'].includes(status)};
-  const drafts=submission.unconfirmed();
+  const drafts=React.useSyncExternalStore(submission.subscribe,submission.unconfirmed);
   const openCmd=resolveOpenCommand();
   const chooseFolder=embedded?null:async()=>{
     const {path}=await pickDirectory();

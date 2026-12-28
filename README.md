@@ -33,7 +33,7 @@ Claude starts both tasks, waits for the answers, checks them and edits the code.
 
 **It uses what you already have.** The backends are the apps you have installed and signed in to. Tensa asks for no API key and proxies no requests. Each vendor's quota counts separately, so when one runs low you can send work to another.
 
-**Different vendors check each other.** A model that reviews its own code tends to miss the same mistake twice. A model from elsewhere often notices something else. Every result has a button that asks another vendor's model to review it.
+**Different vendors check each other.** A model that reviews its own code tends to miss the same mistake twice. A model from elsewhere often notices something else. You can hand work across Claude, Codex, Gemini, and Antigravity from the main agent or switch backends directly from the composer.
 
 **When it does not know, it says so.** If a task was sent and nothing came back, Tensa reports the outcome as unknown. It does not call that a success, and it does not send the task again on its own. A failed task tells you what happened, whether the message left your Mac and what to do next.
 
@@ -87,28 +87,11 @@ The script verifies SHA-256 checksums, installs into `~/.local/share/tensa` and 
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Then say which apps you use:
+Run `tensa install --auto` to connect detected Claude Code, Codex, Claude Desktop and Antigravity clients. For one-step setup with a downloaded installer, run `sh install.sh --auto`. Restart connected apps and run `tensa doctor`.
 
-```sh
-tensa install --claude --codex
-```
+To select clients yourself, combine `--claude`, `--codex`, `--claude-desktop` and `--antigravity` with `tensa install`. Use `--service-only` for the browser workbench alone. If the Antigravity plugin path is occupied, inspect it before moving any files.
 
-Either one alone is fine. Use `--claude-desktop` for the Claude desktop app, or `--service-only` if you only want the browser workbench. Restart the app afterwards and check the setup:
-
-```sh
-tensa doctor
-```
-
-### Antigravity
-
-The installer leaves Antigravity's plugin folder alone. Create the link yourself and restart Antigravity:
-
-```sh
-mkdir -p ~/.gemini/config/plugins
-ln -s ~/.local/share/tensa/current ~/.gemini/config/plugins/tensa
-```
-
-If `~/.gemini/config/plugins/tensa` already exists, back it up and move it away first. The link keeps working after upgrades.
+Wait for tasks with `tensa wait <runId...> --watch --json`. Optional Claude Code notifications are off by default. Enable them with `tensa hook install --claude` or `tensa install --auto --claude-hook`. Remove them with `tensa hook uninstall --claude`.
 
 ### Gemini desktop app
 
@@ -184,7 +167,9 @@ The backends enforce these limits in different ways. Claude and Codex run in an 
 
 | Command | Options |
 | :--- | :--- |
-| `install` | `--claude`, `--codex`, `--claude-desktop`, `--gemini-host`, `--service-only` (not together with the first three), `--dry-run` |
+| `install` | `--auto`, `--claude`, `--codex`, `--claude-desktop`, `--antigravity`, `--gemini-host`, `--no-gemini-host`, `--service-only`, `--claude-hook`, `--no-claude-hook`, `--claude-stop-hook`, `--force`, `--dry-run` |
+| `wait` | `<runId...>`, `--watch`, `--mode all/any`, `--timeout <ms>`, `--json` |
+| `hook` | `install / status / uninstall`, `--claude`, `--stop-hook`, `--dry-run` |
 | `doctor` | `--strict`, `--gemini-host`, `--bundle [path]`, `--json` |
 | `update-check` | `--force`, `--json` |
 | `upgrade` | `--version <version\|latest>`, or `--from <tarball> --sha256 <hash>`; `--force`, `--dry-run` |

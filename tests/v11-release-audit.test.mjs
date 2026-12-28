@@ -266,6 +266,7 @@ test('the dialog of a standard folder may show a translated name, never the name
 test('keeping Gemini out of folders survives a version that does not know the setting', t => {
   const file = join(tempDir(t), 'settings.json'), access = () => new SettingsStore(file).get().platforms['gemini-desktop'].folderAccess;
   const store = new SettingsStore(file);
+  assert.equal(access(), 'off', 'fresh installations start in quiet mode');
   store.update({ platforms: { 'gemini-desktop': { folderAccess: 'off' } } }, store.get().version);
   const old = JSON.parse(readFileSync(file, 'utf8'));
   delete old.platforms['gemini-desktop'].folderAccess;
@@ -287,7 +288,7 @@ test('keeping Gemini out of folders survives a version that does not know the se
   rmSync(`${file}.tmp.${process.pid}`, { recursive: true });
   assert.equal(access(), 'off');
   rmSync(`${file}.folder-access`);
-  assert.equal(access(), 'workspace', 'without a record the default applies');
+  assert.equal(access(), 'workspace', 'legacy settings without a record keep the historical default');
 });
 
 test('a folder request whose receipt was lost is found by its tag and followed to the end', async () => {

@@ -592,7 +592,7 @@ test('8 readCodexAccountLimits talks only to initialize/account/read/rateLimits 
   assert.equal(result.rateLimits.planType, 'plus');
   scanForSecrets('probe result', JSON.stringify(result));
   const frames = ok.trace();
-  assert.deepEqual(frames[0].args, ['app-server', '--stdio']);
+  assert.deepEqual(frames[0].args, ['app-server', '--stdio', '-c', 'features.memories=false', '-c', 'notify=[]']);
   assert.deepEqual(frames.slice(1).map(f => f.method), ['initialize', 'initialized', 'account/read', 'account/rateLimits/read']);
   assert.deepEqual(frames[3].params, { refreshToken: false });
   assert.deepEqual(frames[4].params, { excludeResetCreditDetails: true, supportsLunaReserve: false });
@@ -624,7 +624,7 @@ test('8 readCodexAccountLimits talks only to initialize/account/read/rateLimits 
 
   const adapter = createCodexBackend({ codexBin: ok.bin });
   assert.equal((await adapter.readAccountLimits(createDefaultSettings())).rateLimits.primary.usedPercent, 33);
-  assert.deepEqual(ok.trace().filter(f => f.args).at(-1).args, ['app-server', '--stdio', '--disable', 'plugins'],
+  assert.deepEqual(ok.trace().filter(f => f.args).at(-1).args, ['app-server', '--stdio', '--disable', 'plugins', '-c', 'features.memories=false', '-c', 'notify=[]'],
     'the adapter keeps the run transports\' plugin policy');
   assert.deepEqual(await createCodexBackend({ codexBin: '' }).readAccountLimits(createDefaultSettings()), { ok: false, code: 'codex-not-found' });
 });

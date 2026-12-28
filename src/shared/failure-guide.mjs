@@ -4,14 +4,45 @@
  * Whether a message reached Gemini is never guessed from the code: the same code can come from either
  * side of Send. It comes from recorded evidence only, and stays "unknown" without it.
  */
+import { HANDOFF_ERROR_CODES } from './handoff-contract.mjs';
+
 export const FAILURE_EVIDENCE = 'failure-evidence';
 
-const FAILED = new Set(['failed', 'input_required', 'auth_required', 'paused_quota', 'cancel_unconfirmed']);
+const FAILED = new Set(['cancelled', 'failed', 'input_required', 'auth_required', 'paused_quota', 'cancel_unconfirmed']);
 const RETRY = 'retry', WAIT = 'wait', USER = 'user', REPORT = 'report';
 const DOCTOR = '再试一次。仍然失败时，请运行 tensa doctor 查看原因。';
 
 /** codes · kind · who acts · what happened · what to do */
 const GUIDE = [
+  ['historical-run', 'task', USER, '这是较早的轮次。', '请从最新一轮继承改动。'],
+  ['unsafe-worktree', 'task', USER, '原独立工作区含有无法安全复制的文件。', '请仅带摘要继续。'],
+  ['shared-workspace', 'task', USER, '原任务使用共享工作区。', '请核对目录后带摘要继续。'],
+  ['evidence-incomplete', 'task', USER, '改动记录不完整。', '请先只读核对原文件。'],
+  ['host-scope-denied', 'task', USER, '当前面板无权读取原会话。', '请在原会话所在的面板或本机工作台重试。'],
+  ['handoff-backend-incompatible', 'interface', USER, '当前服务版本不支持交接。', '请更新并重启服务。'],
+  ['handoff-invalid-params', 'task', USER, '交接信息有误。', '请重新选择原会话和轮次。'],
+  ['handoff-param-conflict', 'task', USER, '交接选项互相冲突。', '请只选择一种继续方式。'],
+  ['handoff-worktree-unsupported', 'task', USER, '目标后端无法继承改动。', '请仅带摘要继续或选择其他后端。'],
+  ['handoff-source-busy', 'task', USER, '原任务仍在运行。', '请等原任务结束后再继承改动。'],
+  ['handoff-source-unconfirmed', 'task', USER, '原任务是否停止仍待确认。', '请确认停止后再继承改动。'],
+  ['handoff-worktree-unavailable', 'task', USER, '原独立工作区不可用。', '请检查原目录或仅带摘要继续。'],
+  ['handoff-snapshot-drifted', 'task', USER, '原文件在审阅后发生了变化。', '请重新打开交接面板并核对改动。'],
+  ['worktree-unique-staged-changes', 'task', USER, '部分暂存的改动只保存在暂存区。', '请先将这些改动另存或提交。'],
+  ['worktree-readonly-review', 'task', USER, '这是只读复核用的临时副本，不能直接应用或合并。', '如需落地改动，请在原任务中操作，或直接清理此临时副本。'],
+  ['worktree-cwd-missing', 'task', USER, '原任务目录已不存在。', '请恢复目录后重试。'],
+  ['handoff-evidence-incomplete', 'task', USER, '原轮次的摘要或改动记录不完整。', '请刷新后重试，或核对原文件后直接新开会话。'],
+  ['handoff-derive-failed', 'task', USER, '创建独立工作区失败。', '请检查目录权限和可用空间后重试。'],
+  ['verify-failed', 'task', USER, '验证未通过。', '查看验证输出，修复问题后重新验证。'],
+  ['verify-timeout', 'task', USER, '验证超时。', '检查耗时较长的步骤，按需调整时限。'],
+  ['verify-permission-denied', 'task', USER, '当前权限不支持运行验证。', '请在可信的工作区手动检查改动。'],
+  ['sandbox-unavailable', 'interface', USER, '当前环境无法受限执行验证。', '请检查本机运行环境后重新验证。'],
+  ['verify-workspace-mismatch', 'task', USER, '工作目录发生了变化。', '请核对任务目录，在正确的位置重新验证。'],
+  ['verify-persistence-failed', 'interface', USER, '无法保存验证记录。', '检查磁盘空间后重新验证。'],
+  ['verify-backend-incompatible', 'interface', USER, '当前服务版本不支持验证。', '请更新并重启服务。'],
+  ['verify-invalid-input', 'task', USER, '验证命令或参数有误。', '检查命令、名称和时限后重试。'],
+  ['verify-unsupported-operation', 'task', USER, '当前操作不支持验证。', '请在运行任务时指定验证命令。'],
+  ['cancelled', 'task', USER, '任务已取消。', '请检查已完成的改动，再决定是否继续。'],
+  ['verify-cancelled', 'task', USER, '验证已取消。', '请检查改动后重新验证。'],
   // Limits and sign-in: nothing is broken
   ['quota-exceeded model-quota-exceeded backend-quota-cooldown', 'quota', WAIT, '用量已达上限。', '等额度恢复，或换一个后端。'],
   ['claude-auth-required', 'login', USER, 'Claude Code 需要登录。', '在终端运行 claude，输入 /login 登录后重试。'],
@@ -26,17 +57,33 @@ const GUIDE = [
   ['approval-pending', 'yours', USER, 'Gemini 在等你确认一个操作，所以没有发送。', '在 Gemini 里处理弹框，再重试。'],
   ['gemini-active-no-focus', 'yours', WAIT, '你正在用 Gemini，所以没有切换对话。', '用完后重试。'],
   ['gemini-not-on-chat-page', 'yours', USER, 'Gemini 没有停在聊天页面。', '在 Gemini 里回到聊天页面，再重试。'],
-  ['screen-locked', 'yours', USER, '电脑锁屏了，操作不了 Gemini。', '解锁后重试。'],
+  ['screen-locked display-asleep', 'yours', USER, '电脑锁屏或显示器已息屏，操作不了 Gemini。', '解锁或点亮屏幕后重试。'],
+  ['session-state-unknown', 'interface', RETRY, '暂时无法确认屏幕锁屏或息屏状态，已安全暂停操作。', '确认屏幕已解锁并点亮后重试。'],
+  ['input-busy', 'yours', WAIT, '你正在持续键鼠输入，Tensa 为免打扰暂停了打开文件夹菜单。', '稍停一下输入后重试。'],
   ['folder-not-authorized', 'yours', USER, 'Gemini 还没有这个文件夹的权限。', '在设置的“可以访问的文件夹”里授权，再重试。'],
 
   // Gemini's window did not behave as expected
-  ['gemini-window-not-found window-thumbnail', 'interface', USER, '看不到 Gemini 的主窗口。', '打开或还原 Gemini 的主窗口，再重试。'],
+  ['image-temp-tampered', 'task', USER, '图片副本已被改动，发送已停止。', '请重新选择原图再发送。'],
+  ['gemini-space-window-unreachable', 'interface', USER, '暂时找不到 Gemini 主窗口。', '切到 Gemini 所在桌面，点击一次主窗口再重试。'],
+  ['window-inventory-incomplete', 'interface', USER, '暂时看不到所有 Gemini 窗口。', '请打开 Gemini 主窗口，等窗口显示完整后重试。'],
+  ['gemini-hidden', 'interface', USER, 'Gemini 窗口已隐藏。', '请从程序坞打开 Gemini，再刷新窗口状态。'],
+  ['window-ambiguous', 'interface', USER, '无法确定要操作哪个 Gemini 窗口。', '请只保留一个 Gemini 主窗口再重试。'],
+  ['isolated-fullscreen', 'interface', USER, 'Gemini 正在独立桌面全屏显示。', '如需返回当前桌面，请点击“召回 Gemini”。'],
+  ['space-operation-failed', 'interface', RETRY, 'Gemini 桌面操作失败。', '请刷新窗口状态后重试。'],
+  ['gemini-busy gemini-space-busy', 'interface', WAIT, 'Gemini 正忙。', '请等当前操作结束后再切换桌面。'],
+  ['gemini-space-manual-desktop', 'interface', USER, 'Gemini 在另一个桌面。', '请打开调度中心，把 Gemini 窗口拖回当前桌面。'],
+  ['gemini-space-fullscreen-unsupported', 'interface', USER, '这个窗口无法全屏显示。', '请打开调度中心，把 Gemini 拖到独立桌面。'],
+  ['gemini-space-transition-timeout space-transition-timeout', 'interface', RETRY, '桌面切换时间较长。', '请等动画结束后刷新窗口状态。'],
+  ['gemini-space-ax-recovery-timeout', 'interface', USER, '切换后暂时无法操作 Gemini 窗口。', '请点击一次 Gemini 主窗口再重试。'],
+  ['gemini-space-return-unconfirmed', 'interface', USER, '暂时无法确认 Gemini 是否已回来。', '请打开调度中心，查看 Gemini 窗口所在的桌面。'],
+  ['gemini-minimized', 'interface', USER, 'Gemini 已最小化。', '请从程序坞还原窗口，放在其他窗口后面即可。'],
+  ['gemini-window-not-found window-thumbnail window-lost', 'interface', USER, '看不到 Gemini 的主窗口。', '打开或还原 Gemini 的主窗口，再重试。'],
   ['composer-unverified', 'interface', USER, 'Gemini 的输入框不是空的，所以没有发送。', '看一下输入框里有没有残留的文字或空格，清掉后重试。'],
   ['composer-not-mounted no-textarea new-chat-failed no-new-chat task-mode-missing', 'interface', RETRY,
     'Gemini 的输入框没有及时出现。', '重试一次。反复出现时，重启 Gemini。'],
-  ['tree-incomplete inspect-failed native-error pre-send-ax-error context-unstable', 'interface', RETRY,
+  ['tree-incomplete discover-failed snapshot-failed inspect-failed native-error pre-send-ax-error context-unstable', 'interface', RETRY,
     '没能完整读到 Gemini 的界面。', '重试一次。反复出现时，重启 Gemini。'],
-  ['send-not-ready send-missing no-send-button composer-write-failed', 'interface', RETRY,
+  ['send-not-ready send-disabled send-missing no-send-button composer-write-failed', 'interface', RETRY,
     'Gemini 的发送按钮没有准备好。', '先看输入框里有没有残留的文字，清掉后重试。'],
   ['composer-changed composer-text-changed text-changed task-mode-lost', 'interface', USER,
     'Gemini 的输入框在操作途中变了，所以没有继续。', '看一下输入框里有没有残留的文字，清掉后重试。'],
@@ -50,7 +97,7 @@ const GUIDE = [
   ['gemini-ui-error', 'interface', RETRY, 'Gemini 桌面端报错，没有完成回答。', '请打开 Gemini 桌面端查看对应对话里的报错信息，处理后再重试。'],
 
   // Conversations
-  ['selection-unconfirmed selection-drifted vision-selection-drifted conversation-not-selected conversation-not-visible conversation-not-found conversation-ambiguous conversation-changed title-changed window-changed window-identity-mismatch task-marker-unconfirmed', 'conversation', USER,
+  ['selection-unconfirmed selection-drifted vision-selection-drifted conversation-not-selected conversation-not-visible conversation-not-found conversation-ambiguous conversation-changed title-changed window-changed process-identity-mismatch window-identity-mismatch task-marker-unconfirmed', 'conversation', USER,
     '没能确认切到了正确的 Gemini 对话，为免发错位置已停止操作。', '请打开 Gemini 桌面端切回对应对话后再重试；如果该对话已被删除，请新开一个任务。'],
   ['conversation-busy conversation-busy-after-attach', 'conversation', WAIT, 'Gemini 还在回答这个对话的上一条。', '等它答完再重试。'],
   ['conversation-too-long', 'conversation', USER, '对话太长，没法可靠地读取界面。', '新开一个任务继续。'],
@@ -60,7 +107,7 @@ const GUIDE = [
     '请先打开 Gemini 桌面端，查看左侧最新对话与实际执行记录（输入框残留文字不能单独证明未发出）：\n1. 若已在运行或已回复：本次派发已结束，结果不会自动回传给主代理；请在 Gemini 桌面端查看（需要时手动带回结论），不要重复发送。\n2. 若已明确确认确实未发出（对话里没有该消息且未触发执行）：清空残留草稿后，再新开任务重发。'],
 
   // Pictures and folders
-  ['attachment-not-detected attachment-rejected attachment-upload-stuck attachment-uploading attachment-error attachment-changed attachment-removed attachments-changed attachment-count-mismatch attachment-ambiguous-no-retry composer-cleanup-required image-not-submitted clipboard-changed clipboard-guard-unavailable pasteboard-unavailable paste-inserted-text paste-context-drifted paste-item-ambiguous paste-item-disabled paste-item-missing paste-unconfirmed paste-count-unexpected paste-timeout paste-failed paste-no-effect paste-ambiguous paste-rejected pasteboard-changed pasteboard-stale pasteboard-restore-failed clipboard-restore-failed', 'image', USER,
+  ['attachment-not-detected attachment-rejected attachment-upload-stuck attachment-uploading attachment-error attachment-changed attachment-removed attachments-changed attachment-count-mismatch attachment-ambiguous-no-retry composer-cleanup-required image-not-submitted clipboard-changed clipboard-guard-unavailable pasteboard-unavailable paste-inserted-text paste-context-drifted paste-menu-missing paste-item-ambiguous paste-item-disabled paste-item-missing paste-unconfirmed paste-count-unexpected paste-timeout paste-failed paste-no-effect paste-ambiguous paste-rejected pasteboard-changed pasteboard-stale pasteboard-restore-failed clipboard-restore-failed', 'image', USER,
     '图片没有全部贴好。', '在 Gemini 的输入框里删掉残留的图片，再重试。'],
   ['invalid-image invalid-images symlink', 'image', USER, '有图片不能用。', '确认图片在项目文件夹里，格式是 png、jpg 或 webp。'],
   ['relay-prepare-failed relay-not-connected vision-unconfirmed vision-folder-changed', 'image', USER, '图片文件夹没有准备好。', '把图片放在项目文件夹里，再重试。'],
@@ -70,7 +117,7 @@ const GUIDE = [
     'Gemini 输入框里有无法安全移除的文件夹或未关闭的菜单。', '请先核对已选文件夹和菜单状态，处理后再试。'],
   ['folder-connect-unconfirmed folder-unconfirmed', 'interface', USER,
     '无法确认 Gemini 是否已连上文件夹。', '请先在 Gemini 里检查文件夹标签，再决定是否重试。'],
-  ['folder-connect-failed folder-not-found folder-ambiguous folder-missing folder-item-ambiguous folder-item-disabled folder-menu-ambiguous folder-picker-missing folder-panel-missing', 'interface', RETRY,
+  ['folder-connect-failed folder-check-failed folder-menu-missing folder-not-found folder-ambiguous folder-missing folder-item-ambiguous folder-item-disabled folder-menu-ambiguous folder-picker-missing folder-panel-missing', 'interface', RETRY,
     'Gemini 的文件夹没有连好。', '重试一次。反复出现时，在 Gemini 里新建一个空对话，去掉已选的文件夹。'],
 
   // While working
@@ -79,28 +126,32 @@ const GUIDE = [
   ['gemini-app-exited', 'stuck', USER, 'Gemini 桌面端已退出，任务未能完成。', '请重新打开 Gemini 桌面端查看对应对话做到哪一步，再决定续聊还是新开任务。'],
   ['gemini-deadlock-detected', 'stuck', USER, 'Gemini 卡住了。', '重启 Gemini，再重试。'],
   ['gemini-idle-no-delivery', 'task', USER, 'Gemini 桌面端已停止生成，但没有交回结果。', '请打开 Gemini 桌面端查看该对话里的实际回复，再决定继续追问还是新开任务。'],
-  ['worker-reported-failure', 'task', USER, '子代理说它没法完成这个任务。', '按下面的原因调整任务，再重试。'],
-  ['invalid-blocker', 'task', USER, '子代理在等你补充信息。', '看它的问题，直接回复。'],
+  ['worker-reported-failure', 'task', USER, '子智能体说它没法完成这个任务。', '按下面的原因调整任务，再重试。'],
+  ['invalid-blocker', 'task', USER, '子智能体在等你补充信息。', '看它的问题，直接回复。'],
   ['delivery-conflict delivery-rotation-failed', 'task', USER, '收回的结果不完整或存在冲突。', '请打开 Gemini 桌面端核对该对话里的实际回复，确认后再决定是否重试。'],
-  ['agy-incomplete-tools agy-missing-result agy-empty-output claude-missing-result claude-empty-result codex-missing-result', 'task', RETRY, '子代理结束了，但没有给出完整的结果。', '重试一次。'],
+  ['delivery-rollback-unavailable', 'task', USER, '补图未发出，已保留上一轮结果并停止自动重试。', '请核对原会话后再决定是否续聊。'],
+  ['agy-incomplete-tools agy-missing-result agy-empty-output claude-missing-result claude-empty-result codex-missing-result', 'task', RETRY, '子智能体结束了，但没有给出完整的结果。', '重试一次。'],
   ['cancel-unconfirmed orphan-kill-unconfirmed probe-cleanup-unconfirmed', 'stuck', USER, '没能确认任务已经停下。', '先别在同一个文件夹里派新的写任务。等 Tensa 确认，或在工作台里清理。'],
 
   // Setup
   ['mac-agent-issue-failed mac-agent-bridge-offline host-not-connected', 'setup', USER, 'Gemini 连不上本机工具。', '在设置里看 Gemini 的“高级”，确认 MCP 扩展已接好，再重试。'],
+  ['mac-agent-lease-expired', 'stuck', USER, '休眠或锁屏时间过长，本机工具凭据已失效。', '请打开 Gemini 桌面端查看进展，再决定续聊或新开任务。'],
   ['ax-not-trusted', 'setup', USER, 'Tensa 没有辅助功能权限，操作不了 Gemini。', '在系统设置的“隐私与安全性 → 辅助功能”里打开 node（Tensa 的后台进程）的开关，再重试。'],
   ['gemini-launcher-required launcher-not-found', 'setup', USER, '找不到设置里指定的 Gemini 启动器。', '在设置里检查启动器路径。'],
   ['clash-tun-down', 'setup', USER, 'TUN 虚拟网卡尚未开启。', '开启 TUN 后重试。'],
   ['cwd-blocked-by-guardrail', 'setup', USER, '这个工作目录受保护，不能派任务。', '换一个项目文件夹。'],
-  ['cwd-write-conflict', 'setup', WAIT, '同一个文件夹里已经有写任务在跑。', '等它结束，或使用 worktree。'],
+  ['cwd-write-conflict', 'setup', WAIT, '同一个文件夹里已经有写任务在跑。', '等它结束，或使用独立工作区。'],
   ['backend-disabled backend-not-enabled', 'setup', USER, '这个后端没有启用。', '在设置里启用后重试。'],
   ['claude-not-found codex-not-found', 'setup', USER, '找不到这个命令行工具。', '确认它已安装，再运行 tensa doctor。'],
   ['claude-version-too-old', 'setup', USER, 'Claude Code 版本太旧。', '升级 Claude Code 后重试。'],
-  ['cua-daemon-unavailable cua-script-failed cua-incompatible cua-script-too-large native-unavailable native-helper-failed', 'system', REPORT, '操作 Gemini 的辅助程序出错了。', DOCTOR],
+  ['assertion-failed', 'system', USER, '无法保持显示器唤醒。', '请在任务期间保持屏幕点亮。'],
+  ['dispatch-failed', 'interface', USER, 'Gemini 任务提交失败。', '请先检查对话，确认任务是否已发出。'],
+  ['cua-daemon-unavailable cua-script-failed cua-incompatible cua-script-too-large native-unavailable native-helper-failed native-operation-failed native-fallback-disabled', 'system', REPORT, '操作 Gemini 的辅助程序出错了。', DOCTOR],
   ['claude-exit-error', 'system', RETRY, 'Claude Code 提前退出了。', '看下面的原因，处理后重试。'],
   ['codex-turn-failed', 'system', RETRY, 'Codex 这一轮没有完成。', '看下面的原因，处理后重试。'],
-  ['handshake-timeout handshake-failed rpc-timeout', 'system', RETRY, '子代理没有及时启动。', '重试一次。'],
-  ['cli-frame-too-large', 'system', USER, '子代理一次输出的内容太大。', '把任务拆小，或让它把结果写进文件。'],
-  ['backend-error', 'system', REPORT, '出错了，原因没有归类。', DOCTOR]
+  ['handshake-timeout handshake-failed rpc-timeout', 'system', RETRY, '子智能体没有及时启动。', '重试一次。'],
+  ['cli-frame-too-large', 'system', USER, '子智能体一次输出的内容太大。', '把任务拆小，或让它把结果写进文件。'],
+  ['backend-error', 'system', REPORT, '任务执行中断（未识别的异常），请查看日志或重试。', DOCTOR]
 ];
 
 const BY_CODE = new Map(GUIDE.flatMap(([codes, kind, action, what, next]) =>
@@ -161,10 +212,12 @@ export function failureEvidence(events) {
  * null while they are not loaded: the advice stays careful, but nothing is claimed about the message.
  */
 export function explainFailure(run, events = null) {
+  if (run?.status === 'cancelled' && !run.errorCode) run = { ...run, errorCode: 'cancelled' };
   if (!run?.errorCode || !FAILED.has(run.status)) return null;
   const entry = lookup(run.errorCode, String(run.errorMessage || ''));
   const evidence = run.backend === 'gemini-desktop' ? failureEvidence(events) : null;
-  const sent = run.backend === 'gemini-desktop' ? evidence?.sent || 'unknown' : undefined;
+  const verifying = run.errorCode === 'sandbox-unavailable' || String(run.errorCode).startsWith('verify-');
+  const sent = !verifying && !HANDOFF_ERROR_CODES.includes(run.errorCode) && run.backend === 'gemini-desktop' ? evidence?.sent || 'unknown' : undefined;
   const out = {
     code: run.errorCode,
     kind: entry?.kind || 'other',

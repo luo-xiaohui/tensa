@@ -191,7 +191,7 @@ test('G-C2 list joins preserve latest turn, usage, search, filters and keyset or
   assert.equal(row.turnCount, 99);
   assert.deepEqual(row.tokens, { input: 200, cacheRead: 60, cacheCreate: 40, output: 9 });
   assert.equal(row.cacheHitRatio, 0.2);
-  assert.deepEqual(row.contextWindow, { usedTokens: 850, maxTokens: 2000, compactWindow: 1000, effectiveMaxTokens: 1000, usedPercent: 85 });
+  assert.deepEqual(row.contextWindow, { usedTokens: 850, maxTokens: 2000, compactWindow: 1000, compactSource: 'test', compactEnabled: true, compactCount: 0, effectiveMaxTokens: 1000, usedPercent: 42.5 });
   assert.equal(row.speedTps, 31.5);
   const next = await db.call('listSessions', { ...query, cursor: page.nextCursor });
   assert.deepEqual(next.sessions.map(s => s.sessionId), ['a_other']);
@@ -488,7 +488,7 @@ test('G-C6 retry compares revisions, clears stored errors and dispatches the ori
 
 test('G-C6 Native UI runs.start forwards optional permission and web search as provided', async t => {
   const run = t.mock.fn(async () => ({}));
-  const bridge = new CdpHostBridge({ orchestrator: { run } });
+  const bridge = new CdpHostBridge({ orchestrator: { run, db: { call: async () => true } } });
   t.after(() => bridge.stop());
   await cdpCall(bridge, 'runs.start', { sessionId: 'resume' });
   assert.deepEqual(run.mock.calls[0].arguments[0], { sessionId: 'resume', waitMs: 0, notifyOnComplete: false, noNativeWake: true });

@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { getPluginRoot } from '../src/shared/constants.mjs';
 import { SubagentsDaemon } from '../src/core/daemon.mjs';
 import { kernelProcessInfo, verifyHostChain } from '../src/shared/peer-auth.mjs';
+import { localTransport } from './m3-local-transport.mjs';
 import { scopeMcpRequest } from '../src/core/host-scope.mjs';
 
 const peer = { pid: 30, ppid: 29, uid: 501, pgid: 99, sid: 98, path: '/bin/node' };
@@ -66,7 +67,7 @@ test('MCP ownership filters search before pagination, rejects mixed waits, and i
   }};
   const d = new SubagentsDaemon({ dataDir, enableCdpBridge: false, backends: { codex: fake }, universal: true });
   t.after(async () => { await d.stop(); rmSync(dataDir, { recursive: true, force: true }); });
-  await d.start();
+  await localTransport(t).start(d);
   let claims = 0;
   d.wakeupManager.resolveVerifiedOwner = () => { claims++; return { verified: false, conversationId: '' }; };
   async function rpc(identity, method, params) {
@@ -83,6 +84,11 @@ test('MCP ownership filters search before pagination, rejects mixed waits, and i
   const a = await rpc(codex, 'subagent_run', p);
   const b = await rpc(claude, 'subagent_run', p);
   assert.notEqual(a.runId, b.runId);
+  for (const operation of ['enqueue', 'steer', 'enqueue_cancel', 'enqueue_resume']) {
+    await assert.rejects(rpc(claude, 'subagent_run', {
+      sessionId: a.sessionId, operation, prompt: 'follow', idempotencyKey: 'retry'
+    }), { code: 'host-scope-denied' });
+  }
   assert.equal(a.wakeArmed, false);
   assert.equal(a.hostKind, 'codex');
   assert.equal(a.waitResult.results[0].output, 'answer');
@@ -131,7 +137,7 @@ test('a daemon descendant with no markers is refused before binding or taking th
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-reentry-'));
   const daemon = new SubagentsDaemon({ dataDir, enableCdpBridge: false });
   t.after(async () => { await daemon.stop(); rmSync(dataDir, { recursive: true, force: true }); });
-  await daemon.start();
+  await localTransport(t).start(daemon);
   const child = spawnSync(process.execPath, [join(getPluginRoot(), 'sidecars/core/main.mjs')], {
     env: { ...process.env, AGY_SUBAGENTS_DATA_DIR: dataDir }, timeout: 3500, encoding: 'utf8'
   });
@@ -147,13 +153,13 @@ test('v7 legacy process scopes normalize across restarts without widening unknow
     codex: { execute: async () => ({status:'completed', finalText:'ok'}) }
   } });
   t.after(async () => { await d.stop(); rmSync(dataDir, {recursive:true, force:true}); });
-  await d.start();
+  await localTransport(t).start(d);
   for (const ownerKey of ['codex:29:456','claude:71:123','','untrusted:unknown']) {
     await d.orchestrator.run({ownerKey, backend:'codex', cwd:dataDir, permission:'read-only', prompt:'test', waitMs:3000});
   }
   await d.stop();
   const d2 = new SubagentsDaemon({ dataDir, enableCdpBridge:false, backends:{} });
-  await d2.start();
+  await localTransport(t).start(d2);
   try {
     for (const key of ['codex','claude','']) {
       const page = await d2.orchestrator.list({ ownerKey:key });

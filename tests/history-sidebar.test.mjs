@@ -82,7 +82,7 @@ function makeStore(sessions) {
 
 const now = Date.now();
 const SESSIONS = [
-  { sessionId: 'x1', hostKind: 'codex', backend: 'claude', model: 'claude-opus-5-5', status: 'running', latestRunStatus: 'running', latestRunId: 'r1', title: 'R6.2 · 很长很长的标题需要完整占据第一行', updatedAt: now },
+  { sessionId: 'x1', backendSessionId: 'native', hostKind: 'codex', backend: 'claude', model: 'claude-opus-5-5', status: 'running', latestRunStatus: 'running', latestRunId: 'r1', title: 'R6.2 · 很长很长的标题需要完整占据第一行', updatedAt: now },
   { sessionId: 'x2', hostKind: 'antigravity', backend: 'agy', status: 'idle', latestRunStatus: 'completed', title: '缓存与用量统计', updatedAt: now - 1 },
   { sessionId: 'x3', hostKind: 'claude', backend: 'codex', model: 'gpt-6.2-sol', status: 'idle', latestRunStatus: 'failed', title: '项目文件核查', updatedAt: now - 2 }
 ];
@@ -284,7 +284,7 @@ test('web header: source once, short composer placeholder with key help, compact
     assert.match(input.props.title, /Shift\+Enter 换行/);
     assert.match(input.props['aria-label'], /Enter 排队/);
     const fork = findAll(header, n => findAll(n, m => hasClass(m, 'asub-fork-label')).length && n.props?.onClick)[0];
-    assert.equal(fork.props['aria-label'], '分支');
-    assert.equal(textOf(fork), '分支');
+    assert.equal(fork.props['aria-label'], '分叉');
+    assert.equal(textOf(fork), '分叉');
   } finally { restore(); }
 });

@@ -1,3 +1,5 @@
+import { createCompactionTracker } from '../../shared/status-phase.mjs';
+import { codexCompactWindow } from '../../shared/context-window.mjs';
 import { classifyCommandDisplay } from '../../shared/command-classifier.mjs';
 import { CODEX_AUTH_MESSAGE, redactCodexDiagnostic, redactText, sanitizeToolArgs, truncateHeadTail } from '../../shared/redact.mjs';
 import { normalizeRateLimits, parseQuotaError } from '../../core/quota-guard.mjs';
@@ -37,6 +39,8 @@ export function codexFailure(error, limits, isAuthFailure, stderr = '') {
 
 const toolTypes = new Set(['commandExecution', 'fileChange', 'webSearch', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall']);
 export function appServerEvents(ctx, { baseline, webSearch }) {
+  const compaction = createCompactionTracker(ctx);
+  let compactLimit = null;
   const fragments = new Map(), outputs = new Map(), done = new Set();
   const deltaPending = new Map();
   let deltaTimer;
@@ -90,12 +94,17 @@ export function appServerEvents(ctx, { baseline, webSearch }) {
     highWater = { gross, cached, output, thinking: thinkingVal };
     const now = Date.now();
     const genMs = Math.max(100, now - started - toolMs - (activeTools.size ? now - toolStart : 0));
+    const runtimeWindow = Number.isSafeInteger(modelContextWindow) && modelContextWindow > 0 ? modelContextWindow : null;
+    const resolved = ctx.modelWindows?.resolve('codex', ctx.model, { runtimeWindow, configuredCompactWindow: compactLimit });
+    const contextWindow = runtimeWindow ?? resolved?.contextWindow ?? null;
+    const compactWindow = codexCompactWindow(compactLimit, contextWindow);
     const metrics = {
       model: ctx.model, contextTokens: last?.totalTokens ?? null,
-      contextWindow: modelContextWindow ?? ctx.modelWindows?.resolve('codex', ctx.model)?.contextWindow ?? null,
+      windowSource: runtimeWindow ? 'observed' : resolved?.windowSource,
+      contextWindow, compactWindow, compactEnabled: compactWindow ? true : null,
       inputTokens: gross - cached, cacheReadTokens: cached, cacheCreateTokens: 0,
       outputTokens: output, thinkingTokens: thinking >= 0 ? thinking : null,
-      cacheTtl: 'codex-auto', compactSource: 'none', costUsd: null,
+      cacheTtl: 'codex-auto', compactSource: compactWindow ? 'configured' : 'none', costUsd: null,
       speedTps: output ? Math.round(output * 10000 / genMs) / 10 : null
     };
     gotUsage = true;
@@ -110,8 +119,15 @@ export function appServerEvents(ctx, { baseline, webSearch }) {
     if (!delta && method.startsWith('item/') && method !== 'item/reasoning/summaryPartAdded') flushDeltas();
     const item = p.item;
     const id = item?.id ?? p.itemId;
-    if (!id || done.has(id)) return;
     const end = method === 'item/completed';
+    if (item?.type === 'contextCompaction') {
+      lastStatusPhase = '';
+      if (end) compaction.complete(id, item, item.startedAt ?? '');
+      else if (method === 'item/started') compaction.start(id);
+      return;
+    }
+    if (!id || done.has(id)) return;
+    if (method.startsWith('item/')) compaction.resume();
     if (method === 'item/mcpToolCall/progress') {
       ctx.onStatusLine?.(redactCodexDiagnostic(p.message).slice(0, 200), 'running');
       return;
@@ -184,6 +200,7 @@ export function appServerEvents(ctx, { baseline, webSearch }) {
     if (end) outputs.delete(id);
   }
   return {
+    setCompactLimit(limit) { compactLimit = limit; },
     setBaseline(t) {
       if (t) {
         base = {

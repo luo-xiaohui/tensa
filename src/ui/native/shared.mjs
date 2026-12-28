@@ -7,8 +7,9 @@
  * - Turn event segment builder (grouping consecutive tool calls into collapsible tool groups)
  */
 
+import { isReservedSystemEvent } from '../../shared/handoff-contract.mjs';
 import {
-  STATUS_META,
+  STATUS_META as sharedStatusMeta,
   BACKEND_LABEL,
   BACKEND_FULL_LABEL,
   BACKEND_COLOR_FAMILY,
@@ -19,7 +20,13 @@ import {
   formatToolMetrics
 } from '../shared/status-meta.mjs';
 import { MODEL_CATALOG, formatModelLabel } from '../../shared/model-catalog.mjs';
+import { fmtMetric } from '../shared/usage-insights-model.mjs';
 import { buildActivityTrace } from './activity-trace.mjs';
+
+const STATUS_META = Object.freeze({
+  ...sharedStatusMeta,
+  cancel_unconfirmed: { ...sharedStatusMeta.cancel_unconfirmed, label: '停止未响应' }
+});
 
 export {
   STATUS_META,
@@ -179,10 +186,13 @@ export function resolveApprovalStatus({ backend = '', running = false, liveStatu
 }
 
 export function formatWindowSourceLabel(source) {
-  const s = String(source || '').trim().toLowerCase();
-  if (s === 'observed' || s === 'measured' || s === 'actual' || s === 'provider') return '实测';
-  if (s === 'configured' || s === 'config' || s === 'settings' || s === 'threshold') return '配置阈值';
-  return '家族估算';
+  switch (source) {
+    case 'observed': return '实测上报';
+    case 'persisted': return '历史记录';
+    case 'family-table': return '模型规格表';
+    case 'fallback': return '默认估算';
+    default: return '未上报';
+  }
 }
 
 export function computeRunCacheHitRate(usage) {
@@ -199,7 +209,7 @@ export function computeRunCacheHitRate(usage) {
   };
 }
 
-export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning = false, compactSource = '' } = {}) {
+export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning = false, windowSource = '' } = {}) {
   const list = Array.isArray(runs) ? runs : [];
   let sumRead = 0;
   let sumCreate = 0;
@@ -275,7 +285,6 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
     }
   }
 
-  const effectiveSource = compactSource || latestRun?.compactSource || latestRun?.usage?.compactSource || '';
   return {
     latestPct,
     cumulativePct,
@@ -285,7 +294,7 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
     ttlStatus,
     ttlLabel,
     ttlRemainingMs,
-    windowSourceLabel: formatWindowSourceLabel(effectiveSource)
+    windowSourceLabel: formatWindowSourceLabel(windowSource)
   };
 }
 
@@ -318,8 +327,13 @@ export function statusTone(st) {
   if (st === 'running' || st === 'starting' || st === 'queued') return 'running';
   if (st === 'completed' || st === 'idle') return 'ok';
   if (st === 'failed' || st === 'cancel_unconfirmed') return 'err';
-  if (st === 'paused_quota' || st === 'cancelling' || st === 'interrupted' || st === 'input_required' || st === 'auth_required') return 'warn';
+  if (st === 'paused_quota' || st === 'cancelling' || st === 'cancelled' || st === 'interrupted' || st === 'input_required' || st === 'auth_required') return 'warn';
   return 'muted';
+}
+
+export function fmtUsageMetric(metric, value) {
+  if (metric === 'cost' && value >= 0.01 && value < 1) return '$' + Number(value).toFixed(3);
+  return fmtMetric(metric, value);
 }
 
 export function fmtCompactNum(val) {
@@ -364,6 +378,20 @@ export function fmtRelTime(ts) {
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
   return `${Math.floor(diff / 86_400_000)} 天前`;
+}
+
+// Keep the physical fill separate from the (possibly earlier) automatic compaction threshold.
+export function computeContextPercentages({ usedTokens, maxTokens, compactWindow, compactEnabled, usedPercent } = {}) {
+  const hasUsage = Number.isFinite(usedTokens) && usedTokens >= 0;
+  const compact = compactEnabled !== false && compactWindow > 0 ? compactWindow : 0;
+  const effMax = maxTokens > 0 ? maxTokens : compact;
+  const tickPct = compact > 0 && compact < maxTokens ? compact / maxTokens * 100 : null;
+  const reported = usedTokens !== null && Number.isFinite(usedPercent) && usedPercent >= 0 ? Math.min(100, usedPercent) : null;
+  const cwPct = hasUsage && maxTokens > 0 ? Math.min(100, usedTokens / maxTokens * 100)
+    : reported ?? (hasUsage && compact ? Math.min(100, usedTokens / compact * 100) : null);
+  const warningPct = hasUsage && compact && (!maxTokens || compact < maxTokens)
+    ? Math.min(100, usedTokens / compact * 100) : cwPct;
+  return { cwPct, warningPct, tickPct, effMax };
 }
 
 export function contextColor(pct) {
@@ -456,7 +484,7 @@ export function buildRunSegments(events = [], opts = false) {
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
-    if (!ev || ev.type === 'usage_update' || ev.type === 'status_line') continue;
+    if (!ev || isReservedSystemEvent(ev) || isReservedSystemEvent(ev.itemId) || ev.type === 'usage_update' || ev.type === 'status_line') continue;
 
     if (ev.type === 'user_steer') {
       flushTools();
@@ -584,7 +612,7 @@ export function createSharedWidgets(UI) {
     if (isRunningStatus(status) && phase === 'waiting_approval') {
       return h(UI.Icon, { name: 'warning', size, style: { color: 'var(--warning,#d97706)', flexShrink: 0 } });
     }
-    if (status === 'running' || status === 'starting' || status === 'queued' || status === 'cancelling') {
+    if (isRunningStatus(status) || (!status && phase === 'compacting')) {
       return h(UI.Icon, {
         name: 'progress_activity',
         size,
@@ -595,7 +623,7 @@ export function createSharedWidgets(UI) {
     if (status === 'failed' || status === 'cancel_unconfirmed') {
       return h(UI.Icon, { name: 'error', size, style: { color: 'var(--error,#dc2626)', flexShrink: 0 } });
     }
-    if (status === 'interrupted') {
+    if (status === 'cancelled' || status === 'interrupted') {
       return h(UI.Icon, { name: 'block', size, style: { color: 'var(--muted-foreground)', flexShrink: 0, opacity: 0.78 } });
     }
     if (status === 'paused_quota' || status === 'input_required' || status === 'auth_required') {
@@ -604,9 +632,10 @@ export function createSharedWidgets(UI) {
     return h(UI.Icon, { name: 'check_circle', size, style: { color: 'var(--muted-foreground)', flexShrink: 0 } });
   }
 
-  function SubagentContextRing({ pct, size = 14, showLabel = true, title, muted = false, color: colorOverride }) {
+  function SubagentContextRing({ pct, warningPct, size = 14, showLabel = true, title, muted = false, color: colorOverride }) {
+    if (pct == null && showLabel) return null;
     const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
-    const color = colorOverride || (muted ? 'currentColor' : contextColor(clamped));
+    const color = colorOverride || (muted && warningPct == null ? 'currentColor' : contextColor(warningPct ?? clamped));
     const circ = 40.84;
     const dashOffset = Number((circ * (1 - clamped / 100)).toFixed(2));
     const svg = h('svg', {
@@ -630,7 +659,7 @@ export function createSharedWidgets(UI) {
     );
     if (!showLabel) return svg;
     return h('span', {
-      title,
+      title, className: 'asub-context-ring',
       style: { display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, fontWeight: 500, lineHeight: 1, letterSpacing: '-0.01em', color, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }
     }, svg, h('span', null, fmtPct(clamped)));
   }

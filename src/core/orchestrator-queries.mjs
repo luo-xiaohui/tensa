@@ -1,4 +1,12 @@
+import { resolveWaitTargets, waitForTargets } from './run-watch.mjs';
+import { STATUS_PHASES } from '../shared/status-phase.mjs';
+import { isCompactBoundary } from './event-bus.mjs';
+import { supportsImages as codexSupportsImages } from '../backends/codex/config.mjs';
+import { buildHandoffPackage } from './handoff-builder.mjs';
+import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
 import { ACTIVE_BACKENDS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
+import { publicVerificationPage } from '../shared/service-client.mjs';
+import { toVerificationSummary } from '../shared/verification-contract.mjs';
 import { extractBlockerFromRun } from '../shared/blocker.mjs';
 import { explainFailure } from '../shared/failure-guide.mjs';
 import { redactText } from '../shared/redact.mjs';
@@ -6,7 +14,7 @@ import { MODEL_CATALOG } from '../shared/model-catalog.mjs';
 import { minPermission } from '../shared/profiles.mjs';
 import { summarizeModels } from './host-scope.mjs';
 import { makeId, sessionOwnerKey } from './orchestrator-helpers.mjs';
-import { maxGlobalConcurrent } from './orchestrator-slots.mjs';
+import { localVerification, maxGlobalConcurrent } from './orchestrator-slots.mjs';
 import { archiveReservation } from './orchestrator-worktree.mjs';
 
 function worktreeCounts(session) {
@@ -42,6 +50,19 @@ export async function list(orch, params) {
     params.probe ? orch.probeBackends() : null,
     pendingWorktrees(orch, params.ownerKey, params.conversationId)
   ]);
+  for (const session of res.sessions ?? []) {
+    const active = orch.activeRuns?.get(session.latestRunId);
+    if (['running', 'cancelling'].includes(active?.status) && ['running', 'cancelling'].includes(session.latestRunStatus)) {
+      if (active.sessionCompactCount != null) {
+        session.contextWindow = { ...session.contextWindow, compactCount: active.sessionCompactCount };
+      }
+      const line = orch.eventBus.runItems.get(session.latestRunId)?.get('status_line')?.payload;
+      if (line) {
+        session.latestStatusPhase = STATUS_PHASES.has(line.phase) ? line.phase : 'running';
+        session.latestStatusLine = line.text;
+      }
+    }
+  }
   res.pendingWorktrees = pending;
   res.modelCatalog = summarizeModels(catalog);
   res.capabilities = await orch.getBackendCapabilities(catalog);
@@ -110,7 +131,9 @@ export async function getBackendCapabilities(orch, catalog) {
       catalogStale: meta?.catalogStale === true,
       supportsResume: true,
       supportsFork: backend === 'claude' || backend === 'codex',
-      supportsImages: backend === 'codex' || backend === 'gemini-desktop',
+      supportsImages: backend === 'codex'
+        ? codexSupportsImages(catalog.codex?.find(m => m.id === settings.platforms?.codex?.defaultModel)?.inputModalities)
+        : backend === 'gemini-desktop',
       supportsEffort: backend !== 'gemini-desktop',
       supportsWebSearch: backend !== 'gemini-desktop',
       supportedPermissions: PERMISSION_LEVELS.filter(level => backend !== 'codex' || level !== 'workspace-write')
@@ -145,6 +168,25 @@ export async function getSessionDetail(orch, { sessionId }) {
         orch.db.call('getRunPrompt', { runId: latestRun.runId }).catch(() => null)
       ])
     : [[], null];
+  if (['running', 'cancelling'].includes(latestRun?.status)) {
+    const active = orch.activeRuns?.get(latestRun.runId);
+    const stored = latestRun.compactCount ?? 0;
+    latestRun.compactCount = Math.max(stored, active?.compactCount ?? 0);
+    const line = events.find(ev => ev.itemId === 'status_line')?.payload;
+    if (line) {
+      latestRun.statusLine = line.text;
+      detail.session.latestStatusPhase = STATUS_PHASES.has(line.phase) ? line.phase : 'running';
+    }
+    const compactCount = active?.sessionCompactCount
+      ?? (detail.contextWindow?.compactCount ?? 0) + latestRun.compactCount - stored;
+    detail.contextWindow = { ...detail.contextWindow, compactCount };
+    detail.session.contextWindow = detail.contextWindow;
+  }
+  if (TERMINAL_RUN_STATUSES.has(latestRun?.status)) {
+    const index = events.findIndex(ev => ev.itemId === 'status_line');
+    const payload = events[index]?.payload;
+    if (payload?.phase === 'compacting' || payload?.text?.includes('正在整理上下文')) events.splice(index, 1);
+  }
   if (latestRun && latestPrompt) {
     latestRun.requiresOriginal = Boolean(latestPrompt.requiresOriginal);
   }
@@ -179,94 +221,8 @@ export async function getRunPrompt(orch, { runId }) {
   };
 }
 
-function contextUsageHint(usage) {
-  if (!usage) return '';
-  const { contextTokens, contextWindow, compactWindow } = usage;
-  const capacity = Math.min(...[contextWindow, compactWindow].filter(n => Number.isFinite(n) && n > 0));
-  if (!Number.isFinite(contextTokens) || !Number.isFinite(capacity)) return '最新轮次缺少计算上下文使用率所需的数据。';
-  const percent = Number(Math.min(100, contextTokens / capacity * 100).toFixed(1));
-  return '最新轮次上下文使用率约为 ' + percent + '%（' + contextTokens + ' / ' + capacity + ' tokens）。';
-}
-
-export async function buildQuotaHandoffSummary(orch, { sessionId, mode = 'quota' }) {
-  const { session, runs } = await orch.getSessionDetail({ sessionId });
-  const isContext = mode === 'context';
-  if (isContext) {
-    if (!runs.length) throw Object.assign(new Error('会话中没有轮次。'), { code: 'no-runs' });
-    if (orch.activeSessionRuns.has(sessionId) || orch.startingSessionRuns?.has(sessionId) ||
-        [...(orch.unconfirmedRunsMeta?.values() || [])].some(m => m?.sessionId === sessionId) ||
-        runs.some(r => !TERMINAL_RUN_STATUSES.has(r.status))) {
-      throw Object.assign(new Error('请等待当前轮次结束后再交接。'), { code: 'session-busy' });
-    }
-  }
-  const sourceRun = isContext ? runs[0] : runs.findLast(r => r.status === 'paused_quota' ||
-    ['quota-exceeded', 'backend-quota-cooldown'].includes(r.errorCode));
-  if (!sourceRun) throw Object.assign(new Error('会话中没有因限额中断的轮次。'), { code: 'no-quota-run' });
-
-  const original = await orch.getRunPrompt({ runId: sourceRun.runId });
-  const hasImages = isContext ? runs.some(r => r.hasImages) : Boolean(sourceRun.hasImages);
-  const worktreePath = session.worktreePath || session.worktree?.worktree_path || '';
-  const worktreeStatus = session.worktreeStatus || session.worktree?.status || '';
-  const hasWorktree = Boolean(worktreePath || session.worktree);
-  const requiresOriginal = Boolean(original.requiresOriginal);
-  const warnings = [];
-  if (hasImages) warnings.push('原任务含图片，交接草稿仅含文字，请重新附上图片。');
-  if (original.truncated) warnings.push('原指令已截断，请补齐缺失内容。');
-  if (requiresOriginal) warnings.push('原指令包含已脱敏的敏感内容，请补齐后再重试。');
-  if (original.legacy || !original.prompt) warnings.push('缺少可核实的完整原指令，请核对旧会话。');
-  if (hasWorktree && worktreeStatus !== 'cleaned') {
-    warnings.push('原会话的 worktree 尚未清理，请核对工作目录，避免并发修改同一目录。');
-  }
-  const excerpt = (text, max) => {
-    const safe = redactText(text).trim();
-    return safe.length > max ? safe.slice(0, max - 1).toWellFormed() + '…' : safe;
-  };
-  const recent = runs.filter(r => r.status === 'completed').slice(-5);
-  if (isContext && recent.some(r => r.outputState === 'preview_only' ||
-      (r.finalText || r.promptSummary || '').length > 600)) {
-    warnings.push('部分轮次的结论已截断，请核对完整输出。');
-  }
-  const completed = recent.map(r =>
-    `第 ${r.turn} 轮 · ${excerpt(r.finalText || r.promptSummary, 600) || '无可用摘要'}`);
-  const { backend, cwd, model, effort, permission } = session;
-  const common = { sessionId, backend, cwd, model, effort, permission, hasWorktree, worktreePath, worktreeStatus, hasImages, requiresOriginal };
-  let originalPromptIntact = Boolean(original.prompt && !original.truncated && !original.legacy && !requiresOriginal && !hasImages);
-  if (isContext) {
-    const goal = redactText(original.prompt || sourceRun.promptSummary || session.title || '').trim();
-    const intro = '原目标\n';
-    const tail = () => [
-      '已完成轮次的关键结论（最近五轮，仅供核对）\n' + (completed.join('\n') || '暂无已完成轮次'),
-      contextUsageHint(runs.at(-1).usage),
-      ...warnings.map(w => '注意 · ' + w),
-      '请核对上述进度与当前文件后继续接下来的工作：'
-    ].filter(Boolean).join('\n\n');
-    // Reserve room for the warnings and continuation instruction even with a very long original goal.
-    if (intro.length + goal.length + 2 + tail().length > 12_000) {
-      originalPromptIntact = false;
-      warnings.push('交接草稿受长度限制，原目标已截断，请核对原文。');
-    }
-    const suffix = '\n\n' + tail();
-    const summaryPrompt = intro + excerpt(goal, 12_000 - intro.length - suffix.length) + suffix;
-    return { ...common, mode, originalPromptIntact, summaryPrompt, warnings };
-  }
-  const reason = sourceRun.errorCode === 'backend-quota-cooldown' ? '排队期间后端进入限额冷却' : '后端用量达到限额';
-  const context = [
-    '请接手以下任务，先核对当前文件和进度，再继续未完成的部分。',
-    '原目标\n' + excerpt(runs[0]?.promptSummary || session.title || sourceRun.promptSummary, 500),
-    '已完成轮次（最近五轮的记录仅供参考）\n' + (completed.join('\n') || '暂无已完成轮次'),
-    `当前中断原因\n第 ${sourceRun.turn} 轮${reason}。\n${excerpt(sourceRun.errorMessage, 500)}`
-  ];
-  const prompt = redactText(original.prompt || sourceRun.promptSummary || '');
-  const draft = () => redactText([...context, ...warnings.map(w => '注意 · ' + w),
-    (originalPromptIntact ? '未完成的原指令' : '未完成的原指令（仅供核对的片段）') + '\n' + prompt
-  ].join('\n\n'));
-  let summaryPrompt = draft();
-  if (summaryPrompt.length > 12_000) {
-    originalPromptIntact = false;
-    warnings.push('交接草稿受长度限制，原指令在此处截断，请核对原文。');
-    summaryPrompt = draft().slice(0, 11_999).toWellFormed() + '…';
-  }
-  return { ...common, originalPromptIntact, summaryPrompt, warnings };
+export function buildQuotaHandoffSummary(orch, params) {
+  return buildHandoffPackage(orch, params);
 }
 
 export async function getRunEvents(orch, { runId, sinceSeq = 0 }) {
@@ -288,12 +244,19 @@ export async function getRunEvents(orch, { runId, sinceSeq = 0 }) {
       }
     }
   }
-  return [...byItem.values()].sort((a, b) => a.seq - b.seq);
+  const line = byItem.get('status_line')?.payload;
+  if (line?.phase === 'compacting' || line?.text?.includes('正在整理上下文')) {
+    const status = (await orch.db.call('getRun', { runId }))?.status;
+    if (TERMINAL_RUN_STATUSES.has(status)) byItem.delete('status_line');
+  }
+  return [...byItem.values()]
+    .filter(ev => !isCompactBoundary(ev) && !isReservedSystemEvent(ev) && !isReservedSystemEvent(ev.itemId))
+    .sort((a, b) => a.seq - b.seq);
 }
 
 // Public health excludes run / session identifiers and exposes only the 8-hex account summary.
 const FP8_RE = /^[0-9a-f]{8}$/;
-export function publicBackendHealth({ lastRunId, lastSessionId, account, quotaSync, quota, ...health } = {}) {
+export function publicBackendHealth({ lastRunId, lastSessionId, temporaryId, account, quotaSync, quota, ...health } = {}) {
   const out = { ...health };
   if (quota) {
     const { accountFp, accountFp8, ...rest } = quota;
@@ -434,7 +397,7 @@ export async function archiveSession(orch, { sessionId, archived }) {
         }
       }
     }
-    if (isolated && archived === true) await orch.backends[isolated.backend]?.manualRelease?.(isolatedId, sessionId);
+    if (isolated && archived === true && !localVerification(isolated)) await orch.backends[isolated.backend]?.manualRelease?.(isolatedId, sessionId);
     res = await orch.db.call('setSessionArchived', { sessionId, archived, expectedRunId: isolated && archived === true ? isolatedId : '' });
     if (!res?.ok) return res;
     orch._releaseWakeTransfer(res.releasedWakeFromRunId);
@@ -492,17 +455,6 @@ export async function clearFinishedSessions(orch, {
   };
 }
 
-async function resolveWaitTargets(orch, runIds) {
-  const ids = [...new Set(runIds.map(id => orch.eventBus.resolveEffectiveRunId(id)))];
-  const targets = await orch.db.call('resolveWaitRuns', { runIds: ids });
-  const held = new Set();
-  for (const { original, runId, held: deferred } of targets) {
-    if (original !== runId) orch.eventBus.rebindRun(original, runId);
-    if (deferred) held.add(runId);
-  }
-  return { ids: [...new Set(ids.map(id => orch.eventBus.resolveEffectiveRunId(id)))], held };
-}
-
 export async function wait(orch, {
   runIds = [],
   mode = 'all',
@@ -511,6 +463,7 @@ export async function wait(orch, {
   waitId = makeId('wait'),
   isCancelled = null,
   notifyOnComplete = true,
+  noNativeWake = false,
   _verifiedOwner = null,
   onProgress = null
 }) {
@@ -522,15 +475,16 @@ export async function wait(orch, {
   const cappedWaitMs = Math.min(LIMITS.DEFAULT_HOST_WAIT_CAP_MS, Math.max(0, Number(waitMs) || 0));
   const totalBudgetChars = Math.min(LIMITS.MAX_WAIT_CHARS, Math.max(512, Number(maxChars) || 16_384));
 
-  const verifiedOwner = _verifiedOwner || (orch.wakeupManager
-    ? orch.wakeupManager.resolveVerifiedOwner({ toolName: 'subagent_wait', runIds })
+  const wake = noNativeWake ? null : orch.wakeupManager;
+  const verifiedOwner = _verifiedOwner || (wake
+    ? wake.resolveVerifiedOwner({ toolName: 'subagent_wait', runIds })
     : { verified: false, conversationId: '' });
 
   if (isCancelled?.()) {
     return { reason: 'cancelled', results: [], stillRunning: [] };
   }
 
-  const deferred = id => orch.eventBus.deferredRuns.has(id) || orch.wakeupManager?.deferredRuns?.has(id);
+  const deferred = id => orch.eventBus.deferredRuns.has(id) || wake?.deferredRuns?.has(id);
   const initialStates = new Map();
   const latestLines = new Map();
   const targets = new Set();
@@ -548,10 +502,12 @@ export async function wait(orch, {
   let resolvedInputRunIds = [];
   let held = new Set();
   let waitOutcome;
+  let claim;
+  let claimChecked = false;
   try {
     // Re-resolve if defer/rebind/release mutated holds while reading initial states,
     // eliminating the lost-release window that would otherwise cause a false timeout.
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let unstableReads = 0; unstableReads < 8;) {
       const holdRevBefore = orch.eventBus.holdRevision;
       const resolved = await resolveWaitTargets(orch, runIds);
       resolvedInputRunIds = resolved.ids;
@@ -573,10 +529,26 @@ export async function wait(orch, {
           report(id, live || row.statusLine);
         }
       }
-      if (orch.eventBus.holdRevision === holdRevBefore) break;
+      if (orch.eventBus.holdRevision !== holdRevBefore) {
+        unstableReads++;
+        continue;
+      }
+      // Transfer at most once. A release/rebind while SQLite responds must
+      // refresh initialHolds and initialStates before registering the wait.
+      if (!claimChecked && runIds.length === 1 && resolvedInputRunIds.length === 1 &&
+          verifiedOwner.verified === true && notifyOnComplete !== false && !noNativeWake &&
+          !isCancelled?.() && wake?.transferSingleRunOwner) {
+        claimChecked = true;
+        const [id] = resolvedInputRunIds;
+        claim = await wake.transferSingleRunOwner(id, verifiedOwner, isCancelled, {
+          held: held.has(id) || deferred(id)
+        });
+        if (orch.eventBus.holdRevision !== holdRevBefore) continue;
+      }
+      break;
     }
     orch.desktopNotifier?.trackBatch(resolvedInputRunIds, orch.activeRuns, initialStates);
-    waitOutcome = await orch.eventBus.waitForRuns({
+    waitOutcome = await waitForTargets(orch, {
       waitId,
       runIds: resolvedInputRunIds,
       mode: mode === 'any' ? 'any' : 'all',
@@ -616,11 +588,16 @@ export async function wait(orch, {
       ...(wt && wt.status !== 'cleaned' ? { worktree: {
         status: wt.status, ...worktreeCounts(session), snapshotHash: session.worktreeReview?.snapshotHash || wt.snapshot_hash || ''
       } } : {}),
+      ...(row.verification ? {
+        verification: toVerificationSummary(row.verification),
+        agentStatus: row.agentStatus ?? row.verification.agentStatus
+      } : {}),
       turn: row.turn,
       backend: row.backend,
       status: row.status,
       permission: row.permission,
       statusLine: row.statusLine || '',
+      compactCount: Math.max(row.compactCount ?? 0, orch.activeRuns?.get(id)?.compactCount ?? 0),
       toolCount: row.toolCount || 0,
       output,
       ...(previewOnly ? { previewOnly: true } : {}),
@@ -644,8 +621,8 @@ export async function wait(orch, {
   let final = await resolveWaitTargets(orch, effectiveRunIds);
   const deliverable = row => final.ids.includes(row.runId) && !final.held.has(row.runId) && !deferred(row.runId);
   const ready = results.filter(row => deliverable(row) && TERMINAL_RUN_STATUSES.has(row.status)).map(row => row.runId);
-  if (ready.length && verifiedOwner.verified && orch.wakeupManager) {
-    const ack = await orch.wakeupManager.ackRuns(ready, verifiedOwner.conversationId);
+  if (ready.length && verifiedOwner.verified === true && wake) {
+    const ack = await wake.ackRuns(ready, verifiedOwner.conversationId);
     if (ack?.deferred) final = await resolveWaitTargets(orch, effectiveRunIds);
   }
   const visible = results.filter(deliverable);
@@ -655,23 +632,26 @@ export async function wait(orch, {
 
   let wakeInfo = { wakeArmed: false, wakeMode: 'completed', wakeFallbackReason: null };
   if (!satisfied && waitOutcome.reason !== 'cancelled') {
-    wakeInfo = orch.wakeupManager
-      ? await orch.wakeupManager.armBatch({
-          runIds: final.ids,
-          mode: mode === 'any' ? 'any' : 'all',
-          owner: verifiedOwner,
-          notifyOnComplete: notifyOnComplete !== false,
-          autoSingle: false
-        })
-      : { wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'wakeup_disabled' };
+    if (!wake || claim?.ok === false) {
+      wakeInfo = { wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: claim?.reason || 'wakeup_disabled' };
+    } else {
+      wakeInfo = await wake.armBatch({
+        runIds: final.ids,
+        mode: mode === 'any' ? 'any' : 'all',
+        owner: verifiedOwner,
+        notifyOnComplete: notifyOnComplete !== false,
+        ...(claim?.ok && { singleWakeClaim: claim }),
+        autoSingle: false
+      });
+    }
     // Immediately re-evaluate armed batch against DB to close the getRun -> armBatch missed-wakeup window!
-    if (wakeInfo.wakeArmed && wakeInfo.batchId && orch.wakeupManager) {
-      await orch.wakeupManager.evaluateBatchNow(wakeInfo.batchId, id => orch._getWakeupRunSummary(id)).catch(() => {});
+    if (wakeInfo.wakeArmed && wakeInfo.batchId && wake) {
+      await wake.evaluateBatchNow(wakeInfo.batchId, id => orch._getWakeupRunSummary(id)).catch(() => {});
     }
   }
 
-  const missedWakeups = orch.wakeupManager && verifiedOwner.verified
-    ? orch.wakeupManager.consumeFailedWakeups(verifiedOwner.conversationId || '')
+  const missedWakeups = wake && verifiedOwner.verified === true
+    ? wake.consumeFailedWakeups(verifiedOwner.conversationId || '')
     : [];
 
   return {
@@ -718,7 +698,41 @@ export function cancelWait(orch, waitId) {
   return { cancelled: orch.eventBus.cancelWait(waitId) };
 }
 
-export async function read(orch, { runId, section = 'output', itemId = '', offset = 0, limit = 16_384 }) {
+// Direct stores and the worker-backed DB expose the same operations.
+export async function readVerificationPage(orch, params) {
+  const db = orch._db ?? orch.db;
+  return db.readVerification ? db.readVerification(params) : db.call('readVerification', params);
+}
+
+export async function verificationForDiff(orch, runId, review) {
+  if (!runId) return {};
+  const db = orch._db ?? orch.db;
+  let verificationSummary;
+  try {
+    verificationSummary = await (db.getVerificationSummary
+      ? db.getVerificationSummary({ runId }) : db.call('getVerificationSummary', { runId }));
+  } catch (error) {
+    // A pre-verification worker cannot have recorded checks. Preserve legacy diff reads.
+    if (error.message === 'Unknown DB worker method: getVerificationSummary') return {};
+    throw error;
+  }
+  if (!verificationSummary) return {};
+  const currentSnapshotHash = review?.snapshotHash || null;
+  const verification = orch.buildVerificationReview
+    ? await orch.buildVerificationReview({ runId, verificationSummary, currentSnapshotHash,
+        currentWorkspaceAvailable: Boolean(currentSnapshotHash && !review?.cleaned) })
+    : { runId, ...toVerificationSummary(verificationSummary), evidenceState: verificationSummary.evidenceState };
+  return verification ? { verification } : {};
+}
+
+export async function read(orch, { runId, section = 'output', itemId = '', offset = 0, limit = section === 'handoff' ? 4000 : 16_384 } = {}) {
+  if (section === 'handoff') {
+    if (!runId) throw Object.assign(new Error('runId required'), { code: 'run-not-found' });
+    return buildHandoffPackage(orch, { runId, offset, limit });
+  }
+  if (section === 'verify') {
+    return publicVerificationPage(await readVerificationPage(orch, { runId, offset, limit, includeCommandOutputs: false }));
+  }
   const run = await orch.db.call('getRun', { runId });
   if (!run) {
     const err = new Error(`Unknown runId: ${runId}`);
@@ -732,10 +746,12 @@ export async function read(orch, { runId, section = 'output', itemId = '', offse
     } catch (err) {
       if (err.code !== 'worktree-not-found') throw err;
       return { found: true, section, files: [], text: '', nextOffset: null, totalChars: 0, snapshotHash: '',
+        ...await verificationForDiff(orch, runId, null),
         message: 'Session does not use an isolated worktree.' };
     }
     // Explicit projection: keep worktree paths, ignored names and cleanup tokens local.
     return {
+      ...await verificationForDiff(orch, runId, review),
       found: true, section, snapshotHash: review.snapshotHash ?? '',
       cleanupHash: review.cleanupHash ?? '',
       files: review.files, text: review.diffText, totalChars: review.totalChars, nextOffset: review.nextOffset,

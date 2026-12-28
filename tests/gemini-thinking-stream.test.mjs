@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { appendFileSync, existsSync, realpathSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, appendFileSync, existsSync, realpathSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { GuardedCuaDriver, createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { CuaGeminiDriver, parseSidebar, stripSidebarStatusSuffix } from '../src/backends/gemini-desktop/cua-driver.mjs';
 import { canonicalPayloadForHmac } from '../src/backends/gemini-desktop/mac-agent-client.mjs';
 import { createGeminiSelectedConversationReader, createGeminiThinkingReader, GeminiThinkingPoller, GeminiThinkingStream } from '../src/backends/gemini-desktop/thinking-stream.mjs';
@@ -212,9 +213,10 @@ test('expansion after a tool boundary skips all steps up to the sealed collapsed
   assert.deepEqual(events[3].payload.steps, ['Read the result']);
 });
 
-async function backendFixture(t, thinkingReader, { isScreenLocked = async () => false, driver = {}, turn = 1, onRevoke, bound = false } = {}) {
+async function backendFixture(t, thinkingReader, { isScreenLocked = async () => false, driver = {}, turn = 1, onRevoke, bound = false, image = false } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
   const root = mkdtempSync(join(tmpdir(), 'agy-gemini-thinking-'));
+  if (image) writeFileSync(join(root,'shot.png'),Buffer.from('89504e470d0a1a0a00000000','hex'));
   const sessionId = 'session-123456';
   const runId = 'run-fixture';
   const secret = 'fixture-secret';
@@ -230,6 +232,7 @@ async function backendFixture(t, thinkingReader, { isScreenLocked = async () => 
   let dispatched;
   watcher.close = t.mock.fn();
   const backend = createGeminiDesktopBackend({
+    budgetClock: { nowMono: () => Date.now() },
     paths: getDataPaths(root), thinkingReader, isScreenLocked,
     driver: {
       async dispatchNewTask(args) {
@@ -260,7 +263,7 @@ async function backendFixture(t, thinkingReader, { isScreenLocked = async () => 
     }
   });
   const result = backend.execute({
-    sessionId, runId, turn, isResume: turn > 1, backendSessionId: turn > 1 ? 'fixture' : undefined,
+    sessionId, runId, turn, ...(image && {images:['shot.png']}), isResume: turn > 1, backendSessionId: turn > 1 ? 'fixture' : undefined,
     prompt: 'review', permission: 'read-only', model: 'neon', effectiveCwd: root,
     signal: controller.signal, registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {},
     onEvent: ev => events.push(ev), onStatusLine: (...line) => statuses.push(line)
@@ -341,7 +344,7 @@ test('backend interleaves AX thinking with verified tool events and wakes immedi
 });
 
 test('locked and unmatched AX reads stay silent, errors preserve milestones, and abort seals the pending burst', async t => {
-  let locked = true;
+  let locked = false;
   const outstanding = Promise.withResolvers();
   const replies = [{ ...snapshot('foreign'), matched: false }, new Error('AX failed'), snapshot('A'), snapshot('A', 'B'), outstanding.promise];
   const reader = t.mock.fn(async () => {
@@ -349,10 +352,23 @@ test('locked and unmatched AX reads stay silent, errors preserve milestones, and
     if (reply instanceof Error) throw reply;
     return reply;
   });
-  const fixture = await backendFixture(t, reader, { isScreenLocked: async () => locked });
+  const fixture = await backendFixture(t, reader, {
+    isScreenLocked: async () => locked,
+    driver: {
+      async dispatchNewTask() {
+        // Screen locks immediately after dispatch succeeds; pre-dispatch lock is now refused by A2 sentinel.
+        locked = true;
+        return { ok: true, submitted: true, convId: 'fixture', started: true };
+      }
+    }
+  });
   assert.equal(reader.mock.callCount(), 0);
   locked = false;
-  await fixture.advance(2500);
+  await fixture.advance(2500); // delivery loop observes unlock
+  await fixture.advance(1999);
+  assert.equal(reader.mock.callCount(), 0, 'AX must remain silent during wake grace');
+  await fixture.advance(501); // next delivery loop starts the poller
+  assert.equal(reader.mock.callCount(), 1);
   await fixture.advance(1600);
   assert.equal(fixture.events.some(e => e.type === 'thinking_delta'), false);
   await fixture.advance(1600);
@@ -623,7 +639,7 @@ test('GeminiDesktopBackend settles dispatch tool card to error when dispatchNewT
     const events = [];
     const backend = createGeminiDesktopBackend({
       paths: getDataPaths(root),
-      thinkingReader: null,
+      thinkingReader: null, isScreenLocked: async () => false,
       driver: {
         async dispatchNewTask() { throw new Error('dispatch boom'); },
         async replyToConversation() { return { ok: false, code: 'conversation-not-found', error: 'Could not confirm target conversation' }; },
@@ -1203,5 +1219,39 @@ for (const variant of ['run', 'handoff', 'other bytes', 'missing']) {
     assert.equal(fixture.events.some(e=>e.type.startsWith('tool_call') && e.itemId?.startsWith('mac:')),false);
     assert.equal(JSON.parse(readFileSync(join(fixture.outbox,'..','dispatch.json'))).metrics.receiptKind,
       ['run','handoff'].includes(variant) ? variant : undefined);
+  });
+}
+
+for (const kind of ['native','cua']) for (const stepLimitPaused of [true,false]) {
+  test('image verification on automatic '+kind+' '+(stepLimitPaused?'continue':'nudge'),async t=>{
+    const win={pid:123,windowId:234};
+    let sends=0, attempts=0;
+    const sent=()=>{ sends++; return {ok:true,submitted:true}; };
+    const gui=kind==='native'?createNativeDriver({
+      cachedWindow:win,withGuiLock:fn=>fn(),ensureIpPreflight:async()=>{}
+    },{runHelper:async cmd=>{assert.equal(cmd,'send');return sent();}})
+      :new GuardedCuaDriver({checkSessionState:async()=>({ok:true,ready:true})});
+    if (kind==='cua') {
+      gui.cachedWindow=win;
+      gui.ensureIpPreflight=gui.disableAgentCursor=async()=>{};
+      gui._locateReplyConversationUnlocked=async()=>({ok:true,title:"task",win});
+      t.mock.method(CuaGeminiDriver.prototype,'callCua',async(tool,args)=>{
+        if (tool==='list_windows') return {windows:[{pid:123,window_id:234,bounds:{width:900,height:700}}]};
+        return {value:args.script.includes('[GD:')?sent():{ok:true,title:'task',prepared:true}};
+      });
+    }
+    const f=await backendFixture(t,null,{image:true,driver:{
+      getSidebar:async()=>[{convId:'fixture',status:'Ready'}],
+      inspectConversation:async()=>({ok:true,parsed:{stepLimitPaused}}),
+      replyToConversation:args=>{ attempts++;return gui.replyToConversation(args); }
+    }});
+    const path=readFileSync(join(f.outbox,'..','TASK.md'),'utf8').match(/\/private\/tmp\/tensa-view-[a-f0-9/]+\.png/)[0];
+    t.after(()=>rmSync(join(path,'../..'),{recursive:true,force:true}));
+    if (stepLimitPaused) chmodSync(path,0o644);
+    else writeFileSync(path,'changed');
+    for (let i=0;i<4;i++) await f.advance(45000);
+    assert.equal(sends,0);
+    assert.equal(attempts,1);
+    assert.equal((await f.result).errorCode,'image-temp-tampered');
   });
 }

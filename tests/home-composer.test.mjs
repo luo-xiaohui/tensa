@@ -6,6 +6,7 @@ import { splitByDay } from '../src/ui/native/components/workspace-sidebar.mjs';
 import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { createSharedWidgets } from '../src/ui/native/shared.mjs';
+import { createSubmission } from '../src/ui/web/dispatch.mjs';
 import { createHomeComposer } from '../src/ui/shared/home-composer.mjs';
 import { createMiniReact, findAll, findByTestId, textOf } from './gemini-settings-harness.mjs';
 
@@ -36,7 +37,7 @@ function setup(t, props = {}) {
   const once = extra => expand(R.createElement(HomeComposer, { store, surface: 'web', storage: memory,
     onSubmitted: r => opened.push(r.sessionId), ...props, ...extra }));
   const render = (extra = {}) => { once(extra); flushEffects(); return once(extra); };
-  return { render, sent, opened, store, UI, Widgets, R, expand };
+  return { render, sent, opened, store, UI, Widgets, R, expand, ...harness };
 }
 
 const input = tree => byClass(tree, 'asub-home-input')[0];
@@ -110,4 +111,75 @@ test('finished sessions are grouped by calendar day', () => {
   const groups = splitByDay([s('a', hour), s('b', 10 * hour), s('c', 80 * hour), s('d', 900 * hour)], now);
   assert.deepEqual(groups.map(([title, list]) => [title, list.map(x => x.sessionId)]),
     [['今天', ['a']], ['昨天', ['b']], ['近 7 天', ['c']], ['更早', ['d']]]);
+});
+
+test('a second form keeps its own draft and a late receipt cannot navigate after unmount', async t => {
+  const reply = Promise.withResolvers();
+  const calls = [];
+  const submission = createSubmission({ request(_, data) { calls.push(data.prompt); return reply.promise; } });
+  const a = setup(t, { submission }), b = setup(t, { submission });
+  for (const [form, value] of [[a, 'A'], [b, 'B']]) {
+    form.render();
+    await tick();
+    form.render();
+    input(form.render()).props.onChange({ target: { value } });
+    submit(form.render());
+    await tick();
+  }
+  assert.match(textOf(b.render()), /另一个任务正在派发/);
+  assert.equal(input(b.render()).props.value, 'B');
+  assert.equal(send(b.render()).props.disabled, false);
+  a.unmount();
+  reply.resolve({ sessionId: 'old', runId: 'old' });
+  await tick();
+  assert.deepEqual(calls, ['A']);
+  assert.deepEqual([...a.opened, ...b.opened], []);
+  assert.equal(input(a.render()).props.value, '', 'accepted A is cleared even after unmount');
+  a.unmount();
+  assert.equal(input(b.render()).props.value, 'B');
+  b.unmount();
+});
+
+test('a receipt for a previous edit leaves the new text and selection intact', async t => {
+  const reply = Promise.withResolvers();
+  const { render, opened, unmount } = setup(t, { submission: () => reply.promise });
+  render(); await tick(); render();
+  input(render()).props.onChange({ target: { value: 'first' } });
+  submit(render());
+  input(render()).props.onChange({ target: { value: 'next' } });
+  reply.resolve({ sessionId: 'old', runId: 'old' });
+  await tick();
+  assert.equal(input(render()).props.value, 'next');
+  unmount();
+  assert.equal(input(render()).props.value, 'next', 'accepted A must not evict cached B');
+  assert.deepEqual(opened, []);
+  unmount();
+});
+
+test('goHome and homeSignal notify the host once per cleared session, never on initial empty mount', t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  globalThis.document = { addEventListener() {}, removeEventListener() {} };
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'document', prior);
+    else delete globalThis.document;
+  });
+  const { UI, Widgets, R, store, expand, flushEffects, unmount } = setup(t);
+  const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store, adapter: { web: true, currentConversationId: () => '' } });
+  const seen = [];
+  store.loadSessionDetail = async () => {};
+  store.state.sessions = [{ sessionId: 's', backend: 'codex', title: 'test', status: 'completed', updatedAt: Date.now() }];
+  const render = (homeSignal = 0) => {
+    const tree = expand(R.createElement(SubagentWorkspaceView, { homeSignal, onSelectionChange: id => seen.push(id),
+      renderHome: () => null, shellNav: { onSettings() {} } }));
+    flushEffects();
+    return tree;
+  };
+  render();
+  assert.deepEqual(seen, []);
+  byClass(render(), 'asub-ov-row')[0].props.onClick();
+  findByTestId(render(), 'agysub-new-run-btn').props.onClick();
+  byClass(render(), 'asub-ov-row')[0].props.onClick();
+  render(); render(1); render(1);
+  assert.deepEqual(seen, ['s', '', 's', '']);
+  unmount();
 });

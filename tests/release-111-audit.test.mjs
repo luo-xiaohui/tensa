@@ -281,7 +281,7 @@ test('and that is the permission of the run going on, also while the page still 
   await call('subagent_run', { sessionId, prompt: 'restricted', permission: 'read-only' });
   await until(() => h.runs.length === 2);
   await store.refreshSessions();
-  assert.equal(ui.find('perm-trigger').children[1], '只读');
+  assert.equal(ui.find('perm-trigger').children[1].props.children, '只读');
   await ui.send('follow');
   assert.equal(sent.find(([method]) => method === 'runs.enqueue')[1].permission, 'read-only');
 });

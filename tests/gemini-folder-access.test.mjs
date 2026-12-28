@@ -25,7 +25,7 @@ test('folder plan follows the setting, the permission and the workspace location
   const home = join(tempDir(t), 'home'), tmp = join(tempDir(t), 'tmp'), app = join(home, 'Developer', 'app');
   for (const dir of [app, join(home, 'Library', 'x'), join(tmp, 'job')]) mkdirSync(dir, { recursive: true });
   symlinkSync(app, join(home, 'link'));
-  const plan = (cwd, settings = {}, permission = 'workspace-exec') => planFolderAccess({ cwd, settings, permission, home, tmp });
+  const plan = (cwd, settings = {}, permission = 'workspace-exec') => planFolderAccess({ cwd, settings: { folderAccess: 'workspace', ...settings }, permission, home, tmp });
 
   assert.deepEqual(plan(app).candidates, [app, join(home, 'Developer'), home]);
   assert.deepEqual(plan(join(home, 'link')).candidates[0], app, 'links resolve to the real folder');
@@ -392,7 +392,7 @@ async function turn(t, { unconfirmed, extra, failSend, permission = 'workspace-e
   const run = n => backend.execute({
     sessionId: 'gd', runId: 'run' + n, turn: n, prompt: '看图', permission, model: 'neon', effectiveCwd: cwd, images,
     ...(n > 1 && { isResume: true, backendSessionId: 'conv' }),
-    settings: { platforms: { 'gemini-desktop': { autoImages: true, ...settings, ...extra?.(cwd) } } },
+    settings: { platforms: { 'gemini-desktop': { autoImages: true, folderAccess: 'workspace', ...settings, ...extra?.(cwd) } } },
     registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {}, onEvent: e => events.push(e), onStatusLine() {}
   });
   return { result: await run(turnNo).catch(error => { if (!failSend) throw error; return error; }), calls, events, cwd, paths, run: n => { turnNo = n; return run(n); } };
@@ -411,7 +411,7 @@ test('a connected workspace opens every image in place, in one message', async t
 });
 
 test('an unauthorised workspace pastes images in batches and keeps the host-only brief', async t => {
-  const { result, calls, events } = await turn(t, { images: ['shots/'], connect: () => '', supplement: ['shots/8.png', 'shots/9.png'] });
+  const { result, calls, events } = await turn(t, { images: ['shots/'], settings: { tempImageView: false }, connect: () => '', supplement: ['shots/8.png', 'shots/9.png'] });
   assert.equal(result.finalText, 'verified');
   assert.deepEqual(calls.map(c => c.images.length), [8, 2]);
   assert.match(calls[0].brief, /exclusively via `@/);
@@ -432,7 +432,8 @@ test('a failure before Send still records the folder decision and the cause', as
 test('read-only turns stay on the host by default', async t => {
   const { calls, events } = await turn(t, { permission: 'read-only', images: ['shots/0.png'], connect: () => assert.fail('must not connect') });
   assert.equal(calls[0].args.connectFolders, undefined);
-  assert.equal(calls[0].images.length, 1);
+  assert.deepEqual(calls[0].images, []);
+  assert.match(calls[0].brief, /tensa-view-/);
   assert.deepEqual(dispatched(events), { mode: 'host', reason: 'read-only' });
 });
 
@@ -462,7 +463,8 @@ test('strict mode ignores the older image and relay folders too', async t => {
     const { calls } = await turn(t, { permission, images: ['shots/0.png'], settings: { folderAccess: 'off', relayFolders: [relay], visionFolders: [], visionAutoConnect: true } });
     assert.equal(calls[0].args.connectFolders, undefined);
     assert.equal(calls[0].args.visionFolder || '', '');
-    assert.equal(calls[0].images.length, 1);
+    assert.deepEqual(calls[0].images, []);
+    assert.match(calls[0].brief, /tensa-view-/);
   }
 });
 
@@ -496,9 +498,9 @@ test('the next turn tells the driver which folder the conversation already has',
   assert.equal(first.calls[1].args.connectFolders[0], first.cwd);
 });
 
-test('folder access settings default to the workspace and reject other values', () => {
+test('folder access planner defaults to off and settings reject other values', () => {
   const settings = createDefaultSettings();
-  assert.equal(settings.platforms['gemini-desktop'].folderAccess, 'workspace');
+  assert.equal(planFolderAccess({ cwd: process.env.HOME }).mode, 'off');
   assert.equal(settings.platforms['gemini-desktop'].folderAccessReadOnly, false);
   const errors = patch => {
     const next = createDefaultSettings();
@@ -525,4 +527,16 @@ test('a folder left behind in another window is not taken off: there it may be t
   rt.cachedWindow = { pid: 7700, windowId: 12, expectedStartUs: 2 };
   await task();
   assert.deepEqual(calls.filter(c => c[0] === 'prepare').map(c => c[1].leftoverFolders), [undefined, undefined]);
+});
+
+test('unconnected workspace and resumed turn each get a fresh temp view without a paste', async t => {
+  const first = await turn(t, { images: ['shots/0.png'], connect: () => '' });
+  await first.run(2);
+  const roots = first.calls.map(call => {
+    assert.deepEqual(call.images, []);
+    assert.deepEqual(call.args.images, []);
+    assert.doesNotMatch(call.text + call.args.text, /随附/);
+    return call.brief.match(/tensa-view-[a-f0-9]{32}/)[0];
+  });
+  assert.equal(new Set(roots).size, 2);
 });

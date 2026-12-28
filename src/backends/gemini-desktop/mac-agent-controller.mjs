@@ -364,10 +364,10 @@ export class MacAgentHostController {
       : this.external.renewRun(runId, ttlSec, delivery);
   }
 
-  rotateDelivery(runId, { taskId, turn, nonce, archive = true }) {
+  rotateDelivery(runId, { taskId, turn, nonce, round, archive = true, reversible = false }) {
     if (this.#mode(runId) === 'external') return { rotated: false, external: true };
-    this.builtin.runs.rotateDelivery(runId, { taskId, turn, nonce, archive });
-    return { rotated: true };
+    const rollback = this.builtin.runs.rotateDelivery(runId, { taskId, turn, nonce, round, archive, reversible });
+    return { rotated: true, ...(reversible && { rollback }) };
   }
 
   async getRunStatus(runId) {

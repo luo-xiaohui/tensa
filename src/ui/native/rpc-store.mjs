@@ -16,6 +16,8 @@
  *   Plain `subscribe(fn)` listeners keep receiving every delivery (legacy behaviour).
  */
 
+import { failureHint } from '../../shared/failure-guide.mjs';
+import { HANDOFF_LIMITS } from '../../shared/handoff-contract.mjs';
 import { OVERVIEW_LIMIT } from '../../shared/overview.mjs';
 import { countRunningSessions, isInboxRunning, needsIntervention, LAST_VIEWED_KEY, readLastViewed, markSessionViewed as saveViewed, nextUnreadExpiry } from '../shared/attention-inbox.mjs';
 import { STORAGE_METHODS, UPGRADE_NOTICE } from '../shared/diagnostics-model.mjs';
@@ -73,7 +75,7 @@ export function writeRememberedFullPageTab(tab, storage) {
 const DETAIL_REFRESH_DEBOUNCE_MS = 120;
 const DETAIL_MAX_FOLLOWUPS = 2;
 const RUN_SESSION_MEMO_MAX = 1024;
-const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'interrupted', 'input_required', 'auth_required', 'cancel_unconfirmed', 'paused_quota']);
+const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'input_required', 'auth_required', 'cancel_unconfirmed', 'paused_quota']);
 const LIVE_RUN_STATUSES = new Set(['queued', 'starting', 'running', 'cancelling']);
 export const CHUNK_TOTAL_MAX = 256;
 export const DETAIL_CACHE_MAX = 30;
@@ -433,14 +435,19 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   // ---------------------------------------------------------------------------------------------
 
   function request(method, params = {}, options = {}) {
-    const timeoutMs = typeof options === 'number' ? options : options?.timeoutMs ?? 20_000;
+    const spaceWrite = method === 'gemini.space.isolate' || method === 'gemini.space.recall';
+    const defaultTimeout = method.startsWith('codex.history.') ? 55_000 : spaceWrite ? 30_000
+      : method === 'gemini.space.status' ? 10_000 : 20_000;
+    const timeoutMs = typeof options === 'number' ? options : options?.timeoutMs ?? defaultTimeout;
     return new Promise((resolve, reject) => {
       const host = transport || globalThis.__agysubNativeHost;
       if (typeof host !== 'function') {
         reject(new Error('子智能体守护进程桥接未就绪'));
         return;
       }
-      const id = `r_${++reqSeq}_${Date.now()}`;
+      const started = Date.now();
+      const id = `r_${++reqSeq}_${started}`;
+      const deadlineMs = spaceWrite ? started + timeoutMs : undefined;
       const timer = setTimeout(() => {
         pending.delete(id);
         chunks.delete(id);
@@ -448,7 +455,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       }, timeoutMs);
       pending.set(id, { method, resolve, reject, timer });
       try {
-        host(JSON.stringify({ id, nonce: actionNonce, method, params }));
+        host(JSON.stringify({ id, nonce: actionNonce, method, params, deadlineMs }));
       } catch (err) {
         clearTimeout(timer);
         pending.delete(id);
@@ -944,8 +951,13 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     const latestStatusPhase = statusPhaseForRunStatus(status);
     const staleCancelling = /^(?:正在中止|正在停止)/.test(String(row?.latestStatusLine || ''));
     let latestStatusLine = row?.latestStatusPhase === latestStatusPhase && !staleCancelling ? (row.latestStatusLine || '') : '';
+    if (status === 'cancelled') latestStatusLine = '已取消';
     if (status === 'interrupted' && !latestStatusLine) latestStatusLine = '已停止';
     return {
+      ...(status === 'cancelled' && row.status !== 'archived' && {
+        status, hasActiveRun: false,
+        ...(row.latestExecutionPhase === 'verifying' && { latestExecutionPhase: 'finished', latestVerificationStatus: 'cancelled' })
+      }),
       latestRunStatus: status,
       latestStatusPhase,
       latestStatusLine
@@ -980,7 +992,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       if (TERMINAL_RUN_STATUSES.has(resolved)) {
         rememberTerminalStatus(row.latestRunId, resolved);
         if (status !== resolved || row.latestStatusPhase !== statusPhaseForRunStatus(resolved)) {
-          nextRow = { ...row, ...terminalFields(resolved, previous.get(row.latestRunId)) };
+          nextRow = { ...row, ...terminalFields(resolved, resolved === 'cancelled' ? row : previous.get(row.latestRunId)) };
         }
       }
       if (nextRow?.latestRunId && isInboxRunning(nextRow)) {
@@ -1169,7 +1181,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       rememberTerminalStatus(runId, msg.status);
       const sid = msg.sessionId || state.runSessions.get(runId) || '';
       rememberRunSession(runId, sid);
-      if (msg.status === 'cancel_unconfirmed') {
+      if (msg.status === 'cancel_unconfirmed' || msg.status === 'cancelled') {
         runLiveAt.delete(runId);
       } else if (!TERMINAL_RUN_STATUSES.has(msg.status)) {
         markLive(runId);
@@ -1185,6 +1197,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
           row => row.latestRunId === runId || (status === 'queued' && sid && row.sessionId === sid),
           row => TERMINAL_RUN_STATUSES.has(status) ? terminalFields(status, row) : ({
             latestRunId: runId,
+            ...(row.latestRunId !== runId && { latestExecutionPhase: undefined, latestVerificationStatus: undefined }),
             latestRunStatus: status,
             latestStatusPhase: status === 'running' && row.latestRunId === runId
               ? row.latestStatusPhase || 'running'
@@ -1231,7 +1244,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   const CAPABILITY_GATED_METHODS = new Set([...STORAGE_METHODS, 'runs.steer', 'runs.queue.update', 'backend.clearCooldown', 'backend.refreshQuota', 'daemon.restartIfIdle',
     'workspaces.pickDirectory', 'attention.activateTarget',
-    'gemini.authorizeFolder', 'gemini.folderAuthorization', 'backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder', 'sessions.handoffSummary', 'usage.insights', 'slots.releaseIsolated', 'sessions.dismissAttention']);
+    'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall',
+    'codex.history.inspect', 'codex.history.organize', 'gemini.authorizeFolder', 'gemini.folderAuthorization', 'backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder', 'sessions.handoffSummary', 'runs.handoff', 'usage.insights', 'slots.releaseIsolated', 'sessions.dismissAttention']);
   function supportsMethod(method) {
     if (!method) return false;
     const list = state.status?.supportedMethods;
@@ -1298,7 +1312,36 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   const clearBackendCooldown = (backend = '') => updateBackendHealth('backend.clearCooldown', backend);
   const scheduleQuotaReminder = backend => updateBackendHealth('backend.scheduleQuotaReminder', backend);
   const cancelQuotaReminder = backend => updateBackendHealth('backend.cancelQuotaReminder', backend);
-  const loadHandoffSummary = (sessionId, mode = 'quota') => quotaRequest('sessions.handoffSummary',
+  async function handoffRequest(method, params) {
+    if (!supportsMethod(method)) {
+      throw Object.assign(new Error('后台尚未确认支持交接，请更新并重启服务。'), { code: 'handoff-backend-incompatible' });
+    }
+    try {
+      const result = await request(method, params);
+      if (result?.ok === false || result?.found === false) {
+        throw Object.assign(new Error(result.message || result.errorMessage || ''), { code: result.code || result.errorCode || 'handoff-evidence-incomplete' });
+      }
+      return result;
+    } catch (err) {
+      const code = err?.code || 'handoff-evidence-incomplete';
+      if (/[\u3400-\u9fff]/.test(err?.message)) throw Object.assign(err, { code });
+      throw Object.assign(new Error(failureHint(code) || '交接信息读取失败，请刷新后重试。', { cause: err }), { code });
+    }
+  }
+  function loadHandoffPackage({ sessionId, runId, mode = 'handoff', offset = 0, limit = HANDOFF_LIMITS.maxReadLimit }) {
+    if (typeof runId !== 'string' || !runId.trim()) {
+      const code = 'handoff-invalid-params';
+      return Promise.reject(Object.assign(new Error(failureHint(code)), { code }));
+    }
+    if (!supportsMethod(sessionId ? 'sessions.handoffSummary' : 'runs.handoff')) {
+      const code = 'handoff-backend-incompatible';
+      return Promise.reject(Object.assign(new Error(failureHint(code)), { code }));
+    }
+    return sessionId
+      ? handoffRequest('sessions.handoffSummary', { sessionId, runId, mode, offset, limit })
+      : handoffRequest('runs.handoff', { runId, offset, limit });
+  }
+  const loadHandoffSummary = (sessionId, mode = 'quota') => handoffRequest('sessions.handoffSummary',
     mode === 'context' ? { sessionId, mode } : { sessionId });
 
   const refreshQuotaInFlight = new Map();
@@ -1929,6 +1972,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     scheduleQuotaReminder,
     cancelQuotaReminder,
     loadHandoffSummary,
+    loadHandoffPackage,
     restartDaemonIfIdle,
     enqueueFollowUp: params => mutateFollowUp('runs.enqueue', params),
     steerFollowUp: params => mutateFollowUp('runs.steer', params),
@@ -1941,6 +1985,9 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     loadRunEvents,
     syncRunEvents,
     loadRunPrompt,
+    loadVerification(runId, offset = null) {
+      return request('runs.verify', offset == null ? { runId } : { runId, output: true, offset, limit: 16384 });
+    },
     liveIdleMs,
     detailAgeMs,
     isRunPartial,

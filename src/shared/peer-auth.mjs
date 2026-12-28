@@ -175,7 +175,7 @@ function psStartTimeMatches(psStartTime, startUs) {
  * Authenticate an accepted Unix Domain Socket connection strictly from OS kernel credentials
  * (LOCAL_PEERPID + getpeereid). Never trusts client-declared PIDs or proxy flags.
  *
- * Returns { ok, role: 'mcp' | 'sidecar-proxy' | 'test', pid, startTime } or { ok: false, reason }.
+ * Returns { ok, role, pid, startTime } or { ok: false, reason }.
  */
 export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, universal = false, blockedGroups = new Set() } = {}) {
   const creds = getKernelPeerCredentials(socket);
@@ -242,6 +242,11 @@ export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, univ
         role = 'mcp';
       } else if (scriptReal && ((sidecarBundle && scriptReal === sidecarBundle) || (sidecarSrc && scriptReal === sidecarSrc))) {
         role = 'sidecar-proxy';
+      } else if (scriptReal && scriptReal === strictRealpath(join(pluginRoot, 'bin/tensa.mjs'))) {
+        role = 'cli-wait';
+      } else if (scriptReal && ['dist/claude-hook.mjs', 'src/cli/claude-hook.mjs']
+          .some(entry => scriptReal === strictRealpath(join(pluginRoot, entry)))) {
+        role = 'claude-hook';
       } else if (allowTestPeers && ((scriptReal && testsRoot && scriptReal.startsWith(testsRoot + '/')) || creds.pid === process.pid)) {
         role = 'test';
       }
@@ -259,6 +264,8 @@ export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, univ
     return { ok: false, reason: `Peer PID ${creds.pid} entrypoint is outside the strict positive whitelist.` };
   }
 
+  if ((role === 'cli-wait' || role === 'claude-hook') && extractNodeScriptPath(argv) !== scriptRaw)
+    return { ok: false, reason: 'Unverified restricted entrypoint.' };
   const peer = kernelProcessInfo(creds.pid);
   const peerReal = strictRealpath(peer?.path);
   const selfExecReal = strictRealpath(process.execPath);
@@ -268,7 +275,7 @@ export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, univ
   const startTime = legacyStartTime(peer.startUs);
   // Isolated test daemons exercise real UDS credentials and entrypoint checks.
   // Their runner may itself be launched from any IDE, including Codex.
-  if (allowTestPeers) return { ok: true, role, hostKind: 'antigravity', ownerKey: '', pid: peer.pid, startTime };
+  if (allowTestPeers && role !== 'cli-wait' && role !== 'claude-hook') return { ok: true, role, hostKind: 'antigravity', ownerKey: '', pid: peer.pid, startTime };
   const verified = verifyHostChain(peer, { role, universal, blockedGroups, daemonPid: process.pid, maxHops: 12 });
   if (!verified.ok) return verified;
   return { ...verified, role, pid: peer.pid, startTime };
@@ -279,15 +286,24 @@ export function kernelProcessInfo(pid, checkSignature = false) {
   catch { return null; }
 }
 
+// The native host signature check returns an empty kind for both shells and
+// failed host checks. Trust only OS-protected terminal paths in that case.
+const terminalPaths = new Set([
+  '/bin/sh', '/bin/bash', '/bin/zsh', '/bin/ksh', '/bin/tcsh', '/bin/csh',
+  '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal'
+]);
+
 // Claude Desktop may place its signed disclaimer helper immediately above
 // Node. Verify both running guests and their exact relationship. Never scan
 // past an arbitrary wrapper for an unrelated signed ancestor.
 export function verifyHostChain(peer, { role, universal = false, blockedGroups = new Set(),
   daemonPid, inspect = kernelProcessInfo, maxHops = 64 } = {}) {
-  const limit = Math.min(64, maxHops);
-  const deny = reason => ({ ok: false, reason });
+  const restricted = role === 'cli-wait' || role === 'claude-hook';
+  const limit = Math.min(restricted ? 6 : 64, maxHops);
+  const deny = reason => ({ ok: false, reason, ...(restricted && { code: 'peer-denied' }) });
   const seen = new Set();
   let host, helper;
+  let terminal = false;
   let current = peer;
   for (let hop = 0; hop <= limit; hop++) {
     if (!current || !current.path || current.pid <= 1 || !current.ppid || seen.has(current.pid)) {
@@ -298,7 +314,23 @@ export function verifyHostChain(peer, { role, universal = false, blockedGroups =
       return deny('Recursive or disallowed peer ancestry.');
     }
     seen.add(current.pid);
-    if (hop === 1 && current.hostKind === 'claude-helper') {
+    if (restricted) {
+      if (!Number.isSafeInteger(current.startUs) || current.startUs <= 0) return deny('Invalid ancestor identity.');
+      if (hop === 1 && current.uid !== peer.uid) return deny('Unexpected parent UID.');
+      if (hop && !host && current.signatureValid === false) return deny('Unverified ancestor signature.');
+      if (hop && !host && !current.hostKind) {
+        const login = current.path === '/usr/bin/login' && (current.uid === 0 || current.uid === peer.uid);
+        if (!login && (current.uid !== peer.uid || !terminalPaths.has(current.path)))
+          return deny('Unverified terminal ancestor.');
+        if (!login) terminal = true;
+      }
+      if (hop && current.hostKind) {
+        const kind = current.hostKind === 'claude-desktop' ? 'claude' : current.hostKind;
+        if (current.uid !== peer.uid || !['claude', 'codex', 'antigravity', 'agy'].includes(kind))
+          return deny('Unverified host.');
+        host ??= { ...current, hostKind: kind };
+      }
+    } else if (hop === 1 && current.hostKind === 'claude-helper') {
       if (!universal || role !== 'mcp' || current.uid !== peer.uid ||
           !Number.isSafeInteger(current.startUs) || !current.path.endsWith('/Claude.app/Contents/Helpers/disclaimer')) {
         return deny('Unverified Claude Desktop helper.');
@@ -315,13 +347,17 @@ export function verifyHostChain(peer, { role, universal = false, blockedGroups =
       }
     }
     if (current.ppid === 1) {
+      if (role === 'claude-hook' && host?.hostKind !== 'claude') return deny('Claude host required.');
+      if (role === 'cli-wait' && !host && terminal) return { ok: true, hostKind: 'terminal', scope: 'terminal', ownerKey: null, allowGlobalWatch: true };
       if (!host) return deny('Missing direct host.');
-      return { ok: true, hostKind: host.hostKind, ownerKey: ['antigravity', 'agy'].includes(host.hostKind) ? '' : host.hostKind,
+      return { ok: true, hostKind: host.hostKind,
+        ...(role === 'cli-wait' && { scope: 'host', allowGlobalWatch: false }),
+        ownerKey: ['antigravity', 'agy'].includes(host.hostKind) ? '' : host.hostKind,
         hostInstance: [host.hostKind, host.pid, host.startUs].join(':') };
     }
     if (hop === limit) break;
     if (seen.has(current.ppid)) return deny('Cyclic peer ancestry.');
-    const parent = inspect(current.ppid, hop === 0 || (hop === 1 && !!helper));
+    const parent = inspect(current.ppid, (restricted && !host) || hop === 0 || (hop === 1 && !!helper));
     if (parent?.pid !== current.ppid) return deny('Cannot verify peer ancestor.');
     if (Number.isSafeInteger(parent.startUs) && Number.isSafeInteger(current.startUs) && parent.startUs > current.startUs) {
       return deny('Peer ancestor started after child process.');

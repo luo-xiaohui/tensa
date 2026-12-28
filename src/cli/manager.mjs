@@ -1,16 +1,20 @@
-import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServiceControl } from '../shared/service-control.mjs';
+import { detectToolBin } from '../shared/executable.mjs';
+import { CliError } from './errors.mjs';
+import { validateIntegrations, inspectPluginOwnership, changePluginLink, hookCommand, hookStatus, mergeClaudeHooks } from './integrations.mjs';
+import { openSync, closeSync, fchmodSync, fstatSync, fsyncSync, accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createDirectFetch } from '../shared/network-transport.mjs';
 import { recentOutcomes } from './failure-stats.mjs';
 import { GEMINI_VERSION_FILE, parseVersionCheck, versionCheckText } from '../shared/gemini-version.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inspectCliPath, ownsCliLink, pendingDryRun, resolveInstallLayout } from './install-layout.mjs';
-import { replaceLink } from './transaction.mjs';
+import { replaceLink, syncDirectory } from './transaction.mjs';
 import { parse } from 'smol-toml';
 import {
   LEGACY_PLUGIN_ID,
@@ -79,19 +83,20 @@ const key=PLUGIN_ID, legacyKey=LEGACY_PLUGIN_ID, DEFAULT_LABEL='io.tensa.daemon'
 const node=stableNodePath(), root=getPluginRoot();
 const hash=text=>createHash('sha256').update(text).digest('hex');
 const json=x=>JSON.stringify(x,null,2)+'\n';
-function read(path) {
+function read(path, binary=false) {
   const s=lstatSync(path,{throwIfNoEntry:false});
   if(!s)return null;
   if(!s.isFile() || (typeof process.getuid==='function' && s.uid!==process.getuid()))throw Error('Unsafe file '+path);
-  return readFileSync(path, path.endsWith('.icns') || path.endsWith('/MacOS/Tensa') || path.endsWith('/MacOS/Subagents') ? null : 'utf8');
+  return readFileSync(path, binary || path.endsWith('.icns') || path.endsWith('/MacOS/Tensa') || path.endsWith('/MacOS/Subagents') ? null : 'utf8');
 }
-function write(path,text,mode=0o600) {
+function write(path,text,mode=0o600,check) {
   if(text===null){if(existsSync(path))unlinkSync(path);return;}
   mkdirSync(dirname(path),{recursive:true,mode:0o700});
   const temp=path+'.'+randomUUID();
   try {
     writeFileSync(temp,text,{flag:'wx',mode});
     chmodSync(temp,mode);
+    check?.();
     renameSync(temp,path);
   } catch(error) {
     try{unlinkSync(temp);}catch{}
@@ -126,13 +131,13 @@ function readOptionalJson(path){
 function hostMode(settings) {
   return settings?.platforms?.['gemini-desktop']?.hostMode ?? 'auto';
 }
-export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root}) {
+export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root,keepAlive}) {
   const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
   const env={HOME:home,PATH:[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':'),
     LANG:'en_US.UTF-8',TENSA_DATA_DIR:dataDir};
   const cfg=settings?.global?.serviceProxyEnv;
   const configuredProxy=cfg&&typeof cfg==='object'&&!Array.isArray(cfg)?cfg:null;
-  const resident=geminiHost || hostMode(settings)==='builtin' ? '<true/>' : '<false/>';
+  const resident=(keepAlive??(geminiHost||hostMode(settings)==='builtin')) ? '<true/>' : '<false/>';
   // The running service keeps its own rules. The shell only seeds a service that has none.
   const existingProxy=extractPlistEnv(existingPlist);
   const serviceHasProxy=PROXY_ENV_KEYS.some(k=>isSafeProxyEnv(k,existingProxy?.[k]));
@@ -191,16 +196,73 @@ function stripLegacyTomlEntries(src) {
   return out.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n');
 }
 
-function parseClientConfig(src, toml) {
+function decodeConfig(src,client,configPath) {
+  if(!(src instanceof Uint8Array))return src;
   try {
-    return toml ? parse(src || '') : JSON.parse(src || '{}');
-  } catch (err) {
-    // Parser messages can contain entire lines from the user's config.
-    const { line, column } = err;
-    const location = Number.isSafeInteger(line) && line > 0
-      ? `（第 ${line} 行${Number.isSafeInteger(column) && column > 0 ? `，第 ${column} 列` : ''}）` : '';
-    throw Error(`${toml ? 'TOML' : 'JSON'} 配置文件格式无效${location}，请检查语法。`);
+    // Preserve the BOM for byte-exact comparisons and restoration.
+    return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(src);
+  } catch {
+    // Use lossy decoding for error coordinates only, never for a merge.
+    const prefix=new TextDecoder().decode(src).split('\uFFFD',1)[0];
+    const lines=prefix.split(/\r\n?|\n/);
+    const line=lines.length,column=lines.at(-1).length+1;
+    throw new CliError('config-json-invalid',
+      'JSON 配置文件 UTF-8 无效（第 '+line+' 行，第 '+column+' 列）。',
+      {client,configPath,line,column});
   }
+}
+
+export function parseClientConfig(src, toml=false, client='claude', configPath='') {
+  const raw=(decodeConfig(src,client,configPath)??'').replace(/^\uFEFF/,'');
+  const text=raw.trim();
+  try {
+    return toml ? parse(raw) : JSON.parse(text || '{}');
+  } catch (err) {
+    if(toml){
+      const where=Number.isSafeInteger(err.line)?'（第 '+err.line+' 行，第 '+err.column+' 列）':'';
+      throw Error('TOML 配置文件格式无效'+where+'，请检查语法。');
+    }
+    // Derive coordinates only. Never propagate parser excerpts.
+    const offset=Number(/position (\d+)/.exec(err.message)?.[1]??text.length);
+    const lines=raw.slice(0,raw.length-raw.trimStart().length+offset).split(/\r\n?|\n/);
+    const line=lines.length, column=lines.at(-1).length+1;
+    throw new CliError('config-json-invalid',
+      'JSON 配置文件格式无效（第 '+line+' 行，第 '+column+' 列），请检查语法。',
+      {client,configPath,line,column});
+  }
+}
+
+function configSnapshot(path) {
+  const {O_RDONLY,O_NOFOLLOW,O_NONBLOCK}=fsConstants;
+  const fd=openSync(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+  try {
+    const stat=fstatSync(fd);
+    const {dev,ino,uid}=stat;
+    if(!stat.isFile()||uid!==process.getuid())throw Error('Unsafe file '+path);
+    const bytes=readFileSync(fd);
+    return {dev,ino,mode:stat.mode&0o777,bytes,sha256:hash(bytes)};
+  } finally { closeSync(fd); }
+}
+
+function backupCorrupted(path,{bytes}) {
+  const {O_WRONLY,O_CREAT,O_EXCL,O_NOFOLLOW}=fsConstants;
+  const backupPath=path+'.corrupted.'+Date.now()+'-'+randomBytes(4).toString('hex')+'.bak';
+  const out=openSync(backupPath,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0o600);
+  try {
+    fchmodSync(out,0o600);
+    writeFileSync(out,bytes);
+    fsyncSync(out);
+  } finally { closeSync(out); }
+  syncDirectory(dirname(path));
+  return backupPath;
+}
+
+function checkSnapshot(path,snapshot) {
+  const {dev,ino,sha256}=configSnapshot(path);
+  const latest=lstatSync(path);
+  if(!latest.isFile()||latest.dev!==dev||latest.ino!==ino||
+     dev!==snapshot.dev||ino!==snapshot.ino||sha256!==snapshot.sha256)
+    throw Error('Configuration changed during install');
 }
 
 function merge(text,kind,prior,remove,pluginRoot=root,force=false) {
@@ -213,7 +275,7 @@ function merge(text,kind,prior,remove,pluginRoot=root,force=false) {
   const entry={command:node,args:[join(pluginRoot,'dist/mcp-server.mjs')],...(toml?{tool_timeout_sec:300}:{})};
   const isLegacyMigration=!remove && existing===undefined && Boolean(prior?.entry) && isDeepStrictEqual(existingLegacy,prior.entry,true);
   const repair=force&&Boolean(prior?.entry);
-  if(!repair && !isLegacyMigration && !isDeepStrictEqual(existing,prior?.entry,true))throw Error('Unmanaged or modified '+kind+' entry. No changes made.');
+  if(!repair && !isLegacyMigration && !isDeepStrictEqual(existing,prior?.entry,true))throw new CliError('unmanaged-client-entry','Unmanaged or modified '+kind+' entry. No changes made.',{client:kind});
   const had=prior?.had??Object.hasOwn(doc,field);
   let result;
   if(toml){
@@ -261,7 +323,7 @@ function registeredExecutables({agent,configs,home}) {
   const out=[];
   const add=(source,role,path,exec=true)=>{
     const clean=typeof path==='string'?path.trim():'';
-    out.push({source,role,path:clean,ok:Boolean(clean)&&(exec?isExecutable(clean):isReadableFile(clean))});
+    out.push({source,role,path:source.endsWith(' MCP')&&!isAbsolute(clean)?'[redacted]':clean,ok:Boolean(clean)&&(exec?isExecutable(clean):isReadableFile(clean))});
   };
   const safe=fn=>{try{return fn();}catch{return null;}};
   const plistStrings=(text,k)=>{
@@ -275,9 +337,9 @@ function registeredExecutables({agent,configs,home}) {
     add('LaunchAgent','node',cmd);add('LaunchAgent','sidecar',script,false);
   }
   for(const [kind,path] of Object.entries(configs)){
-    const text=safe(()=>read(path));
+    const text=safe(()=>read(path,kind!=='codex'));
     if(text===null||text===undefined)continue;
-    const entry=safe(()=>(kind==='codex'?parse(text).mcp_servers:JSON.parse(text).mcpServers)?.[key]);
+    const entry=safe(()=>parseClientConfig(text,kind==='codex',kind,path)?.[kind==='codex'?'mcp_servers':'mcpServers']?.[key]);
     if(!entry||typeof entry!=='object')continue;
     add(kind+' MCP','command',entry.command);
     add(kind+' MCP','server',Array.isArray(entry.args)?entry.args[0]:'',false);
@@ -349,11 +411,11 @@ export function ensureBuilt({ pluginRoot = root, platform = process.platform, ve
 
   const missing = [...l1.missing, ...l2.missing, ...l3.missing];
   if (missing.length) {
-    throw Error(`Build the plugin first (missing: ${missing.join(', ')}).`);
+    throw new CliError('build-missing',`Build the plugin first (missing: ${missing.join(', ')}).`);
   }
   const problems = [...l1.problems, ...l2.problems, ...l3.problems];
   if (problems.length) {
-    throw Error(`Build the plugin first (${problems.join(', ')}).`);
+    throw new CliError('build-missing',`Build the plugin first (${problems.join(', ')}).`);
   }
   if (isLegacyCall) return true;
   return { ok: true, l1, l2, l3, warnings: [...l3.warnings] };
@@ -628,36 +690,6 @@ export async function probeOwnerHealth({
   };
 }
 
-// daemon.drain is restricted to authenticated sidecars. The standalone SIGINFO
-// handler runs canStop(admin), checks in-flight RPCs, then enters draining. It
-// removes daemon.json *before* releasing the SQLite owner lock. Wait on that
-// same lock and fence KeepAlive/on-demand contenders through bootout/restart without
-// bumping the epoch. A busy owner, crash (stale json), or intervening owner fails closed.
-async function drainOwner(paths,owner,ctl,service,timeout){
-  const { DatabaseSync }=await import('node:sqlite');
-  const epoch=()=>Number(read(join(paths.runtimeDir,'owner.epoch')));
-  if(!Number.isSafeInteger(owner.ownerEpoch)||owner.ownerEpoch<1||epoch()!==owner.ownerEpoch||
-     !lstatSync(paths.ownerLockDb,{throwIfNoEntry:false})?.isFile())throw Error('Cannot verify running owner lock.');
-  const db=new DatabaseSync(paths.ownerLockDb);
-  try{
-    try{
-      db.exec('BEGIN EXCLUSIVE');
-      throw Error('Running owner is not holding the owner lock.');
-    }catch(error){if(error.errcode!==5)throw error;}
-    if(!matchesOwner(owner,launchPid(ctl,service)))throw Error('Unexpected active owner.');
-    process.kill(owner.pid,'SIGINFO');
-    db.exec('PRAGMA busy_timeout = '+Math.max(1,Math.trunc(timeout)));
-    db.exec('BEGIN EXCLUSIVE');
-    if(existsSync(paths.daemonJson)||epoch()!==owner.ownerEpoch)
-      throw Error('Running owner changed or did not drain cleanly.');
-    return db;
-  }catch(error){
-    db.close();
-    if(error.errcode===5)throw Error('Running owner busy. Drain timed out. Retry when idle.');
-    throw error;
-  }
-}
-
 async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
   const deadline=Date.now()+timeout;
   do {
@@ -677,9 +709,16 @@ async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
 export async function manage(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
   pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,
   drainTimeout=5000,readyTimeout=12000,bootstrapRetryDelayMs=400,getuid=process.getuid,
-  probeAbi=probeHostsysAbi,cuaBin='',pidInfo=kernelProcessInfo,fetchImpl,
+  probeAbi=probeHostsysAbi,cuaBin='',systemApplications='/Applications',detectBin=detectToolBin,pidInfo=kernelProcessInfo,fetchImpl,
   legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined}={}) {
   const [action,...flags]=args;
+  const control=createServiceControl({platform,inspect:pidInfo});
+  const drainOwner=(paths,owner,ctl,service,timeout)=>control.drainOwner({
+    paths,owner,launchPid:()=>launchPid(ctl,service),timeout
+  }).catch(error=>{
+    if(/busy/i.test(error.message))error.code='service-busy';
+    throw error;
+  });
   dryRun ||= action==='--dry-run';
   const tensaHome=getTensaHomeDir(home);
   const layout=resolveInstallLayout({home,pluginRoot});
@@ -687,18 +726,31 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   skillSource??=join(pluginRoot,'skills/universal.md');
   const cli=inspectCliPath({home,env});
   const geminiHost=flags.includes('--gemini-host');
+  const noGeminiHost=flags.includes('--no-gemini-host');
   const force=flags.includes('--force');
+  // Install --force repairs selected JSON only. Other file overrides belong to upgrade/uninstall.
+  const overrideManaged=force&&(action==='--upgrade'||action==='--uninstall');
   const serviceOnly=flags.includes('--service-only');
   const strict=flags.includes('--strict');
-  const clientFlags=flags.filter(f=>!['--force','--gemini-host','--service-only','--strict'].includes(f));
-  const validActions=['--print-gemini-mcp','--install','--upgrade','--dry-run','--doctor','--uninstall','--open','--settings','--open-session'];
+  const auto=flags.includes('--auto');
+  const enableHook=flags.includes('--claude-hook')||flags.includes('--claude-stop-hook');
+  const disableHook=flags.includes('--no-claude-hook');
+  const hookAction=action?.startsWith('--hook-')?action.slice(7):null;
+  const clientFlags=flags.filter(f=>!['--force','--gemini-host','--no-gemini-host','--service-only','--strict','--auto',
+    '--claude-hook','--claude-stop-hook','--no-claude-hook','--debug'].includes(f));
+  if((geminiHost&&noGeminiHost)||(auto&&(serviceOnly||clientFlags.length||geminiHost))||(enableHook&&disableHook)||
+     (serviceOnly&&enableHook))throw new CliError('invalid-arguments','安装选项互斥，请运行 tensa help。',{exitCode:2});
+  const validActions=['--hook-install','--hook-status','--hook-uninstall','--print-gemini-mcp','--install','--upgrade','--dry-run','--doctor','--uninstall','--open','--settings','--open-session'];
   if(!validActions.includes(action)||
+    (auto&&!['--install','--dry-run'].includes(action))||
+    ((enableHook||disableHook)&&!hookAction&&!['--install','--dry-run'].includes(action))||
     (action==='--print-gemini-mcp'&&flags.length>0)||
-    (force&&!['--upgrade','--uninstall'].includes(action))||
+    (force&&!['--install','--dry-run','--upgrade','--uninstall'].includes(action))||
     (strict&&action!=='--doctor')||
     (serviceOnly&&(!['--install','--upgrade','--dry-run'].includes(action)||clientFlags.length>0))||
+    (noGeminiHost&&!['--install','--dry-run'].includes(action))||
     (geminiHost&&!['--install','--upgrade','--dry-run','--doctor'].includes(action))||
-    (action!=='--open-session' && clientFlags.some(f=>!['--codex','--claude','--claude-desktop'].includes(f)))) {
+    (action!=='--open-session' && clientFlags.some(f=>!['--codex','--claude','--claude-desktop','--antigravity'].includes(f)))) {
     throw Error('Use --print-gemini-mcp | --dry-run|--install [--service-only]|--upgrade [--force] [--service-only]|--doctor [--gemini-host] [--strict] | --uninstall [--force]|--open|--settings|--open-session <id> [--claude] [--codex] [--claude-desktop]');
   }
   const capabilities=resolvePlatformCapabilities(platform);
@@ -728,13 +780,92 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       exitCode:strict?UNSUPPORTED_PLATFORM_EXIT_CODE:0
     };
   }
+  const statePath=join(paths.stateDir,'install-integrations-v1.json');
+  const settingsPath=join(home,'.claude/settings.json');
+  const pluginLink=join(home,'.gemini/config/plugins/tensa');
+  let oldState=null, state={version:1}, stateError;
+  try{
+    oldState=read(statePath);
+    if(oldState!==null)state=JSON.parse(oldState);
+    validateIntegrations(state);
+  }catch{
+    stateError=new CliError('invalid-manifest','Invalid integrations manifest',{path:statePath});
+    if(action!=='--doctor')throw stateError;
+    state={version:1};
+  }
+  const priorHook=state.claudeHook;
+  const previousPlugin=state.antigravity;
+  const readHooks=()=>parseClientConfig(read(settingsPath,true),false,'claudeHook',settingsPath);
+  function planHooks(batch,backup,remove,stopHook){
+    if(remove&&!priorHook)return;
+    if(!remove&&!isReadableFile(join(pluginRoot,'dist/claude-hook.mjs')))
+      throw new CliError('build-missing','Missing dist/claude-hook.mjs',{path:join(pluginRoot,'dist/claude-hook.mjs')});
+    const before=decodeConfig(read(settingsPath,true),'claudeHook',settingsPath);
+    const doc=parseClientConfig(before,false,'claudeHook',settingsPath);
+    const command=hookCommand(node,pluginRoot);
+    const merged=mergeClaudeHooks(doc,{prior:priorHook,command,stopHook,remove});
+    let next=isDeepStrictEqual(doc,merged.settings)?before:json(merged.settings);
+    // Restore byte-for-byte only if no unrelated edits have occurred.
+    const unchanged=priorHook&&priorHook.digest===hash(before??'');
+    const copy=join(backup,'claude-settings');
+    if(remove){
+      if(unchanged){
+        if(priorHook.original===null&&before!==null&&isDeepStrictEqual(merged.settings,{})&&
+           (priorHook.suspendedForRollback||hookStatus(doc,priorHook).registered))next=null;
+        if(priorHook.original){
+          if(!/^install-[a-f0-9-]+$/.test(priorHook.original))throw Error('Invalid hook backup');
+          next=read(join(paths.backupsDir,priorHook.original,'claude-settings'));
+          if(next===null||hash(next)!==priorHook.originalHash)throw Error('Backup missing or changed');
+        }
+      }
+      delete state.claudeHook;
+    }else{
+      state.claudeHook={...merged.state,...(!priorHook?{
+        original:before===null?null:basename(backup),originalHash:hash(before??''),digest:hash(next)
+      }:unchanged?{original:priorHook.original,originalHash:priorHook.originalHash,digest:hash(next)}:{})};
+    }
+    if(before!==next)batch.push({path:settingsPath,before,next,copy});
+  }
+  function planState(batch,backup){
+    const next=state.claudeHook||state.antigravity?json(state):null;
+    if(next!==oldState)batch.push({path:statePath,before:oldState,next,copy:join(backup,'integrations')});
+  }
+  const remove=action==='--uninstall';
+  const manifest=join(paths.stateDir,'universal-install.json');
+  const cliLink=cli.cliPath;
+  const ownsCli=()=>ownsCliLink(cliLink,tensaHome,pluginRoot);
+  if(hookAction||(remove&&!lstatSync(manifest,{throwIfNoEntry:false})&&!previousPlugin)){
+    const batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
+    if(hookAction!=='status'){
+      planHooks(batch,backup,hookAction!=='install',flags.includes('--claude-stop-hook'));
+      planState(batch,backup);
+      if(!dryRun){
+        const applied=[];
+        try{
+          for(const item of batch){
+            if(read(item.path)!==item.before)throw Error('Configuration changed during install');
+            if(item.before!==null)write(item.copy,item.before);
+            write(item.path,item.next);
+            applied.push(item);
+          }
+          if(remove&&ownsCli())unlinkSync(cliLink);
+        }catch(error){
+          for(const item of applied.reverse())if(read(item.path)===item.next)write(item.path,item.before);
+          throw error;
+        }
+      }
+    }
+    if(remove)return {installed:false,changes:batch.map(x=>x.path)};
+    const status=hookAction==='status'?hookStatus(readHooks(),priorHook):
+      {registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook};
+    return {action:hookAction,enabled:status.registered,...status,dryRun,changes:batch.map(x=>x.path)};
+  }
   let savedSettings=readOptionalJson(paths.settingsJson);
   let config=geminiConfig(home,paths,{settings:savedSettings});
   if(action==='--print-gemini-mcp')return config;
   const domain=resolveLaunchDomain({platform,getuid});
   if(!domain)throw Object.assign(new Error(UNSUPPORTED_PLATFORM_MESSAGE),{code:'unsupported-platform',exitCode:UNSUPPORTED_PLATFORM_EXIT_CODE});
   const service=domain+'/'+label;
-  const manifest=join(paths.stateDir,'universal-install.json');
   const marker=join(paths.stateDir,'service.json');
   const legacyAgent=label!==LEGACY_LABEL?join(home,'Library/LaunchAgents',LEGACY_LABEL+'.plist'):'';
   const legacyService=label!==LEGACY_LABEL?domain+'/'+LEGACY_LABEL:'';
@@ -766,10 +897,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   try{
     old=read(manifest);
     prior=old===null?{files:{},clients:[]}:JSON.parse(old);
-    if(!Array.isArray(prior?.clients)||!prior.files||typeof prior.files!=='object'||Array.isArray(prior.files)||
+    if(!Array.isArray(prior?.clients)||prior.clients.some(k=>!['claude','codex','claude-desktop'].includes(k))||!prior.files||typeof prior.files!=='object'||Array.isArray(prior.files)||
        Object.values(prior.files).some(item=>!item||typeof item.digest!=='string'))throw Error('Invalid manifest');
   }catch(error){
-    if(action!=='--doctor')throw error;
+    if(action!=='--doctor')throw new CliError('invalid-manifest','Invalid manifest',{path:manifest});
     manifestError='universal-install.json 损坏或无法读取';
     prior={files:{},clients:[],label};
   }
@@ -784,14 +915,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       throw Error('Another service owns the manifest.');
     }
   }
-  const remove=action==='--uninstall';
-  const cliLink=cli.cliPath;
-  const ownsCli=()=>ownsCliLink(cliLink,tensaHome,pluginRoot);
-  if(remove&&!old){
-    if(!dryRun&&ownsCli())unlinkSync(cliLink);
-    return {installed:false};
-  }
-  let clients=[...new Set([...prior.clients,...clientFlags.map(f=>f.slice(2))])];
+  let clients=[...prior.clients];
   const agent=join(home,'Library/LaunchAgents',label+'.plist');
   if(layout.source==='development'&&!transactional&&['--install','--upgrade','--dry-run'].includes(action)){
     const registered=registeredServiceRoot(read(agent));
@@ -799,14 +923,13 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       throw Object.assign(Error('服务由另一个目录提供：'+registered+'。开发目录不能接管它。请用 npm run deploy:local 部署。'),{code:'service-registered-elsewhere'});
     }
   }
-  const bins=[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin'];
   const report={...layout,...cli,action:action.slice(2),dryRun,node,version:process.version,platform,platformSupported:true,installed:!!old,clients,paths:{},
     serviceLoaded:false,changes:[],warnings:[]};
   if(layout.installHint&&action==='--install')report.warnings.push(layout.installHint);
   if(needsMigration&&dryRun)report.migration={needed:true,legacyDataDir,newDataDir:paths.root};
-  for(const name of ['claude','codex','agy'])report.paths[name]=bins.map(p=>join(p,name)).find(existsSync)||null;
+  for(const name of ['claude','codex','agy'])report.paths[name]=detectBin(name,{home,path:env.PATH||'',execPath:node,env})||null;
   for(const name of ['Antigravity','Claude','ChatGPT','Codex','Gemini']){
-    report.paths[name]=['/Applications',join(home,'Applications')].map(p=>join(p,name+'.app')).find(existsSync)||null;
+    report.paths[name]=[systemApplications,join(home,'Applications')].map(p=>join(p,name+'.app')).find(existsSync)||null;
   }
   let mode=hostMode(savedSettings);
   let resident=geminiHost||mode==='builtin';
@@ -817,6 +940,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   }
   const configs={claude:join(home,'.claude.json'),codex:join(home,'.codex/config.toml'),
     'claude-desktop':join(home,'Library/Application Support/Claude/claude_desktop_config.json')};
+  const originalConfigs={...configs};
   // Dotfile managers keep these as symlinks. Edit the real file and leave the link alone. read() still
   // requires a regular file owned by this user.
   for(const [k,path] of Object.entries(configs)){
@@ -829,32 +953,55 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       delete prior.files[path];
     }
   }
+  const configSnapshots=new Map();
   report.configs=Object.fromEntries(Object.entries(configs).map(([k,p])=>{
     let text;
-    try{text=read(p);}catch(err){
+    try{
+      if(force&&!remove&&k!=='codex'&&lstatSync(p,{throwIfNoEntry:false})){
+        const snapshot=configSnapshot(p);
+        configSnapshots.set(p,snapshot);
+        text=snapshot.bytes;
+      }else text=read(p,k!=='codex');
+    }catch(err){
       return [k,{exists:true,registered:false,corrupted:true,error:err?.message||String(err)}];
     }
     if(text===null)return [k,{exists:false,registered:false}];
     try{
       const toml=k==='codex';
-      const config=parseClientConfig(text,toml);
+      const config=parseClientConfig(text,toml,k,p);
       return [k,{exists:true,registered:!!config?.[toml?'mcp_servers':'mcpServers']?.[key]}];
     }catch(err){
       return [k,{exists:true,registered:false,corrupted:true,error:err.message}];
     }
   }));
-  const selectionRequired=(action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&
-    clientFlags.length===0&&!geminiHost&&!serviceOnly;
+  const plugin=inspectPluginOwnership(pluginLink,tensaHome,pluginRoot,previousPlugin);
+  const validPlugin=['created','borrowed'].includes(plugin.ownership);
+  report.configs.antigravity={exists:plugin.ownership!=='missing',registered:validPlugin,...plugin};
+  try{
+    report.configs.claudeHook={exists:existsSync(settingsPath),...hookStatus(readHooks(),priorHook)};
+  }catch(error){
+    report.configs.claudeHook={exists:true,registered:false,corrupted:true,error:error.message};
+  }
+  const {detectedClients,candidates,recommendedCommands}=detectClientCandidates({paths:report.paths,configs:report.configs});
+  const selected=auto?detectedClients:clientFlags.map(f=>f.slice(2));
+  const wantPlugin=selected.includes('antigravity')||!!previousPlugin?.enabled;
+  const refreshClients=()=>{
+    clients=[...new Set([...prior.clients,...selected.filter(k=>k!=='antigravity')])];
+    report.clients=wantPlugin?[...clients,'antigravity']:clients;
+  };
+  refreshClients();
+  if(auto)report.detectedClients=detectedClients;
+  const selectionRequired=(auto&&!selected.length)||((action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&
+    selected.length===0&&!geminiHost&&!serviceOnly);
   if(selectionRequired){
-    const {detectedClients,candidates,recommendedCommands}=detectClientCandidates({paths:report.paths,configs:report.configs});
     return {
       ...report,
       selectionRequired:true,
       detectedClients,
       candidates,
       recommendedCommands,
-      message:'No clients selected for initial install. Choose one of the recommended commands or pass --service-only.',
-      ...(!dryRun?{exitCode:SELECTION_REQUIRED_EXIT_CODE}:{})
+      message:auto?'请先安装任一客户端，再运行 tensa install --auto，或运行 tensa install --service-only。':'运行 tensa install --auto 接入已检测到的客户端，或用 --service-only 仅安装服务。',
+      ...(auto||!dryRun?{exitCode:SELECTION_REQUIRED_EXIT_CODE}:{})
     };
   }
   let launchState='';
@@ -889,8 +1036,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     report.serviceState=serviceState;
     if(serviceState.health){
       const h=serviceState.health;
-      report.runtime={pluginVersion:h.version,buildId:h.buildId,ownerEpoch:h.ownerEpoch,sidecar:h.readiness?.sidecar===true,
-        nativePanel:h.readiness?.nativePanel===true,nativeWake:h.readiness?.nativeWake===true};
+      report.runtime={pluginVersion:h.version,buildId:h.buildId,ownerEpoch:h.ownerEpoch,sidecar:h.readiness?.sidecar??null,
+        nativePanel:h.readiness?.nativePanel??null,nativeWake:h.readiness?.nativeWake??null};
     }else if(serviceState.status==='unreachable'){
       report.runtime={unreachable:true};
     }
@@ -900,11 +1047,17 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     const missingExecs=report.executables.filter(x=>!x.ok);
     report.problems=missingExecs.map(x=>`${x.source}: ${x.role} ${x.path} is missing or not executable. Run --upgrade to re-register the current Node and plugin paths.`);
     report.warnings=[...l3.warnings];
+    if(priorHook&&!priorHook.suspendedForRollback&&!isReadableFile(join(pluginRoot,'dist/claude-hook.mjs')))
+      report.problems.push('缺少 dist/claude-hook.mjs，请重新安装完整发布包。');
     const host=report.macAgentHost=await diagnoseHost({config,agent,pluginRoot,platform,mode,probe:geminiHost,probeAbi});
     host.useLegacyBridgeDir=Boolean(savedSettings?.platforms?.['gemini-desktop']?.useLegacyBridgeDir);
     if(geminiHost&&host.useLegacyBridgeDir){
       report.warnings.push('Gemini host is using the legacy bridge directory (useLegacyBridgeDir=true). Note: removing or renaming the old agy-subagents plugin causes Antigravity to clean up its legacy plugin_data directory; switch to the default Tensa bridge path when convenient.');
     }
+    if(stateError)report.problems.push('扩展安装清单损坏，请检查 '+statePath);
+    if(wantPlugin&&!validPlugin)report.problems.push('Antigravity 插件缺失或冲突，请检查 '+pluginLink);
+    if(priorHook&&!priorHook.suspendedForRollback&&(!report.configs.claudeHook.registered||priorHook.stopHook!==report.configs.claudeHook.stopHook))
+      report.problems.push('Claude Hook 配置异常，请运行 tensa hook status --claude');
     if(manifestError){
       report.manifestError=manifestError;
       report.problems.push(manifestError);
@@ -912,7 +1065,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(geminiHost||!isLegacy)report.problems.push(...host.build.problems);
     if(geminiHost&&host.probe.status!=='ok')report.problems.push('mac-agent-host probe: '+host.probe.status);
     for(const [k,info] of Object.entries(report.configs)){
-      if(info.corrupted&&clients.includes(k))report.problems.push(`${k} config is corrupted: ${info.error||'invalid syntax'}`);
+      if(info.corrupted&&clients.includes(k)){
+        const fix=k==='codex'?'请检查 TOML 语法。':'可备份并重建，运行 tensa install --'+k+' --force';
+        report.problems.push(`${k} config is corrupted: ${info.error||'invalid syntax'} ${fix}`);
+      }
     }
     if(platform==='darwin'){
       report.nativeHelper=l3.nativeHelper;
@@ -970,7 +1126,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     return report;
   }
   if(action==='--open'||action==='--settings'||action==='--open-session'){
-    if(!old||!report.serviceLoaded)throw Error('Service unavailable.');
+    if(!old||!report.serviceLoaded)throw new CliError(old?'service-unloaded':'service-not-installed','Service unavailable.');
     let openSessionId='';
     if(action==='--open-session'){
       const cand=String(flags[0]||'').trim();
@@ -991,6 +1147,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }
     throw Error('Standalone service not ready.');
   }
+  if(!transactional&&!remove&&wantPlugin&&plugin.ownership==='conflict')throw new CliError('plugin-conflict','Plugin conflict',{path:pluginLink});
   if(!old&&report.serviceLoaded)throw Error('LaunchAgent label in use');
   if(!remove){
     const buildCheck=ensureBuilt({pluginRoot,platform,verifyHelper,requireHost:true,requirements:buildReqs,skipAbiProbe:dryRun,probeAbi});
@@ -1088,8 +1245,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
           prior.files[migratedBridgePath]={edited:false,digest:hash(existingBridgeText),original:null,originalHash:hash('')};
         }
       }
-      clients=[...new Set([...prior.clients,...clientFlags.map(f=>f.slice(2))])];
-      report.clients=clients;
+      refreshClients();
       report.installed=!!old;
       mode=hostMode(savedSettings);
       resident=geminiHost||mode==='builtin'||wasLegacyResident;
@@ -1097,6 +1253,29 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
 
     }
     const files={}, batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
+    let pluginChange;
+    // Release transactions own the plugin snapshot and its rollback. A service
+    // restart must leave a concurrently replaced plugin alone.
+    if(wantPlugin&&!transactional){
+      if(remove){
+        if(plugin.ownership==='created')
+          pluginChange={before:previousPlugin.target,next:null};
+        delete state.antigravity;
+      }else{
+        const missing=plugin.ownership==='missing';
+        if(missing)pluginChange={before:null,next:pluginRoot};
+        state.antigravity=missing?{enabled:true,ownership:'created',target:pluginRoot}:{enabled:true,...plugin};
+        report.configs.antigravity={...state.antigravity,exists:true,registered:true};
+      }
+    }
+    const resumeHook=action==='--upgrade'&&priorHook?.suspendedForRollback&&isReadableFile(join(pluginRoot,'dist/claude-hook.mjs'));
+    if(enableHook||disableHook||resumeHook||(remove&&priorHook)){
+      planHooks(batch,backup,remove||disableHook,resumeHook?priorHook.stopHook:flags.includes('--claude-stop-hook'));
+      report.configs.claudeHook={registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook};
+    }
+    planState(batch,backup);
+    if(pluginChange?.next&&!batch.some(item=>item.path===statePath))
+      batch.push({path:statePath,before:oldState,copy:join(backup,'integrations')});
     const [bridgePath]=config.args, [endpointDir]=config.readOnlyPaths;
     const existingPlist=read(agent)||'';
     const owner=readOptionalJson(paths.daemonJson)||{};
@@ -1105,9 +1284,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       (owner.standalone&&existsSync(join(endpointDir,'endpoint.json')));
     const runningPid=report.serviceLoaded?parseLaunchPid(launchState):0;
     const wasRunning=runningPid>0;
-    // `install --gemini-host` is remembered in the LaunchAgent only. An upgrade must not end it.
-    const staysResident=action==='--upgrade'&&!!old&&mode==='auto'&&plistPolicy(existingPlist).keepAlive;
-    resident||=staysResident;
+    // `install --gemini-host` is remembered in the LaunchAgent only. Keep it across incremental installs and upgrades.
+    const staysResident=!noGeminiHost&&!!old&&mode==='auto'&&plistPolicy(existingPlist).keepAlive;
+    resident=!noGeminiHost&&(resident||staysResident);
     const hotUpgrade=action==='--upgrade' && wasResident && !!old;
     const verifyActiveUpgrade=transactional || (action==='--upgrade' && !!old && (wasResident || wasRunning));
     const deploy=(!remove&&resident)||hotUpgrade||!!prior.files[bridgePath];
@@ -1118,14 +1297,35 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       }
     }
     function stage(path,next,kind,retire=remove){
-      const before=read(path), prev=prior.files[path];
+      const snapshot=kind&&configSnapshots.get(path);
+      let before=snapshot?.bytes??read(path,!!kind&&kind!=='codex');
+      const prev=prior.files[path];
       let info={};
       if(kind && remove && force && before===null)return;
       if(kind){
-        const {result,migrated,...meta}=merge(before,kind,prev,remove,pluginRoot,force);
+        if(!overrideManaged&&force&&!selected.includes(kind)&&prev){
+          files[path]=prev;
+          return;
+        }
+        if(kind!=='codex'){
+          try{
+            before=decodeConfig(before,kind,path);
+            parseClientConfig(before,false,kind,path);
+          }
+          catch(error){
+            if(remove||!force||!selected.includes(kind)||error.code!=='config-json-invalid')throw error;
+            if(!snapshot)throw Error('Configuration changed during install');
+            if(originalConfigs[kind]!==path)throw new CliError('file-conflict','Unsafe symlink',{path:originalConfigs[kind]});
+            const {result,...meta}=merge(null,kind,null,false,pluginRoot);
+            files[path]={...meta,edited:false,digest:hash(result),original:null,originalHash:hash('')};
+            batch.push({path,before,next:result,repair:kind,snapshot});
+            return;
+          }
+        }
+        const {result,migrated,...meta}=merge(before,kind,prev,remove,pluginRoot,overrideManaged);
         // Preserve unrelated edits byte-for-byte. Keep the old digest so that
         // uninstall still detects the edit and only removes our managed entry.
-        if(!force && !remove && !migrated && prev && isDeepStrictEqual(meta.entry,prev.entry,true) && meta.block===prev.block){
+        if(!overrideManaged && !remove && !migrated && prev && isDeepStrictEqual(meta.entry,prev.entry,true) && meta.block===prev.block){
           files[path]=prev;
           return;
         }
@@ -1139,7 +1339,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       }else if(path===bridgePath&&!retire&&before===null){
         // Recreate derived bridge artifact if the directory was externally pruned (e.g. legacy plugin_data cleanup).
       }else if(prev?before===null||hash(before)!==prev.digest:before!==null){
-        if(!(force&&prev))throw Error('File conflict '+path);
+        if(!(overrideManaged&&prev))throw new CliError('file-conflict','File conflict '+path,{path});
       }
       // Never restore a whole original config after an upgrade has seen
       // unrelated edits, even if the upgraded file has not changed since.
@@ -1157,7 +1357,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if (!remove && skillClients.length && (!universalSkillText || !universalSkillText.trim())) {
       throw Error(`Missing or empty universal skill source: ${skillSource}`);
     }
-    stage(agent,servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,geminiHost:geminiHost||staysResident,pluginRoot}));
+    stage(agent,servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,keepAlive:resident,pluginRoot}));
     if(deploy){
       checkBridgeDirs();
       stage(bridgePath,remove?null:readFileSync(join(pluginRoot,'dist/mac-agent-bridge.mjs'),'utf8'));
@@ -1178,7 +1378,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       const plist=join(app,'Contents/Info.plist');
       const ownsLauncher=!!prior.files[executable];
       const retire=remove || launcher.legacy===true;
-      if(!ownsLauncher && (retire || !clients.length))continue;
+      if(!ownsLauncher && (retire || !report.clients.length))continue;
       const resources=join(app,'Contents/Resources');
       bundles.push({app,executable,plist,ownsLauncher,retire,resources});
       executables.add(executable);
@@ -1210,9 +1410,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     const cliLinkStat=lstatSync(cliLink,{throwIfNoEntry:false});
     const cliConflict=cliLinkStat&&!ownsCli();
     const cliNeedsLink=!transactional&&!remove&&existsSync(cliSource)&&
-      (!cliLinkStat||(cliConflict?force&&!cliLinkStat.isDirectory():readlinkSync(cliLink)!==cliSource));
+      (!cliLinkStat||(cliConflict?force&&action==='--upgrade'&&!cliLinkStat.isDirectory():readlinkSync(cliLink)!==cliSource));
     if(cliConflict&&!cliNeedsLink)report.warnings.push('已保留外部命令 '+cliLink);
     report.changes=batch.map(x=>x.path);
+    if(pluginChange)report.changes.push(pluginLink);
     if(!remove&&legacyAgent&&existsSync(legacyAgent))report.changes.push(legacyAgent);
     if(hasUnmanagedLegacySubagentsApp)report.changes.push(legacySubagentsApp);
     if(cliNeedsLink||(remove&&ownsCli()))report.changes.push(cliLink);
@@ -1244,12 +1445,13 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       }
     }
     const applied=[];
+    let pluginApplied=false,pluginIdentity;
     let unloaded=false,loaded=false,fence,linked=false;
     const oldCli=cliNeedsLink&&cliLinkStat&&!cliConflict?readlinkSync(cliLink):null;
     try{
       for(const item of batch)if(item.before!==null){
-        item.mode=statSync(item.path).mode&0o777;
-        write(item.copy,item.before);
+        item.mode=item.snapshot?.mode??(statSync(item.path).mode&0o777);
+        if(!item.repair)write(item.copy,item.before);
       }
       if((transactional||hotUpgrade)&&!report.serviceLoaded&&matchesOwner(owner,owner.pid))
         throw Error('Cannot verify running LaunchAgent. Retry after startup.');
@@ -1258,13 +1460,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         if((pid&&!matchesOwner(owner,pid)) || (!pid&&matchesOwner(owner,owner.pid)))
           throw Error('Cannot verify running owner. Retry after startup.');
         if(pid){
-          if(wasResident||action==='--upgrade'||hasTransition){
-            fence=await drainOwner(paths,owner,ctl,service,drainTimeout);
-          }else{
-            process.kill(pid,'SIGINFO');
-            for(let i=0;i<50&&existsSync(paths.daemonJson);i++)await delay(100);
-            if(existsSync(paths.daemonJson))throw Error('Owner busy. Retry when idle.');
-          }
+          fence=await drainOwner(paths,owner,ctl,service,drainTimeout);
           stoppedRunning=true;
         }
       }
@@ -1276,9 +1472,25 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         chmodSync(endpointDir,0o700);
       }
       function applyItem(item){
-        if(!isDeepStrictEqual(read(item.path),item.before))throw Error('Configuration changed during install');
-        write(item.path,item.next,fileMode(item.path));
+        if(!item.repair&&!isDeepStrictEqual(read(item.path),item.before))throw Error('Configuration changed during install');
+        if(item.repair){
+          const backupPath=backupCorrupted(item.path,item.snapshot);
+          item.originalBytes=item.snapshot.bytes;
+          (report.repairedConfigs??=[]).push({client:item.repair,path:item.path,backupPath});
+          report.warnings.push(item.repair+' 损坏配置已备份至 '+backupPath);
+        }
+        write(item.path,item.next,fileMode(item.path),item.repair?()=>checkSnapshot(item.path,item.snapshot):undefined);
         applied.push(item);
+      }
+      if(pluginChange){
+        changePluginLink(pluginLink,pluginChange.before,pluginChange.next,plugin);
+        pluginApplied=true;
+        if(pluginChange.next){
+          pluginIdentity=lstatSync(pluginLink);
+          state.antigravity.dev=pluginIdentity.dev;
+          state.antigravity.ino=pluginIdentity.ino;
+          batch.find(item=>item.path===statePath).next=json(state);
+        }
       }
       for(const item of batch)if(!retiredAppFiles.has(item.path))applyItem(item);
       if(hasTransition)await beforeServiceStart();
@@ -1349,7 +1561,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
           resources:join(legacySubagentsApp,'Contents/Resources')
         });
       }
-      if(force&&batch.some(item=>item.before!==null))report.backupDir=backup;
+      if(overrideManaged&&batch.some(item=>item.before!==null))report.backupDir=backup;
       report.installed=!remove;report.serviceLoaded=!remove;
       return report;
     }catch(e){
@@ -1361,7 +1573,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
           else replaceLink(cliLink,oldCli);
         }catch{failures.push(cliLink);}
       }
-      if(force&&batch.some(item=>item.before!==null))e.backupDir=backup;
+      if(overrideManaged&&batch.some(item=>item.before!==null))e.backupDir=backup;
       const failedOwner=loaded||stoppedRunning?readOptionalJson(paths.daemonJson):null;
       if(loaded){
         try{ctl('bootout',service);}
@@ -1389,10 +1601,14 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
           }
         }
       }
+      if(pluginApplied){
+        try{changePluginLink(pluginLink,pluginChange.next,pluginChange.before,pluginIdentity);}
+        catch{failures.push(pluginLink);}
+      }
       for(const x of applied.reverse()){
         try{
           if(!isDeepStrictEqual(read(x.path),x.next))throw Error();
-          write(x.path,x.before,x.mode??fileMode(x.path));
+          write(x.path,x.originalBytes??x.before,x.mode??fileMode(x.path));
         }catch{failures.push(x.path);}
       }
       for(const bundle of bundles){

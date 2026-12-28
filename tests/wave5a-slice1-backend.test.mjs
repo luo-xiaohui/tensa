@@ -49,7 +49,7 @@ test('#18 normalizes both Codex feeds and ages live windows without blocking dis
   assert.equal(normalize(snake).limitName, 'Codex');
   assert.equal(normalize({ primary: { usedPercent: Infinity } }), null);
   const defaults = normalize({ primary: { usedPercent: -2 }, secondary: { used_percent: 120 } });
-  assert.deepEqual(defaults.windows.map(w => [w.label, w.usedPercent]), [['5h', 0], ['7d', 100]]);
+  assert.deepEqual(defaults.windows.map(w => [w.label, w.usedPercent]), [['', 0], ['', 100]]);
   const guard = new QuotaGuard();
   for (const [raw, source] of [[camel, 'codex-app-server'], [snake, 'codex-rollout']]) {
     guard.recordRateLimits('codex', raw, { nowMs: now, source });
@@ -127,7 +127,7 @@ test('#20 UI reminders survive restart, cancel cleanly and fire only once withou
   const create = () => new Orchestrator({ paths, persistQuotaState: true, onQuotaStateChange: push,
     desktopNotifier: { notify }, eventBus: { async flush() {} }, backends: { codex: { execute } } });
   const orch = create();
-  const router = new UiRpcRouter({ orchestrator: orch });
+  const router = new UiRpcRouter({ orchestrator: orch, hostKind: 'workbench' });
   const call = method => router.invoke({ method: 'backend.' + method + 'QuotaReminder', params: { backend: 'codex' } });
   assert.deepEqual(await call('schedule'), { ok: false, code: 'no-active-cooldown' });
   orch.quotaGuard.recordHit('codex', hit);
@@ -210,7 +210,7 @@ async function fixture(t, execute) {
   const settingsStore = new SettingsStore(paths.settingsJson);
   settingsStore.update({ global: { maxConcurrent: 1 } }, 1);
   const orch = new Orchestrator({ paths, db, settingsStore, eventBus: new EventBus(db), backends: { codex: { execute } } });
-  const router = new UiRpcRouter({ orchestrator: orch });
+  const router = new UiRpcRouter({ orchestrator: orch, hostKind: 'workbench' });
   t.after(async () => { await orch.shutdown(); await db.close(); });
   const start = prompt => orch.run({ backend: 'codex', cwd, prompt, permission: 'read-only' });
   const accept = async (sessionId, runId, status, { prompt = runId, hasImages, worktree, errorCode, finalText } = {}) => {
@@ -309,7 +309,7 @@ test('#20 handoff explicitly warns on missing images, truncated or legacy instru
   assert.equal(result.worktreeStatus, 'active');
   assert.equal(result.originalPromptIntact, false);
   assert.ok(result.summaryPrompt.length <= 12_000);
-  for (const re of [/图片/, /截断/, /worktree.*并发/]) {
+  for (const re of [/图片/, /截断/, /独立工作区.*并发/]) {
     assert.match(result.warnings.join('\n'), re);
     assert.match(result.summaryPrompt, re);
   }

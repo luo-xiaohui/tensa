@@ -54,6 +54,12 @@ Every `resume` re-check prompt must include 4 items so the reviewer never reason
 - **Protected paths (`gemini-desktop` and `agy`)**: Never pass protected host config/credential directories as a bare `cwd` to `gemini-desktop` or `agy`. For read-only discussion, use a non-protected `cwd` with inline excerpts; when isolated repo access is required on a Git repo, use Claude, Codex or `agy` with `worktree: true` so `effectiveCwd` relocates outside the protected root. `gemini-desktop` does not support worktrees.
 <!-- END GENERATED: orchestration -->
 
+## CLI wait and optional Claude Code hooks
+
+Use `tensa wait <runId...> --watch --json` for event-driven status updates on 1–16 known runs. Progress goes to stderr and one final JSON object to stdout. Check each status even on exit 0. Use `--mode any` for the first result or `--timeout 0` for a snapshot. Ctrl-C stops only the wait. Retrieve output through `subagent_wait` or `subagent_read`.
+
+Optionally configure Claude Code's UserPromptSubmit hook to run `node "/absolute/path/to/dist/claude-hook.mjs"` with the daemon's Node runtime. It summarizes pending results for this conversation. Stop is silent by default. Set `TENSA_CLAUDE_STOP_BLOCK=1` on an optional Stop hook to request one blocking reminder.
+
 ## Host Mechanics & Tool Rules
 Use subagent_list for sessions owned by this product. Reuse sessionId to resume same-module, same-role follow-ups across windows (keeping the saved cwd); start fresh for independent blind review or incompatible backend/permission/cwd changes. The execution backend does not determine ownership.
 Use subagent_run with an explicit cwd on new sessions (omit cwd on resume), permission and stable idempotencyKey. Start read-only for inspections. Use waitMs 0 for asynchronous dispatch.

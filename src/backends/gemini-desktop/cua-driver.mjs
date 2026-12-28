@@ -480,7 +480,7 @@ return readSidebar();
     // a live UI action must keep the lock until it settles under the run signal.
     return this.withGuiLock(() => this._runOnConversationUnlocked({
       convId, shortTag, buildScript, timeoutMs, fastMaxCalls, focusMaxCalls, recoverInspection, preflight,
-      launchIfMissing, autoLaunch, submitsPrompt, signal, onStatus, postResult
+      launchIfMissing, autoLaunch, submitsPrompt, signal, onStatus, postResult, checkBeforeFollowup
     }), queueSignal, submitsPrompt ? onStatus : null, checkBeforeFollowup);
   }
 
@@ -499,6 +499,7 @@ return readSidebar();
     signal = null,
     onStatus = null,
     postResult = null,
+    checkBeforeFollowup = null,
     relayPreparation = false
   }) {
     {
@@ -528,7 +529,7 @@ return readSidebar();
             autoLaunch: false,
             signal,
             onStatus,
-            submitsPrompt,
+            submitsPrompt, checkBeforeFollowup,
             relayPreparation,
             pinnedWindow: fastWin
           }
@@ -546,7 +547,7 @@ return readSidebar();
           autoLaunch,
           signal,
           onStatus,
-          submitsPrompt,
+          submitsPrompt, checkBeforeFollowup,
           relayPreparation,
           onWindowUsed: w => { focusWin = w; }
         }
@@ -586,7 +587,7 @@ return readSidebar();
             autoLaunch: false,
             signal,
             onStatus,
-            submitsPrompt,
+            submitsPrompt, checkBeforeFollowup,
             pinnedWindow: confirmedWin
           }
         );
@@ -626,10 +627,8 @@ return readSidebar();
     });
   }
 
-  async _replyWithImages({ convId, text, shortTag, taskRoot, priorFolder, visionFolder, requireVisionFolder, images, autoLaunch, signal, onStatus }) {
-    return attachments.replyWithImages(this, {
-      convId, text, shortTag, taskRoot, priorFolder, visionFolder, requireVisionFolder, images, autoLaunch, signal, onStatus
-    });
+  async _replyWithImages(args) {
+    return attachments.replyWithImages(this, args);
   }
 
   /**
@@ -638,7 +637,7 @@ return readSidebar();
    * 2. send script pinned to the located window, re-confirming title, marker and task path.
    * The send script is submitsPrompt=true: any exception there is reported as unconfirmed, never replayed.
    */
-  async _replyTaskTextUnlocked({ convId, text, shortTag, taskRoot, autoLaunch, signal, onStatus }) {
+  async _replyTaskTextUnlocked({ convId, text, shortTag, taskRoot, autoLaunch, signal, onStatus, checkBeforeFollowup }) {
     await this.ensureIpPreflight();
     const win = await this._ensureWindowUnlocked({ launchIfMissing: true, autoLaunch, signal, onStatus });
     const located = await this._locateReplyConversationUnlocked({ win, convId, shortTag, taskRoot, autoLaunch, signal, onStatus });
@@ -655,7 +654,7 @@ return readSidebar();
         autoLaunch: false,
         signal,
         onStatus,
-        submitsPrompt: true,
+        submitsPrompt: true, checkBeforeFollowup,
         pinnedWindow: located.win
       }
     );
@@ -738,11 +737,11 @@ return readSidebar();
       return { ok: false, code: 'vision-unconfirmed', error: visionErr };
     }
     if (visionFolder || priorFolder || (Array.isArray(images) && images.length > 0)) {
-      return this._replyWithImages({ convId, text, shortTag, taskRoot, priorFolder, requireVisionFolder, visionFolder: images.length ? '' : visionFolder, images, autoLaunch, signal, onStatus });
+      return this._replyWithImages({ convId, text, shortTag, taskRoot, priorFolder, requireVisionFolder, visionFolder: images.length ? '' : visionFolder, images, autoLaunch, signal, queueSignal, checkBeforeFollowup, onStatus });
     }
     const vision = prepareVision(visionConfig({visionFolder, priorFolder, keepFolder}), 'replyInput');
     if (!vision && isTaskBoundTextReply({ taskRoot, shortTag })) {
-      return this.withGuiLock(() => this._replyTaskTextUnlocked({ convId, text, shortTag, taskRoot, autoLaunch, signal, onStatus }), queueSignal, onStatus, checkBeforeFollowup);
+      return this.withGuiLock(() => this._replyTaskTextUnlocked({ convId, text, shortTag, taskRoot, autoLaunch, signal, onStatus, checkBeforeFollowup }), queueSignal, onStatus, checkBeforeFollowup);
     }
     return this._runOnConversation({
       convId,

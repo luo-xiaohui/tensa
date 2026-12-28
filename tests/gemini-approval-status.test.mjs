@@ -96,6 +96,7 @@ async function approvalFixture(t, sidebar, inspect, desktopNotificationsManaged 
   const watchStarted = Promise.withResolvers();
   let progress;
   const backend = createGeminiDesktopBackend({
+    budgetClock: { nowMono: () => Date.now() },
     paths: getDataPaths(root),
     thinkingReader: null,
     isScreenLocked: async () => locked,

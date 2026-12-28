@@ -84,7 +84,7 @@ async function runWithNativeDriver(t, { runHelper, images = [], permission = 're
       turn: 1,
       prompt: 'secret-prompt-body-never-persist',
       permission,
-      settings: { platforms: { 'gemini-desktop': { folderAccess: 'workspace' } } },
+      settings: { platforms: { 'gemini-desktop': { folderAccess: 'workspace', tempImageView: false } } },
       model: 'neon',
       effectiveCwd: root,
       images,

@@ -14,6 +14,7 @@ main() {
   EXPECTED_SHA256=""
   INSTALL_BASE="$HOME/.local/share/tensa"
   BIN_DIR="$HOME/.local/bin"
+  AUTO=0
   SKIP_SETUP=0
   MIN_NODE_MAJOR=24
   MIN_NODE_MINOR=2
@@ -32,6 +33,7 @@ Tensa 安装脚本（macOS 版本化目录布局）
   --tarball <path>      离线安装本地发版压缩包（必须同时提供 --sha256）
   --sha256 <hex>        发版包 SHA-256 校验值（64 位十六进制）
   --repo <owner/repo>   GitHub 仓库（默认 luo-xiaohui/tensa）
+  --auto                安装完成后自动接入检测到的客户端
   --skip-setup          仅完成版本落盘、软链与冒烟，不打印交互引导（已有托管服务时仍走事务升级）
   -h, --help            显示此帮助信息
 EOF
@@ -89,6 +91,10 @@ EOF
       --install-base|--bin-dir)
         fail "当前版本不支持自定义 ${1}，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
         ;;
+      --auto)
+        AUTO=1
+        shift
+        ;;
       --skip-setup|--no-setup)
         SKIP_SETUP=1
         shift
@@ -102,6 +108,10 @@ EOF
         ;;
     esac
   done
+
+  if [ "$AUTO" -eq 1 ] && [ "$SKIP_SETUP" -eq 1 ]; then
+    fail "--auto 与 --skip-setup 互斥" 2
+  fi
 
   # 1. Platform, macOS version (>= 14.0) & architecture preflight
   OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
@@ -288,20 +298,37 @@ NODE
     info "SHA-256 校验通过: $ACTUAL_SHA"
   fi
 
-  # 5. If an existing managed Tensa installation & LaunchAgent are present, ALWAYS hand off to
+  # 5. Check plugin ownership before handing an existing managed installation to
   # transactional upgrade using the exact verified archive and SHA-256 (never bypass via --skip-setup,
   # and never use `exec` so EXIT trap still cleans up WORK_DIR).
   EXISTING_CURRENT="$INSTALL_BASE/current"
   LAUNCH_AGENT_NEW="$HOME/Library/LaunchAgents/io.tensa.daemon.plist"
   LAUNCH_AGENT_OLD="$HOME/Library/LaunchAgents/local.agy-subagents.plist"
   if [ -x "$EXISTING_CURRENT/bin/tensa.mjs" ] && { [ -f "$LAUNCH_AGENT_NEW" ] || [ -f "$LAUNCH_AGENT_OLD" ]; }; then
+    # Older transaction engines replace any symlink, including user installations.
+    PLUGIN_LINK="$HOME/.gemini/config/plugins/tensa"
+    if [ -L "$PLUGIN_LINK" ]; then
+      "$NODE_EXE" - "$PLUGIN_LINK" "$INSTALL_BASE" <<'NODE' || fail "已保留 Antigravity 外部软链，升级已停止。请先备份并移走 ~/.gemini/config/plugins/tensa 后重试。" 1
+const fs = require('node:fs'), path = require('node:path');
+const [link, base] = process.argv.slice(2);
+const dest = path.resolve(path.dirname(link), fs.readlinkSync(link));
+const versions = path.join(base, 'versions');
+if (dest !== path.resolve(base, 'current')) process.exit(1);
+if (!fs.lstatSync(versions).isDirectory() ||
+    path.dirname(fs.realpathSync(dest)) !== fs.realpathSync(versions) ||
+    !fs.statSync(dest).isDirectory()) process.exit(1);
+NODE
+    fi
     info "检测到已安装的 Tensa 托管服务，交由内置事务升级引擎安全切换（复用已校验归档）..."
     if [ -n "$VERSION" ]; then
       "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" upgrade --from "$LOCAL_TARBALL" --version "$VERSION" --sha256 "$EXPECTED_SHA256"
     else
       "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" upgrade --from "$LOCAL_TARBALL" --sha256 "$EXPECTED_SHA256"
     fi
-    return $?
+    if [ "$AUTO" -eq 1 ]; then
+      "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" install --auto
+    fi
+    return 0
   fi
 
   # 6. Safe single-read Node bootstrap:
@@ -717,9 +744,11 @@ NODE
     printf '  export PATH="$HOME/.local/bin:$PATH"\n'
   fi
 
-  if [ "$SKIP_SETUP" -eq 0 ]; then
+  if [ "$AUTO" -eq 1 ]; then
+    "$NODE_EXE" "$CURRENT_LINK/bin/tensa.mjs" install --auto
+  elif [ "$SKIP_SETUP" -eq 0 ]; then
     info "下一步建议："
-    printf '  1. 注册服务与客户端：  %s install --claude --codex\n' "$CMD_HINT"
+    printf '  1. 注册服务与客户端：  %s install --auto\n' "$CMD_HINT"
     printf '  2. 仅启动后台守护进程：%s install --service-only\n' "$CMD_HINT"
     printf '  3. 运行环境自检：      %s doctor\n' "$CMD_HINT"
   fi

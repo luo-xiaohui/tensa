@@ -35,7 +35,7 @@ test('Gemini vision folders UI with injected pickDirectory: add, cancel, remove,
   try {
     const { R, expand } = createMiniReact();
     const UI = createUiKit({ React: R });
-    const { store, saves } = createStore();
+    const { store, saves } = createStore({ folderAccess: 'workspace' });
     const longPath = '/Users/example/Documents/very-long-workspace-name/sub-folder/screenshots/gemini-vision-dedicated-images';
     const queue = [
       { path: `${longPath}/` },
@@ -51,6 +51,7 @@ test('Gemini vision folders UI with injected pickDirectory: add, cancel, remove,
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store, pickDirectory });
     const render = () => expand(R.createElement(SettingsView, {}));
+    findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
     let tree = render();
 
     const geminiCard = findByTestId(tree, 'agysub-backend-card-gemini-desktop');
@@ -132,11 +133,12 @@ test('Gemini vision folders fallback manual input preserves unsaved drafts and e
     const { R, expand, flushEffects } = createMiniReact();
     const UI = createUiKit({ React: R });
     const initialFolders = Array.from({ length: 11 }, (_, i) => `/Users/example/shots-${i}`);
-    const { store } = createStore({ visionFolders: initialFolders, visionAutoConnect: true });
+    const { store } = createStore({ folderAccess: 'workspace', visionFolders: initialFolders, visionAutoConnect: true });
 
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store });
     const render = () => expand(R.createElement(SettingsView, {}));
+    findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
     let tree = render();
     flushEffects();
 

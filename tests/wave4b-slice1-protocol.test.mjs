@@ -273,7 +273,8 @@ test('#12 #14 #15 MCP and panel cannot open local UI or land changes', async t =
   const daemon = new SubagentsDaemon({ dataDir: temp(t) });
   const call = rpc(daemon);
   const panel = createPanelCall({ getHostCapabilities: () => ({ serverResources: true, serverTools: true }), getHostContext: () => ({}) });
-  for (const method of ['workspaces.pickDirectory', 'attention.activateTarget', 'gemini.authorizeFolder', 'apply_worktree', 'cleanup_worktree', 'worktree.apply', 'worktree.cleanup', 'ui.rpc']) {
+  for (const method of ['workspaces.pickDirectory', 'attention.activateTarget', 'gemini.authorizeFolder',
+    'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall', 'apply_worktree', 'cleanup_worktree', 'worktree.apply', 'worktree.cleanup', 'ui.rpc']) {
     await assert.rejects(call(method, {}), { code: 'forbidden-method' });
     await assert.rejects(call('panel.read', { method }), { code: 'host-scope-denied' });
     await assert.rejects(panel(method), /本机工作台/);
@@ -526,6 +527,15 @@ test('#15 HTTP and local RPC share the owner lock and recover from cancellation 
   assert.equal((await http('/api/rpc', base, daemon.uiToken, 'gemini.authorizeFolder')).status, 403);
   assert.equal((await http('/api/rpc', 'null', token, 'gemini.authorizeFolder')).status, 403);
   assert.equal((await http('/api/rpc', base, token, 'gemini.authorizeFolder')).status, 200);
+  for (const method of ['gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall']) {
+    assert.equal((await http('/api/rpc', base, daemon.uiToken, method)).status, 403);
+    for (const origin of ['', 'null', 'http://localhost:34123', 'https://example.com']) {
+      assert.equal((await http('/api/rpc', origin, token, method)).status, 403);
+    }
+    const response = await http('/api/rpc', base, token, method);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.code, 'not-supported');
+  }
   assert.equal((await http('/api/pick-directory', base, 'wrong')).status, 401);
   const gate = Promise.withResolvers();
   daemon._pickDirectory = () => gate.promise;

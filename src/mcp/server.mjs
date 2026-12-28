@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { wrapUntrusted } from '../shared/untrusted.mjs';
 import { randomBytes } from 'node:crypto';
+import { HANDOFF_ERROR_CODES, validateHandoffOperation, toPublicHandoffPackage, maskHandoffPaths } from '../shared/handoff-contract.mjs';
+import { failureHint } from '../shared/failure-guide.mjs';
+import { normalizeVerifyCommands, validateVerificationOperation, toVerificationSummary, VERIFICATION_LIMITS as V } from '../shared/verification-contract.mjs';
 import { redactText } from '../shared/redact.mjs';
 import { normalizeBlocker } from '../shared/blocker.mjs';
-import { DaemonUdsClient } from '../shared/service-client.mjs';
+import { DaemonUdsClient, publicVerificationPage } from '../shared/service-client.mjs';
 import { z } from 'zod/v3';
 import { addToolIcons, createPanelAddress, extractHostContext, registerPanel } from './panel.mjs';
 import { kernelProcessInfo } from '../shared/peer-auth.mjs';
@@ -43,12 +47,6 @@ function toolPayload({ _hostContext, ...args }, extra) {
   return hostContext ? { ...args, _hostContext: hostContext } : args;
 }
 
-function wrapUntrusted(text) {
-  if (typeof text !== 'string' || !text) return text || '';
-  const nonce = randomBytes(8).toString('hex');
-  return `<<<SUBAGENT_OUTPUT_BEGIN:${nonce}>>>\n${text}\n<<<SUBAGENT_OUTPUT_END:${nonce}>>>`;
-}
-
 /**
  * Builds the UDS `onProgress` callback that forwards daemon progress frames to the MCP client
  * as `notifications/progress`. Returns undefined when the client supplied no progressToken.
@@ -85,8 +83,10 @@ function sanitizeWaitResults(results) {
   if (!Array.isArray(results)) return results;
   return results.map(r => {
     const blocker = r.blocker ? sanitizeBlocker(r.blocker) : null;
+    const { verification, agentStatus, ...result } = r;
     return {
-      ...r,
+      ...result,
+      ...(verification ? { verification: toVerificationSummary(verification), agentStatus } : {}),
       ...(blocker ? { blocker } : {}),
       ...(r.output ? { output: wrapUntrusted(r.output) } : {}),
       ...(r.errorMessage ? { errorMessage: wrapUntrusted(r.errorMessage) } : {}),
@@ -162,7 +162,7 @@ function jsonContent(obj, { isError = false } = {}) {
 
 function errorContent(err) {
   return jsonContent({
-    error: wrapUntrustedOnce(redactText(err?.message || String(err))),
+    error: wrapUntrustedOnce(HANDOFF_ERROR_CODES.includes(err?.code) ? failureHint(err.code) : redactText(err?.message || String(err))),
     ...(err?.retryAfterMs ? {retryAfterMs:err.retryAfterMs} : {}),
     ...(err?.code==='outcome-unknown' ? {recovery:'inspect-before-retry'} : {}),
     code: err?.code || 'tool-error'
@@ -247,7 +247,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     {
       title: TOOL_TITLES.subagent_run,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: 'Start, resume/enqueue/steer a subagent session, or run worktree_apply/worktree_cleanup on Claude, Codex, Gemini Desktop, or agy. Resume only for same-module follow-ups (re-read disk); omit sessionId (fresh) for blind review or model/cwd changes; Claude, Codex, and Gemini Desktop accept permission changes on resume while agy needs fresh. Require exact fixes on P0/P1; close worktree:true runs via worktree_apply (cleanupAfter:true) or worktree_cleanup. Supports images, worktree isolation, waitMs=0 async dispatch, and Antigravity native wakeup (wakeArmed: true -> end turn).',
+      description: 'Start, resume/enqueue/steer a subagent session, or run worktree_apply/worktree_cleanup on Claude, Codex, Gemini Desktop, or agy. Resume only for same-module follow-ups (re-read disk); omit sessionId (fresh) for blind review or cwd changes; Claude, Codex, and Gemini Desktop accept permission changes on resume while agy needs fresh. Require exact fixes on P0/P1; close worktree:true runs via worktree_apply (cleanupAfter:true) or worktree_cleanup. Supports images, worktree isolation, waitMs=0 async dispatch, and Antigravity native wakeup (wakeArmed: true -> end turn).',
       inputSchema: z.object({
         operation: z.enum(['run', 'enqueue', 'enqueue_cancel', 'enqueue_resume', 'steer', 'worktree_apply', 'worktree_cleanup']).optional().describe('Default run. Enqueue/steer a follow-up with sessionId, take a queued one back with enqueue_cancel, continue a queue paused by the user with enqueue_resume, or apply/cleanup a completed session worktree with sessionId.'),
         queueItemId: z.string().min(1).max(128).optional().describe('For enqueue_cancel and enqueue_resume: queued.item.itemId from the enqueue result.'),
@@ -262,9 +262,14 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
         title: z.string().max(200).optional().describe('Short session title for the UI.'),
         systemPrompt: z.string().max(50_000).optional().describe('Additional system instructions for a new session.'),
         conversationId: z.string().max(256).optional().describe('Associate the session with this conversation. Push delivery requires a verified host claim.'),
-        model: z.string().max(128).optional().describe('Model ID for a new session. See subagent_list modelCatalog.'),
-        effort: z.string().max(32).optional().describe('Reasoning effort for a new session, supported by the selected model.'),
+        model: z.string().max(128).optional().describe('Model ID for a new session or a Claude/Codex resume or enqueue. See subagent_list modelCatalog.'),
+        effort: z.string().max(32).optional().describe('Reasoning effort for the selected model. On Claude/Codex resume or enqueue omit to inherit, pass an empty string to clear.'),
         permission: z.enum(PERMISSION_LEVELS).optional().describe('Requested permission (subject to ceiling). Claude, Codex (except workspace-write), and Gemini Desktop support changing permission directly on resume; agy locks permission per session.'),
+        verifyCommands: z.array(z.object({
+          argv: z.array(z.string().min(1).max(V.maxArgChars)).min(1).max(V.maxArgvItems),
+          timeoutMs: z.number().int().min(V.minTimeoutMs).max(V.maxTimeoutMs).optional(),
+          label: z.string().max(V.maxLabelChars).optional()
+        }).strict()).min(1).max(V.maxCommands).optional().describe('Run only. Execute checks in order after agent completion in the effective workspace. Read results with section verify.'),
         oneShot: z.boolean().optional().describe('Request a single-shot run on supporting backends.'),
         ephemeral: z.boolean().optional().describe('Disable backend session persistence on supporting backends.'),
         images: z.array(z.string().min(1).max(4096)).max(8).optional().describe('Image paths (png/jpg/jpeg/webp, max 8) inside the effective working directory. Codex attaches them natively; Gemini Desktop validates them (regular files, no symlink escape, invalid path fails the run) and attaches them to its message. For visual reviews pass images explicitly. Include the relevant files on the first call without asking the user to connect a folder. Gemini Desktop also accepts a designated relative subfolder ending in / (e.g. shots/) for all its visible top-level images, up to 32 in batches of 8 with automatic image delivery, no recursion. Only include files in scope.'),
@@ -272,7 +277,9 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
         worktreeBase: z.enum(['head', 'snapshot']).optional().describe('Start from HEAD or include tracked uncommitted changes in a snapshot.'),
         includeUntracked: z.array(z.string().max(512)).max(64).optional().describe('Allowlisted source-relative untracked paths to copy into the worktree.'),
         worktreeMode: z.enum(['apply', 'merge']).optional().describe('For worktree_apply: apply diff into target working tree (default) or merge into target branch.'),
-        expectedSnapshotHash: z.string().max(128).optional().describe('Reviewed diff snapshotHash for apply or cleanup. Required to discard changes.'),
+        worktreeFromSessionId: z.string().optional().describe('Source session for a new isolated handoff.'),
+        worktreeFromRunId: z.string().optional().describe('Reviewed handoff run in the source session.'),
+        expectedSnapshotHash: z.string().max(128).optional().describe('Reviewed snapshotHash for handoff, apply or cleanup. Required to discard changes.'),
         expectedCleanupHash: z.string().max(128).optional().describe('Reviewed diff cleanupHash for force worktree cleanup. Required alongside expectedSnapshotHash when discarding changes.'),
         expectedTargetHead: z.string().trim().min(1).max(128).optional().describe('Bind apply/merge to the reviewed diff targetHead.'),
         expectedTargetRef: z.string().trim().min(1).max(1024).optional().describe('Bind apply/merge to the reviewed diff targetRef.'),
@@ -290,6 +297,12 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
       }).strict()
     },
     async (args, extra) => {
+      const handoff = validateHandoffOperation(args);
+      if (!handoff.ok) return errorContent(Object.assign(new Error(failureHint(handoff.errorCode)), { code: handoff.errorCode }));
+      const operation = validateVerificationOperation(args);
+      const validation = operation.ok ? normalizeVerifyCommands(args.verifyCommands) : operation;
+      if (!validation.ok) return errorContent(Object.assign(new Error(operation.ok
+        ? '请检查验证命令和参数。' : '只有运行任务时才能指定验证命令。'), { code: validation.errorCode }));
       const isWorktreeOp = args?.operation === 'worktree_apply' || args?.operation === 'worktree_cleanup';
       if (isWorktreeOp) {
         if (!args?.sessionId?.trim()) {
@@ -411,7 +424,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
       description: 'Read a redacted prompt, paginated run output, step timeline, tool call details, or isolated worktree diff with preflight status without bloating main conversation context. Use before follow-up re-checks, outcome-unknown recovery, or worktree_apply/worktree_cleanup.',
       inputSchema: z.object({
         runId: z.string().min(1).max(128).describe('Run whose prompt, output, timeline, tool call, or Worktree diff is requested.'),
-        section: z.enum(['output', 'steps', 'tool', 'diff', 'prompt']).describe('Select final output, steps, one tool call, the Worktree diff, or the stored redacted prompt.'),
+        section: z.enum(['output', 'steps', 'tool', 'diff', 'prompt', 'verify', 'handoff']).describe('Select a handoff summary, verification evidence, final output, steps, one tool call, the Worktree diff, or the stored redacted prompt.'),
         itemId: z.string().max(128).optional().describe('Timeline item ID for section tool.'),
         offset: z.number().int().min(0).optional().describe('Start position from the previous page or wait preview cursor.'),
         limit: z.number().int().min(256).max(LIMITS.MAX_READ_CHARS).optional().describe('Maximum section page size.')
@@ -420,8 +433,17 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     async (args, extra) => {
       try {
         const page = await udsClient.call('subagent_read', toolPayload(args, extra));
+        if (args.section === 'handoff') {
+          const result = toPublicHandoffPackage(page) ?? { found: false, section: 'handoff' };
+          if (result.text) {
+            // Preserve the original UTF-16 positions even if a summary quotes a local path.
+            const safeText = maskHandoffPaths(result.text);
+            result.text = wrapUntrusted(safeText);
+          }
+          return jsonContent(result);
+        }
         if (!page || typeof page !== 'object' || Array.isArray(page)) return jsonContent(page);
-        const res = { ...page };
+        const res = args.section === 'verify' ? publicVerificationPage(page) : { ...page };
         if (typeof res?.text === 'string' && res.text.length > 0) {
           res.text = wrapUntrusted(res.text);
         }

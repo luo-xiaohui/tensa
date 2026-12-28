@@ -13,21 +13,101 @@ export function getBlockerQuestion(run, events, row) {
   return extractBlockerFromRun(run, list);
 }
 
+const drafts = new Map();
+const DRAFT_TTL = 30 * 60_000;
+const listeners = new Set();
+let nextRevision = 0;
+
+function subscribe(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function notify() {
+  for (const listener of listeners) listener();
+}
+
+export function clearBlockerDrafts(sessionId) {
+  for (const key of drafts.keys()) {
+    if (JSON.parse(key)[0] === sessionId) drafts.delete(key);
+  }
+  notify();
+}
+
+export function resetBlockerDrafts() {
+  drafts.clear();
+  // Revisions must remain unique even across a reset with a pending receipt.
+  notify();
+}
+
+function remember(key, entry) {
+  drafts.delete(key);
+  drafts.set(key, entry);
+  if (drafts.size > 32) drafts.delete(drafts.keys().next().value);
+}
+
 export function createBlockerQuestionCard({ R, h }) {
-  return function BlockerQuestionCard({ blocker, sending, sendPrompt, fill }) {
+  return function BlockerQuestionCard({ sessionId, runId, blocker, sending, sendPrompt, fill, onChange }) {
     const prefix = R.useId?.() ?? 'asub-question-' + blocker.questionId;
     const headingId = prefix + '-heading';
-    const [answers, setAnswers] = R.useState({});
+    const key = sessionId && blocker.questionId ? JSON.stringify([sessionId, blocker.questionId]) : null;
+    const questionSignature = JSON.stringify(blocker.questions);
+    const [local, setLocal] = R.useState(null);
+    // A receipt can arrive after switching away and mounting another copy of this card.
+    const saved = R.useSyncExternalStore(subscribe, () => key ? drafts.get(key) : local, () => null);
+    const entry = saved && saved.runId === runId && saved.questionSignature === questionSignature
+      && Date.now() - saved.updatedAt < DRAFT_TTL ? saved : null;
+    const answers = entry?.answers ?? {};
+    const mounted = R.useRef(null);
+    mounted.current = { key, runId, questionSignature, entry };
+    R.useLayoutEffect(() => () => { mounted.current = null; }, []);
+    R.useLayoutEffect(() => {
+      if (!key || !saved || drafts.get(key) !== saved) return;
+      if (entry) remember(key, entry);
+      else {
+        drafts.delete(key);
+        notify();
+      }
+    }, [key, saved, entry]);
     const [empty, setEmpty] = R.useState(false);
     const busy = R.useRef(false);
     const customInputRefs = R.useRef([]);
     const fieldsetRefs = R.useRef([]);
 
+    function currentDraft() {
+      const active = mounted.current;
+      if (!active || active.key !== key || active.runId !== runId || active.questionSignature !== questionSignature) return false;
+      const current = key ? drafts.get(key) : active.entry;
+      if (current?.revision !== entry?.revision) return false;
+      if (!current) return true;
+      if (current.runId !== runId || current.questionSignature !== questionSignature) return false;
+      if (Date.now() - current.updatedAt < DRAFT_TTL) return true;
+      if (key) {
+        drafts.delete(key);
+        notify();
+      } else {
+        setLocal(null);
+      }
+      setEmpty(true);
+      return false;
+    }
     function change(id, patch) {
+      if (!currentDraft()) return;
       setEmpty(false);
-      setAnswers(prev => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+      onChange?.();
+      const next = {
+        runId, questionSignature, revision: ++nextRevision, updatedAt: Date.now(),
+        answers: { ...answers, [id]: { ...answers[id], ...patch } }
+      };
+      if (!key) return setLocal(next);
+      for (const [id, draft] of drafts) {
+        if (next.updatedAt - draft.updatedAt >= DRAFT_TTL) drafts.delete(id);
+      }
+      remember(key, next);
+      notify();
     }
     function reply() {
+      if (!currentDraft()) return '';
       const text = formatBlockerReply(blocker, answers);
       setEmpty(!text);
       return text;
@@ -37,9 +117,19 @@ export function createBlockerQuestionCard({ R, h }) {
       if (sending || busy.current) return;
       const text = reply();
       if (!text) return;
+      const revision = entry.revision;
       busy.current = true;
       try {
-        if (await sendPrompt(text)) setAnswers({});
+        if (await sendPrompt(text) !== true) return;
+        if (!key) {
+          setLocal(prev => prev?.revision === revision ? null : prev);
+          return;
+        }
+        const current = drafts.get(key);
+        if (current?.runId === runId && current?.revision === revision) {
+          drafts.delete(key);
+          notify();
+        }
       } finally {
         busy.current = false;
       }

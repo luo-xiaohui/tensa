@@ -106,7 +106,7 @@ for (const mode of ['album','generated','busy','unconfirmed','disabled','occupie
       }
     });
     const r=await backend.execute({sessionId:'gd',runId:'run',turn:1,prompt:'看图',permission:'read-only',
-      settings:{platforms:{'gemini-desktop':{relayFolders:[folder],visionAutoConnect:mode!=='disabled'}}},
+      settings:{platforms:{'gemini-desktop':{folderAccess:'workspace',tempImageView:false,relayFolders:[folder],visionAutoConnect:mode!=='disabled'}}},
       model:'neon',effectiveCwd:cwd,images:mode==='album'?['shots/']:mode==='generated'?[]:['shots/0.png'],
       registerAbortHandler(){},async onBackendSessionId(){},async onUsage(){},onEvent(){},onStatusLine(){}});
     if(mode==='lost')assert.equal(r.errorCode,'submission-unknown');
@@ -130,8 +130,8 @@ test('a damaged slot is retired once and never consumes later batches',async t=>
   writeFileSync(absPath,Buffer.from('89504e470d0a1a0a00000000','hex'));
   const images=snapshotImagesForUpload([{absPath,relPath:'file.png'}],join(root,'stage'));
   let attempts=0;
-  const session=relaySession({permission:'read-only',cwd,stateDir:join(root,'state'),runId:'one',
-    settings:{relayFolders:[folder]},notify(){},
+  const session=relaySession({allowRelay:true,accessMode:'workspace',permission:'read-only',cwd,stateDir:join(root,'state'),runId:'one',
+    settings:{folderAccess:'workspace',tempImageView:false,relayFolders:[folder]},notify(){},
     driver:{async detachVisionFolder(){attempts++;return {ok:true}}}});
   session.prepare(images);
   assert.equal(session.options(images).requireVisionFolder,true);

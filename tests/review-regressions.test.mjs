@@ -1,3 +1,4 @@
+import { localTransport } from './m3-local-transport.mjs';
 import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -293,7 +294,8 @@ test('R3. WorktreeManager: ignored local files block force:false cleanup & copyD
   }
 });
 
-test('R4. PreToolUse Hook ServerName isolation & fast-path + Daemon console-ticket context + session archive + MCP list nonce envelope', async () => {
+test('R4. PreToolUse Hook ServerName isolation & fast-path + Daemon console-ticket context + session archive + MCP list nonce envelope', async t => {
+  const { start, fetch } = localTransport(t);
   const tmp = makeTempDir('agy-hook-daemon-reg-');
   const dataDir = join(tmp, 'data');
   const paths = getDataPaths(dataDir);
@@ -342,7 +344,7 @@ test('R4. PreToolUse Hook ServerName isolation & fast-path + Daemon console-tick
     }
   });
   try {
-    await daemon.start();
+    await start(daemon);
     const base = `http://127.0.0.1:${daemon.boundPort}`;
     const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': uiToken };
 
@@ -813,9 +815,13 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   for (const dead of ['KanbanView', 'WorktreesView', 'NewTaskModal', 'asub-tabs', '并发看板']) {
     assert.ok(!indexSrc.includes(dead), `index.mjs must not reference ${dead}`);
   }
-  for (const id of ['agysub-page-back', 'agysub-page-home', 'agysub-page-dock', 'dockToAuxPane']) {
-    assert.ok(indexSrc.includes(id), `index.mjs must include ${id}`);
-  }
+  const brandSrc = readFileSync(join(root, 'src/ui/shared/settings-index.mjs'), 'utf8');
+  const sideSrc = readFileSync(join(root, 'src/ui/native/components/workspace-sidebar.mjs'), 'utf8');
+  assert.match(brandSrc, /agysub-page-back', onClick: onReturnHost/);
+  assert.match(brandSrc, /agysub-page-home', onClick: onHome/);
+  assert.match(sideSrc, /agysub-page-dock'[^}]*onClick: shell.onDock/);
+  assert.match(indexSrc, /onDock: hasConvReturn && store.state.fullPageSessionId .*actions.dockToAuxPane/);
+  assert.doesNotMatch(indexSrc, /asub-header-wrap/);
   assert.ok(!indexSrc.includes('agysub-page-close'), 'index.mjs must drop duplicate header close button');
   const ovSrc = readFileSync(join(root, 'src/ui/native/components/overview-and-aux.mjs'), 'utf8');
   assert.ok(!ovSrc.includes('fallbackGlobal') && !ovSrc.includes('sessions.slice(0, 5)'));
@@ -1144,7 +1150,7 @@ test('R8. Claude stream accuracy (message_delta live tok/s, real generation wind
   ]);
   const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store: wsStore, adapter: { currentConversationId: () => 'conv_D' } });
   const docked = { initialSessionId: 'd_wt', conversationId: 'conv_D', mode: 'docked', nativeTab: true, onClose() {}, onToggleFullscreen() {} };
-  const DOCKED_FORBIDDEN = ['从当前会话创建独立分支', '归档会话', '取消归档', '切换会话列表侧栏', '展开为全屏工作台'];
+  const DOCKED_FORBIDDEN = ['从当前会话创建独立分支', '从当前会话创建独立分叉', '复制当前上下文开一个新会话，原会话不受影响', '清理会话', '归档会话', '恢复会话', '取消归档', '切换会话列表侧栏', '展开为全屏工作台'];
   harness.reset();
   let ws = harness.render(SubagentWorkspaceView, docked);
   const header = findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-header')[0];
@@ -1181,7 +1187,7 @@ test('R8. Claude stream accuracy (message_delta live tok/s, real generation wind
   // Fullscreen keeps the full action set: Fork / Archive / 收回到侧栏 / session drawer toggle + open drawer
   harness.reset();
   ws = harness.render(SubagentWorkspaceView, { ...docked, mode: 'fullscreen', nativeTab: false });
-  for (const title of ['带 Worktree 的会话暂不支持分支', '归档会话', '切换会话列表侧栏']) {
+  for (const title of ['带独立工作区的会话暂不支持分叉', '清理会话', '切换会话列表侧栏']) {
     assert.equal(findAll(ws, n => n.props?.title === title).length, 1, `fullscreen keeps "${title}"`);
   }
   assert.equal(findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-dock').length, 1);
@@ -1239,8 +1245,8 @@ test('R9. First UI and contract batch', async t => {
     const harness = createHookHarness({ runEffects: true });
     const UI = createUiKit({ React: harness.R });
     const sessions = [
-      { sessionId: 'session-a', title: '会话 A', status: 'running', latestRunId: 'run-a', backend: 'claude' },
-      { sessionId: 'session-b', title: '会话 B', status: 'idle', latestRunId: 'run-b', backend: 'codex' }
+      { sessionId: 'session-a', backendSessionId: 'native-a', title: '会话 A', status: 'running', latestRunId: 'run-a', backend: 'claude' },
+      { sessionId: 'session-b', backendSessionId: 'native-b', title: '会话 B', status: 'idle', latestRunId: 'run-b', backend: 'codex' }
     ];
     const store = makeFakeStore(sessions);
     store.state.details.set('session-a', { runs: [{ runId: 'run-a', status: 'running' }] });
@@ -1505,13 +1511,13 @@ test('R9. First UI and contract batch', async t => {
     const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store, adapter: {} });
     const render = () => harness.render(SubagentWorkspaceView, { initialSessionId: 's' });
     const button = (view, label) => findAll(view, n => n.type === UI.Button && textOf(n) === label)[0];
-    button(render(), '分支').props.onClick();
+    button(render(), '分叉').props.onClick();
     assert.equal(store.calls.length, 0);
-    button(render(), '再次点击沿用上下文分支确认分支').props.onClick(); // Styles show one of the two labels.
+    button(render(), '再次点击沿用上下文分叉确认分叉').props.onClick(); // Styles show one of the two labels.
     assert.equal(store.calls[0].method, 'runs.fork');
     await sleep(0);
     session.status = 'running';
-    assert.equal(button(render(), '分支').props.disabled, true);
+    assert.equal(button(render(), '分叉').props.disabled, true);
     const stopBtn = view => findAll(view, n => n.type === 'button' && n.props?.['data-testid'] === 'agysub-composer-stop')[0];
     stopBtn(render()).props.onClick();
     assert.equal(store.calls.filter(c => c.method === 'runs.abort').length, 0);
@@ -1524,10 +1530,10 @@ test('R9. First UI and contract batch', async t => {
     session.status = 'archived';
     let view = render();
     assert.equal(byClass(view, 'asub-input')[0].props.disabled, true);
-    assert.match(textOf(view), /该会话已归档，请先取消归档后再继续追问/);
+    assert.match(textOf(view), /该会话已清理，请先恢复会话后再继续追问/);
     session.worktreeStatus = 'cleaned';
     view = render();
-    assert.match(textOf(view), /Worktree 已清理，无法续聊/);
+    assert.match(textOf(view), /独立工作区已清理，无法续聊/);
     assert.equal(byClass(view, 'asub-input')[0].props.disabled, true);
     assert.doesNotMatch(readFileSync(join(root, 'src/ui/native/components/workspace.mjs'), 'utf8'), /globalThis\.confirm/);
     for (const rel of ['skills/tensa/SKILL.md', 'rules/AGENTS.md', 'skills/universal.md', 'skills/references/orchestration.md']) {
@@ -2154,12 +2160,12 @@ test('R11. Restrained tool-error timeline styling, neutral-aware group errCount,
   const summary = findAll(gView, n => n.props?.className === 'asub-ws-summary')[0];
   assert.ok(summary, 'summary strip renders');
   const backendEl = findAll(summary, n => n.props?.className === 'asub-backend-chip')[0];
-  assert.equal(textOf(backendEl), 'Gemini');
-  assert.equal(backendEl.props.title, 'Gemini Desktop');
+  assert.equal(backendEl, undefined);
+  assert.equal(findAll(gView, n => n.props?.form?.backend === 'gemini-desktop').length, 1);
   const cwdEl = findAll(summary, n => n.props?.className === 'asub-chip asub-cwd-chip')[0];
   assert.equal(cwdEl.props.title, '/Users/example/Downloads/agy-subagents-dev');
   assert.equal(textOf(cwdEl), 'agy-subagents-dev');
-  assert.ok(findAll(summary, n => n.props?.className === 'asub-meta-sep').length >= 3);
+  assert.ok(findAll(summary, n => n.props?.className === 'asub-meta-sep').length >= 1);
 
   // 5. Single-line milestone renders static header (no <details>/chevron); multi-line thinking stays expandable
   const thHarness = createHookHarness();
@@ -2807,7 +2813,7 @@ test('R15. Batch A: Native UI v7 visual craft, auxByConv isolation & micro-inter
       { sessionId: 's_cl', conversationId: 'conv_1', status: 'idle', latestRunStatus: 'cancel_unconfirmed', backend: 'claude', model: 'claude-opus-5-5', title: 'CL Task' }
     ]);
     store.state.details.set('s_gd', {
-      session: { sessionId: 's_gd', backend: 'gemini-desktop', model: 'neon', status: 'idle' },
+      session: { sessionId: 's_gd', backendSessionId: 'native-gd', backend: 'gemini-desktop', model: 'neon', status: 'idle' },
       runs: [{ runId: 'r_gd', status: 'completed', turn: 1, permission: 'workspace-exec' }]
     });
     store.state.runEvents.set('r_gd', [
@@ -2815,7 +2821,7 @@ test('R15. Batch A: Native UI v7 visual craft, auxByConv isolation & micro-inter
       { itemId: 'stream_1', type: 'text_delta', seq: 2, updatedSeq: 2, payload: { text: 'part 1' } }
     ]);
     store.state.details.set('s_cl', {
-      session: { sessionId: 's_cl', backend: 'claude', model: 'claude-opus-5-5', status: 'idle' },
+      session: { sessionId: 's_cl', backendSessionId: 'native-cl', backend: 'claude', model: 'claude-opus-5-5', status: 'idle' },
       runs: [{ runId: 'r_cl', status: 'cancel_unconfirmed', turn: 1, permission: 'workspace-exec' }]
     });
     store.state.runEvents.set('r_cl', []);
@@ -2826,7 +2832,8 @@ test('R15. Batch A: Native UI v7 visual craft, auxByConv isolation & micro-inter
     let view = renderDocked('s_gd');
     // 1. Model label formatted as Neon, and docked composer bar omits duplicate Backend + Model
     const summaryBar = findAll(view, n => n.props?.className === 'asub-ws-summary')[0];
-    assert.match(textOf(summaryBar), /Neon/);
+    assert.doesNotMatch(textOf(summaryBar), /Neon/);
+    assert.equal(findAll(view, n => n.props?.form?.modelSelect === 'neon').length, 1);
     const composerMeta = findAll(view, n => n.props?.className === 'asub-composer-meta')[0];
     assert.equal(findAll(composerMeta, n => String(n.props?.className || '').includes('asub-backend-chip')).length, 0, 'docked composer omits duplicate backend badge');
     assert.equal(findAll(composerMeta, n => String(n.props?.className || '').includes('asub-model-pill')).length, 0, 'docked composer omits duplicate model badge');
@@ -3691,6 +3698,7 @@ test('R17. Gemini Desktop launch, AX dispatch, delivery and drain proofs', async
     let reclaimed = 0;
     watcher.close = () => {};
     const backend = createGeminiDesktopBackend({
+      budgetClock: { nowMono: () => Date.now() },
       paths: getDataPaths(root),
       driver: {
         async dispatchNewTask() { return { ok: true, submitted: true, convId: 'target', started: true, beforeIds: ['old'] }; },
@@ -4278,11 +4286,12 @@ process.stdin.on('end', () => {
   function daemonClient(tmp, orchestrator) {
     const daemon = new SubagentsDaemon({ dataDir: tmp, enableCdpBridge: false });
     daemon.orchestrator = orchestrator;
+    daemon.db = orchestrator.db;
     return {
       async call(method, params = {}, { onProgress } = {}) {
         let reply;
         await daemon._processUdsMessage({ id: 1, method, params }, {
-          isAuthenticated: () => true, getRole: () => 'test', socket: { destroyed: false },
+          isAuthenticated: () => true, getRole: () => 'test', getPeer: () => ({hostKind:'antigravity',ownerKey:''}), socket: { destroyed: false },
           activeWaitIds: new Set(), cancelledWaitIds: new Set(),
           sendLine(message) {
             if (message.type === 'wait_progress') onProgress?.(message);
@@ -4527,6 +4536,12 @@ test('R19. Native UI v7 polish: minimalist composer, adaptive popovers, frameles
   const permBtns = triggers.filter(n => n?.type === 'button' && String(n.props?.className || '').includes('asub-perm-btn'));
   assert.equal(permBtns.length, 1);
   assert.ok(permBtns[0].props.className.includes('no-focus-ring'));
+  const chevron = findAll(permBtns[0], n => n.type === 'svg' && n.props.className === 'asub-line-icon')[0];
+  assert.equal(chevron.props.width, 13);
+  assert.equal(findAll(chevron, n => n.type === 'path')[0].props.d, 'M6 8l4 4 4-4');
+  const permBody = popoverNodes.find(n => n.props.trigger === permBtns[0]).props.content;
+  const edit = findAll(permBody, n => n.props?.['data-testid'] === 'agysub-perm-opt-workspace-write')[0];
+  assert.equal(textOf(findAll(edit, n => n.props?.className === 'asub-perm-sub')[0]), '允许在工作区内读写文件，不运行命令。');
   const metricBtns = triggers.filter(n => n?.type === 'button' && String(n.props?.className || '').includes('asub-metric-btn'));
   assert.equal(metricBtns.length, 2);
   for (const btn of metricBtns) {
@@ -4535,7 +4550,7 @@ test('R19. Native UI v7 polish: minimalist composer, adaptive popovers, frameles
   }
 
   // Default (non-anchored) UI.Popover still forwards collisionPadding/avoidCollisions/align to Radix JC,
-  // while composer popovers anchor locally to .asub-composer (see R20) to prevent narrow-pane clipping.
+  // while composer popovers anchor locally to their triggers (see R20) to prevent narrow-pane clipping.
   const defaultPopTree = harness.render(UI.Popover, {
     open: true,
     onOpenChange() {},
@@ -4548,9 +4563,10 @@ test('R19. Native UI v7 polish: minimalist composer, adaptive popovers, frameles
   assert.equal(defaultJcNodes[0].props.avoidCollisions, true);
   assert.equal(defaultJcNodes[0].props.align, 'start');
   for (const popNode of popoverNodes) {
-    assert.equal(popNode.props.anchored, 'container');
+    assert.equal(popNode.props.anchored, 'trigger');
     const popTree = harness.render(UI.Popover, { ...popNode.props, open: true });
     assert.equal(findAll(popTree, n => n.type === JC).length, 0);
+    assert.equal(popTree.props.className, 'asub-pop-wrap');
     assert.equal(findAll(popTree, n => String(n.props?.className || '').includes('asub-composer-popover')).length, 1);
   }
 
@@ -4577,7 +4593,7 @@ test('R19. Native UI v7 polish: minimalist composer, adaptive popovers, frameles
   assert.ok(NATIVE_STYLES.includes('.asub-think-body :where(strong,b,h1,h2,h3,h4,h5,h6){font-size:12.5px!important;line-height:1.58!important;font-weight:500!important'));
 });
 
-test('R20. Native UI v7 refinement: container-anchored composer popovers, frameless status pill, inline tool SVGs & decluttered tool rows', () => {
+test('R20. Native UI v7 refinement: trigger-anchored composer popovers, frameless status pill, inline tool SVGs & decluttered tool rows', () => {
   const harness = createHookHarness({ runEffects: true });
   const NativeIconStub = props => harness.R.createElement('native-icon', props);
   const HC = props => harness.R.createElement('radix-pop', props, props.children);
@@ -4680,11 +4696,10 @@ test('R20. Native UI v7 refinement: container-anchored composer popovers, framel
   // Context popover uses concise label with full title
   const ctxPop = findAll(view, n => n.type === wsUI.Popover && n.props?.ariaLabel === '上下文窗口')[0];
   assert.ok(ctxPop);
-  assert.equal(ctxPop.props.anchored, 'container');
+  assert.equal(ctxPop.props.anchored, 'trigger');
   const ctxLabels = findAll(ctxPop.props.content, n => n.props?.className === 'asub-tel-label');
-  const thresholdLabel = ctxLabels.find(n => textOf(n) === '压缩阈值 / 窗口');
-  assert.ok(thresholdLabel, 'context popover uses concise 压缩阈值 / 窗口 label');
-  assert.equal(thresholdLabel.props.title, '自动压缩阈值 / 物理窗口');
+  const thresholdLabel = ctxLabels.find(n => textOf(n) === '自动整理触发线');
+  assert.ok(thresholdLabel, 'context popover uses plain-language 自动整理触发线 label');
 
   // Tool rows inside unified activity_trace: expand trace then verify ok omits redundant 完成 capsule; err/running/neutral keep status labels
   const traceHead = findAll(view, n => n.props?.className === 'asub-trace-head')[0];
@@ -4706,7 +4721,12 @@ test('R20. Native UI v7 refinement: container-anchored composer popovers, framel
   // 4. Stylesheet contracts for all 3 fixes
   assert.match(NATIVE_STYLES, /\.asub-composer\{position:relative;/);
   assert.ok(NATIVE_STYLES.includes('.asub-pop-wrap-anchored{position:static}'));
-  assert.match(NATIVE_STYLES, /\.asub-composer-popover\{position:absolute;left:0;right:0;bottom:calc\(100% \+ 8px\);width:auto;max-width:308px;z-index:80;box-sizing:border-box;/);
+  const container = '.asub-pop-wrap-anchored > .asub-composer-popover';
+  assert.ok(NATIVE_STYLES.includes(container + '{left:0;right:0;width:auto;max-width:308px;bottom:calc(100% + 8px)}'));
+  assert.ok(NATIVE_STYLES.includes(container + '.asub-tel-popover-card{width:min(268px,100%)}'));
+  assert.ok(NATIVE_STYLES.includes(container + '.asub-perm-popover-card{width:min(296px,100%)}'));
+  assert.match(NATIVE_STYLES, /\.asub-pop-wrap\{position:relative;display:inline-flex;align-items:center/);
+  assert.match(NATIVE_STYLES, /\.asub-composer-popover,[^{]+\{position:absolute;top:auto;bottom:calc\(100% \+ 6px\);left:0;z-index:80;overflow-y:auto/);
   assert.match(NATIVE_STYLES, /\.asub-tel-val\{[^}]*flex:0 0 auto;/);
   assert.match(NATIVE_STYLES, /\.asub-status-pill,\.asub-status-pill\[data-tone=running\],\.asub-status-pill\[data-tone=ok\],\.asub-status-pill\[data-tone=warn\],\.asub-status-pill\[data-tone=err\],\.asub-status-pill\[data-tone=muted\]\{background:transparent!important;border:0!important;padding:0 2px;border-radius:0;height:auto\}/);
   assert.match(NATIVE_STYLES, /\.asub-group-list>\.asub-tool::before\{[^}]*width:5\.5px;height:5\.5px;/);
@@ -4826,7 +4846,7 @@ test('R21. Minimalist circular stop button (inline SVG stop_circle, armed pill, 
 });
 
 test('R22. Standby-Proxy archive whitelist, cleanup_worktree ignoredFiles passthrough, CdpHostBridge dataDir, and sliced Native UI subscriptions', async t => {
-  const { request: httpRequest } = await import('node:http');
+  const { start, request: httpRequest } = localTransport(t);
   const postJson = (port, path, body, headers = {}) => new Promise((resolve, reject) => {
     const payload = JSON.stringify(body ?? {});
     const req = httpRequest({
@@ -4877,8 +4897,8 @@ test('R22. Standby-Proxy archive whitelist, cleanup_worktree ignoredFiles passth
       enableCdpBridge: false
     });
     try {
-      await dOwner.start();
-      const proxyInfo = await dProxy.start();
+      await start(dOwner);
+      const proxyInfo = await start(dProxy);
       assert.equal(dOwner.isOwner, true);
       assert.equal(dProxy.isOwner, false);
       const hdr = { 'x-sidecar-token': uiToken };
@@ -4937,7 +4957,7 @@ test('R22. Standby-Proxy archive whitelist, cleanup_worktree ignoredFiles passth
       allowTestPeers: true
     });
     try {
-      await daemon.start();
+      await start(daemon);
       assert.equal(stubStart.mock.callCount(), 1);
       assert.ok(daemon.cdpBridge, 'cdpBridge should be initialized when enableCdpBridge is true');
       assert.equal(daemon.cdpBridge.dataDir, daemon.paths.root);

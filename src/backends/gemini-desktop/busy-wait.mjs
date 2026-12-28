@@ -1,5 +1,8 @@
 import { stoppedBeforeSend } from './failure-evidence.mjs';
 
+export const isInventoryRefusal = err =>
+  ['gemini-space-window-unreachable', 'window-inventory-incomplete'].includes(err?.code);
+
 export const BUSY_WAIT_MS = 120_000;
 /** Kept free at the end of the run, so that a wait never uses up the time needed to report how it ended. */
 export const BUSY_RESERVE_MS = 30_000;
@@ -29,7 +32,10 @@ export async function untilFree({ readState, sleep, deadline, onWait = () => {},
   while (true) {
     if (stopped()) return 'stopped';
     if (now() >= deadline) return 'busy';
-    const state = await readState(deadline).catch(() => '');
+    const state = await readState(deadline).catch(err => {
+      if (isInventoryRefusal(err)) throw err;
+      return '';
+    });
     if (stopped()) return 'stopped';
     // The read itself may have waited for the window lock.
     if (now() >= deadline) return 'busy';

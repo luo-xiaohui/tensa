@@ -137,10 +137,13 @@ function runSwiftTarget(driver, { required = false } = {}) {
  * `AGY_BUILD_SWIFTC` (build/test only) pins the compiler path; a missing path means "no swiftc".
  */
 function buildAxReader(driver = false, { required = false } = {}) {
-  const source = resolve(ROOT, 'src/backends/gemini-desktop',driver ? 'gemini-native-driver.swift' : 'ax-thinking-reader.swift');
+  const relSource = `src/backends/gemini-desktop/${driver ? 'gemini-native-driver.swift' : 'ax-thinking-reader.swift'}`;
+  const source = resolve(ROOT, relSource);
   if (driver && !existsSync(source)) return { ok: false, reason: 'source-missing' };
-  const binary = resolve(ROOT, driver ? 'dist/gemini-native-driver' : 'dist/gemini-ax-reader');
+  const relBinary = driver ? 'dist/gemini-native-driver' : 'dist/gemini-ax-reader';
+  const binary = resolve(ROOT, relBinary);
   const stampPath = driver ? binary + '.stamp.json' : resolve(ROOT, 'dist', 'gemini-ax-reader.stamp.json');
+  const relModuleCache = 'dist/.swift-module-cache';
   const moduleCache = resolve(ROOT, 'dist', '.swift-module-cache');
   // Product red line: every Swift target ships with -Onone (no optimizer), never -O.
   const flags = driver ? ['-Onone'] : ['-Onone', '-parse-as-library'];
@@ -205,18 +208,22 @@ function buildAxReader(driver = false, { required = false } = {}) {
     && previous.signing?.identity === 'adhoc'
     && typeof previous.binarySha256 === 'string'
     && isExecutableFile(binary)
-    && sha256(readFileSync(binary)) === previous.binarySha256) {
+    && (() => {
+      const buf = readFileSync(binary);
+      return sha256(buf) === previous.binarySha256 && !buf.includes(ROOT);
+    })()) {
     console.log(driver ? 'Native driver up to date' : 'Gemini AX reader is up to date (stamp match): dist/gemini-ax-reader');
     return { ok: true, reason: 'up-to-date' };
   }
 
   mkdirSync(moduleCache, { recursive: true });
-  const tempBinary = `${binary}.tmp.${process.pid}`;
+  const relTempBinary = `${relBinary}.tmp.${process.pid}`;
+  const tempBinary = resolve(ROOT, relTempBinary);
   const tempStamp = `${stampPath}.tmp.${process.pid}`;
   try {
     const target = process.arch === 'arm64' ? 'arm64-apple-macosx14.0' : 'x86_64-apple-macosx14.0';
-    execFileSync(swiftc, [...flags, '-target', target, '-module-cache-path', moduleCache, source, '-o', tempBinary],
-      { stdio: 'inherit' });
+    execFileSync(swiftc, [...flags, '-target', target, '-module-cache-path', relModuleCache, relSource, '-o', relTempBinary],
+      { cwd: ROOT, stdio: 'inherit' });
     if (process.platform === 'darwin' && existsSync('/usr/bin/codesign')) {
       execFileSync('/usr/bin/codesign', [
         '--force', '--sign', '-', '--identifier', identifier, tempBinary
@@ -305,6 +312,10 @@ const targets = [
     outfile: resolve(ROOT, 'dist/db-worker.mjs')
   },
   {
+    entry: resolve(ROOT, 'src/cli/claude-hook.mjs'),
+    outfile: resolve(ROOT, 'dist/claude-hook.mjs')
+  },
+  {
     entry: resolve(ROOT, 'src/backends/claude/hook-guard.mjs'),
     outfile: resolve(ROOT, 'dist/hook-guard.mjs')
   },
@@ -349,6 +360,8 @@ if (existsSync(uiEntry)) {
   mkdirSync(uiOutDir, { recursive: true });
   await build({
     entryPoints: [uiEntry],
+    // /assets/app.js is served as UTF-8. Keep the Chinese UI text compact.
+    charset: 'utf8',
     bundle: true,
     define,
     platform: 'browser',

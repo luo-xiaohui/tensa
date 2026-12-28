@@ -874,13 +874,14 @@ test('J3-4 & J3-5: Workspace docked ⋯ menu opens 运行诊断 card, supports A
     assert.ok(card, 'diagnostics card renders');
     assert.match(card.textContent, /Claude/);
     assert.match(card.textContent, /精确报告/);
-    assert.match(card.textContent, /已占用隔离槽位/);
+    assert.match(card.textContent, /并发名额状态正占用并发名额（需手动清理）/);
 
     // Copy redacted diagnostics
     const copyBtn = rootEl.querySelector('[data-testid="agysub-ws-diag-copy"]');
     await React.act(async () => { copyBtn.click(); });
     assert.equal(copied.length, 1);
     assert.match(copied[0], /\[Tensa 运行诊断\]/);
+    assert.match(copied[0], /isolatedSlot: 是（停止未响应，正占用并发名额）/);
 
     await React.act(async () => { root.unmount(); });
     store.dispose();
@@ -983,6 +984,6 @@ test('J3-6: styles.mjs includes .asub-turn content-visibility and 420px containe
   }
 
   const turnSrc = readFileSync(join(REPO_ROOT, 'src/ui/native/components/workspace-turn.mjs'), 'utf8');
-  assert.match(turnSrc, /'data-testid':\s*'agysub-turn-cross-review'/);
-  assert.match(turnSrc, /'让另一家模型复核'/);
+  assert.doesNotMatch(turnSrc, /'data-testid':\s*'agysub-turn-cross-review'/);
+  assert.doesNotMatch(turnSrc, /'让另一家模型复核'/);
 });

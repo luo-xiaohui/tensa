@@ -220,7 +220,8 @@ ${newTaskSend(text, markers)}
 }
 
 export function replyWithImages(driver, {
-  convId, text, shortTag, taskRoot, priorFolder, visionFolder, requireVisionFolder, images, autoLaunch, signal, onStatus
+  convId, text, shortTag, taskRoot, priorFolder, visionFolder, requireVisionFolder, images, autoLaunch, signal, onStatus,
+  queueSignal = signal, checkBeforeFollowup = null
 }) {
   const busySettleMs = Math.min(1800, Math.max(0, Number(driver.replyBusySettleMs) || 0));
   const prepScript = ({ skipFocus, expectedTitle }) => String.raw`
@@ -382,13 +383,13 @@ return send(textarea, ${JSON.stringify(text)}, ${JSON.stringify(markers)});
 `;
     const sent = await driver._execScriptUnlocked(sendJs, {
       timeoutMs: 85_000, maxCalls: 260, launchIfMissing: false, autoLaunch: false, signal, onStatus,
-      submitsPrompt: true, pinnedWindow: win
+      submitsPrompt: true, checkBeforeFollowup, pinnedWindow: win
     });
     if (sent?.code === 'selection-drifted') {
       return { ok: false, code: 'conversation-not-found', error: 'Conversation changed after images were attached; not sent' };
     }
     return sent?.ok ? { ...sent, attachedImages: images.length } : sent;
-  }, signal, onStatus);
+  }, queueSignal, onStatus, checkBeforeFollowup);
 }
 
 // Only detach a chip on a positively identified, idle task with an empty composer.

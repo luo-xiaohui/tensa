@@ -746,11 +746,14 @@ test('P1-3: with default thinkingReader enabled, final rebind awaits initial loc
     const host = createFakeHost();
     let capturedTag = '';
     let snapshotCalls = 0;
+    let lockedNow = false;
     const boundIds = [];
 
     const driver = {
       async dispatchNewTask(args) {
         capturedTag = args.text.match(/\[GD:([^\]]+)\]/)?.[1] || '';
+        // Transition to locked after dispatch attempt begins so pre-dispatch lock sentinel does not short-circuit.
+        lockedNow = screenLocked;
         throw Object.assign(new Error('send-unknown'), { code: 'send-unknown', submissionUnconfirmed: true });
       },
       async getSubmissionSnapshot() {
@@ -774,7 +777,7 @@ test('P1-3: with default thinkingReader enabled, final rebind awaits initial loc
       thinkingReader: { async read() { return null; } },
       isScreenLocked: async () => {
         await new Promise(r => setTimeout(r, 15));
-        return screenLocked;
+        return lockedNow;
       },
       notify() {},
       hostController: host.hostController,

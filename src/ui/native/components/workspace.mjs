@@ -1,3 +1,4 @@
+import { quoteForFollowUp, normalizeLineBreaks } from '../../../shared/handoff-contract.mjs';
 /**
  * Upgraded Native Subagent Workspace View (reusing Powertools' acclaimed `SubagentWorkspaceView`
  * UX + adding agy-subagents' real-time push, `thinking_done`/Gemini milestones, `command-classifier`
@@ -15,8 +16,8 @@ import { backendProfile } from '../../web/dispatch-form.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
 import { createLiveIdleBadge } from './live-idle-badge.mjs';
 import { createWorktreeInspector } from './worktree-inspector.mjs';
-import { createReceiptLedger, createWebReceiptLedger, sendWithReceipt } from '../../shared/receipt.mjs';
-import { mergingAgent, CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore, describeHistoryStatus } from './workspace-helpers.mjs';
+import { createReceiptLedger, createWebReceiptLedger, freezeReceipt, sendWithReceipt } from '../../shared/receipt.mjs';
+import { resizeDraft, mergingAgent, CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore, describeHistoryStatus, isVerifying } from './workspace-helpers.mjs';
 import { createTurnViews, turnRecoveryKind, useTurnState, useTurnRefs } from './workspace-turn.mjs';
 import { describeLiveStatus, useStreamTracking, useWorkspaceQuotes, useUsageSummary } from './workspace-stream.mjs';
 import { useQuotaRecovery, getQuotaState, isAccountResumeError } from './workspace-quota.mjs';
@@ -26,9 +27,12 @@ import {
   readEmbeddedDismissed, writeEmbeddedDismissed
 } from './workspace-sidebar.mjs';
 import { createWorkspaceHeader, useDockedMenu } from './workspace-header.mjs';
-import { getBlockerQuestion } from './blocker-question-card.mjs';
+import { clearBlockerDrafts, getBlockerQuestion } from './blocker-question-card.mjs';
+import { workspaceRoute } from '../../shared/unified-model-picker.mjs';
+import { handoffParams, sourceDirectory } from './handoff-params.mjs';
+import { renderWorkspaceHandoff, reviewedHash } from './workspace-handoff.mjs';
+import { failureHint } from '../../../shared/failure-guide.mjs';
 import { useContextHandoff } from './context-handoff.mjs';
-import { buildCrossReviewDraft, pickCrossFamilyBackend } from './cross-review.mjs';
 import { createWorkspaceComposer } from './workspace-composer.mjs';
 
 export {
@@ -48,6 +52,7 @@ const SCROLL_INTENT_MS = 300;
 
 const TRIAL_RUN = Object.freeze({
   title: '只读试跑',
+  ephemeral: true,
   permission: 'read-only',
   lockPermission: true,
   prompt: '只读自检：列出当前目录的顶层文件，用 3 句话说明这个项目做什么。不要修改任何文件，也不要运行命令。'
@@ -171,22 +176,6 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const wsRef = R.useRef(null);
     const [containerWidth, setContainerWidth] = R.useState(() => globalThis.innerWidth || 0);
     const wideScreen = !isDocked && containerWidth >= 1280;
-    R.useEffect(() => {
-      if (isDocked) return;
-      const root = wsRef.current;
-      const resize = () => setContainerWidth(root?.clientWidth || globalThis.innerWidth || 0);
-      resize();
-      if (root && typeof globalThis.ResizeObserver === 'function') {
-        const observer = new globalThis.ResizeObserver(entries => {
-          const width = entries[0]?.contentRect?.width ?? root.clientWidth;
-          if (width > 0) setContainerWidth(width);
-        });
-        observer.observe(root);
-        return () => observer.disconnect();
-      }
-      globalThis.addEventListener?.('resize', resize);
-      return () => globalThis.removeEventListener?.('resize', resize);
-    }, [isDocked]);
     // Subagents belong to the main conversation: docked uses the live route, fullscreen inherits the aux pane's conversation.
     const activeConvId = conversationId || (isDocked ? adapter.currentConversationId() : '');
     const [scopeMode, setScopeMode] = R.useState(() => (isEmbedded && embeddedScope === 'session' && activeConvId ? 'session' : 'all'));
@@ -221,6 +210,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const [draft, setDraft] = R.useState(() => (initialSessionId ? draftStore.get(initialSessionId).draft : ''));
     const [quotes, setQuotes] = R.useState(() => (initialSessionId ? draftStore.get(initialSessionId).quotes : []));
     const [selectionQuote, setSelectionQuote] = R.useState(null);
+    const [routes, setRoutes] = R.useState({});
     const [sending, setSending] = R.useState(false);
     const enqueueCommand = R.useRef(null);
     const sentPrompts = R.useRef(new Map()); // item and revision -> what the user typed; the service only shows a redacted copy
@@ -233,6 +223,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const [ctxOpen, setCtxOpen] = R.useState(false);
     const [speedOpen, setSpeedOpen] = R.useState(false);
     const [permOpen, setPermOpen] = R.useState(false);
+    const permTriggerRef = R.useRef(null);
     const [moreOpen, setMoreOpen] = R.useState(false);
     const [moreArchiveArmed, setMoreArchiveArmed] = R.useState(false);
     const [diagOpen, setDiagOpen] = R.useState(false);
@@ -269,21 +260,54 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const quotesRef = R.useRef(quotes);
     quotesRef.current = quotes;
 
+    const transferRevision = R.useRef(0);
+    const answerRevision = R.useRef(0);
+    // Keep the receipt ticket with its source draft or explicit answer across re-renders and session switches.
+    const pendingFresh = R.useRef(new Map());
+    const freshSlot = (sid, explicitSlot = '') => (explicitSlot ? `answer:${sid}:${explicitSlot}` : `draft:${sid}`);
+    function frozenDispatch(sid, revision, explicitSlot = '') {
+      if (revision === undefined) return null;
+      const entry = pendingFresh.current.get(freshSlot(sid, explicitSlot));
+      return entry && entry.revision === revision ? entry.dispatch : null;
+    }
+    function clearPendingFresh(sid, onlyDraft = false) {
+      if (!sid) return;
+      pendingFresh.current.delete(freshSlot(sid));
+      if (onlyDraft) return;
+      const prefix = `answer:${sid}:`;
+      for (const key of pendingFresh.current.keys()) {
+        if (key.startsWith(prefix)) pendingFresh.current.delete(key);
+      }
+    }
+    function saveDraft(sid, value) {
+      draftStore.set(sid, value);
+      if (!frozenDispatch(sid, draftStore.getRev(sid))) pendingFresh.current.delete(freshSlot(sid));
+    }
+    function invalidateTransfer() {
+      transferRevision.current++;
+      setActionError(prev => prev?.retry || prev?.direct ? null : prev);
+    }
+    function invalidateAnswer() {
+      answerRevision.current++;
+      setActionError(prev => prev?.retry || prev?.direct ? null : prev);
+    }
     const updateDraft = next => {
+      invalidateTransfer();
       const value = typeof next === 'function' ? next(draftRef.current) : next;
       draftRef.current = value;
       setDraft(value);
       if (selectedIdRef.current) {
-        draftStore.set(selectedIdRef.current, { draft: value, quotes: quotesRef.current });
+        saveDraft(selectedIdRef.current, { draft: value, quotes: quotesRef.current });
       }
     };
 
     const updateQuotes = next => {
+      invalidateTransfer();
       const value = typeof next === 'function' ? next(quotesRef.current) : next;
       quotesRef.current = value;
       setQuotes(value);
       if (selectedIdRef.current) {
-        draftStore.set(selectedIdRef.current, { draft: draftRef.current, quotes: value });
+        saveDraft(selectedIdRef.current, { draft: draftRef.current, quotes: value });
       }
     };
 
@@ -291,6 +315,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       if (!sid) return;
       if (expectedRev !== undefined && !draftStore.clearIfRev(sid, expectedRev)) return;
       if (expectedRev === undefined) draftStore.delete(sid);
+      clearPendingFresh(sid, true);
       if (selectedIdRef.current === sid) {
         draftRef.current = '';
         quotesRef.current = [];
@@ -303,10 +328,12 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const normalized = nextSid || '';
       const prevSid = selectedIdRef.current;
       if (normalized === prevSid) return;
+      closeTransfer();
       if (prevSid) {
-        draftStore.set(prevSid, { draft: draftRef.current, quotes: quotesRef.current });
+        saveDraft(prevSid, { draft: draftRef.current, quotes: quotesRef.current });
       }
       selectedIdRef.current = normalized;
+      if (prevSid && !normalized) onSelectionChange?.('');
       const restored = normalized ? draftStore.get(normalized) : { draft: '', quotes: [] };
       draftRef.current = restored.draft;
       quotesRef.current = restored.quotes;
@@ -407,7 +434,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       }
     }, [isEmbedded, embeddedScopeSig, scopeId]);
     const revision = R.useMemo(() => JSON.stringify([historyEpoch, store.state.reconnecting,
-      allSessions.map(s=>[s.sessionId,s.latestRunId,s.status,s.latestRunStatus,s.latestStatusPhase,s.turnCount])]),
+      allSessions.map(s=>[s.sessionId,s.latestRunId,s.status,s.latestRunStatus,s.latestStatusPhase,s.latestExecutionPhase,s.latestVerificationStatus,s.turnCount])]),
       [historyEpoch,allSessions,store.state.reconnecting]);
     const options = {query, hostKind:hostFilter, conversationId:scopeId, revision, backend:backendFilter};
     const needPage = !!(query || hostFilter || backendFilter || allSessions.length>=50);
@@ -505,7 +532,6 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         return res;
       } catch (err) {
         if (selectedIdRef.current===sid && err?.code==='session-not-found' && adapter?.web && !adapter.embedded) {
-          onSelectionChange?.('');
           selectSession('');
           setActionError('上次会话已不存在，请从历史列表中选择。');
           return null;
@@ -533,7 +559,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
 
     // Load full session detail when selectedId changes (and report it to the host: aux tab / fullscreen dock)
     R.useEffect(() => {
-      if (!selectedId) return;
+      if (!selectedId || selectedIdRef.current !== selectedId) return;
       setActionError(null);
       setDetailError(null);
       onSelectionChange?.(selectedId);
@@ -572,9 +598,13 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const liveEventsVersion = latestRun?.runId
       ? (store.getRunEventsGeneration?.(latestRun.runId) ?? store.getRunVersion?.(latestRun.runId) ?? null)
       : null;
-    const { showLiveBanner, liveTone, isPaused, isWaitingApprovalLive, liveStatusLine, liveUsage } = describeLiveStatus({
+    const { showLiveBanner, liveTone, isPaused, isCompacting, isWaitingApprovalLive, liveStatusLine: agentLine, liveUsage } = describeLiveStatus({
       currentEvents, latestEvents, summaryRow, session, latestRun, isRunning, eventsGeneration: liveEventsVersion
     });
+
+    const liveStatusLine = isRunning && !isCompacting && (isVerifying(summaryRow) ||
+      (latestRun?.runId === latestRunId && latestRun?.executionPhase === 'verifying'))
+      ? '正在验证改动' : agentLine;
 
     // Lightweight safety net against transient CDP push loss: while the selected session has no loaded
     // turns (every 2s) it re-syncs its detail. While running, the 4s tick is only a push keep-alive
@@ -622,8 +652,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const isCancelUnconfirmed = effectiveStatus === 'cancel_unconfirmed' || latestRun?.status === 'cancel_unconfirmed';
     const composerDisabledReason = isReadOnlyNative ? '宿主内置子智能体 · 只读观测'
       : adapter?.readOnly ? '当前宿主仅支持查看'
-      : wtStatus === 'cleaned' ? 'Worktree 已清理，无法续聊'
-      : archived ? '该会话已归档，请先取消归档后再继续追问'
+      : wtStatus === 'cleaned' ? '独立工作区已清理，无法续聊'
+      : archived ? '该会话已清理，请先恢复会话后再继续追问'
       : isCancelUnconfirmed ? '等待进程回收，暂不可发送追问' : '';
     const localQueue = selectedId ? queuedBySession.get(selectedId) : null;
     const daemonQueue = detail?.queuedFollowUps?.[0] || detail?.queuedFollowUp;
@@ -651,14 +681,31 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       sessions: allSessions, failedResume, supportsHandoffSummary: store.supportsMethod?.('sessions.handoffSummary') === true
     });
     const { nativeSid } = quota;
+    const canResume = Boolean(!session?.startFingerprint?.ephemeral && (nativeSid || isRunning || detailRunning));
+    const confirmed = latestRun?.status === 'completed' && latestRun.runId === latestRunId;
+    const route = session && workspaceRoute(store.state, confirmed ? {
+      ...session, effort: latestRun.effort ?? session.effort, model: latestRun.model ?? session.model
+    } : session, routes[selectedId], next => {
+      clearPendingFresh(selectedId);
+      setRoutes(prev => ({ ...prev, [selectedId]: next }));
+      if (selectedIdRef.current === selectedId) {
+        setActionError(null);
+        closeTransfer();
+      }
+    }, canResume, pendingPermBySession[selectedId] || currentPermission || 'read-only', sending || Boolean(composerDisabledReason));
+    const sourceRun = isRunning || detailRunning
+      ? runs.findLast(run => run.status === 'completed') : latestRun;
     const forkDisabledReason = adapter?.readOnly ? '当前宿主仅支持查看'
-      : session?.backend === 'gemini-desktop' ? 'Gemini Desktop 会话暂不支持分支'
-      : session?.backend === 'agy' ? 'Antigravity CLI 会话暂不支持分支'
-      : archived ? '请先取消归档再创建分支'
-      : isRunning || effectiveStatus === 'cancel_unconfirmed' ? '请等当前任务结束后再创建分支'
-      : session?.worktreePath ? '带 Worktree 的会话暂不支持分支'
-      : !nativeSid ? '后端会话 ID 就绪后可创建分支' : '';
-    const forkKey = `fork:${selectedId}`;
+      : session?.backend === 'gemini-desktop' ? 'Gemini Desktop 会话暂不支持分叉'
+      : session?.backend === 'agy' ? 'Antigravity CLI 会话暂不支持分叉'
+      : archived ? '请先恢复会话再创建分叉'
+      : isRunning || detailRunning || effectiveStatus === 'cancel_unconfirmed' ? '请等当前任务结束后再创建分叉'
+      : session?.worktreePath ? '带独立工作区的会话暂不支持分叉'
+      : !canResume ? '后端会话 ID 就绪后可创建分叉' : '';
+    const forkPermission = route?.fresh
+      ? (backendProfile(store.state.settings, session.backend).options.includes(route.permission) ? route.permission : 'read-only')
+      : pendingPermBySession[selectedId] || currentPermission;
+    const forkKey = JSON.stringify(['fork', selectedId, latestRunId, draftStore.getRev(selectedId), forkPermission]);
     const stopKey = `stop:${selectedId}:${latestRunId}`;
     const archiveKey = `archive:${selectedId}:${latestRunId}`;
     const forkArmed = armedAction?.key === forkKey && armedAction.until > Date.now();
@@ -674,8 +721,42 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     }, [armedAction]);
     R.useEffect(() => { setArmedAction(null); }, [selectedId, latestRunId]);
     R.useEffect(() => {
-      if (!draft && inputRef.current) inputRef.current.style.height = '';
-    }, [draft]);
+      const root = wsRef.current;
+      let prevWidth = 0;
+      const measure = width => {
+        if (width === prevWidth) return;
+        prevWidth = width;
+        if (width > 0) {
+          setContainerWidth(width);
+          resizeDraft(inputRef.current, draftRef.current);
+        }
+      };
+      const resize = () => measure(root?.clientWidth ?? globalThis.innerWidth ?? 0);
+      resize();
+      if (root && typeof globalThis.ResizeObserver === 'function') {
+        const observer = new globalThis.ResizeObserver(entries => {
+          const width = entries[0]?.contentRect?.width ?? root.clientWidth;
+          measure(width);
+        });
+        observer.observe(root);
+        return () => observer.disconnect();
+      }
+      if (isDocked) return;
+      globalThis.addEventListener?.('resize', resize);
+      return () => globalThis.removeEventListener?.('resize', resize);
+    }, [isDocked]);
+    R.useLayoutEffect(() => {
+      if (visible) resizeDraft(inputRef.current, draft);
+    }, [selectedId, draft, containerWidth, visible]);
+    R.useEffect(() => {
+      if (!visible) return;
+      const doc = globalThis.document;
+      const restoreHeight = () => {
+        if (!doc?.hidden) resizeDraft(inputRef.current, draftRef.current);
+      };
+      doc?.addEventListener?.('visibilitychange', restoreHeight);
+      return () => doc?.removeEventListener?.('visibilitychange', restoreHeight);
+    }, [visible]);
 
     // Leave the embedded Worktree review whenever the selection changes or its worktree is gone
     R.useEffect(() => {
@@ -766,9 +847,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const composeWithQuotes = (rawDraft) => {
       const parts = [];
       for (const q of quotes) {
-        parts.push(q.text.split('\n').map(l => (l ? `> ${l}` : '>')).join('\n'));
+        parts.push(quoteForFollowUp(q.text));
       }
-      const body = String(rawDraft || '').trim();
+      const body = normalizeLineBreaks(String(rawDraft || '')).trim();
       if (body) parts.push(body);
       return parts.join('\n\n');
     };
@@ -802,17 +883,81 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       });
     }
 
+    function transferError(err) {
+      const message = /[\u3400-\u9fff]/.test(err.message) ? err.message : failureHint(err.code) || '交接失败，请检查原会话和目录后重试。';
+      return failAction({ code: err.code, message, conflict: err.conflict, receiptPending: err.receiptPending });
+    }
+
+    async function sendFresh(text, revision, direct = false, explicitSlot = '') {
+      if (sendingTransfer.current || selectedIdRef.current !== selectedId || !text.trim()) return false;
+      closeTransfer();
+      sendingTransfer.current = true;
+      setSending(true);
+      setActionError(null);
+      const slot = freshSlot(selectedId, explicitSlot);
+      const version = transferRevision.current;
+      const answerVer = answerRevision.current;
+      const current = () => version === transferRevision.current && selectedIdRef.current === selectedId
+        && (explicitSlot ? answerVer === answerRevision.current : draftStore.getRev(selectedId) === revision);
+      let frozen = frozenDispatch(selectedId, revision, explicitSlot);
+      let reading = !direct && !frozen;
+      try {
+        const summary = reading ? await readSummary(sourceRun, 'handoff') : null;
+        if (!current()) return false;
+        reading = false;
+        frozen ??= await freezeReceipt(receipts, 'runs.start', Object.freeze({
+          backend: route.form.backend, ...route.params, permission: route.permission,
+          cwd: sourceDirectory(session, resumeCwd, summary?.result.worktreePath),
+          prompt: direct ? text : summary.text + '\n\n本轮指令：\n' + text,
+          ...(summary && { handoffSourceRunId: sourceRun.runId }),
+          notifyOnComplete: effectiveWakeParent
+        }));
+        if (!current()) return false;
+        pendingFresh.current.set(slot, { revision, dispatch: frozen });
+        const accepted = await frozen(
+          request => store.request('runs.start', request),
+          reply => Boolean(reply?.runId && reply.sessionId && reply.sessionId !== selectedId));
+        pendingFresh.current.delete(slot);
+        if (!explicitSlot) clearSessionDraft(selectedId, revision);
+        clearPendingPermission(selectedId);
+        setRoutes(prev => ({ ...prev, [selectedId]: null }));
+        if (selectedIdRef.current === selectedId) selectSession(accepted.sessionId);
+        void loadDetailSafe(accepted.sessionId);
+        void store.refreshSessions().catch(() => {});
+        return true;
+      } catch (err) {
+        if (err?.receiptPending === false && frozenDispatch(selectedId, revision, explicitSlot) === frozen) {
+          pendingFresh.current.delete(slot);
+        }
+        if (current()) setActionError({ ...transferError(err),
+          retry: () => current() && sendFresh(text, revision, direct, explicitSlot),
+          direct: reading ? () => current() && sendFresh(text, revision, true, explicitSlot) : null });
+        return false;
+      } finally {
+        sendingTransfer.current = false;
+        setSending(false);
+      }
+    }
+
     async function sendPrompt(explicitText, { targetSessionId = activeSelectedId, queued = null } = {}) {
       if (!session || !targetSessionId || outOfScopeSelected || sending || composerDisabledReason) return;
       if (queued && queuedBySession.get(targetSessionId) !== queued) return;
       const finalPrompt = explicitText !== undefined ? explicitText : composeWithQuotes(draft);
       if (!finalPrompt) return;
-      const submittedRev = explicitText === undefined ? draftStore.getRev(targetSessionId) : undefined;
+      const isExplicit = explicitText !== undefined;
+      const explicitSlot = isExplicit ? (latestRunId || 'active') : '';
+      const submittedRev = isExplicit ? finalPrompt : draftStore.getRev(targetSessionId);
+      if (!queued && frozenDispatch(targetSessionId, submittedRev, explicitSlot)) {
+        return sendFresh(finalPrompt, submittedRev, false, explicitSlot);
+      }
+      if (!queued && route.invalid) return setActionError({ message: '请填写模型名称。' });
+      if (!queued && route.fresh) return sendFresh(finalPrompt, submittedRev, false, explicitSlot);
+      const modelChange = queued ? queued.modelChange : route.changed ? route.params : null;
       // The reply to a queued message can get lost. Sending the same text again asks about that very message,
       // also after the run has ended, so it can never go out twice.
-      const signature = JSON.stringify([targetSessionId, finalPrompt]);
+      const signature = JSON.stringify([targetSessionId, finalPrompt, modelChange]);
       const unconfirmed = enqueueCommand.current?.signature === signature ? enqueueCommand.current : null;
-      if ((isRunning || unconfirmed) && explicitText === undefined) {
+      if ((isRunning || detailRunning || unconfirmed) && explicitText === undefined) {
         if (canEnqueueFollowUp) {
           setSending(true);
           setActionError(null);
@@ -822,7 +967,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             const permission = chosen || currentPermission;
             const command = unconfirmed || {
               signature,
-              params: { sessionId: targetSessionId, prompt: finalPrompt, commandId: globalThis.crypto.randomUUID(),
+              params: { sessionId: targetSessionId, ...modelChange, prompt: finalPrompt, commandId: globalThis.crypto.randomUUID(),
                 notifyOnComplete: effectiveWakeParent, ...(permission ? { permission } : {}),
                 // What was meant to follow this run must not start after the user stopped it.
                 ...(latestRunId ? { expectedRunId: latestRunId } : {}) }
@@ -834,6 +979,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             enqueueCommand.current = null;
             // After a lost reply this may be a version that was edited elsewhere, not what was typed here.
             if (!unconfirmed && queuedItem?.itemId) sentPrompts.current.set(`${queuedItem.itemId}:${queuedItem.revision}`, finalPrompt);
+            if (modelChange) route.reset();
             if (chosen) clearPendingPermission(targetSessionId);
             clearSessionDraft(targetSessionId, submittedRev);
             return;
@@ -858,11 +1004,12 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         }
         if (queuedBySession.has(targetSessionId)) return;
         setQueuedItem(targetSessionId, {
-          text: finalPrompt,
+          text: finalPrompt, modelChange, permission: pendingPermBySession[targetSessionId] || currentPermission,
           sourceRunId: latestRunId,
           notifyParent: effectiveWakeParent,
           idempotencyKey: `queued_${globalThis.crypto.randomUUID()}`
         });
+        if (modelChange) route.reset();
         clearSessionDraft(targetSessionId, submittedRev);
         return;
       }
@@ -871,12 +1018,13 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const submitting = queued && { ...queued, dispatching: true, error: null };
       if (submitting) setQueuedItem(targetSessionId, submitting);
       const savedPerm = currentPermission;
-      const pendingPerm = pendingPermBySession[targetSessionId] || '';
+      const pendingPerm = queued?.permission || pendingPermBySession[targetSessionId] || '';
       const passPermission = pendingPerm && pendingPerm !== savedPerm ? pendingPerm : '';
       try {
         const startParams = {
           sessionId: targetSessionId,
           prompt: finalPrompt,
+          ...modelChange,
           notifyOnComplete: queued?.notifyParent ?? effectiveWakeParent,
           ...(passPermission ? { permission: passPermission } : {})
         };
@@ -885,7 +1033,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           ? await store.request('runs.start', { ...startParams, idempotencyKey: queued.idempotencyKey })
           : await sendWithReceipt(receipts, 'runs.start', startParams, params => store.request('runs.start', params), isReceipt);
         if (!isReceipt(accepted)) throw new Error('守护进程未确认接受追问');
-        if (passPermission) clearPendingPermission(targetSessionId);
+        if (modelChange && !queued) route.reset();
+        if (passPermission && (!queued || pendingPermBySession[targetSessionId] === pendingPerm)) clearPendingPermission(targetSessionId);
         if (submitting && queuedBySession.get(targetSessionId) === submitting) setQueuedItem(targetSessionId, null);
         if (explicitText === undefined) {
           clearSessionDraft(targetSessionId, submittedRev);
@@ -935,7 +1084,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         const saved = draftStore.get(targetSessionId);
         const current = String(saved?.draft || '');
         const merged = current.trim() ? `${current}\n\n${restored}` : restored;
-        draftStore.set(targetSessionId, { draft: merged, quotes: saved?.quotes || [] });
+        saveDraft(targetSessionId, { draft: merged, quotes: saved?.quotes || [] });
       }
     }
 
@@ -1105,7 +1254,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const sourceSessionId = selectedId;
       if (!sourceSessionId || sending || forkDisabledReason) return;
       const customPrompt = composeWithQuotes(draft);
-      if (!customPrompt && !forkArmed) {
+      if (!forkArmed) {
         setArmedAction({ key: forkKey, until: Date.now() + CONFIRM_WINDOW_MS });
         return;
       }
@@ -1116,8 +1265,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       try {
         const res = await sendWithReceipt(receipts, 'runs.fork', {
           sessionId: sourceSessionId,
+          permission: forkPermission,
           prompt: customPrompt || '请基于当前上下文继续独立分析并给出改进建议。'
         }, params => store.request('runs.fork', params), r => Boolean(r?.sessionId && r?.runId));
+        clearPendingPermission(sourceSessionId);
         if (customPrompt) {
           clearSessionDraft(sourceSessionId, submittedRev);
         }
@@ -1128,10 +1279,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             await store.loadSessionDetail(res.sessionId);
           }
         } catch {
-          setActionError({ message:'分支已创建，会话暂时无法刷新。请勿重复创建。' });
+          setActionError({ message:'分叉已创建，会话暂时无法刷新。请勿重复创建。' });
         }
       } catch (err) {
-        if (selectedIdRef.current === sourceSessionId) setActionError(failAction(err, '创建分支失败'));
+        if (selectedIdRef.current === sourceSessionId) setActionError(failAction(err, '创建分叉失败'));
       } finally {
         setSending(false);
       }
@@ -1144,12 +1295,13 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const nextArchived = !archived;
       try {
         await store.request('sessions.archive', { sessionId: selectedId, archived: nextArchived });
+        if (nextArchived) clearBlockerDrafts(selectedId);
         store.applyArchiveLocal?.([selectedId], nextArchived);
         setHistoryEpoch(n=>n+1);
         void store.refreshSessions().catch(()=>{});
         void store.loadSessionDetail(selectedId).catch(()=>{});
       } catch (err) {
-        if (selectedIdRef.current === selectedId) setActionError(failAction(err, '更新归档状态失败'));
+        if (selectedIdRef.current === selectedId) setActionError(failAction(err, nextArchived ? '清理会话失败' : '恢复会话失败'));
       } finally {
         archivingRef.current = false;
         setArchiving(false);
@@ -1158,8 +1310,16 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
 
     const usageSummary = useUsageSummary(R, { runs, liveUsage, session, summaryRow });
     const resumeCwd = session?.effectiveCwd || session?.cwd || '';
+    const unified = store.supportsMethod?.('runs.handoff') === true;
+    const [transfer, setTransfer] = R.useState(null);
+    const pendingTransfer = R.useRef(null);
+    const sendingTransfer = R.useRef(false);
+    R.useEffect(() => {
+      setTransfer(null);
+      return () => { pendingTransfer.current = null; };
+    }, [selectedId, unified]);
     const { resumeAfterQuota, handoff, quotaRetryBusy } = useQuotaRecovery(R, {
-      latestRunId, setQuotaResume,
+      latestRunId, setQuotaResume, openHandoff: unified ? openHandoff : null,
       store, adapter, receipts, view, quota, scroll, resumeCwd, selectedIdRef, effectiveWakeParent,
       setSending, setActionError, failAction, setWsNotice, pendingPermBySession, clearPendingPermission,
       selectSession, loadDetailSafe
@@ -1170,38 +1330,117 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       && !isInboxRunning(selectedRow) && !composerDisabledReason);
     const blocker = canAct ? getBlockerQuestion(latestRun, latestEvents, selectedRow) : null;
     const contextHandoff = useContextHandoff(R, {
+      openHandoff: unified ? openHandoff : null,
       eligible: canAct && quota.supportsHandoffSummary && !isSessionQuotaFailed,
       view, latestRunId, selectedIdRef, store, receipts, resumeCwd, effectiveWakeParent,
       setSending, setActionError, failAction, selectSession, loadDetailSafe, setCtxOpen, onOpenNewRunDraft
     });
-    const reviewRequest = R.useRef(null);
-    R.useEffect(() => () => { reviewRequest.current = null; }, [selectedId, interactive, visible, dialogOpen]);
-    async function handleCrossReview({ runId }, fallbackText = '') {
-      const run = runs.find(r => r.runId === runId);
-      const effectiveFinalText = run?.finalText?.trim() || String(fallbackText || '').trim();
-      if (selectedIdRef.current !== selectedId || run?.status !== 'completed' || !effectiveFinalText) return;
-      const runForDraft = run.finalText?.trim() ? run : { ...run, finalText: effectiveFinalText };
-      const request = {};
-      reviewRequest.current = request;
-      const current = () => reviewRequest.current === request && selectedIdRef.current === selectedId;
+    const activeTransfer = interactive && transfer && transfer.sessionId === selectedId
+      && runs.some(run => run.runId === transfer.runId) ? transfer : null;
+    const transferBusy = sending || quotaRetryBusy;
+    function closeTransfer() {
+      invalidateTransfer();
+      pendingTransfer.current = null;
+      setTransfer(null);
+    }
+    async function readSummary(run, mode) {
+      if (!run) throw Object.assign(new Error('还没有已完成的轮次，请等当前轮结束后重试。'), { code: 'handoff-source-busy' });
+      const targetRunId = run.runId;
+      const result = await store.loadHandoffPackage({ sessionId: selectedId, runId: targetRunId, mode });
+      const pkg = { ...result, ...(result.handoffPackage ?? result.handoff) };
+      const text = result.summaryPrompt ?? pkg.summaryPrompt ?? pkg.text;
+      if (typeof text !== 'string' || !text.trim() || (pkg.mode && mode !== pkg.mode) || (pkg.backend && pkg.backend !== session.backend)
+          || [result.sessionId, pkg.sessionId, pkg.sourceSessionId, pkg.source?.sessionId].some(id => id && id !== selectedId)
+          || [result.runId, pkg.runId, pkg.sourceRunId, pkg.source?.runId].some(id => id && id !== targetRunId)) {
+        throw new Error('交接信息与当前轮次不匹配。');
+      }
+      return { result, pkg, text };
+    }
+    async function openHandoff(run, mode = 'handoff', bypass = {}) {
+      if (!interactive || transferBusy || !session || selectedIdRef.current !== selectedId) return;
+      const targetRunId = run.runId;
+      invalidateTransfer();
+      const key = selectedId + ':' + targetRunId;
+      const ticket = { key, sessionId: selectedId, runId: targetRunId, turn: runs.indexOf(run) + 1, mode, bypass };
+      pendingTransfer.current = ticket;
+      const current = () => pendingTransfer.current === ticket && selectedIdRef.current === selectedId
+        && ticket.key === selectedIdRef.current + ':' + targetRunId;
+      handoff?.cancel();
+      contextHandoff?.cancel();
+      setCtxOpen(false);
+      setActionError(null);
+      setTransfer({ ...ticket, loading: true });
       try {
-        setActionError(null);
-        if (!store.state.settings) await store.loadSettings();
+        const { result, pkg, text } = await readSummary(run, mode);
         if (!current()) return;
-        if (!store.state.probes && store.supportsMethod?.('probes.get')) await store.loadProbes();
-        if (!current()) return;
-        const { settings, probes, status } = store.state;
-        const choice = pickCrossFamilyBackend({
-          sourceBackend: run.backend || session.backend, sourceModel: run.model || session.model,
-          settings, probes, backendHealth: status?.backendHealth
-        });
-        if (!choice.targetBackend) {
-          setActionError({ message: choice.unavailableReason });
-          return;
-        }
-        onOpenNewRunDraft(buildCrossReviewDraft({ session, run: runForDraft, wtStatus, resumeCwd, ...choice }));
+        const isolated = Boolean(session.worktreePath || session.worktree || session.startFingerprint?.worktree
+          || session.startFingerprint?.worktreePath || session.startFingerprint?.worktreeBase || pkg.worktreePath || pkg.worktree ||
+          result.hasWorktree || pkg.hasWorktree || pkg.scope === 'worktree' || pkg.canInheritWorktree || pkg.continuation?.canInheritWorktree);
+        const source = { ...handoffParams(session, { text, isolated, model: run.model ?? pkg.model, effort: run.effort ?? pkg.effort, previousPath: result.worktreePath }, resumeCwd, run.permission),
+          isolated, sessionId: selectedId, runId: targetRunId, expectedSnapshotHash: reviewedHash(pkg) };
+        setTransfer({ ...ticket, pkg, source, text, targetBackend: mode === 'handoff' ? route.form.backend : session.backend, inheritWorktree: false });
       } catch (err) {
-        if (current()) setActionError(failAction(err, '无法生成复核草稿'));
+        if (!current()) return;
+        closeTransfer();
+        const version = transferRevision.current;
+        setActionError({ ...transferError(err), retry: () => version === transferRevision.current && openHandoff(run, mode, bypass),
+          direct: mode === 'handoff' && route.fresh && composeWithQuotes(draft)
+            ? () => version === transferRevision.current && sendFresh(composeWithQuotes(draftRef.current), draftStore.getRev(selectedId), true) : null });
+      }
+    }
+
+    async function startTransfer({ inheritWorktree, ...params }, dialog = false) {
+      if (!activeTransfer || transferBusy || sendingTransfer.current || selectedIdRef.current !== selectedId
+          || pendingTransfer.current?.key !== activeTransfer.key) return;
+      if (activeTransfer.mode === 'handoff' && route.changed && route.form.backend === params.backend) {
+        Object.assign(params, route.params);
+      }
+      const isQuota = activeTransfer.mode === 'quota';
+      const retry = isQuota ? { retryMode: 'handoff', retryOfSessionId: selectedId,
+        retryOfRunId: activeTransfer.runId, quotaOriginRunId: quota.failedResume?.sourceRunId || activeTransfer.runId } : {};
+      Object.assign(params, retry, { handoffSourceRunId: activeTransfer.runId });
+      if (dialog) {
+        if (isQuota) params.quotaSnapshot = { backend: session.backend, fields: activeTransfer.bypass };
+        onOpenNewRunDraft(params);
+        closeTransfer();
+        return;
+      }
+      const version = transferRevision.current;
+      const lockKey = retry.quotaOriginRunId;
+      if (lockKey && store.beginQuotaRetry && !store.beginQuotaRetry(lockKey)) return;
+      sendingTransfer.current = true;
+      setSending(true);
+      setActionError(null);
+      try {
+        // Include the source turn and mode in the receipt digest even for identical summary prompts.
+        const sameQuota = activeTransfer.mode === 'quota' && params.backend === session.backend;
+        const contextWake = !inheritWorktree && activeTransfer.mode === 'context' && effectiveWakeParent;
+        const identity = { ...params, targetBackend: params.backend, inheritWorktree,
+          sourceTurn: activeTransfer.key, mode: activeTransfer.mode };
+        const accepted = await sendWithReceipt(receipts, 'runs.start', identity,
+          ({ idempotencyKey }) => store.request('runs.start', {
+            ...params,
+            ...(sameQuota ? activeTransfer.bypass : {}),
+            ...(activeTransfer.mode === 'context' ? { notifyOnComplete: effectiveWakeParent } : {}),
+            ...(contextWake ? { retryOfSessionId: selectedId } : {}),
+            idempotencyKey
+          }),
+          reply => Boolean(reply?.runId && reply.sessionId && reply.sessionId !== selectedId));
+        if (selectedIdRef.current === selectedId) {
+          closeTransfer();
+          selectSession(accepted.sessionId);
+        }
+        await loadDetailSafe(accepted.sessionId);
+        void store.refreshSessions().catch(() => {});
+      } catch (err) {
+        if (selectedIdRef.current === selectedId && version === transferRevision.current) {
+          setActionError({ ...transferError(err),
+            retry: () => version === transferRevision.current && startTransfer({ inheritWorktree, ...params }) });
+        }
+      } finally {
+        if (lockKey) store.endQuotaRetry?.(lockKey);
+        sendingTransfer.current = false;
+        setSending(false);
       }
     }
     const savedPermission = latestRun?.permission || session?.permission || 'read-only';
@@ -1255,7 +1494,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           }
           onOpenNewRunDraft?.({
             backend: targetBackend, cwd: latestRun.cwd || session.cwd || '',
-            model: latestRun.model || session.model || '', effort: latestRun.effort || session.effort || '',
+            model: latestRun.model ?? session.model ?? '', effort: latestRun.effort ?? session.effort ?? '',
             ...(session.worktreePath ? { worktree: true } : {}),
             permission: nextPermission, prompt
           });
@@ -1269,10 +1508,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
 
     const renderTurns = prepareTurns({
       view, state: turnState, refs: turnRefs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover,
-      blocker, onCrossReview: interactive && onOpenNewRunDraft ? handleCrossReview : null
+      blocker
     });
     const labels = getSessionLabels({ session, summaryRow, effectiveStatus });
-    const popovers = preparePopovers({ view, runs, usageSummary, ttlTick, speedOpen, contextHandoff });
+    const popovers = preparePopovers({ view, runs, usageSummary, ttlTick, speedOpen, contextHandoff: activeTransfer ? null : contextHandoff });
 
     const handleEmbeddedSweep = () => {
       if (!isEmbedded) return;
@@ -1314,10 +1553,11 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         const result=await batch.activate();
         if (result) {
           setHistoryEpoch(n=>n+1);
+          for (const id of result.clearedSessionIds || []) clearBlockerDrafts(id);
           if (result.clearedSessionIds?.includes(selectedId)) await loadDetailSafe(selectedId);
         }
       } catch (err) {
-        setClearError(err?.message || '归档失败，请刷新后核对。');
+        setClearError(err?.message || '清理失败，请刷新后核对。');
       } finally {
         setClearing(false);
       }
@@ -1338,14 +1578,16 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     }, [isDocked, allSessions, showHostNative, activeConvId, selectedId, inbox]);
 
     const permission = getTurnPermission({ view, pendingPermBySession });
+    if (route?.fresh) Object.assign(permission, { effectivePermission: route.permission,
+      permCeiling: route.form.profile.ceiling, permOverridden: route.permission !== currentPermission });
     const renderWorktreeButton = () => h(UI.Button, {
       variant: 'ghost',
       size: 'sm',
       'data-testid': 'agysub-ws-worktree-btn',
       'aria-pressed': wtView,
-      title: wtView ? '返回子智能体对话流' : wtOwner ? '看子智能体改了什么' : '在工作台内审阅 Worktree Diff / 应用 / 合并 / 清理',
+      title: wtView ? '返回子智能体对话流' : wtOwner ? '看子智能体改了什么' : '查看独立工作区改动和可用操作',
       onClick: () => setWtView(v => !v)
-    }, h(UI.Icon, { name: 'account_tree', size: 13 }), wtOwner ? '改动' : 'Worktree');
+    }, h(UI.Icon, { name: 'account_tree', size: 13 }), wtOwner ? '改动' : '独立工作区');
     // Too narrow for the list beside it: the session keeps the look of its row and moves to the top.
     const panelHead = isEmbedded && histOverlay && Boolean(activeSelectedId);
     const { renderHeader, renderSummary, renderDiagnostics } = prepareHeader({
@@ -1356,7 +1598,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       menu: { moreRef, moreBtnRef, moreOpen, setMoreOpen, moreArchiveArmed, setMoreArchiveArmed, dockedSwitchSessions },
       worktree: { hasWorktree, wtView, setWtView, wtStatus, wtOwner, wtLanding, renderWorktreeButton },
       diagnostics: { diagOpen, setDiagOpen, diagTick },
-      fork: { forkDisabledReason, forkArmed, composeWithQuotes, draft, handleFork },
+      fork: { forkDisabledReason, forkArmed, handleFork },
       archive: { archived, archiving, archiveArmed, archiveKey, isCancelUnconfirmed, setArmedAction, handleArchiveToggle }
     });
     const composeHome = hasShell && !activeSelectedId;
@@ -1375,7 +1617,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       isDocked, drawer, toggleHistory, onBack: panelHead ? goHome : null
     });
     const shell = hasShell ? {
-      onHome: goHome, onNew: adapter?.readOnly ? null : goHome, onSettings: shellNav?.onSettings, status: shellNav?.status
+      ...shellNav, onHome: goHome, onNew: adapter?.readOnly ? null : goHome
     } : null;
     const homeAttention = () => groupHistory(filteredSessions, sessionScoped, inbox, dismissed).attentionSessions.map(s => {
       const state = describeHistoryStatus(s);
@@ -1439,6 +1681,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           } : null
         }),
         composeHome && h('div', { className: 'asub-ws-main' }, renderHome({
+          isHomeCurrent: () => !selectedIdRef.current,
           attention: homeAttention(), onOpenSession: selectSession, focusSignal: homeSignal + homeFocus,
           firstRun: allSessions.length === 0 && !recent.pending && typeof onOpenNewRunDraft === 'function' && !adapter?.readOnly
             ? () => onOpenNewRunDraft(TRIAL_RUN) : null
@@ -1561,8 +1804,24 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           ),
 
           renderComposer({
-            view, scroll, quota, resumeAfterQuota, handoff, quotaRetryBusy, selectSession, contextHandoff, blocker,
-            fillReply: text => restoreDraftForSession(selectedId, text), sessionModelLabel: labels.sessionModelLabel, usageSummary,
+            transferPanel: renderWorkspaceHandoff(UI, {
+              draft: activeTransfer, settings: store.state.settings, busy: transferBusy,
+              running: isRunning || detailRunning || isInboxRunning(selectedRow),
+              status: effectiveStatus === 'cancel_unconfirmed' ? effectiveStatus : runs.find(run => run.runId === activeTransfer?.runId)?.status,
+              update: patch => {
+                clearPendingFresh(selectedId);
+                invalidateTransfer();
+                setTransfer(prev => prev?.key === activeTransfer.key ? { ...prev, ...patch } : prev);
+              },
+              cancel: closeTransfer, submit: params => startTransfer(params),
+              dialog: onOpenNewRunDraft ? params => startTransfer(params, true) : null
+            }),
+            view, route, preview: interactive && sourceRun && unified ? () => openHandoff(sourceRun) : null,
+            forkConfirm: forkArmed ? { handleFork, cancel: () => setArmedAction(null), permission: forkPermission,
+              text: composeWithQuotes(draft) || '请基于当前上下文继续独立分析并给出改进建议。' } : null,
+            scroll, quota, resumeAfterQuota, handoff: activeTransfer ? null : handoff, quotaRetryBusy, selectSession,
+            contextHandoff: activeTransfer ? null : contextHandoff, blocker,
+            fillReply: text => restoreDraftForSession(selectedId, text), onAnswerChange: invalidateAnswer, usageSummary,
             wakeParent: { showWakeParent, effectiveWakeParent, setWakeParentOverrideBySession },
             input: { inputRef, draft, updateDraft, quotes, updateQuotes },
             notices: { wsNotice, setWsNotice, actionError, setActionError },
@@ -1572,14 +1831,14 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             },
             actions: { sendPrompt, steerPrompt, handleAbort, aborting, stopArmed, latestRunId },
             permission, popovers,
-            controls: { ctxOpen, setCtxOpen, speedOpen, setSpeedOpen, permOpen, setPermOpen, setPendingPermBySession }
+            controls: { ctxOpen, setCtxOpen, speedOpen, setSpeedOpen, permOpen, setPermOpen, permTriggerRef, setPendingPermBySession }
           })
         ),
         wtView && hasWorktree && h('div', { className: 'asub-ws-main asub-diff-pane' },
           h(WorktreeInspector, {
             key: selectedId, sessionId: selectedId, owner: wtOwner, title: session?.title || '', onBack: () => setWtView(false),
             onCopy: text => copyText(text, `wt-${selectedId}`), copied: copiedKey === `wt-${selectedId}`,
-            onCleaned: msg => { setWtView(false); setWsNotice(msg || 'Worktree 已清理。'); },
+            onCleaned: msg => { setWtView(false); setWsNotice(msg || '独立工作区已清理。'); },
             onQuoteLine: composerDisabledReason ? undefined : item => quoteDiffLine({ ...item, stay: wideScreen })
           }))
       )

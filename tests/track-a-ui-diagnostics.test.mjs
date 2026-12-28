@@ -160,7 +160,7 @@ test('buildGeminiDiagnostics: manual Native switch guidance and non-blocking CUA
       }
     }
   });
-  assert.equal(guided.detail, 'CUA 守护进程未运行；可将桌面驱动切至 Native 以继续运行');
+  assert.equal(guided.detail, 'CUA 守护进程未运行；可将桌面驱动切至原生驱动以继续运行');
 
   // Do NOT append guidance if user already chose native driver
   const alreadyNative = buildGeminiDiagnostics({
@@ -214,7 +214,7 @@ test('buildGeminiDiagnostics: manual Native switch guidance and non-blocking CUA
       }
     }
   });
-  assert.match(deprecatedNotice.detail, /检测到已弃用 CUA 工具：old_tool/);
+  assert.match(deprecatedNotice.detail, /检测到已弃用的屏幕辅助工具：old_tool/);
 
   // Existing metrics summary is preserved without being overwritten
   const withSummary = buildGeminiDiagnostics({

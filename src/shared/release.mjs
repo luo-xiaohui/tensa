@@ -1,8 +1,43 @@
-export const PLUGIN_VERSION = '1.1.1';
+export const PLUGIN_VERSION = '1.2.0';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.2.0",
+    "date": "2026-12-28",
+    "summary": "工作台与 Antigravity 全页控制台全面统一，新增底部一体化切后端/模型/推理强度、独立验证命令与跨后端交接包、Codex 历史防污染分组、Gemini 独立桌面空间与一键接入引导。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "会话底部新增一体化「后端 + 模型 + 推理强度」选择器，支持同会话切换模型（Codex / Claude）及跨后端无缝带交接上下文继续；菜单按触发按钮精准对齐，并将「唤醒主对话」收成发送键旁的紧凑铃铛图标。"
+      },
+      {
+        "type": "feat",
+        "text": "新增独立验证命令（verifyCommands，带 macOS Seatbelt 沙盒与真实执行证据）、跨后端结构化交接包与不可变快照衍生 Worktree，以及交叉审查防锚定与只读守卫。"
+      },
+      {
+        "type": "feat",
+        "text": "Gemini 桌面端新增双模式清晰对比（默认后台中转模式与可选直连文件夹模式）、零前台临时看图通道，以及「移到独立空间 / 召回桌面」跨 Space 隔离与一键切换。"
+      },
+      {
+        "type": "feat",
+        "text": "新增 Codex 历史防污染策略（默认归入 Tensa 分组，可选归档、临时会话或常规，并支持一键整理历史）与 Codex 看图支持；上线上下文压缩遥测与窗口来源追踪。"
+      },
+      {
+        "type": "feat",
+        "text": "新增跨宿主等待命令 tensa wait、可选 Claude Code 完成提醒钩子（tensa hook install/uninstall）、tensa install --auto 一键检测接入，以及统一 CLI 可执行文件发现。"
+      },
+      {
+        "type": "improve",
+        "text": "Antigravity 全页控制台与网页工作台统一壳层与导航；概览 2×2 后端健康卡片等高布局、Codex 5h/7d 额度条四列对齐、Antigravity 主题色与 Gemini 绿对齐，并支持代理环境下的版本检查与价格刷新。"
+      },
+      {
+        "type": "fix",
+        "text": "重构 Gemini 桌面端「投递未确认」实时恢复与回滚身份绑定机制：结合回执、宿主事件与只读快照三路确认投递，超时立即撤销临时凭证；已停止任务状态统一显示为「已停止」，并给出清晰的分步排查引导。"
+      }
+    ]
+  },
   {
     "version": "1.1.1",
     "date": "2026-12-25",

@@ -1,10 +1,11 @@
 // Keep the embedded view on host-mediated resources and public MCP tools.
 // It never exchanges browser tickets or talks to the loopback HTTP service.
 const tools = { 'runs.start':'subagent_run', 'runs.abort':'subagent_abort', 'runs.fork':'subagent_fork' };
-const reads = new Set(['panel.preferences','sessions.list','sessions.detail','runs.events','runs.prompt','runs.queue.get','worktree.inspect']);
+const reads = new Set(['panel.preferences','sessions.list','sessions.detail','runs.events','runs.prompt','runs.verify','runs.queue.get','worktree.inspect']);
 // Queueing goes through the same public tool, with its own operation.
 const followUps = {
-  'runs.enqueue': ({ sessionId, prompt, commandId, permission, notifyOnComplete, expectedRunId }) => ({ operation: 'enqueue', sessionId, prompt,
+  'runs.enqueue': ({ sessionId, prompt, model, effort, commandId, permission, notifyOnComplete, expectedRunId }) => ({ operation: 'enqueue', sessionId, prompt,
+    ...(model !== undefined && { model }), ...(effort !== undefined && { effort }),
     ...(expectedRunId ? { expectedRunId } : {}),
     ...(commandId ? { idempotencyKey: commandId } : {}), ...(permission ? { permission } : {}), notifyOnComplete: notifyOnComplete === true }),
   'runs.queue.cancel': ({ sessionId, itemId, expectedRevision }) => ({ operation: 'enqueue_cancel', sessionId, queueItemId: itemId,

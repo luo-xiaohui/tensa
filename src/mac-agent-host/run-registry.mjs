@@ -203,28 +203,37 @@ function newRow(runId) {
   };
 }
 
-function archiveFiles(h, fd, turn, archive) {
+function archiveFiles(h, fd, turn, archive, round) {
   if (!archive) return;
+  if (round !== undefined && (!Number.isSafeInteger(round) || round < 1)) throw Error('Invalid archive round.');
+  const key = round === undefined ? turn : turn + '-' + round;
   const pairs = [
-    ['DONE.json', archive.done ?? archive['DONE.json'] ?? 'DONE-prev-' + turn + '.json'],
-    ['RESULT.md', archive.result ?? archive['RESULT.md'] ?? 'RESULT-prev-' + turn + '.md']
+    ['DONE.json', archive.done ?? archive['DONE.json'] ?? 'DONE-prev-' + key + '.json'],
+    ['RESULT.md', archive.result ?? archive['RESULT.md'] ?? 'RESULT-prev-' + key + '.md']
   ];
+  for (const [, newName] of pairs) {
+    if (typeof newName !== 'string' || !newName || basename(newName) !== newName ||
+        /^(done\.json|result\.md|progress\.json)$/i.test(newName)) throw Error('Invalid archive name.');
+  }
+  return moveDeliveryFiles(h, fd, pairs, true);
+}
+
+function moveDeliveryFiles(h, fd, pairs, allowMissing) {
   const moved = [];
   try {
     for (const [oldName, newName] of pairs) {
-      if (typeof newName !== 'string' || !newName || basename(newName) !== newName ||
-          /^(done\.json|result\.md|progress\.json)$/i.test(newName)) throw Error('Invalid archive name.');
       try {
         h.renameAtExcl(fd, oldName, fd, newName);
         moved.push([oldName, newName]);
       } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+        if (!allowMissing || error.code !== 'ENOENT') throw error;
       }
     }
   } catch (error) {
     for (const [oldName, newName] of moved.reverse()) h.renameAtExcl(fd, newName, fd, oldName);
     throw error;
   }
+  return moved;
 }
 
 function identity(proc) {
@@ -576,10 +585,24 @@ export class RunRegistry {
     if (next.taskId !== slot.taskId || next.turn < slot.turn || row.nonces.has(next.nonce)) throw Error('Unexpected delivery rotation.');
     const { fd } = openOutbox(this.hostsys, slot.outboxDir, slot.identity);
     try {
-      archiveFiles(this.hostsys, fd, slot.turn, options.archive ?? true);
+      const moved = archiveFiles(this.hostsys, fd, slot.turn, options.archive ?? true, options.round);
       row.nonces.add(next.nonce);
       row.deliverySlot = next;
       row.deliveryRevision = next.revision;
+      if (options.reversible && moved) {
+        // Only the caller that staged this exact slot may undo it. Keep the abandoned nonce burned.
+        return () => {
+          this.checkLive(row);
+          if (row.deliverySlot !== next || next.accepted !== null) throw Error('Delivery changed during rotation.');
+          const { fd } = openOutbox(this.hostsys, slot.outboxDir, slot.identity);
+          try {
+            // Restore RESULT before publishing DONE. Never replace a late delivery.
+            moveDeliveryFiles(this.hostsys, fd, moved.slice().reverse().map(([from, to]) => [to, from]), false);
+            row.deliverySlot = slot;
+            row.deliveryRevision = slot.revision;
+          } finally { closeSync(fd); }
+        };
+      }
     } finally { closeSync(fd); }
   }
 

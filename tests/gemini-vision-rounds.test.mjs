@@ -16,7 +16,12 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
     mkdirSync(join(root,'shots'));
     for(let i=0;i<10;i++) writeFileSync(join(root,'shots',i+'.png'),Buffer.concat([png,Buffer.from([i])]));
     let out, last, sends=0;
-    const counts=[];
+    const counts=[], copies=[];
+    function record(images,text) {
+      counts.push(images.length);
+      const brief=readFileSync(text.match(/\S+TASK\.md/)[0],'utf8');
+      copies.push(brief.split('\n').filter(line=>line.startsWith('["') && line.includes('/private/tmp/tensa-view-')).length);
+    }
     function deliver(data) {
       if (bound) {
         const brief=readFileSync(join(out,'..','TASK.md'),'utf8');
@@ -36,13 +41,13 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
       paths:getDataPaths(bound ? alias : root), thinkingReader:null, isScreenLocked:async()=>false,notify(){},
       submissionVerify:{liveVerifyMs:25,totalVerifyMs:80,axProbeTimeoutMs:30},
       driver:{
-        async dispatchNewTask({images}){
+        async dispatchNewTask({images,text}){
           sends++;
-          counts.push(images.length);
+          record(images,text);
           if(mode==='unknown') throw Object.assign(new Error('lost'),{submissionUnconfirmed:true});
           return {ok:true,submitted:true,convId:'target',started:true};
         },
-        async replyToConversation({convId,images}){
+        async replyToConversation({convId,images,text}){
           sends++;
           assert.equal(convId,'target');
           if(mode==='partial-album'||bound) {
@@ -50,7 +55,7 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
             assert.equal(prior.result_markdown,'first eight');
             assert.throws(()=>readFileSync(join(out,'RESULT.md')),{code:'ENOENT'});
           }
-          counts.push(images.length);
+          record(images,text);
           if(mode==='paste-failed'||mode==='paste-empty')
             throw Object.assign(new Error('paste failed'),{code:'attachment-not-detected'});
           if(mode.startsWith('busy-')) return {ok:false, code:'conversation-busy',
@@ -93,7 +98,7 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
       }
     });
     const result=await backend.execute({sessionId:'gd',runId:'run',turn:1,prompt:'看图',permission:'read-only',
-      settings:{platforms:{'gemini-desktop':{autoImages:mode!=='disabled'}}},
+      settings:{platforms:{'gemini-desktop':{folderAccess:'workspace',tempImageView:!mode.startsWith('paste-'),autoImages:mode!=='disabled'}}},
       model:'neon',effectiveCwd:root,images:mode.endsWith('album')?['shots/']:[],
       registerAbortHandler(){},async onBackendSessionId(){},async onUsage(){},onEvent(){},onStatusLine(){}});
     if(bound) {
@@ -112,10 +117,13 @@ for (const mode of ['bound-album','rotation-failed-album','generated','unverifie
       assert.equal(JSON.parse(readFileSync(join(out,'DONE.json'),'utf8')).handoff_nonce,last);
     } else if(['generated','album','partial-album','bound-album'].includes(mode)) {
       assert.equal(result.finalText,'verified');
-      assert.deepEqual(counts,mode.endsWith('album')?[8,2]:[0,1]);
+      assert.deepEqual(counts,[0,0]);
+      assert.deepEqual(copies,mode.endsWith('album')?[8,2]:[0,1]);
     } else if(mode.startsWith('paste-')) {
       assert.equal(result.status,'input_required');
       assert.equal(result.errorCode,'attachment-not-detected');
+      assert.deepEqual(counts,[0,1]);
+      assert.deepEqual(copies,[0,0]);
       assert.match(result.finalText,/"requested_images":\["new.png"\]/);
       if(mode==='paste-failed') assert.match(result.finalText,/work retained/);
       assert.equal(sends,2);

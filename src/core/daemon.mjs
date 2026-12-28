@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { execFile, spawn } from 'node:child_process';
+import { createClaudeNotifications } from './claude-notifications.mjs';
+import { watchRuns } from './run-watch.mjs';
 import { HostRegistry, SidecarLink } from './host-link.mjs';
 import { panelPreferences, scopePanel } from './host-scope.mjs';
-import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict } from './ui-router.mjs';
+import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict, spaceRpcTimeout } from './ui-router.mjs';
 import { createClaudeConversationLookup } from './claude-conversation.mjs';
 import { createHostNativeSubagents } from './host-native-subagents.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -25,6 +27,7 @@ import { createDaemonLogger } from '../shared/daemon-log.mjs';
 import { DbClient } from '../db/client.mjs';
 import {
   LIMITS,
+  TERMINAL_RUN_STATUSES,
   PLUGIN_ID,
   PLUGIN_VERSION,
   ensurePrivateDir,
@@ -38,15 +41,17 @@ import {
 import { kernelProcessInfo, assertIndependentDaemon, readProcessStartTime, verifyUdsSocketPeer } from '../shared/peer-auth.mjs';
 import { MODEL_CATALOG, SettingsStore } from '../shared/profiles.mjs';
 import { CdpHostBridge } from './cdp-bridge.mjs';
-import { EventBus, createWireDeltaEncoder } from './event-bus.mjs';
+import { EventBus, createWireDeltaEncoder, isCompactBoundary } from './event-bus.mjs';
 import { createDesktopNotifier } from './notifications.mjs';
 import { cancelOwnFollowUp, dispatchFollowUp, resumeOwnFollowUp } from './orchestrator-steer.mjs';
 import { dispatchWorktreeOperation } from './orchestrator-worktree.mjs';
 import { Orchestrator } from './orchestrator.mjs';
+import { toPublicHandoffPackage, requiresHandoffV1, validateHandoffOperation } from '../shared/handoff-contract.mjs';
+import { requiresVerificationV1, normalizeVerifyCommands, validateVerificationOperation } from '../shared/verification-contract.mjs';
 import { serviceLabel } from '../shared/service-client.mjs';
 import { watchIdle, canStop } from './service-life.mjs';
 import { OwnerLock } from './owner-lock.mjs';
-import { externalRunParams, hostResult, scopeMcpRequest } from './host-scope.mjs';
+import { externalRunParams, hostResult, scopeMcpRequest, checkQueueScope, isQueueRpc } from './host-scope.mjs';
 import { WakeupManager } from './wakeup.mjs';
 
 const MCP_ALLOWED_METHODS = new Set([
@@ -124,6 +129,7 @@ function runIdSet(value) {
 }
 
 function matchesRunFilter(msg, runId, runIds) {
+  if (isCompactBoundary(msg?.event)) return false;
   if (msg.kind !== 'event' && msg.kind !== 'run_status') return true;
   const id = msg.kind === 'event' ? msg.event?.runId : msg.runId;
   return (!runId || id === runId) && (!runIds || runIds.has(id));
@@ -330,6 +336,11 @@ export class SubagentsDaemon {
     };
   }
 
+  _beginDrain() {
+    this.draining = true;
+    this.eventBus?.cancelObserverWaits?.();
+  }
+
   async _canDrain(opts) {
     if (this.orchestrator?.quotaGuard?.isProbing?.()) return false;
     return canStop(this, opts);
@@ -348,7 +359,7 @@ export class SubagentsDaemon {
         if (this.stopping || this.takeoverInFlight || !serviceLabel(this.paths)) return;
         clearInterval(this.takeoverTimer);
         this.takeoverTimer=null;
-        this.draining=true;
+        this._beginDrain();
         if (this.isOwner) {
           this.orchestrator.stopping=true;
           await this._releaseOwnerResources();
@@ -644,7 +655,7 @@ export class SubagentsDaemon {
         checkSse: !manual
       });
       if (!idle) return { ok: false, restarting: false, reason: 'busy' };
-      this.draining = true;
+      this._beginDrain();
       if (this.orchestrator) this.orchestrator.stopping = true;
       // Only a launchd job actually configured for KeepAlive owns its restart.
       try {
@@ -1209,16 +1220,35 @@ export class SubagentsDaemon {
         }));
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/runs') {
+        try {
+          const body = externalRunParams(await this._readJsonBody(req));
+          const hostKind = auth.isConsoleSession ? 'workbench' : 'antigravity';
+          const request = { method: 'runs.start', hostKind,
+            params: { ...body, hostKind, waitMs: 0, notifyOnComplete: false } };
+          const result = this.isOwner ? await this.uiRouter.invoke(request, { hostKind })
+            : await this._callOwnerUds('ui.rpc', request, 60000);
+          return result?.error ? sendApiError(result) : sendJson(200, result);
+        } catch (err) {
+          return sendApiError(err);
+        }
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/rpc') {
         try {
           const body = await this._readJsonBody(req);
           const picker = body?.method === 'workspaces.pickDirectory';
-          if ((picker || ['attention.activateTarget', 'gemini.authorizeFolder'].includes(body?.method)) &&
+          if ((picker || ['attention.activateTarget', 'gemini.authorizeFolder', 'codex.history.inspect', 'codex.history.organize',
+              'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall'].includes(body?.method)) &&
               (!auth.isConsoleSession || !this._checkHostAndOrigin(req, { strictSameOrigin: true }).ok)) {
             return sendJson(403, { error: '请在本机工作台执行此操作。' });
           }
-          const result = this.isOwner ? await this.uiRouter.invoke(body, { excludeWeb: res })
-            : await this._callOwnerUds('ui.rpc', body, picker ? 305000 : body?.method?.startsWith?.('storage.') ? 180000 : 60000);
+          const hostKind = auth.isConsoleSession ? 'workbench' : 'antigravity';
+          // Forward authenticated scope separately from any new-session preferences.
+          const request = { ...body, hostKind };
+          const result = this.isOwner ? await this.uiRouter.invoke(request, { hostKind, excludeWeb: res, isConsoleSession: auth.isConsoleSession })
+            : await this._callOwnerUds('ui.rpc', request, spaceRpcTimeout(body) ??
+              (picker ? 305000 : body?.method?.startsWith?.('storage.') ? 180000 : 60000));
           if (body?.method === 'macAgentHost.verify') return sendJson(200, result);
           return result?.error ? sendApiError(result, { allowConflictDetails: true }) : sendJson(200, result);
         } catch (err) {
@@ -1303,10 +1333,6 @@ export class SubagentsDaemon {
         if (req.method === 'POST' && wtCleanMatch) {
           const body = await this._readJsonBody(req);
           return sendJson(200, await this.orchestrator.cleanupWorktree({ ...body, sessionId: wtCleanMatch[1] }));
-        }
-        if (req.method === 'POST' && url.pathname === '/api/runs') {
-          const body = await this._readJsonBody(req);
-          return sendJson(200, await this.orchestrator.run({ ...externalRunParams(body), waitMs: 0, notifyOnComplete: false }));
         }
         const evMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/events$/.exec(url.pathname);
         if (req.method === 'GET' && evMatch) {
@@ -1446,9 +1472,6 @@ export class SubagentsDaemon {
       } else if (req.method === 'POST' && wtCleanMatch) {
         method = 'cleanup_worktree';
         params = { ...(await this._readJsonBody(req)), sessionId: wtCleanMatch[1] };
-      } else if (req.method === 'POST' && url.pathname === '/api/runs') {
-        method = 'subagent_run';
-        params = { ...(await this._readJsonBody(req)), waitMs: 0, notifyOnComplete: false };
       } else if (req.method === 'GET' && evMatch) {
         method = 'get_run_events';
         params = { runId: evMatch[1], sinceSeq: Number(url.searchParams.get('sinceSeq') || 0) };
@@ -1545,6 +1568,14 @@ export class SubagentsDaemon {
             const msg = JSON.parse(line);
             if (msg.type === 'hello_ack') {
               if (!msg.ok) return done(new Error(msg.error || 'Peer auth failed'));
+              if (msg.capabilities?.handoffV1 !== true && requiresHandoffV1(method, params)) {
+                return done(Object.assign(new Error('当前服务版本不支持交接，请更新并重启服务。'),
+                  { code: 'handoff-backend-incompatible' }));
+              }
+              if (msg.capabilities?.verificationV1 !== true && requiresVerificationV1(method, params)) {
+                return done(Object.assign(new Error('当前服务版本不支持验证，请更新并重启服务。'),
+                  { code: 'verify-backend-incompatible' }));
+              }
               sock.write(JSON.stringify({ id: 1, method, params }) + '\n');
               continue;
             }
@@ -1615,7 +1646,17 @@ export class SubagentsDaemon {
         });
         await this.db.start();
 
-        this.eventBus = new EventBus(this.db);
+        this.claudeNotifications = createClaudeNotifications({ db: this.db, paths: this.paths });
+        try {
+          this.claudeNotifications.gc();
+          await this.claudeNotifications.rebuildHints();
+        } catch {}
+        const refreshNotification = id => { void this.claudeNotifications.onTerminal(id).catch(() => {}); };
+        this.eventBus = new EventBus(this.db, { onHoldReleased: refreshNotification });
+        this.eventBus.subscribe(msg => {
+          if (msg.kind === 'run_status' && TERMINAL_RUN_STATUSES.has(msg.status))
+            refreshNotification(msg.runId);
+        });
         this.settingsStore = new SettingsStore(this.paths.settingsJson);
         this.wakeupManager = new WakeupManager({ paths: this.paths });
         if (this.standalone) {
@@ -1974,6 +2015,8 @@ export class SubagentsDaemon {
   }
 
   _isMethodAllowedForRole(role, method) {
+    if (role === 'cli-wait') return method === 'runs.watch' || method === 'runs.watchCancel';
+    if (role === 'claude-hook') return method === 'notifications.claim' || method === 'notifications.ack';
     if (role === 'mcp') return MCP_ALLOWED_METHODS.has(method);
     if (role === 'sidecar-proxy') return PROXY_ALLOWED_METHODS.has(method);
     if (role === 'test') return TEST_ALLOWED_METHODS.has(method);
@@ -1994,13 +2037,14 @@ export class SubagentsDaemon {
       const verify = await verifyUdsSocketPeer(ctx.socket, {
         allowTestPeers: this.allowTestPeers, universal: this.universal, blockedGroups
       });
-      if (!verify.ok) {
-        ctx.sendLine({ type: 'hello_ack', ok: false, error: verify.reason });
+      const restricted = verify.role === 'cli-wait' || verify.role === 'claude-hook';
+      if (!verify.ok || ((restricted || msg.role !== undefined) && msg.role !== verify.role)) {
+        ctx.sendLine({ type: 'hello_ack', ok: false, error: verify.reason || 'Role mismatch.' });
         ctx.socket.destroy();
         return;
       }
       ctx.setAuthenticated(verify);
-      ctx.sendLine({ type: 'hello_ack', ok: true, role: verify.role, ownerEpoch: this.ownerEpoch, buildId: BUILD_ID, version: PLUGIN_VERSION });
+      ctx.sendLine({ type: 'hello_ack', ok: true, role: verify.role, capabilities: { verificationV1: true, handoffV1: true, watchV1: true, claudeNotificationsV1: true }, ownerEpoch: this.ownerEpoch, buildId: BUILD_ID, version: PLUGIN_VERSION });
       return;
     }
 
@@ -2022,9 +2066,12 @@ export class SubagentsDaemon {
 
     let rpcResolve;
     const rpcDone = new Promise(r => { rpcResolve = r; });
-    this.inFlightRpcs.add(rpcDone);
+    // An infinite read-only watch must not prevent a service restart.
+    if (method !== 'runs.watch') this.inFlightRpcs.add(rpcDone);
     try {
+      let terminalRead = false;
       const peer = ctx.getRole() === 'mcp' ? ctx.getPeer() : null;
+      if (isQueueRpc(method)) await checkQueueScope(this.db, ctx.getPeer?.()?.hostKind, params);
       if (ctx.getRole() === 'mcp') {
         params = await scopeMcpRequest(this.db, peer, method, params, ctx.connectionId,
           { findClaudeConversation: this.findClaudeConversation });
@@ -2056,7 +2103,7 @@ export class SubagentsDaemon {
             const at=Date.now();
             result={...await this.uiRouter.listSessions(params.params),hostKind:peer.hostKind};
             result.served={at,ms:Date.now()-at};
-          }else result=await this.uiRouter.invoke(params);
+          }else result=await this.uiRouter.invoke(params, { hostKind: peer.hostKind });
           break;
         case 'host.register':
         case 'host.heartbeat':
@@ -2078,11 +2125,12 @@ export class SubagentsDaemon {
           break;
         }
         case 'ui.rpc':
-          result = await this.uiRouter.invoke(params, { excludeRpc: rpcDone });
+          result = await this.uiRouter.invoke(params, { excludeRpc: rpcDone,
+            hostKind: params.hostKind });
           break;
         case 'daemon.drain':
           if (!await this._canDrain()) throw Object.assign(new Error('Tasks are still active.'), {code:'daemon-busy'});
-          this.draining = true;
+          this._beginDrain();
           this.orchestrator.stopping = true;
           result = {draining:true, ownerEpoch:this.ownerEpoch};
           setImmediate(() => void this.stop());
@@ -2186,6 +2234,11 @@ export class SubagentsDaemon {
           result = await this.orchestrator.list(params);
           break;
         case 'subagent_run': {
+          const handoff = validateHandoffOperation(params);
+          if (!handoff.ok) throw Object.assign(new Error('请检查交接选项。'), { code: handoff.errorCode });
+          const operation = validateVerificationOperation(params);
+          const validation = operation.ok ? normalizeVerifyCommands(params.verifyCommands) : operation;
+          if (!validation.ok) throw Object.assign(new Error('请检查任务类型和验证命令。'), { code: validation.errorCode });
           if (params.operation === 'worktree_apply' || params.operation === 'worktree_cleanup') {
             result = await dispatchWorktreeOperation(this.orchestrator, params);
             break;
@@ -2213,6 +2266,46 @@ export class SubagentsDaemon {
                 : null,
               isCancelled: () => ctx.cancelledWaitIds.has(waitId) || ctx.socket.destroyed
             });
+          } finally {
+            ctx.activeWaitIds.delete(waitId);
+            ctx.cancelledWaitIds.delete(waitId);
+          }
+          break;
+        }
+        case 'notifications.claim':
+          result = await this.claudeNotifications.claim(params);
+          break;
+        case 'notifications.ack':
+          result = await this.claudeNotifications.ack(params);
+          break;
+        case 'runs.watchCancel':
+        case 'runs.watch': {
+          if (typeof params.waitId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(params.waitId))
+            throw Object.assign(Error('Invalid waitId.'), { code: 'invalid-arguments' });
+          const waitId = ctx.connectionId + ':' + params.waitId;
+          if (method === 'runs.watchCancel') {
+            const cancelled = ctx.activeWaitIds.has(waitId);
+            if (cancelled) {
+              ctx.cancelledWaitIds.add(waitId);
+              this.eventBus.cancelWait(waitId);
+            }
+            result = { cancelled };
+            break;
+          }
+          if (ctx.activeWaitIds.has(waitId))
+            throw Object.assign(Error('Duplicate waitId.'), { code: 'invalid-arguments' });
+          ctx.activeWaitIds.add(waitId);
+          try {
+            result = await watchRuns(this.orchestrator, params, {
+              ...ctx.getPeer(), waitId,
+              isCancelled: () => this.draining || this.stopping || ctx.cancelledWaitIds.has(waitId) || ctx.socket.destroyed,
+              onObserved: () => ctx.sendLine({ id, type: 'wait_progress', observed: true }),
+              onProgress: params.reportProgress ? progress => ctx.sendLine({ id, type: 'wait_progress', ...progress }) : null
+            });
+          } catch (err) {
+            if (this.draining || this.stopping)
+              throw Object.assign(new Error('Daemon is shutting down.'), { code: 'daemon-stopping' });
+            throw err;
           } finally {
             ctx.activeWaitIds.delete(waitId);
             ctx.cancelledWaitIds.delete(waitId);
@@ -2249,7 +2342,16 @@ export class SubagentsDaemon {
           result = await this.orchestrator.archiveSession(params);
           break;
         case 'subagent_read':
-          result = await this.orchestrator.read(params);
+          // Sample before reading so completion during a partial read cannot consume a notice.
+          if (peer?.ownerKey === 'claude' && this.claudeNotifications &&
+              ['output', 'verify', 'handoff'].includes(params.section ?? 'output')) {
+            const [row] = await this.db.call('getWatchRows', { runIds: [params.runId] });
+            terminalRead = TERMINAL_RUN_STATUSES.has(row?.status);
+          }
+          if (params.section === 'handoff') {
+            const { runId, offset, limit } = params;
+            result = await this.orchestrator.read({ runId, section: 'handoff', offset, limit });
+          } else result = await this.orchestrator.read(params);
           break;
         case 'subagent_abort':
           result = await this.orchestrator.abort(params);
@@ -2259,6 +2361,16 @@ export class SubagentsDaemon {
           err.code = 'method-not-found';
           throw err;
         }
+      }
+      if (peer?.ownerKey === 'claude' && result && !result.error && this.claudeNotifications) {
+        const ids = method === 'subagent_wait'
+          ? (result.results ?? []).filter(row => TERMINAL_RUN_STATUSES.has(row.status)).map(row => row.runId)
+          : terminalRead && result.found !== false ? [params.runId] : [];
+        if (ids.length) await this.claudeNotifications.markRetrieved(ids).catch(() => {});
+      }
+      if (peer && !result?.error && ((method === 'subagent_read' && params.section === 'handoff') ||
+          (method === 'panel.read' && params.method === 'runs.handoff'))) {
+        result = toPublicHandoffPackage(result);
       }
       ctx.sendLine({ id, ok: true, result: hostResult(peer, method, result, params) });
     } catch (err) {
@@ -2367,6 +2479,7 @@ export class SubagentsDaemon {
   stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.eventBus?.cancelObserverWaits?.();
     this.stopPromise = (async () => {
       clearInterval(this.idleTimer);
       clearInterval(this.modeTimer);
@@ -2414,7 +2527,7 @@ if (isEntry) {
     process.on('SIGINFO', () => {
       void daemon._canDrain({admin:true}).then(ready=>{
         if (!ready || daemon.inFlightRpcs.size) return;
-        daemon.draining = true;
+        daemon._beginDrain();
         if (daemon.orchestrator) daemon.orchestrator.stopping = true;
         return handleSignal();
       }).catch(()=>{});

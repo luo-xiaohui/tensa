@@ -31,7 +31,7 @@ Claude 会派出两个任务，等结果回来，核对后动手改。两个子�
 
 **用你已经装好的东西。** 后端就是你本机上登录过的那几个应用。Tensa 不要 API Key，不替你转发请求。各家额度各算各的，一家快用完了，可以把活派给另一家。
 
-**让不同厂商的模型互相检查。** 模型检查自己写的代码时，容易把同一个错误再放过去一次。换一家来看，常常能看出别的问题。每个任务的结果旁边都有“让另一家模型复核”。
+**让不同厂商的模型互相检查。** 模型检查自己写的代码时，容易把同一个错误再放过去一次。换一家来看，常常能看出别的问题。主代理可以把任务交叉派给 Claude、Codex、Gemini 和 Antigravity，也可以直接在会话底部输入框切换后端继续。
 
 **不知道就说不知道。** 任务派出去却没有回音时，Tensa 会写明“结果不确定”，不会当作成功，也不会自己再派一遍。失败时会告诉你发生了什么、消息到底有没有发出去、下一步怎么办。
 
@@ -85,28 +85,11 @@ curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-然后告诉它你在用哪些应用：
+运行 `tensa install --auto` 自动接入检测到的 Claude Code、Codex、Claude 桌面应用和 Antigravity。已下载安装脚本时，可用 `sh install.sh --auto` 一步完成安装和接入。重启对应应用后运行 `tensa doctor` 检查。
 
-```sh
-tensa install --claude --codex
-```
+手动选择时，在 `tensa install` 后组合使用 `--claude`、`--codex`、`--claude-desktop` 和 `--antigravity`。只用浏览器工作台时加 `--service-only`。如果 Antigravity 插件路径已被占用，先检查归属再决定是否移走。
 
-可以只写其中一个。Claude 桌面应用用 `--claude-desktop`；只想用浏览器工作台，就用 `--service-only`。装好后重启对应的应用，再检查一遍：
-
-```sh
-tensa doctor
-```
-
-### 接入 Antigravity
-
-安装脚本不会动 Antigravity 的插件目录，要自己建一个链接，再重启 Antigravity：
-
-```sh
-mkdir -p ~/.gemini/config/plugins
-ln -s ~/.local/share/tensa/current ~/.gemini/config/plugins/tensa
-```
-
-如果 `~/.gemini/config/plugins/tensa` 已经存在，先备份移走。以后升级不用重新建链接。
+用 `tensa wait <runId...> --watch --json` 等待任务完成。Claude Code 任务通知默认关闭，运行 `tensa hook install --claude` 或 `tensa install --auto --claude-hook` 开启，运行 `tensa hook uninstall --claude` 关闭。
 
 ### 使用 Gemini 桌面应用
 
@@ -182,7 +165,9 @@ ln -s ~/.local/share/tensa/current ~/.gemini/config/plugins/tensa
 
 | 命令 | 参数 |
 | :--- | :--- |
-| `install` | `--claude`、`--codex`、`--claude-desktop`、`--gemini-host`、`--service-only`（不能和前三个一起用）、`--dry-run` |
+| `install` | `--auto`, `--claude`, `--codex`, `--claude-desktop`, `--antigravity`, `--gemini-host`, `--no-gemini-host`, `--service-only`, `--claude-hook`, `--no-claude-hook`, `--claude-stop-hook`, `--force`, `--dry-run` |
+| `wait` | `<runId...>`, `--watch`, `--mode all/any`, `--timeout <ms>`, `--json` |
+| `hook` | `install / status / uninstall`, `--claude`, `--stop-hook`, `--dry-run` |
 | `doctor` | `--strict`、`--gemini-host`、`--bundle [路径]`、`--json` |
 | `update-check` | `--force`、`--json` |
 | `upgrade` | `--version <版本\|latest>`，或 `--from <安装包> --sha256 <校验值>`；`--force`、`--dry-run` |

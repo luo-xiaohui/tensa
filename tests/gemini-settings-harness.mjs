@@ -116,7 +116,14 @@ function createMiniReact() {
     }
   }
 
-  return { R, expand, flushEffects };
+  function unmount() {
+    for (const inst of instances.values()) {
+      for (const effect of inst.effects) effect?.cleanup?.();
+    }
+    instances.clear();
+  }
+
+  return { R, expand, flushEffects, unmount };
 }
 
 function findAll(node, pred, out = []) {

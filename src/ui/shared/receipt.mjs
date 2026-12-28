@@ -168,6 +168,12 @@ export function sendWithReceipt(ledger, method, params, send, accept) {
     : ledger.begin(method, params).then(t => dispatchWithTicket(ledger, t, params, send, accept));
 }
 
+// Keep the exact ticket even if other requests evict this entry before a manual retry.
+export async function freezeReceipt(ledger, method, params) {
+  const ticket = await ledger.begin(method, params);
+  return (send, accept) => dispatchWithTicket(ledger, ticket, params, send, accept);
+}
+
 async function dispatchWithTicket(ledger, ticket, params, send, accept) {
   let result;
   try {

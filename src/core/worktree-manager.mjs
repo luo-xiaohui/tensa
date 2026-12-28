@@ -1,3 +1,4 @@
+import { deriveLocked, rollbackCreated, reconcileDerivation } from './handoff-derive.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -21,7 +22,7 @@ import {
 } from 'node:fs';
 import { cp, lstat, open, opendir, readFile, readlink, rm, rmdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
-import { getDataPaths, getTensaHomeDir } from '../shared/constants.mjs';
+import { getDataPaths, getTensaHomeDir, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { buildSanitizedChildEnv } from '../shared/env.mjs';
 
 // The agy sandbox also rejects a sibling whose spelling starts with the data root.
@@ -582,6 +583,11 @@ async function* dependencyFiles(root, dir = '') {
   }
 }
 
+async function dependencyContentHash(root, paths) {
+  const entries = await hashAllIgnoredEntries(realpathSync(root), paths);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
 async function dependencySignature(path) {
   const st = await lstat(path, { bigint: true });
   // Copy-on-write saves content I/O. Inode and nanosecond ctime detect replacements or edits
@@ -638,6 +644,34 @@ async function changedDependencyPaths(paths, root, signatures) {
     }
   }));
   return paths.filter((_path, i) => changed[i]);
+}
+
+// Derivation also covers ignored and deleted dependencies. Walk only the roots
+// recorded at copy time, never arbitrary paths supplied by manifest file keys.
+async function dependencyDrift(root, { roots, signatures }) {
+  const remaining = new Set(signatures.keys());
+  const changed = [];
+  let batch = [];
+  const flush = async () => {
+    changed.push(...await changedDependencyPaths(batch, root, signatures));
+    batch = [];
+  };
+  for (const path of roots) {
+    assertNoSymlinkPathComponent(root, path);
+    const full = join(root, path);
+    const stat = await lstat(full).catch(err => {
+      if (err.code !== 'ENOENT') throw err;
+    });
+    if (!stat) { changed.push(path); continue; }
+    for await (const leaf of stat.isDirectory() ? dependencyFiles(full) : ['']) {
+      const key = join(path, leaf);
+      remaining.delete(key.normalize('NFC'));
+      batch.push(key);
+      if (batch.length === PATH_BATCH_SIZE) await flush();
+    }
+  }
+  if (batch.length) await flush();
+  return changed.concat([...remaining]);
 }
 
 async function stageWithDependencies(cwd, env, signatures, pathspec) {
@@ -756,6 +790,19 @@ function collectTouchedPaths(files) {
   return out;
 }
 
+// Git write-tree refreshes cache-tree extensions even with optional locks disabled.
+function readStableIndex(path) {
+  if (existsSync(path + '.lock')) throw new Error('Git index is busy');
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!st) return { identity: 'missing' };
+  if (!st.isFile()) throw new Error('Invalid Git index');
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const data = readFileSync(fd);
+    return { data, identity: [st.dev, st.ino, st.ctimeNs, createHash('sha256').update(data).digest('hex')].join(':') };
+  } finally { closeSync(fd); }
+}
+
 export class WorktreeManager {
   constructor(paths = getDataPaths()) {
     this.paths = paths;
@@ -854,20 +901,23 @@ export class WorktreeManager {
       if (!stat.isFile()) throw new Error('Expected a regular manifest file.');
       const { size } = stat;
       assertDependencyManifestCapacity(0, size);
-      const { files } = JSON.parse(await readFile(path, 'utf8'));
+      const raw = await readFile(path);
+      const { files, copiedDependencies = [], contentHash } = JSON.parse(raw.toString('utf8'));
       assertDependencyManifestCapacity(files.length, size);
       const signatures = new Map();
       for (const [key, signature] of files) signatures.set(key.normalize('NFC'), signature);
-      return signatures;
+      const roots = copiedDependencies.map(dependencyPath);
+      if (roots.some(path => !path) || roots.length > DEPENDENCY_COPY_LIMIT) throw new Error('Invalid dependency roots');
+      return { roots, signatures, contentHash, manifestHash: createHash('sha256').update(raw).digest('hex') };
     } catch (err) {
-      if (err.code === 'ENOENT') return new Map();
+      if (err.code === 'ENOENT') return { roots: [], signatures: new Map() };
       throw Object.assign(new Error(`Unable to read Worktree dependency manifest: ${err.message}`, { cause: err }), {
         code: 'worktree-dependency-scan-failed'
       });
     }
   }
 
-  async _copyDependency(repo, realWtRoot, rawDep, manifest) {
+  async _copyDependency(repo, realWtRoot, rawDep, manifest, managedSource = false) {
     const path = dependencyPath(rawDep);
     const src = resolve(repo.repoRoot, path);
     const dst = resolve(realWtRoot, path);
@@ -881,7 +931,7 @@ export class WorktreeManager {
         || !isWithinRoot(realSrc, repo.repoRoot) || isWithinOrEqualRoot(realSrc, repo.repoCommonDir)
         || isWithinOrEqualRoot(repo.repoCommonDir, realSrc)
         || isWithinOrEqualRoot(realWtRoot, realSrc)
-        || (realDataDir && (isWithinOrEqualRoot(realSrc, realDataDir) || isWithinOrEqualRoot(realDataDir, realSrc)))
+        || (!managedSource && realDataDir && (isWithinOrEqualRoot(realSrc, realDataDir) || isWithinOrEqualRoot(realDataDir, realSrc)))
         || !isWithinRoot(dst, realWtRoot) || existsSync(dst)) {
       throw Object.assign(new Error(`Unsafe or existing dependency destination: ${path}`), {
         code: 'invalid-copy-dependency'
@@ -925,18 +975,20 @@ export class WorktreeManager {
   }
 
   async withRepoLock(repoCommonDir, fn) {
-    const prev = this.repoLocks.get(repoCommonDir) || Promise.resolve();
+    let lockKey = repoCommonDir;
+    try { lockKey = realpathSync(repoCommonDir); } catch { lockKey = resolve(String(repoCommonDir || '')); }
+    const prev = this.repoLocks.get(lockKey) || Promise.resolve();
     let release;
     const gate = new Promise(r => { release = r; });
     const tail = prev.then(() => gate);
-    this.repoLocks.set(repoCommonDir, tail);
+    this.repoLocks.set(lockKey, tail);
     await prev;
     try {
       return await fn();
     } finally {
       release();
-      if (this.repoLocks.get(repoCommonDir) === tail) {
-        this.repoLocks.delete(repoCommonDir);
+      if (this.repoLocks.get(lockKey) === tail) {
+        this.repoLocks.delete(lockKey);
       }
     }
   }
@@ -984,6 +1036,72 @@ export class WorktreeManager {
     };
   }
 
+  _targetRoot(backend) {
+    const roots = worktreeRoots(this.paths);
+    return backend === 'agy' ? (roots.agy.startsWith(this.paths.root) ? roots.alternate : roots.agy) : roots.main;
+  }
+
+  _prepareRoot(worktreesDir, backend) {
+    mkdirSync(worktreesDir, { recursive: true, mode: 0o700 });
+    const root = realpathSync(worktreesDir);
+    if (lstatSync(worktreesDir).isSymbolicLink() ||
+        (backend === 'agy' && root.startsWith(canonicalizeMaybeMissing(this.paths.root)))) {
+      throw Object.assign(new Error('Invalid managed worktree root'), { code: 'invalid-worktree-root' });
+    }
+    return root;
+  }
+
+  async deriveWorktree(options, hooks = {}) {
+    // Freeze caller-owned inputs before waiting in the repo queue.
+    options = structuredClone(options);
+    const src = options.sourceRecord;
+    const common = src?.repo_common_dir || src?.repoCommonDir;
+    if (!common || !existsSync(common)) throw Object.assign(new Error('Missing repository'), { code: 'handoff-worktree-unavailable' });
+    return this.withRepoLock(realpathSync(common), () => this._deriveWorktreeLocked(options, hooks));
+  }
+
+  _deriveWorktreeLocked(options, hooks) {
+    return deriveLocked(this, options, hooks);
+  }
+
+  _rollbackCreatedWorktreeLocked(tx) {
+    return rollbackCreated(this, tx);
+  }
+
+  async _inheritDependencies(source, target, requested) {
+    const files = await this._readDependencyManifest(source.worktreePath);
+    const { roots } = files;
+    const expected = source.copiedDependencies || [];
+    if (expected.some(path => !roots.includes(path))) throw new Error('Missing source dependency manifest');
+    const manifest = { files: new Map(), bytes: 64 };
+    const copiedDependencies = [];
+    for (const path of roots) {
+      if (existsSync(join(target, path))) continue;
+      const copy = await this._copyDependency({ ...source, repoRoot: realpathSync(source.worktreePath) },
+        target, path, manifest, true);
+      copiedDependencies.push(copy.path);
+    }
+    if ((await dependencyDrift(source.worktreePath, files)).length)
+      throw Object.assign(new Error('Dependency changed while copying'), { code: 'handoff-snapshot-drifted' });
+    // Additional requested dependencies must pass the normal project-root checks.
+    for (const raw of (requested || []).slice(0, DEPENDENCY_COPY_LIMIT)) {
+      if (copiedDependencies.length >= DEPENDENCY_COPY_LIMIT) break;
+      const path = dependencyPath(raw);
+      if (roots.includes(path) || existsSync(join(target, path))) continue;
+      const copy = await this._copyDependency(source, target, path, manifest);
+      copiedDependencies.push(copy.path);
+    }
+    let manifestHash = '';
+    if (copiedDependencies.length) {
+      const contentHash = await dependencyContentHash(target, manifest.files.keys());
+      const data = JSON.stringify({ copiedDependencies, files: [...manifest.files], contentHash });
+      assertDependencyManifestCapacity(manifest.files.size, Buffer.byteLength(data));
+      writePrivateFileAtomic(this._dependencyManifestPath(target), data);
+      manifestHash = createHash('sha256').update(data).digest('hex');
+    }
+    return { copiedDependencies, manifestHash };
+  }
+
   async createWorktree({
     sessionId,
     backend,
@@ -1014,203 +1132,186 @@ export class WorktreeManager {
       throw err;
     }
 
-    // agy denies reads recursively under paths.root, including its default worktree directory.
-    const roots = worktreeRoots(this.paths);
-    const worktreesDir = backend === 'agy'
-      ? (roots.agy.startsWith(this.paths.root) ? roots.alternate : roots.agy)
-      : roots.main;
+    return this.withRepoLock(initialRepo.repoCommonDir, () => this._createWorktreeLocked({
+      sessionId, backend, sourceCwd, worktreeBase, includeUntracked, copyDependencies, baseMode
+    }));
+  }
+
+  async _createWorktreeLocked({ sessionId, backend, sourceCwd, worktreeBase, includeUntracked, copyDependencies, baseMode }) {
+    const worktreesDir = this._targetRoot(backend);
     const worktreePath = join(worktreesDir, sessionId);
     const shortId = sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-10) || randomBytes(4).toString('hex');
     const branchName = `tensa/${shortId}`;
     const record = { sessionId, worktreePath, branchName };
 
-    return await this.withRepoLock(initialRepo.repoCommonDir, async () => {
-      // Re-inspect HEAD & dirty state INSIDE the per-repo lock to prevent baseline drift!
-      const repo = await this.inspectRepo(sourceCwd);
-      if (repo.isDirty && !worktreeBase) {
-        const err = new Error(
-          `Source repository "${repo.repoRoot}" became dirty (${repo.dirtyCount} uncommitted change(s)). ` +
-          'Specify worktreeBase: "head" or "snapshot".'
-        );
-        err.code = 'dirty-source-requires-choice';
-        throw err;
+    // Re-inspect HEAD & dirty state INSIDE the per-repo lock to prevent baseline drift!
+    const repo = await this.inspectRepo(sourceCwd);
+    if (repo.isDirty && !worktreeBase) {
+      const err = new Error(
+        `Source repository "${repo.repoRoot}" became dirty (${repo.dirtyCount} uncommitted change(s)). ` +
+        'Specify worktreeBase: "head" or "snapshot".'
+      );
+      err.code = 'dirty-source-requires-choice';
+      throw err;
+    }
+    // Inspect the source before creating any log files under a repo-local data directory.
+    this._writeWorktreeOp('create', 'started', record);
+    let worktreeAdded = false, createdPin = '';
+    try {
+      this._prepareRoot(worktreesDir, backend);
+      let snapshotRef = '';
+      if (baseMode === 'snapshot' && repo.isDirty) {
+        const { dirtyFiles } = await this.inspectSourceState(repo.repoRoot);
+        await assertNoLfsPaths(repo.repoRoot, dirtyFiles.filter(f => !f.status.startsWith('?')).map(f => f.path));
+        const stash = await gitExec(['stash', 'create', `Tensa snapshot for ${sessionId}`], { cwd: repo.repoRoot });
+        snapshotRef = stash.stdout.trim();
       }
-
-      // Inspect the source before creating any log files under a repo-local data directory.
-      this._writeWorktreeOp('create', 'started', record);
-      let worktreeAdded = false;
-      try {
-        mkdirSync(worktreesDir, { recursive: true, mode: 0o700 });
-        if (backend === 'agy') {
-          const realWorktrees = realpathSync(worktreesDir);
-          const realData = realpathSync(this.paths.root);
-          if (realWorktrees.startsWith(realData) || isWithinOrEqualRoot(realWorktrees, realData)) {
-            throw Object.assign(new Error('Antigravity CLI worktree path conflicts with the protected data root.'), {
-              code: 'invalid-worktree-root'
-            });
+      await gitExec(['worktree', 'add', '-b', branchName, worktreePath, repo.baseSha], { cwd: repo.repoRoot });
+      worktreeAdded = true;
+      if (snapshotRef) {
+        try {
+          await gitExec(['stash', 'apply', '--index', snapshotRef], { cwd: worktreePath });
+        } catch {
+          await gitExec(['stash', 'apply', snapshotRef], { cwd: worktreePath });
+        }
+        // Reset real index back to HEAD while keeping working-tree snapshot intact:
+        // guarantees clean baseline index so zero-edit snapshot worktrees clean cleanly AND
+        // any subsequent `git add` inside the worktree is unambiguously detected!
+        await gitExec(['reset', '--quiet', 'HEAD'], { cwd: worktreePath });
+      }
+      if (Array.isArray(includeUntracked) && includeUntracked.length > 0) {
+        const requested = new Set(includeUntracked.filter(path => typeof path === 'string')
+          .map(path => path.trim().replace(/^\/+/, '').replace(/\\/g, '/')));
+        const untrackedSet = new Set();
+        for await (const batch of gitPathBatches(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repo.repoRoot })) {
+          for (const path of batch) if (requested.has(path)) untrackedSet.add(path);
+        }
+        const realWtRoot = realpathSync(worktreePath);
+        for (const rawRel of includeUntracked) {
+          if (typeof rawRel !== 'string') continue;
+          const normRel = rawRel.trim().replace(/^\/+/, '').replace(/\\/g, '/');
+          if (!normRel || isAbsolute(rawRel) || normRel.includes('..') || !untrackedSet.has(normRel)) {
+            const err = new Error(`includeUntracked entry "${rawRel}" is not a valid untracked file in source repository.`);
+            err.code = 'invalid-include-untracked';
+            throw err;
           }
+          assertNoSymlinkPathComponent(repo.repoRoot, normRel);
+          const src = resolve(repo.repoRoot, normRel);
+          const srcStat = lstatSync(src);
+          if (!srcStat.isFile() || srcStat.isSymbolicLink()) {
+            const err = new Error(`includeUntracked entry "${normRel}" must be a regular non-symlink file.`);
+            err.code = 'unsafe-worktree-symlink';
+            throw err;
+          }
+          const realSrc = realpathSync(src);
+          if (!isWithinRoot(realSrc, repo.repoRoot)) {
+            const err = new Error(`includeUntracked source "${normRel}" escapes source repository.`);
+            err.code = 'unsafe-worktree-symlink';
+            throw err;
+          }
+          assertNoSymlinkPathComponent(realWtRoot, normRel);
+          const dst = resolve(realWtRoot, normRel);
+          if (!isWithinRoot(dst, realWtRoot)) {
+            const err = new Error(`includeUntracked destination "${normRel}" escapes worktree.`);
+            err.code = 'unsafe-worktree-symlink';
+            throw err;
+          }
+          mkdirSync(dirname(dst), { recursive: true });
+          copyFileSync(realSrc, dst, fsConstants.COPYFILE_EXCL);
         }
-        let snapshotRef = '';
-        if (baseMode === 'snapshot' && repo.isDirty) {
-          const { dirtyFiles } = await this.inspectSourceState(repo.repoRoot);
-          await assertNoLfsPaths(repo.repoRoot, dirtyFiles.filter(f => !f.status.startsWith('?')).map(f => f.path));
-          const stash = await gitExec(['stash', 'create', `Tensa snapshot for ${sessionId}`], { cwd: repo.repoRoot });
-          snapshotRef = stash.stdout.trim();
+      }
+      // For snapshot/includeUntracked mode, capture initial starting tree AND pin via Git ref so `git gc` never prunes it!
+      let persistedSnapshotRef = snapshotRef;
+      if (snapshotRef || (Array.isArray(includeUntracked) && includeUntracked.length > 0)) {
+        mkdirSync(this.paths.runtimeDir, { recursive: true, mode: 0o700 });
+        const initIndex = join(this.paths.runtimeDir, `wt-init-${process.pid}-${randomBytes(4).toString('hex')}`);
+        try {
+          await gitExec(['read-tree', repo.baseSha], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } });
+          await gitExec(['add', '-A'], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } });
+          const initTree = (await gitExec(['write-tree'], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } })).stdout.trim();
+          if (initTree) {
+            await gitExec(['update-ref', `refs/tensa-init/${shortId}`, initTree, '0'.repeat(initTree.length)], { cwd: repo.repoRoot });
+            createdPin = initTree;
+            persistedSnapshotRef = `tree:${initTree}`;
+          }
+        } finally {
+          try { unlinkSync(initIndex); } catch {}
         }
-
-        await gitExec(['worktree', 'add', '-b', branchName, worktreePath, repo.baseSha], { cwd: repo.repoRoot });
-        worktreeAdded = true;
-
-        if (snapshotRef) {
+      }
+      // Keep pre-injected files out of the initial Git tree, including unignored dependencies.
+      const copiedDependencies = [];
+      if (Array.isArray(copyDependencies) && copyDependencies.length > 0) {
+        const realWtRoot = realpathSync(worktreePath);
+        const manifest = { files: new Map(), bytes: 64 };
+        for (const rawDep of copyDependencies.slice(0, DEPENDENCY_COPY_LIMIT)) {
           try {
-            await gitExec(['stash', 'apply', '--index', snapshotRef], { cwd: worktreePath });
-          } catch {
-            await gitExec(['stash', 'apply', snapshotRef], { cwd: worktreePath });
-          }
-          // Reset real index back to HEAD while keeping working-tree snapshot intact:
-          // guarantees clean baseline index so zero-edit snapshot worktrees clean cleanly AND
-          // any subsequent `git add` inside the worktree is unambiguously detected!
-          await gitExec(['reset', '--quiet', 'HEAD'], { cwd: worktreePath });
-        }
-
-        if (Array.isArray(includeUntracked) && includeUntracked.length > 0) {
-          const requested = new Set(includeUntracked.filter(path => typeof path === 'string')
-            .map(path => path.trim().replace(/^\/+/, '').replace(/\\/g, '/')));
-          const untrackedSet = new Set();
-          for await (const batch of gitPathBatches(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repo.repoRoot })) {
-            for (const path of batch) if (requested.has(path)) untrackedSet.add(path);
-          }
-          const realWtRoot = realpathSync(worktreePath);
-
-          for (const rawRel of includeUntracked) {
-            if (typeof rawRel !== 'string') continue;
-            const normRel = rawRel.trim().replace(/^\/+/, '').replace(/\\/g, '/');
-            if (!normRel || isAbsolute(rawRel) || normRel.includes('..') || !untrackedSet.has(normRel)) {
-              const err = new Error(`includeUntracked entry "${rawRel}" is not a valid untracked file in source repository.`);
-              err.code = 'invalid-include-untracked';
-              throw err;
-            }
-            assertNoSymlinkPathComponent(repo.repoRoot, normRel);
-            const src = resolve(repo.repoRoot, normRel);
-            const srcStat = lstatSync(src);
-            if (!srcStat.isFile() || srcStat.isSymbolicLink()) {
-              const err = new Error(`includeUntracked entry "${normRel}" must be a regular non-symlink file.`);
-              err.code = 'unsafe-worktree-symlink';
-              throw err;
-            }
-            const realSrc = realpathSync(src);
-            if (!isWithinRoot(realSrc, repo.repoRoot)) {
-              const err = new Error(`includeUntracked source "${normRel}" escapes source repository.`);
-              err.code = 'unsafe-worktree-symlink';
-              throw err;
-            }
-            assertNoSymlinkPathComponent(realWtRoot, normRel);
-            const dst = resolve(realWtRoot, normRel);
-            if (!isWithinRoot(dst, realWtRoot)) {
-              const err = new Error(`includeUntracked destination "${normRel}" escapes worktree.`);
-              err.code = 'unsafe-worktree-symlink';
-              throw err;
-            }
-            mkdirSync(dirname(dst), { recursive: true });
-            copyFileSync(realSrc, dst, fsConstants.COPYFILE_EXCL);
+            const copied = await this._withWorktreeOp('copy_dep', record,
+              () => this._copyDependency(repo, realWtRoot, rawDep, manifest),
+              { dependency: typeof rawDep === 'string' ? rawDep.slice(0, 1024) : '' });
+            copiedDependencies.push(copied.path);
+          } catch (err) {
+            if (err.code === 'dependency-cleanup-failed') throw err;
           }
         }
-
-        // For snapshot/includeUntracked mode, capture initial starting tree AND pin via Git ref so `git gc` never prunes it!
-        let persistedSnapshotRef = snapshotRef;
-        if (snapshotRef || (Array.isArray(includeUntracked) && includeUntracked.length > 0)) {
-          mkdirSync(this.paths.runtimeDir, { recursive: true, mode: 0o700 });
-          const initIndex = join(this.paths.runtimeDir, `wt-init-${process.pid}-${randomBytes(4).toString('hex')}`);
-          try {
-            await gitExec(['read-tree', repo.baseSha], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } });
-            await gitExec(['add', '-A'], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } });
-            const initTree = (await gitExec(['write-tree'], { cwd: worktreePath, env: { GIT_INDEX_FILE: initIndex } })).stdout.trim();
-            if (initTree) {
-              await gitExec(['update-ref', `refs/tensa-init/${shortId}`, initTree], { cwd: repo.repoRoot });
-              persistedSnapshotRef = `tree:${initTree}`;
-            }
-          } finally {
-            try { unlinkSync(initIndex); } catch {}
-          }
+        if (copiedDependencies.length) {
+          const data = JSON.stringify({ copiedDependencies, files: [...manifest.files] });
+          assertDependencyManifestCapacity(manifest.files.size, Buffer.byteLength(data));
+          writePrivateFileAtomic(this._dependencyManifestPath(worktreePath), data);
         }
-
-        // Keep pre-injected files out of the initial Git tree, including unignored dependencies.
-        const copiedDependencies = [];
-        if (Array.isArray(copyDependencies) && copyDependencies.length > 0) {
-          const realWtRoot = realpathSync(worktreePath);
-          const manifest = { files: new Map(), bytes: 64 };
-          for (const rawDep of copyDependencies.slice(0, DEPENDENCY_COPY_LIMIT)) {
-            try {
-              const copied = await this._withWorktreeOp('copy_dep', record,
-                () => this._copyDependency(repo, realWtRoot, rawDep, manifest),
-                { dependency: typeof rawDep === 'string' ? rawDep.slice(0, 1024) : '' });
-              copiedDependencies.push(copied.path);
-            } catch (err) {
-              if (err.code === 'dependency-cleanup-failed') throw err;
-            }
-          }
-          if (copiedDependencies.length) {
-            const data = JSON.stringify({ copiedDependencies, files: [...manifest.files] });
-            assertDependencyManifestCapacity(manifest.files.size, Buffer.byteLength(data));
-            writePrivateFileAtomic(this._dependencyManifestPath(worktreePath), data);
-          }
-        }
-
-        const realSourceCwd = realpathSync(resolve(sourceCwd));
-        const subRel = relative(repo.repoRoot, realSourceCwd);
-        let effectiveCwd = realpathSync(worktreePath);
-        if (subRel && subRel !== '.') {
-          if (subRel.startsWith('..') || isAbsolute(subRel)) {
-            throw Object.assign(new Error(`Source working directory "${sourceCwd}" escapes repository root.`), {
-              code: 'worktree-cwd-missing'
-            });
-          }
-          const candidateEffective = join(worktreePath, subRel);
-          const candidateSt = lstatSync(candidateEffective, { throwIfNoEntry: false });
-          if (!candidateSt) {
-            throw Object.assign(new Error(`Target subdirectory "${subRel}" does not exist in worktree.`), {
-              code: 'worktree-cwd-missing'
-            });
-          }
-          effectiveCwd = assertWorktreeCwdBoundary(worktreePath, candidateEffective);
-          let resolvedSt = null;
-          try { resolvedSt = statSync(effectiveCwd); } catch {}
-          if (!resolvedSt || !resolvedSt.isDirectory()) {
-            throw Object.assign(new Error(`Target subdirectory "${subRel}" is not a directory in worktree.`), {
-              code: 'worktree-cwd-missing'
-            });
-          }
-        }
-
-        this._writeWorktreeOp('create', 'completed', record);
-        return {
-          ...record,
-          repoCommonDir: repo.repoCommonDir,
-          repoRoot: repo.repoRoot,
-          sourceCwd: realSourceCwd,
-          effectiveCwd,
-          copiedDependencies,
-          baseSha: repo.baseSha,
-          baseMode,
-          snapshotRef: persistedSnapshotRef,
-          snapshotHash: '',
-          status: 'active'
-        };
-      } catch (setupErr) {
-        if (worktreeAdded) {
-          await gitExec(['worktree', 'remove', '--force', worktreePath], { cwd: repo.repoRoot }).catch(() => {
-            try { rmSync(worktreePath, { recursive: true, force: true }); } catch {}
+      }
+      const realSourceCwd = realpathSync(resolve(sourceCwd));
+      const subRel = relative(repo.repoRoot, realSourceCwd);
+      let effectiveCwd = realpathSync(worktreePath);
+      if (subRel && subRel !== '.') {
+        if (subRel.startsWith('..') || isAbsolute(subRel)) {
+          throw Object.assign(new Error(`Source working directory "${sourceCwd}" escapes repository root.`), {
+            code: 'worktree-cwd-missing'
           });
-          await gitExec(['update-ref', '-d', `refs/tensa-init/${shortId}`], { cwd: repo.repoRoot }).catch(() => {});
-          await gitExec(['branch', '-D', branchName], { cwd: repo.repoRoot }).catch(() => {});
-          try { unlinkSync(this._dependencyManifestPath(worktreePath)); } catch {}
         }
-        this._writeWorktreeOp('create', 'failed', record, {
-          code: setupErr?.code, error: String(setupErr?.message || setupErr).slice(0, 1024)
-        });
-        throw setupErr;
+        const candidateEffective = join(worktreePath, subRel);
+        const candidateSt = lstatSync(candidateEffective, { throwIfNoEntry: false });
+        if (!candidateSt) {
+          throw Object.assign(new Error(`Target subdirectory "${subRel}" does not exist in worktree.`), {
+            code: 'worktree-cwd-missing'
+          });
+        }
+        effectiveCwd = assertWorktreeCwdBoundary(worktreePath, candidateEffective);
+        let resolvedSt = null;
+        try { resolvedSt = statSync(effectiveCwd); } catch {}
+        if (!resolvedSt || !resolvedSt.isDirectory()) {
+          throw Object.assign(new Error(`Target subdirectory "${subRel}" is not a directory in worktree.`), {
+            code: 'worktree-cwd-missing'
+          });
+        }
       }
-    });
+      this._writeWorktreeOp('create', 'completed', record);
+      return {
+        ...record,
+        repoCommonDir: repo.repoCommonDir,
+        repoRoot: repo.repoRoot,
+        sourceCwd: realSourceCwd,
+        effectiveCwd,
+        copiedDependencies,
+        baseSha: repo.baseSha,
+        baseMode,
+        snapshotRef: persistedSnapshotRef,
+        snapshotHash: '',
+        status: 'active'
+      };
+    } catch (setupErr) {
+      if (worktreeAdded) {
+        await gitExec(['worktree', 'remove', '--force', worktreePath], { cwd: repo.repoRoot }).catch(() => {
+          try { rmSync(worktreePath, { recursive: true, force: true }); } catch {}
+        });
+        if (createdPin) await gitExec(['update-ref', '-d', `refs/tensa-init/${shortId}`, createdPin], { cwd: repo.repoRoot }).catch(() => {});
+        await gitExec(['branch', '-D', branchName], { cwd: repo.repoRoot }).catch(() => {});
+        try { unlinkSync(this._dependencyManifestPath(worktreePath)); } catch {}
+      }
+      this._writeWorktreeOp('create', 'failed', record, {
+        code: setupErr?.code, error: String(setupErr?.message || setupErr).slice(0, 1024)
+      });
+      throw setupErr;
+    }
   }
 
   /**
@@ -1310,7 +1411,11 @@ export class WorktreeManager {
   /**
    * Compute sealed tree, snapshotHash, and NUL-parsed file list WITHOUT buffering full diffText (safe for >16MB diffs).
    */
-  async computeSealedTree(worktreeRecord) {
+  computeSealedTree(record, options) {
+    return this._computeSealedTree(record, options);
+  }
+
+  async _computeSealedTree(worktreeRecord, { skipIgnoredHash = false, checkDependencies = false, expectedManifestHash } = {}) {
     const wtPath = worktreeRecord.worktree_path || worktreeRecord.worktreePath;
     const baseSha = worktreeRecord.base_sha || worktreeRecord.baseSha;
     const snapRef = worktreeRecord.snapshot_ref || worktreeRecord.snapshotRef || '';
@@ -1326,7 +1431,13 @@ export class WorktreeManager {
     const tmpIndex = join(this.paths.runtimeDir, `wt-index-${process.pid}-${randomBytes(4).toString('hex')}`);
     const pathspec = `${tmpIndex}.paths`;
     const env = { GIT_INDEX_FILE: tmpIndex };
-    const copiedFiles = await this._readDependencyManifest(wtPath);
+    const dependencies = await this._readDependencyManifest(wtPath);
+    if (expectedManifestHash !== undefined && (dependencies.manifestHash ?? '') !== expectedManifestHash)
+      throw Object.assign(new Error('Dependency manifest changed'), { code: 'handoff-snapshot-drifted' });
+    const copiedFiles = dependencies.signatures;
+    const indexPath = resolve(wtPath, (await gitExec(['rev-parse', '--git-path', 'index'], { cwd: wtPath })).stdout.trim());
+    const initial = readStableIndex(indexPath);
+    const indexEnv = { GIT_INDEX_FILE: tmpIndex + '.real' };
     try {
       await gitExec(['read-tree', baseRef], { cwd: wtPath, env });
       let hasCopiedUntrackedFiles = false;
@@ -1340,8 +1451,9 @@ export class WorktreeManager {
 
       const statOut = await gitExec(['diff', '--name-status', '-z', baseRef, treeHash], { cwd: wtPath, env });
       const files = parseNameStatusZ(statOut.stdout);
-      const realIndexTree = (await gitExec(['write-tree'], { cwd: wtPath })).stdout.trim();
-      const stagedOut = await gitExec(['diff', '--cached', '--no-renames', '--name-only', '-z'], { cwd: wtPath });
+      if (initial.data) writeFileSync(indexEnv.GIT_INDEX_FILE, initial.data, { flag: 'wx', mode: 0o600 });
+      const realIndexTree = (await gitExec(['write-tree'], { cwd: wtPath, env: indexEnv })).stdout.trim();
+      const stagedOut = await gitExec(['diff', '--cached', '--no-renames', '--name-only', '-z'], { cwd: wtPath, env: indexEnv });
       const stagedPaths = new Set(stagedOut.stdout.split('\0').filter(Boolean));
       const hasStagedChanges = stagedPaths.size > 0;
       let hasUniqueStagedChanges = false;
@@ -1357,34 +1469,43 @@ export class WorktreeManager {
       const allIgnoredPaths = [];
       let ignoredFileCount = 0;
       let cleanupHash = '';
-      try {
-        const realWtRoot = realpathSync(resolve(wtPath));
-        for await (const paths of gitPathBatches(['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], { cwd: wtPath, env })) {
-          const changed = await changedDependencyPaths(paths, wtPath, copiedFiles);
-          if (!changed.length) continue;
-          ignoredFileCount += changed.length;
-          for (const path of changed) {
-            allIgnoredPaths.push(path);
-            if (ignoredFiles.length === IGNORED_PREVIEW_LIMIT && path >= ignoredFiles.at(-1)) continue;
-            ignoredFiles.push(path);
-            ignoredFiles.sort();
-            if (ignoredFiles.length > IGNORED_PREVIEW_LIMIT) ignoredFiles.pop();
+      if (!skipIgnoredHash) {
+        try {
+          const realWtRoot = realpathSync(resolve(wtPath));
+          for await (const paths of gitPathBatches(['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], { cwd: wtPath, env })) {
+            const changed = await changedDependencyPaths(paths, wtPath, copiedFiles);
+            if (!changed.length) continue;
+            ignoredFileCount += changed.length;
+            for (const path of changed) {
+              allIgnoredPaths.push(path);
+              if (ignoredFiles.length === IGNORED_PREVIEW_LIMIT && path >= ignoredFiles.at(-1)) continue;
+              ignoredFiles.push(path);
+              ignoredFiles.sort();
+              if (ignoredFiles.length > IGNORED_PREVIEW_LIMIT) ignoredFiles.pop();
+            }
           }
+          const hashedRecords = await hashAllIgnoredEntries(realWtRoot, allIgnoredPaths);
+          const cleanupDigest = createHash('sha256');
+          cleanupDigest.update(JSON.stringify([CLEANUP_HASH_VERSION, snapshotHash]));
+          for (const rec of hashedRecords) {
+            cleanupDigest.update('\n');
+            cleanupDigest.update(JSON.stringify(rec));
+          }
+          cleanupHash = cleanupDigest.digest('hex');
+        } catch (cause) {
+          throw Object.assign(new Error(`Unable to scan ignored Worktree files: ${cause.message}`, { cause }), {
+            code: 'worktree-cleanup-scan-failed', snapshotHash
+          });
         }
-        const hashedRecords = await hashAllIgnoredEntries(realWtRoot, allIgnoredPaths);
-        const cleanupDigest = createHash('sha256');
-        cleanupDigest.update(JSON.stringify([CLEANUP_HASH_VERSION, snapshotHash]));
-        for (const rec of hashedRecords) {
-          cleanupDigest.update('\n');
-          cleanupDigest.update(JSON.stringify(rec));
-        }
-        cleanupHash = cleanupDigest.digest('hex');
-      } catch (cause) {
-        throw Object.assign(new Error(`Unable to scan ignored Worktree files: ${cause.message}`, { cause }), {
-          code: 'worktree-cleanup-scan-failed', snapshotHash
-        });
       }
+      const changedDependencyPathsList = checkDependencies ? await dependencyDrift(wtPath, dependencies) : [];
+      if (expectedManifestHash && (changedDependencyPathsList.length ||
+          await dependencyContentHash(wtPath, dependencies.signatures.keys()) !== dependencies.contentHash))
+        throw Object.assign(new Error('Dependency contents changed'), { code: 'handoff-snapshot-drifted' });
+      if (readStableIndex(indexPath).identity !== initial.identity)
+        throw Object.assign(new Error('Index changed during snapshot'), { code: 'handoff-snapshot-drifted' });
       return {
+        changedDependencyPaths: changedDependencyPathsList,
         baseSha,
         baseRef,
         treeHash,
@@ -1400,7 +1521,10 @@ export class WorktreeManager {
         files
       };
     } finally {
-      try { unlinkSync(tmpIndex); } catch {}
+      for (const file of [tmpIndex, indexEnv.GIT_INDEX_FILE]) {
+        try { unlinkSync(file); } catch {}
+        try { unlinkSync(file + '.lock'); } catch {}
+      }
       try { unlinkSync(pathspec); } catch {}
     }
   }
@@ -1418,17 +1542,24 @@ export class WorktreeManager {
   /**
    * Seal all worktree changes (staged + unstaged + untracked) using an isolated temporary GIT_INDEX_FILE.
    */
-  async createSealedSnapshot(worktreeRecord, { includeDiff = true } = {}) {
-    // The temporary index is isolated, but write-tree also reads and locks the real index.
-    // Serialize background review with explicit review, apply, merge and cleanup.
-    const repoCommonDir = worktreeRecord.repo_common_dir || worktreeRecord.repoCommonDir;
-    return this.withRepoLock(repoCommonDir, () => this._createSealedSnapshot(worktreeRecord, includeDiff));
+  async verificationSnapshotHash(cwd, record) {
+    if (!record) {
+      const { repoRoot, repoCommonDir, baseSha } = await this.inspectRepo(cwd);
+      record = { worktreePath: repoRoot, repoCommonDir, baseSha };
+    }
+    return (await this.createSealedSnapshot(record, { includeDiff: false, skipIgnoredHash: true })).snapshotHash;
   }
 
-  async _createSealedSnapshot(worktreeRecord, includeDiff) {
-    const sealed = await this.computeSealedTree(worktreeRecord);
+  async createSealedSnapshot(worktreeRecord, { includeDiff = true, ...options } = {}) {
+    // Serialize background review with explicit review, apply, merge and cleanup.
+    const repoCommonDir = worktreeRecord.repo_common_dir || worktreeRecord.repoCommonDir;
+    return this.withRepoLock(repoCommonDir, () => this._createSealedSnapshot(worktreeRecord, includeDiff, options));
+  }
+
+  async _createSealedSnapshot(worktreeRecord, includeDiff, options = {}) {
+    const sealed = await this.computeSealedTree(worktreeRecord, options);
     const wtPath = worktreeRecord.worktree_path || worktreeRecord.worktreePath;
-    if (sealed.files.length) {
+    if (options.includeStats !== false && sealed.files.length) {
       const stats = await gitExec(
         ['diff', '--no-ext-diff', '--no-textconv', '--numstat', '-z', sealed.baseRef, sealed.treeHash],
         { cwd: wtPath }
@@ -1974,9 +2105,56 @@ export class WorktreeManager {
     }));
   }
 
+  async _recoverHandoffOps(db, active) {
+    const dir = join(this.paths.runtimeDir, 'worktree-ops');
+    if (!existsSync(dir)) return;
+    assertNoSymlinkPathComponent(this.paths.runtimeDir, 'worktree-ops');
+    const sources = new Map(active.map(row => [row.session_id, row]));
+    const turnRefs = new Map();
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (!file.isFile() || !/^[a-f0-9]{64}\.jsonl$/.test(file.name)) continue;
+      try {
+        const path = join(dir, file.name);
+        const rows = readFileSync(path,'utf8').trim().split('\n').map(line => JSON.parse(line));
+        const last = rows.at(-1);
+        if (!last || this._worktreeOpsPath(last.sessionId) !== path) continue;
+        if (last.op === 'derive' && ['started','registered','pinning','pinned','accepting','unconfirmed'].includes(last.phase)) {
+          const source = sources.get(last.detail.sourceSessionId);
+          const started = rows.find(row => row.op === 'derive' && row.phase === 'started' &&
+            row.detail?.operationId === last.detail.operationId);
+          if (source && started && started.sessionId === last.sessionId && started.worktreePath === last.worktreePath &&
+              started.detail.targetRunId === last.detail.targetRunId && started.detail.sourceRunId === last.detail.sourceRunId &&
+              !active.some(w => w.session_id === last.sessionId || w.worktree_path === last.worktreePath))
+            await reconcileDerivation(this, db, last, source);
+        }
+        for (const row of rows) {
+          if (row.op !== 'turn' || row.phase !== 'pin' || row.sessionId !== last.sessionId) continue;
+          const { ref, treeHash, repoCommonDir, runId } = row.detail;
+          const wt = sources.get(row.sessionId) ?? (await db.call('getSession', { sessionId: row.sessionId }))?.worktree;
+          if (!wt || wt.worktree_path !== row.worktreePath || wt.repo_common_dir !== repoCommonDir ||
+              !/^refs\/tensa-turn\/[a-f0-9]{24}\/[SEV]$/.test(ref) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(treeHash)) continue;
+          // Most pins were released normally. Enumerate once per repo and compare again on deletion.
+          if (!turnRefs.has(repoCommonDir)) {
+            const refs = await this.withRepoLock(repoCommonDir, () => gitExec(['--git-dir', repoCommonDir,
+              'for-each-ref','--format=%(refname) %(objectname)','refs/tensa-turn/'], { cwd: repoCommonDir }));
+            turnRefs.set(repoCommonDir, new Set(refs.stdout.split('\n')));
+          }
+          if (!turnRefs.get(repoCommonDir).has(ref + ' ' + treeHash)) continue;
+          const run = await db.call('getRun', { runId });
+          if (run?.sessionId !== row.sessionId || !TERMINAL_RUN_STATUSES.has(run.status)) continue;
+          await this.withRepoLock(repoCommonDir, () => gitExec(
+            ['--git-dir',repoCommonDir,'update-ref','--no-deref','-d',ref,treeHash], { cwd:repoCommonDir }).catch(() => {}));
+        }
+      } catch {
+        // An unreadable journal or unverifiable identity never authorizes removal.
+      }
+    }
+  }
+
   async reconcileActiveWorktrees(dbClient) {
-    this._pruneWorktreeOps({ removeTemps: true });
     const active = await dbClient.call('listActiveWorktrees');
+    await this._recoverHandoffOps(dbClient, active);
+    this._pruneWorktreeOps({ removeTemps: true });
     const summary = [];
     const seenRepos = new Set();
     const activePaths = [];

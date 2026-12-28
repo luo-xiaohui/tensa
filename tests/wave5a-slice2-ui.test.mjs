@@ -11,6 +11,7 @@ import { UiRpcRouter, SUPPORTED_UI_RPC_METHODS } from '../src/core/ui-router.mjs
 import { DbClient } from '../src/db/client.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { createDefaultSettings, SettingsStore } from '../src/shared/profiles.mjs';
+import { SETTINGS_STYLES } from '../src/ui/native/settings-styles.mjs';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
 import { createRpcStore, useStoreSlices } from '../src/ui/native/rpc-store.mjs';
 import { createSharedWidgets, statusTone } from '../src/ui/native/shared.mjs';
@@ -206,7 +207,7 @@ test('Overview hides empty and collapsed quota, opens settings, keeps only run c
   assert.equal(textOf(byId(overview(), 'agysub-overview-quota-pills')), 'Codex 冷却至 16:30Claude 5h 已用 91%');
   store.state.settings = { global: { quotaDisplayMode: 'remaining' } };
   buttons(pills)[0].props.onClick();
-  assert.deepEqual(opened, [{ tab: 'settings' }]);
+  assert.deepEqual(opened, [{ tab: 'settings', settingsSection: 'health' }]);
   assert.equal(byClass(nav(), 'asub-nav-badge'), undefined);
   store.state.activeRuns = 3;
   assert.equal(textOf(byClass(nav(), 'asub-nav-badge')), '3');
@@ -353,15 +354,17 @@ test('diagnostics shows redacted maintenance, measured quota, non-bubbling remin
   assert.doesNotMatch(alert, /secret123/);
   assert.ok(alert.includes(new Date(at).toLocaleString()));
   const measured = byClass(byId(tree, 'agysub-health-claude'), 'asub-health-bars');
-  assert.equal(measured.props['aria-label'], '5h 剩余 9% · 7d 剩余 58%');
-  assert.equal(textOf(measured), '5h剩 9%7d剩 58%');
+  assert.equal(measured.props['aria-label'], '5 小时 剩余 9% · 7 天 剩余 58%');
+  assert.equal(textOf(measured), '5 小时剩 9%16:30 重置7 天剩 58%');
   assert.deepEqual(measured.children.map(n => n.props['data-tone']), ['warn', undefined]);
   byId(settings('global'), 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'used' } });
-  assert.equal(textOf(byClass(byId(settings(), 'agysub-health-claude'), 'asub-health-bars')), '5h已用 91%7d已用 42%');
+  assert.equal(textOf(byClass(byId(settings(), 'agysub-health-claude'), 'asub-health-bars')), '5 小时已用 91%16:30 重置7 天已用 42%');
   byId(settings('global'), 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'remaining' } });
-  const stale = byClass(byId(tree, 'agysub-health-agy'), 'asub-health-quota');
-  assert.match(textOf(stale), /参考/);
-  assert.equal(stale.props['data-tone'], 'muted');
+  const stale = byClass(byId(tree, 'agysub-health-agy'), 'asub-health-bars');
+  assert.equal(textOf(stale), '参考（已过期）5 小时剩 1%16:30 重置7 天剩 58%');
+  assert.equal(stale.props['data-stale'], true);
+  assert.ok(stale.children.every(n => !n.props['data-tone']));
+  assert.match(SETTINGS_STYLES, /\.asub-health-bars\[data-stale=true\] b\{background:var\(--muted-foreground\)/);
   assert.match(textOf(byClass(settings('global'), 'asub-diagnostics-hint')), /维护异常/);
   status.maintenance = { consecutiveFailures: 0, lastError: null };
   status.backendHealth.codex = cooling();
@@ -535,7 +538,7 @@ test('an accepted resume can still fail on a different account; the next draft r
   assert.equal(byId(workspace(), 'agysub-quota-resume'), null);
   await byId(workspace(), 'agysub-quota-handoff').props.onClick();
   assert.equal(calls.length, 2);
-  button(workspace(), '唤醒主对话 · 开').props.onClick();
+  byId(workspace(), 'agysub-wake-parent-toggle').props.onClick();
   await byId(workspace(), 'agysub-quota-handoff-submit').props.onClick();
   assert.equal(calls[2][1].retryOfRunId, 'run-a');
   assert.equal(calls[2][1].notifyOnComplete, false);
@@ -569,7 +572,7 @@ test('Workspace → Store → Slice 1 router → SQLite parks the original and s
       return { status: 'failed', errorCode: 'quota-exceeded', quotaInfo: { isQuota: true, resetAtMs: Date.now() + 600000 } };
     } } }
   });
-  const router = new UiRpcRouter({ orchestrator: orch, settingsStore,
+  const router = new UiRpcRouter({ orchestrator: orch, settingsStore, hostKind: 'workbench',
     buildStatusPayload: () => ({ supportedMethods: SUPPORTED_UI_RPC_METHODS, backendHealth: orch.getBackendHealth() }) });
   const pending = new Set();
   const store = createRpcStore({ transport(wire) {

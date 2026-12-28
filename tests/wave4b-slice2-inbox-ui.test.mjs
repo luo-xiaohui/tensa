@@ -194,7 +194,7 @@ test('Native handshake gates both RPC methods, picker, and notifications round t
   } });
   t.after(() => rpc.dispose());
   const methods = ['workspaces.pickDirectory', 'attention.activateTarget'];
-  const { store, saves } = createStore();
+  const { store, saves } = createStore({ folderAccess: 'workspace' });
   store.supportsMethod = rpc.supportsMethod;
   const { R, expand } = createMiniReact();
   const UI = createUiKit({ React: R });
@@ -204,6 +204,7 @@ test('Native handshake gates both RPC methods, picker, and notifications round t
   const toggle = () => findByTestId(render(), 'agysub-toggle-desktop-notifications');
   const select = () => findByTestId(render(), 'agysub-select-desktop-notifications');
   assert.ok(methods.every(m => !rpc.supportsMethod(m)));
+  findByTestId(render(), 'agysub-gemini-image-folders-toggle').props.onClick();
   assert.ok(findByTestId(render(), 'agysub-gemini-vision-manual-input'));
   rpc.state.status = { supportedMethods: methods };
   assert.ok(methods.every(m => rpc.supportsMethod(m)));
@@ -273,16 +274,19 @@ test('real isolated Git snapshots after terminal, inspect and diff persist stats
   const compute = orch.worktrees.computeSealedTree.bind(orch.worktrees);
   let inFlight = 0;
   const calls = [];
-  t.mock.method(orch.worktrees, 'computeSealedTree', async wt => {
+  t.mock.method(orch.worktrees, 'computeSealedTree', async (wt, opts) => {
+    if (orch.activeRuns.size > 0) return await compute(wt, opts);
     calls.push(++inFlight);
     try {
       await gate.promise;
-      return await compute(wt);
+      return await compute(wt, opts);
     } finally { inFlight--; }
   });
   const { runId, sessionId } = await orch.run({ cwd, backend: 'codex', prompt: 'test', worktree: true, worktreeBase: 'head' });
   const get = () => db.call('getSession', { sessionId });
   const list = async () => (await db.call('listSessions', {})).sessions[0];
+  // The review is scheduled after the turn's final snapshot and pin releases.
+  await orch.runPromises.get(runId);
   await t.waitFor(() => assert.deepEqual(calls, [1]));
   assert.equal((await db.call('getRun', { runId })).status, 'completed');
   assert.equal(orch.activeRuns.has(runId), false);

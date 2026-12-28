@@ -7,12 +7,28 @@ const fingerprint = data => JSON.stringify(Object.entries(data).sort(([a],[b]) =
 
 export function createSubmission(store, { ledger = createWebReceiptLedger({ embedded: Boolean(store?.hostScoped) }) } = {}) {
   const unresolved = new Map();
+  const listeners = new Set();
+  let drafts = [];
   let inflight;
-  function submit(data) {
-    if (inflight) return inflight;
+  function submit(data, recovery = null) {
     const input = fingerprint(data);
-    const entry = unresolved.get(input) ?? { data: {...data} };
-    inflight = Promise.resolve().then(async () => {
+    if (inflight) {
+      if (inflight.input === input) return inflight.promise;
+      return Promise.reject(Object.assign(new Error('另一个任务正在派发，请稍后再提交。'), {
+        code: 'submission-in-progress'
+      }));
+    }
+    const wasPending = unresolved.has(input);
+    // Derive the recovery checkbox from what actually went on the wire, even
+    // when no conversation was available. Keep UI flags out of the request.
+    const entry = unresolved.get(input) ?? {
+      data: { ...data },
+      draft: {
+        ...recovery, ...data,
+        ...(data.hostKind === 'antigravity' && { linkConversation: Boolean(data.conversationId) })
+      }
+    };
+    const promise = Promise.resolve().then(async () => {
       try {
         const accepted = await sendWithReceipt(ledger, 'runs.start', entry.data,
           params => store.request('runs.start', params),
@@ -26,10 +42,21 @@ export function createSubmission(store, { ledger = createWebReceiptLedger({ embe
         else if (error.receiptPending === false) unresolved.delete(input);
         throw error;
       }
-    }).finally(() => { inflight = undefined; });
-    return inflight;
+    }).finally(() => {
+      inflight = undefined;
+      if (wasPending !== unresolved.has(input)) {
+        drafts = Array.from(unresolved.values(), entry => entry.draft);
+        for (const notify of listeners) notify();
+      }
+    });
+    inflight = { input, promise };
+    return promise;
   }
-  submit.unconfirmed = () => Array.from(unresolved.values(), entry => entry.data);
+  submit.unconfirmed = () => drafts;
+  submit.subscribe = notify => {
+    listeners.add(notify);
+    return () => listeners.delete(notify);
+  };
   submit.needsReceipt = data => unresolved.has(fingerprint(data));
   /** True after a reload too: the digest ledger still holds an unconfirmed key for this exact request. */
   submit.hasPendingReceipt = data => ledger.has('runs.start', data);

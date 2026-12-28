@@ -3,6 +3,9 @@ import { resolve } from 'node:path';
 import { sessionOwnerKey } from './orchestrator-helpers.mjs';
 import { SCOPED_IDEMPOTENCY_KEY_SYM } from './host-scope.mjs';
 
+export const REVIEW_MODEL = Symbol('reviewModel');
+export const HANDOFF_LINEAGE = Symbol('handoffLineage');
+export const WORKBENCH_HANDOFF = Symbol('workbenchHandoff');
 export const REQUEST_IDENTITY_SYM = Symbol('tensa.requestIdentity');
 
 function isTrustedScopedKey(params, rawKey) {
@@ -32,6 +35,7 @@ function unverifiedOwnerError() {
  * @returns {Promise<{
  *   operation: 'run'|'fork',
  *   ownerKey: string,
+ *   allowCrossOwnerHandoff: boolean,
  *   conversationId: string,
  *   verifiedOwner: { verified: boolean, conversationId: string, source?: string },
  *   idempotencyKey: string,
@@ -85,6 +89,7 @@ export async function resolveRequestIdentity(orch, operation, params = {}) {
     }
     const verifiedOwner = { verified: false, conversationId: '' };
     const identity = {
+      allowCrossOwnerHandoff: params[WORKBENCH_HANDOFF] === true,
       operation: op,
       ownerKey: paramOwnerKey,
       conversationId: convId,
@@ -190,6 +195,7 @@ export async function resolveRequestIdentity(orch, operation, params = {}) {
   }
 
   const identity = {
+    allowCrossOwnerHandoff: params[WORKBENCH_HANDOFF] === true,
     operation: op,
     ownerKey: resolvedOwnerKey,
     conversationId: resolvedConvId,

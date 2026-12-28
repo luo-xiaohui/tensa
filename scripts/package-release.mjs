@@ -23,6 +23,7 @@ const { arch, out, repo } = values;
 if (!['arm64', 'x64'].includes(arch) || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error('Invalid arch or repo');
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const read = name => readFileSync(join(root, name));
+if (!existsSync(join(root, 'dist/claude-hook.mjs'))) throw Error('Missing dist/claude-hook.mjs. Rebuild first.');
 const info = JSON.parse(read('dist/build-manifest.json'));
 const pluginRoot = root;
 const l1 = verifyLayer1CoreJs({ pluginRoot });
@@ -62,7 +63,7 @@ const excluded = new Set(['src', 'tests', 'docs', 'node_modules', 'package-lock.
 const runtimeScripts = new Set(['universal.mjs', 'install-policy.mjs', 'run-node.sh', 'run-pre-tool-hook.sh']);
 const distFiles = new Set([
   'build-manifest.json', 'updater.mjs', 'db-worker.mjs', 'mcp-server.mjs', 'mac-agent-bridge.mjs',
-  'hook-guard.mjs', 'pre-tool-hook.mjs', 'native-ui.js', 'ui', 'peercred.node',
+  'claude-hook.mjs', 'hook-guard.mjs', 'pre-tool-hook.mjs', 'native-ui.js', 'ui', 'peercred.node',
   'tensa-launcher', 'gemini-native-driver', 'gemini-ax-reader',
   'gemini-native-driver.stamp.json', 'gemini-ax-reader.stamp.json'
 ]);

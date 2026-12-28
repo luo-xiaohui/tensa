@@ -365,17 +365,21 @@ test('SettingsView renders usage on its own page, structured deep checks, stream
   assert.ok(!fullText.includes('(native-1h)') && !fullText.includes('（native-1h）'));
   assert.ok(!fullText.includes('(useLegacyBridgeDir)') && !fullText.includes('（useLegacyBridgeDir）'));
 
-  // Older settings without the key follow the workspace; strict mode hides the read-only switch
-  const folderAccess = findByTestId(tree, 'agysub-gemini-folder-access');
-  assert.equal(folderAccess.props.value, 'workspace');
-  assert.ok(findByTestId(tree, 'agysub-gemini-folder-access-readonly'));
-  folderAccess.props.onChange({ target: { value: 'off' } });
+  // The store migrates existing files. A missing UI value defaults to quiet mode.
+  assert.equal(findByTestId(tree, 'agysub-gemini-mode-off').props.checked, true);
+  assert.ok(!findByTestId(tree, 'agysub-gemini-folder-access'));
+  findByTestId(tree, 'agysub-gemini-mode-connected').props.onChange();
   tree = expand(R.createElement(SettingsView, {}));
-  assert.equal(findByTestId(tree, 'agysub-gemini-folder-access').props.value, 'off');
+  assert.equal(findByTestId(tree, 'agysub-gemini-folder-access').props.value, 'workspace');
+  assert.ok(findByTestId(tree, 'agysub-gemini-folder-access-readonly'));
+  findByTestId(tree, 'agysub-gemini-mode-off').props.onChange();
+  tree = expand(R.createElement(SettingsView, {}));
+  assert.ok(!findByTestId(tree, 'agysub-gemini-folder-access'));
   assert.ok(!findByTestId(tree, 'agysub-gemini-folder-access-readonly'));
 
   // Immediate badge on daily auto update
-  assert.ok(findByTestId(show('global'), 'agysub-immediate-badge'));
+  assert.equal(findByTestId(show('global'), 'agysub-immediate-badge'), null);
+  assert.equal(textOf(findByTestId(show('health'), 'agysub-immediate-badge')), '立即生效');
   tree = show('backends');
 
   // Dirty sticky bar remains visible when switching to diagnostics tab
@@ -448,8 +452,8 @@ test('styles.mjs defines unified Wave 1 tokens, reusable classes, focus rings, a
   // Tokens
   assert.match(NATIVE_STYLES, /--asub-ctx-warn:#9a5b00/);
   assert.match(NATIVE_STYLES, /--asub-ctx-warn:#e0a34b/);
-  assert.match(NATIVE_STYLES, /--asub-brand-agy:#0e7490/);
-  assert.match(NATIVE_STYLES, /--asub-brand-agy:#22d3ee/);
+  assert.match(NATIVE_STYLES, /--asub-brand-agy:var\(--asub-brand-gemini\)/);
+  assert.equal(NATIVE_STYLES.match(/--asub-brand-agy:/g).length, 1, 'dark theme inherits the Gemini alias');
   for (const n of [1, 2, 3, 4]) {
     assert.match(NATIVE_STYLES, new RegExp(`--asub-storage-${n}:`));
   }

@@ -450,7 +450,10 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
   return stop;
 }
 export const currentId=()=>hostBinding.hostConversationId || '';
-export const send=panelCall;
+// Only forward the paging controls for verification reads.
+export const send=(method,params={})=>method==='runs.verify'
+  ? panelCall(method,{runId:params.runId,offset:params.offset,limit:params.limit,output:params.output===true})
+  : panelCall(method,params);
 export const embedded=true;
 
 export const openSettings=port=>requestLocalSettings(app,port);

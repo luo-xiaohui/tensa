@@ -381,7 +381,7 @@ test('L2-3: Workspace renders read-only bar, hides write controls, and useHistor
   assert.deepEqual(openedNative, ['agy-9']);
   const headRight = findAll(agyTree, n => n.props?.className === 'asub-ws-head-right')[0];
   const headActionTexts = findAll(headRight, n => n.type === UI1.Button || n.type === 'button').map(b => `${textOf(b)} ${b.props?.['aria-label'] || ''}`);
-  assert.ok(!headActionTexts.some(t => t.includes('分叉') || t.includes('分支') || t.includes('归档')), 'Fork and Archive must be hidden for running host-native');
+  assert.ok(!headActionTexts.some(t => t.includes('分叉') || t.includes('分支') || t.includes('归档') || t.includes('清理')), 'Fork and Archive must be hidden for running host-native');
 
   const h2 = createHookHarness();
   const UI2 = createUiKit({ React: h2.R });
@@ -397,8 +397,8 @@ test('L2-3: Workspace renders read-only bar, hides write controls, and useHistor
     findAll(claudeFullTree, n => n.props?.className === 'asub-ws-head-right')[0],
     n => n.type === UI2Full.Button || n.type === 'button'
   ).map(b => `${textOf(b)} ${b.props?.['aria-label'] || ''}`);
-  assert.ok(claudeHeadBtns.some(t => t.includes('归档会话')), 'completed host-native exposes Archive button');
-  assert.ok(!claudeHeadBtns.some(t => t.includes('分支')), 'completed host-native still hides Fork button');
+  assert.ok(claudeHeadBtns.some(t => t.includes('清理会话')), 'completed host-native exposes Archive button');
+  assert.ok(!claudeHeadBtns.some(t => /分支|分叉/.test(t)), 'completed host-native still hides Fork button');
 
   const h3 = createHookHarness({ runEffects: true });
   const renderHist = (rev) => h3.render(() => useHistory(h3.R, store, { enabled: true, query: '', hostKind: 'all', conversationId: 'conv-1', archived: false, revision: rev }));

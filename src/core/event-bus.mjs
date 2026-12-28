@@ -1,3 +1,4 @@
+import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
 import { TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { boundEventPayload, exceedsEventObjectDepth, isToolEventType } from '../shared/event-bounds.mjs';
 import { redactObject, redactText } from '../shared/redact.mjs';
@@ -21,6 +22,10 @@ const FLUSH_MAX_BYTES = 32 * 1024;
 const MAX_CACHED_RUNS = 64;
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'starting', 'running', 'cancelling']);
 const TERMINAL_ITEM_STATUSES = new Set(['done', 'ok', 'error', 'neutral', 'killed']);
+
+export function isCompactBoundary(event) {
+  return event?.type === 'compact_boundary' || event?.itemId?.startsWith?.('compact_boundary:') === true;
+}
 
 function isStreamRecord(record) {
   return record.status === 'running'
@@ -118,7 +123,8 @@ function freshRedactState(raw) {
 }
 
 export class EventBus {
-  constructor(dbClient) {
+  constructor(dbClient, { onHoldReleased } = {}) {
+    this.onHoldReleased = onHoldReleased;
     this.db = dbClient;
     this.runSeq = new Map();
     this.runItems = new Map();
@@ -189,7 +195,10 @@ export class EventBus {
     return next;
   }
 
-  emit(runId, { itemId, type, status = '', payload = {} }) {
+  emit(runId, event) {
+    if (isReservedSystemEvent(event) || isReservedSystemEvent(event.itemId))
+      throw Object.assign(new Error('Reserved verification event'), { code: 'reserved-verification-event' });
+    const { itemId, type, status = '', payload = {} } = event;
     const key = `${runId}::${itemId}`;
     const rawExceedsDepth = exceedsEventObjectDepth(payload);
     const redactedPayload = rawExceedsDepth ? null : this._redactPayload(key, status, payload);
@@ -251,7 +260,7 @@ export class EventBus {
     }
     if (TERMINAL_ITEM_STATUSES.has(status)) this.redactStates.delete(key);
 
-    this._broadcast({ kind: 'event', event: record });
+    if (!isCompactBoundary(record)) this._broadcast({ kind: 'event', event: record });
     return record;
   }
 
@@ -566,6 +575,7 @@ export class EventBus {
     const id = String(runId || '').trim();
     if (!id) return;
     this.deferredRuns.delete(id);
+    this.onHoldReleased?.(id);
     this.holdRevision += 1;
     for (const wait of this.waits.values()) wait.initialHolds.delete(id);
     this._checkWaits();
@@ -589,7 +599,17 @@ export class EventBus {
     }
   }
 
-  waitForRuns({ waitId, runIds, mode = 'all', waitMs = 30_000, initialStates = new Map(), initialHolds = new Set(), isCancelled = null }) {
+  activeBlockingWaitCount() {
+    let count = 0;
+    for (const wait of this.waits.values()) if (!wait.observerOnly) count++;
+    return count;
+  }
+
+  cancelObserverWaits() {
+    for (const wait of this.waits.values()) if (wait.observerOnly) this.cancelWait(wait.waitId);
+  }
+
+  waitForRuns({ waitId, runIds, observerOnly = false, mode = 'all', waitMs = 30_000, timeoutMs = waitMs, initialStates = new Map(), initialHolds = new Set(), isCancelled = null }) {
     if (isCancelled?.()) {
       return Promise.resolve({ reason: 'cancelled' });
     }
@@ -599,17 +619,19 @@ export class EventBus {
     if (this._isWaitSatisfied({ runIds, mode, initialHolds }, lookup)) {
       return Promise.resolve({ reason: 'settled' });
     }
-    if (waitMs <= 0) {
+    const infinite = timeoutMs === null || timeoutMs === Infinity;
+    if (!infinite && timeoutMs <= 0) {
       return Promise.resolve({ reason: 'timeout' });
     }
     return new Promise(resolveWait => {
-      const timer = setTimeout(() => {
+      const timer = infinite ? null : setTimeout(() => {
         this.waits.delete(waitId);
         resolveWait({ reason: 'timeout' });
-      }, waitMs);
-      if (typeof timer.unref === 'function') timer.unref();
+      }, timeoutMs);
+      timer?.unref?.();
       this.waits.set(waitId, {
         waitId,
+        observerOnly,
         runIds,
         mode,
         initialHolds,

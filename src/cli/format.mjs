@@ -6,8 +6,8 @@ export function shouldUseColor({
   isTTY = Boolean(process.stdout?.isTTY),
   color
 } = {}) {
-  if (typeof color === 'boolean') return color;
-  if (env && Object.prototype.hasOwnProperty.call(env, 'NO_COLOR') && String(env.NO_COLOR) !== '') {
+  if (!isTTY || color === false) return false;
+  if (env && Object.prototype.hasOwnProperty.call(env, 'NO_COLOR')) {
     return false;
   }
   return Boolean(isTTY);
@@ -42,7 +42,7 @@ function statusBadge(status, p) {
     case 'healthy':
       return p.green('[OK]');
     case 'unsupported':
-    case 'unsupported-platform': return p.yellow('[平台受限]');
+    case 'unsupported-platform': return p.yellow('[UNSUPPORTED]');
     case 'sleeping':
     case 'warn':
       return p.yellow(`[${String(status).toUpperCase()}]`);
@@ -134,6 +134,8 @@ export function formatInstallResult(result = {}, opts = {}) {
     }
   }
 
+  if ((clients.includes('claude') || result.detectedClients?.length) && !result.configs?.claudeHook?.registered)
+    lines.push('  可选任务通知  tensa hook install --claude');
   const warnings = Array.isArray(result.warnings) ? result.warnings : [];
   if (warnings.length) {
     lines.push('');
@@ -175,9 +177,13 @@ export function formatDoctorResult(report = {}, opts = {}) {
   const p = createPalette(opts);
   const lines = [];
 
-  lines.push(p.bold('Tensa 诊断报告'), ...pathLines(report));
+  const home = opts.home || opts.env?.HOME || process.env.HOME;
+  const short = value => home && typeof value === 'string' ? value.replaceAll(home + '/', '~/') : value;
+  lines.push(p.bold('Tensa 诊断报告'));
+  if (report.source) lines.push(`  安装模式  ${report.source}  ${short(report.registrationRoot || '')}`);
+  lines.push(...pathLines(report).map(short));
   lines.push(`  平台: ${report.platform ?? process.platform} (${report.platformSupported === false ? p.yellow('受限/非 macOS') : p.green('支持')})`);
-  if (report.version) lines.push(`  Node: ${report.version}${report.node ? `（${report.node}）` : ''}`);
+  if (report.version) lines.push(`  Node: ${report.version}${report.node ? `（${short(report.node)}）` : ''}`);
 
   if (report.platformSupported === false) {
     if (report.message) lines.push(`  说明: ${p.yellow(report.message)}`);
@@ -194,11 +200,31 @@ export function formatDoctorResult(report = {}, opts = {}) {
     lines.push(`  服务状态: ${statusBadge(serviceState.status, p)} ${serviceState.detail || serviceState.status}`);
   }
 
-  if (report.runtime && !report.runtime.unreachable) {
-    lines.push(
-      `  运行时: v${report.runtime.pluginVersion ?? '-'} build=${report.runtime.buildId ?? '-'} epoch=${report.runtime.ownerEpoch ?? '-'}`
-    );
+  const rt = report.runtime;
+  const ready = v => v === true ? '[OK]' : v === false ? '[OFF]' : '[UNKNOWN]';
+  const runtime = rt?.unreachable ? p.red('[UNREACHABLE]') :
+    rt ? `v${rt.pluginVersion ?? '-'} build=${rt.buildId ?? '-'} epoch=${rt.ownerEpoch ?? '-'}` : '[IDLE]';
+  lines.push('  运行时  ' + runtime,
+    '    ' + ['sidecar','nativePanel','nativeWake'].map(k => k + ' ' + ready(rt?.[k])).join('  '));
+
+  lines.push('', p.bold('环境与客户端'));
+  const tools = ['claude','codex','agy'];
+  for (const tool of tools) lines.push(`  ${tool}  ${short(report.paths?.[tool]) || '未检测到'}`);
+  for (const [name, path] of Object.entries(report.paths || {})) {
+    if (path && !tools.includes(name)) lines.push(`  ${name}  ${short(path)}`);
   }
+  for (const name of ['claude','codex','claude-desktop','antigravity','claudeHook']) {
+    const info = report.configs?.[name];
+    const status = info?.corrupted ? '[INVALID]' : info?.ownership === 'conflict' ? '[CONFLICT]' :
+      info?.registered ? '[OK] 已接入' : '[OFF] 未接入';
+    lines.push(`  ${name}  ${status}${info?.ownership ? ' ' + info.ownership : ''}${info?.stopHook ? ' Stop' : ''}`);
+  }
+
+  const host = report.macAgentHost, helper = report.nativeHelper;
+  lines.push('', p.bold('Gemini 宿主与驱动'),
+    `  macAgentHost  mode=${host?.hostMode ?? host?.mode ?? '-'} endpoint=${host?.endpoint ?? '-'} bridge=${host?.bridge ?? ready(host?.deployed)} probe=${host?.probe?.status ?? host?.probe ?? '-'}`,
+    `  nativeHelper  ${ready(helper?.ok)} ${helper?.reason || ''}`);
+  if (host?.bridgePath) lines.push('  ' + short(host.bridgePath));
 
   const checks = Array.isArray(report.checks) ? report.checks : [];
   if (checks.length) {
@@ -215,10 +241,15 @@ export function formatDoctorResult(report = {}, opts = {}) {
   if (report.geminiVersion) lines.push(`  ${report.geminiVersion}`);
 
   const problems = Array.isArray(report.problems) ? report.problems : [];
-  if (problems.length) {
+  const failed = checks.filter(c => c.required && c.status === 'fail');
+  if (problems.length || failed.length) {
     lines.push('');
-    lines.push(p.red(p.bold(`阻塞问题 (${problems.length}):`)));
-    for (const prob of problems) lines.push(`  - ${p.red(prob)}`);
+    lines.push(p.red(p.bold(`阻塞问题 (${problems.length + failed.length}):`)));
+    for (const prob of problems) lines.push(`  - ${p.red(short(prob))}`);
+    for (const check of failed) lines.push('  - ' + check.id);
+    const fix = failed.some(c => ['L1','L2'].includes(c.layer)) ? 'sh install.sh' :
+      !report.installed ? 'tensa install --auto' : 'tensa upgrade';
+    if (failed.length || !problems.some(s => /tensa |请检查/.test(s))) lines.push('  建议执行 ' + fix);
   }
 
   const warnings = Array.isArray(report.warnings) ? report.warnings : [];
@@ -234,7 +265,7 @@ export function formatDoctorResult(report = {}, opts = {}) {
   }
 
   lines.push(...formatAccessibilityWarningBlock(report.accessibilityWarning, p));
-  return lines.join('\n');
+  return lines.map(short).join('\n');
 }
 
 export function formatStatusResult(status = {}, opts = {}) {
@@ -265,9 +296,9 @@ export function formatStatusResult(status = {}, opts = {}) {
   const health = status.health ?? status.serviceState?.health;
   if (health) {
     const readiness = health.readiness || {};
-    lines.push(
-      `  健康检查: sidecar=${readiness.sidecar === true ? 'ok' : 'off'}, nativePanel=${readiness.nativePanel === true ? 'ok' : 'off'}, nativeWake=${readiness.nativeWake === true ? 'ok' : 'off'}`
-    );
+    const ready = value => value === true ? 'ok' : value === false ? 'off' : '未知';
+    lines.push('  健康检查: ' + ['sidecar', 'nativePanel', 'nativeWake']
+      .map(key => key + '=' + ready(readiness[key])).join(', '));
   }
   return lines.join('\n');
 }
@@ -437,7 +468,10 @@ export function formatHelp(opts = {}) {
     '  tensa <command> [options]',
     '',
     p.bold('子命令:'),
-    `  ${p.cyan('install')}       [--claude] [--codex] [--claude-desktop] [--gemini-host] [--service-only] [--dry-run] [--json]`,
+    `  ${p.cyan('install')}       [--auto | --claude --codex --claude-desktop --antigravity | --service-only] [--gemini-host | --no-gemini-host]`,
+    '                [--claude-hook | --no-claude-hook] [--claude-stop-hook] [--force] [--dry-run] [--json] [--debug]',
+    `  ${p.cyan('wait')}          <runId...> [--watch] [--mode all|any] [--timeout ms] [--json]`,
+    `  ${p.cyan('hook')}          <install|status|uninstall> --claude [--stop-hook] [--dry-run] [--json]`,
     `  ${p.cyan('update-check')}  [--force] [--json]`,
     `  ${p.cyan('upgrade')}       [--force] [--version <ver|latest>] [--from <tarball>] [--sha256 <hex>] [--gemini-host] [--dry-run] [--json]`,
     `                ${p.dim('(无参时原地重注册当前目录；加 --version latest 在线拉取最新版)')}`,

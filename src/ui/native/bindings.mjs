@@ -1,3 +1,5 @@
+import { fitMenu } from '../shared/fit-menu.mjs';
+
 /**
  * Fault-tolerant Antigravity Native UI Bindings Resolver (zero collision with agy-powertools).
  * Discovers Antigravity's own React UI primitives (Button, Switch, Icon,
@@ -450,9 +452,18 @@ export function createUiKit(bindings) {
     ariaLabel = ''
   }) {
     const isContainerAnchored = anchored === 'container';
-    const useLocal = Boolean(local || isContainerAnchored || !hasPopover);
+    const isTriggerAnchored = anchored === 'trigger';
+    const useLocal = Boolean(local || isTriggerAnchored || isContainerAnchored || !hasPopover);
     const wrapRef = R.useRef(null);
     const triggerRef = R.useRef(null);
+    const menuRef = R.useRef(null);
+    (R.useLayoutEffect || R.useEffect)(() => {
+      if (!open || !isTriggerAnchored) return;
+      const menu = menuRef.current;
+      const stopFit = fitMenu(menu, triggerRef.current, true);
+      (menu?.querySelector?.('[aria-current="true"]:enabled') || menu)?.focus?.({ preventScroll: true });
+      return stopFit;
+    }, [open, isTriggerAnchored]);
     R.useEffect(() => {
       if (!useLocal || !open) return undefined;
       const onPointerDown = e => {
@@ -469,13 +480,15 @@ export function createUiKit(bindings) {
           const host = wrapRef.current;
           const hadFocus = Boolean(host && document.activeElement && host.contains(document.activeElement));
           onOpenChange?.(false);
-          if (hadFocus) setTimeout(() => { triggerRef.current?.focus?.(); }, 0);
+          if (hadFocus) triggerRef.current?.focus?.({ preventScroll: true });
         }
       };
       document.addEventListener('pointerdown', onPointerDown, true);
+      document.addEventListener('click', onPointerDown, true);
       document.addEventListener('keydown', onKeyDown);
       return () => {
         document.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('click', onPointerDown, true);
         document.removeEventListener('keydown', onKeyDown);
       };
     }, [useLocal, open, onOpenChange]);
@@ -510,7 +523,9 @@ export function createUiKit(bindings) {
         }
       }),
       open && h('div', {
-        className: `asub-popover ${isContainerAnchored ? 'asub-composer-popover' : 'asub-popover-fb'} ${contentClassName}`.trim(),
+        ref: menuRef,
+        tabIndex: isTriggerAnchored ? -1 : undefined,
+        className: `asub-popover ${isContainerAnchored || isTriggerAnchored ? 'asub-composer-popover' : 'asub-popover-fb'} ${contentClassName}`.trim(),
         style: contentStyle,
         role: 'dialog',
         'aria-label': ariaLabel || undefined

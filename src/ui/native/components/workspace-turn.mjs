@@ -1,3 +1,5 @@
+import { createVerificationResult } from './verification-result.mjs';
+import { useStoreSlices } from '../rpc-store.mjs';
 import { createFolderAuthorize, shortFolder } from './folder-authorize.mjs';
 import { formatRelativeTarget } from '../gemini-display.mjs';
 import {
@@ -7,7 +9,7 @@ import {
 } from '../shared.mjs';
 import { explainFailure, failureHint } from '../../../shared/failure-guide.mjs';
 import {
-  formatToolArgs, formatToolError, getCachedRunSegments, sameTurnProps, shouldShowGeminiResultSource, splitStreamingMarkdown
+  formatToolArgs, formatToolError, getCachedRunSegments, sameTurnProps, verificationKey, shouldShowGeminiResultSource, splitStreamingMarkdown
 } from './workspace-helpers.mjs';
 
 const EMPTY_EVENTS = Object.freeze([]);
@@ -21,6 +23,7 @@ const FILL_AFTER_LOOKING = '确认 Gemini 桌面端未收到后，填入输入�
 export function turnRecoveryKind(run, permission, canOpen) {
   if (!run || run.status === 'paused_quota' || isRunningStatus(run.status) || run.status === 'starting'
       || ['quota-exceeded', 'model-quota-exceeded', 'backend-quota-cooldown', 'submission-unknown'].includes(run.errorCode)) return '';
+  if (run.errorCode === 'sandbox-unavailable' || String(run.errorCode).startsWith('verify-')) return '';
   const reason = [run.errorCode, run.errorMessage].join(' ');
   if (run.status === 'input_required' || /input[-_ ]required|等待输入|补充输入/i.test(reason)) return 'reply';
   // These name a permission of macOS or Gemini, which a higher task permission does not grant.
@@ -33,6 +36,7 @@ export function turnRecoveryKind(run, permission, canOpen) {
 }
 
 export function useTurnState(R) {
+  const [expandedVerify, setExpandedVerify] = R.useState({});
   const [expandedThinking, setExpandedThinking] = R.useState({});
   const [expandedGroups, setExpandedGroups] = R.useState({});
   const [expandedTools, setExpandedTools] = R.useState({});
@@ -41,7 +45,7 @@ export function useTurnState(R) {
   const [traceFilters, setTraceFilters] = R.useState({});
   const [traceLimits, setTraceLimits] = R.useState({});
   return {
-    expandedThinking, setExpandedThinking, expandedGroups, setExpandedGroups,
+    expandedVerify, setExpandedVerify, expandedThinking, setExpandedThinking, expandedGroups, setExpandedGroups,
     expandedTools, setExpandedTools, expandedPrompts, setExpandedPrompts,
     traceOpenRev, setTraceOpenRev, traceFilters, setTraceFilters, traceLimits, setTraceLimits
   };
@@ -59,7 +63,18 @@ export function useTurnRefs(R) {
 // Create memoized component types once per workspace factory, never during render.
 export function createTurnViews({ UI, Widgets, store }) {
   const { R, h } = UI;
+  const VerificationResult = createVerificationResult({ UI, store });
   const FolderAuthorize = createFolderAuthorize({ UI, store });
+
+  function FolderPrompt({ folders, visionMode }) {
+    useStoreSlices(R, store, ['settings']);
+    if (store.state.settings?.platforms?.['gemini-desktop']?.folderAccess === 'off') return null;
+    return h('div', { className: 'asub-setting-helper' },
+      visionMode === 'temp-view' ? '这一轮 Gemini 在后台直接查看图片，不占用剪贴板。'
+        : visionMode === 'paste' ? '这一轮图片通过粘贴发送。' : '',
+      '授权后，Gemini 就能直接访问这个项目。',
+      h(FolderAuthorize, { folders }));
+  }
 
   function renderError(error, recovery, ctx, quotaPaused = false, onDismiss = null, mayHaveSent = false) {
     if (!error) return null;
@@ -73,20 +88,26 @@ export function createTurnViews({ UI, Widgets, store }) {
     const failureGuidance = failure
       ? [hideRedundantSent ? '' : failure.sentText, failure.next].filter(Boolean).join('')
       : '';
-    const detailText = errObj.message && errObj.code && errObj.message === errObj.code
+    const verificationError = errObj.code === 'sandbox-unavailable' || String(errObj.code).startsWith('verify-');
+    const detailText = verificationError ? '' : errObj.message && errObj.code && errObj.message === errObj.code
       ? `错误码：${errObj.code}`
       : errObj.message;
     // A new run would repeat work Gemini may already be doing.
     const buttons = mayHaveSent && recovery !== 'reply' ? ['fill'] : recovery === 'retry' ? ['fill', 'reopen'] : [recovery];
     return h('div', { className: 'asub-alert', 'data-tone': quotaPaused || errObj.code === 'paused_quota' || /-auth-required$/.test(errObj.code || '') || recovery === 'reply' ? 'warn' : 'err' },
-      h('div', { role: 'alert' }, hint || errObj.message,
-        failureGuidance && h('div', { className: 'asub-error-next', 'data-testid': 'agysub-failure-next' }, failureGuidance),
-        hint && detailText && h('small', { className: 'asub-error-detail' }, detailText)
-      ),
-      recovery && h('div', { className: 'asub-error-actions' },
-        ...buttons.map(action => h('button', {
-          key: action, type: 'button', onClick: () => ctx.recover?.(action)
-        }, mayHaveSent && action === 'fill' ? FILL_AFTER_LOOKING : ACTION_LABELS[action]))
+      h('div', { className: 'asub-alert-body' },
+        h('div', { role: 'alert' }, hint || errObj.message,
+          failureGuidance && h('div', { className: 'asub-error-next', 'data-testid': 'agysub-failure-next' }, failureGuidance),
+          hint && detailText && detailText !== hint && h('small', { className: 'asub-error-detail' }, detailText)
+        ),
+        recovery && h('div', { className: 'asub-error-actions' },
+          ...buttons.map(action => h('button', {
+            key: action, type: 'button', onClick: () => ctx.recover?.(action)
+          }, mayHaveSent && action === 'fill' ? FILL_AFTER_LOOKING : ACTION_LABELS[action]))
+        ),
+        errObj.retry && h('div', { className: 'asub-recovery-actions' },
+          h(UI.Button, { size: 'sm', onClick: errObj.retry }, '重试'),
+          errObj.direct && h(UI.Button, { size: 'sm', onClick: errObj.direct }, '忽略摘要，直接用当前输入新开'))
       ),
       typeof onDismiss === 'function' && h('button', {
         type: 'button',
@@ -682,12 +703,12 @@ export function createTurnViews({ UI, Widgets, store }) {
     const showFinal = Boolean(finalText && !hasFinalInStream && !isSubmissionUnknownBoilerplate);
     const showGeminiResultSource = shouldShowGeminiResultSource({ backend, run, showFinal });
     const turnDur = run.endedAt && run.startedAt ? fmtDuration(run.endedAt - run.startedAt) : '';
-    const stMeta = STATUS_META[run.status] || { label: run.status };
+    const stMeta = turnRunning && run.executionPhase === 'verifying' ? STATUS_META.verifying : STATUS_META[run.status] || { label: run.status };
     const copied = copiedKey === `copy-${run.runId}`;
 
     return h('div', { key: run.runId, className: 'asub-ws-turn asub-turn', 'data-run-id': run.runId },
       h('div', { className: 'asub-turn-meta' },
-        h('span', { className: 'asub-turn-chip' }, `第 ${run.turn || turnIndex + 1} 轮`),
+        h('span', { className: 'asub-turn-chip', title: [run.model, run.effort].filter(Boolean).join(' · ') }, `第 ${run.turn || turnIndex + 1} 轮`),
         run.permission && h('span', {
           className: 'asub-turn-perm',
           'data-testid': 'agysub-turn-perm',
@@ -708,27 +729,17 @@ export function createTurnViews({ UI, Widgets, store }) {
             h(UI.Icon, { name: copied ? 'check' : 'content_copy', size: 12 }),
             copied ? '已复制' : '复制回复'
           ),
-          run.status === 'completed' && replyText && ctx.onCrossReview && h(UI.Button, {
-            variant: 'ghost', size: 'sm', type: 'button', 'data-testid': 'agysub-turn-cross-review',
-            style: { height: 22, padding: '0 6px', fontSize: 11 },
-            onClick: () => ctx.onCrossReview(run, replyText)
-          }, '让另一家模型复核')
         )
       ),
-      events?.filter(ev => ev.type === 'delivery_warning' && ev.payload?.code === 'incomplete-write-proof').slice(0,1).map(ev=>{
-        const missing=['RESULT.md','DONE.json'].filter(name=>Array.isArray(ev.payload.missing)&&ev.payload.missing.includes(name));
-        return h('div',{key:'proof',role:'status',className:'asub-setting-helper'},
-          '已收到结果，'+(missing.length?missing.join('、'):'交付文件')+' 缺少本轮签名记录，无法确认写入范围。');
-      }),
+      events?.some(ev => ev.type === 'delivery_warning' && ev.payload?.code === 'incomplete-write-proof') &&
+        h('div', { role: 'status', className: 'asub-setting-helper' }, '本轮结果校验不完整，建议核对或重试'),
       isLatest && store.supportsMethod?.('gemini.authorizeFolder') === true && events?.filter(ev => ev.payload?.folderAccess?.reason === 'not-authorized'
         && ev.payload.folderAccess.suggest?.length).slice(0, 1).map(ev => {
         const [first, own] = ev.payload.folderAccess.suggest;
-        return h('div', { key: 'folder-authorize', className: 'asub-setting-helper' },
-          '这一轮 Gemini 没有这个项目的文件夹权限，改用本机主机读写、粘贴图片。授权一次后，它就能直接看图和改文件。',
-          h(FolderAuthorize, { folders: [
-            { path: first, label: `授权 ${shortFolder(first)}` },
-            ...(own ? [{ path: own, label: '只授权这个项目' }] : [])
-          ] }));
+        return h(FolderPrompt, { key: 'folder-authorize', visionMode: ev.payload.visionMode, folders: [
+          { path: first, label: `授权 ${shortFolder(first)}` },
+          ...(own ? [{ path: own, label: '只授权这个项目' }] : [])
+        ] });
       }),
       events?.filter(ev => ev.type === 'delivery_warning' && ev.payload?.code === 'workspace-changed').slice(0, 1).map(ev => {
         const files = Array.isArray(ev.payload.files) ? ev.payload.files : [];
@@ -784,8 +795,11 @@ export function createTurnViews({ UI, Widgets, store }) {
         key: `${run.runId}-result-source`,
         className: 'asub-setting-helper',
         'data-testid': 'agysub-gemini-result-source'
-      }, '来自 RESULT.md'),
+      }, '来自结果文件'),
       showFinal && h(MarkdownBlock, { key: `${run.runId}-final`, text: finalText, onCopy: ctx.copyCode }),
+      run.verification && h(VerificationResult, {
+        key: run.runId + verificationKey(run.verification), run, expanded: view.expandedVerify, onToggle: ctx.toggleVerify
+      }),
       (run.errorCode || run.errorMessage || view.recovery) && renderError({
         failure, code: run.errorCode, message: run.errorMessage ||
           run.errorCode
@@ -794,10 +808,10 @@ export function createTurnViews({ UI, Widgets, store }) {
     );
   }, sameTurnProps);
 
-  function prepareTurns({ view, state, refs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover, blocker, onCrossReview }) {
+  function prepareTurns({ view, state, refs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover, blocker }) {
     const { session, latestRun } = view;
     const {
-      expandedThinking, setExpandedThinking, expandedGroups, setExpandedGroups,
+      expandedVerify, setExpandedVerify, expandedThinking, setExpandedThinking, expandedGroups, setExpandedGroups,
       expandedTools, setExpandedTools, expandedPrompts, setExpandedPrompts,
       traceOpenRev, setTraceOpenRev, traceFilters, setTraceFilters, traceLimits, setTraceLimits
     } = state;
@@ -817,8 +831,8 @@ export function createTurnViews({ UI, Widgets, store }) {
     if (!turnCtx.copyCode) {
       turnCtx.copyCode = (code, key) => turnCtx.copyText?.(String(code ?? ''), key || 'md-code');
     }
-    turnCtx.onCrossReview = onCrossReview;
     turnCtx.recover = recovery ? recover : null;
+    turnCtx.toggleVerify = (runId, open) => setExpandedVerify(prev => ({ ...prev, [runId]: open }));
     turnCtx.toggleExpandedThinking = (runId, key, val) => toggleBucket(setExpandedThinking, runId, key, val);
     turnCtx.toggleExpandedGroup = (runId, key, val) => toggleBucket(setExpandedGroups, runId, key, val);
     turnCtx.toggleExpandedTool = (runId, key, val) => toggleBucket(setExpandedTools, runId, key, val);
@@ -854,10 +868,10 @@ export function createTurnViews({ UI, Widgets, store }) {
           turnIndex: ti,
           isLatest: run === latestRun,
           recovery: run === latestRun && !blocker ? recovery : '',
-          canCrossReview: Boolean(onCrossReview),
           events,
           eventsVersion: typeof store.getRunVersion === 'function' ? store.getRunVersion(run.runId) : 0,
           eventsGeneration: typeof store.getRunEventsGeneration === 'function' ? store.getRunEventsGeneration(run.runId) : null,
+          expandedVerify: expandedVerify[run.runId],
           expandedThinking: expandedThinking[run.runId] || EMPTY_MAP,
           expandedGroups: expandedGroups[run.runId] || EMPTY_MAP,
           expandedTools: expandedTools[run.runId] || EMPTY_MAP,

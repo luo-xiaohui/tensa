@@ -199,3 +199,33 @@ test('K1-B: buildSanitizedChildEnv strips host vars while keeping CLI essentials
   const withoutOverride = buildSanitizedChildEnv({}, baseEnv);
   assert.equal(Object.hasOwn(withoutOverride, 'NODE_OPTIONS'), false);
 });
+
+test('token headers with different prefixes are covered as text and structured fields', () => {
+  for (const name of ['X-Sidecar-Token','X-Auth-Token','X-Session-Token','X-Custom-Session-Token']) {
+    for (const value of ['credential_123','"credential_123"',"'credential_123'"]) {
+      assert.doesNotMatch(redactText(name+': '+value),/credential_123/);
+    }
+    assert.doesNotMatch(JSON.stringify(redactObject({[name]:'credential_123'})),/credential_123/);
+  }
+});
+
+test('short and multi-part token headers are masked without consuming signed URL suffixes', () => {
+  for (const [name,value] of [['X-Sidecar-Token','abc'],['X-Sidecar-Token','1234'],
+    ['X-Auth-Token','Bearer abcdef123'],['X-Auth-Token','Basic dTpw']]) {
+    assert.equal(redactText(name+': '+value),name+': <redacted>');
+    for (const q of ["'",'"']) {
+      const prefix = q+name+q+': '+q;
+      assert.equal(redactText(prefix+value+q),prefix+'<redacted>'+q);
+    }
+  }
+  assert.equal(redactText('X-Auth-Token: Bearer "abc"'),'X-Auth-Token: "<redacted>"');
+  assert.equal(redactText('X-Sidecar-Token: a\'SECRET'),'X-Sidecar-Token: <redacted>');
+  assert.equal(redactText(JSON.stringify({'X-Auth-Token':'aa"secret'})),'{"X-Auth-Token":"<redacted>"}');
+  const doubleEscaped = JSON.stringify(JSON.stringify({'X-Sidecar-Token':'a"SECRET'}));
+  assert.doesNotMatch(redactText(doubleEscaped),/SECRET/);
+  assert.equal(redactText(doubleEscaped),JSON.stringify(JSON.stringify({'X-Sidecar-Token':'<redacted>'})));
+  const tripleEscaped = JSON.stringify(doubleEscaped);
+  assert.doesNotMatch(redactText(tripleEscaped),/SECRET/);
+  const url = 'https://example.com/a?b=1&X-Amz-Security-Token=SECRET&keep=ok#part';
+  assert.equal(redactText(url),url.replace('SECRET','<redacted>'));
+});

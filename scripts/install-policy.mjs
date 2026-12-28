@@ -10,6 +10,7 @@ export const UNSUPPORTED_PLATFORM_MESSAGE =
   '安装与服务管理仅支持 macOS。当前平台支持脚本构建、跨平台测试、诊断、状态查询和更新检查。';
 
 const MACOS_ONLY_ACTIONS = new Set([
+  '--hook-install', '--hook-status', '--hook-uninstall',
   '--install',
   '--upgrade',
   '--rollback',
@@ -379,10 +380,11 @@ export function detectClientCandidates({ paths = {}, configs = {} } = {}) {
   if (paths.codex || paths.Codex || configs.codex?.exists) detectedClients.push('codex');
   if (paths.Claude || configs['claude-desktop']?.exists) detectedClients.push('claude-desktop');
 
+  if (paths.Antigravity || configs.antigravity?.registered) detectedClients.push('antigravity');
   const candidates = [...detectedClients];
   if (paths.Gemini) candidates.push('gemini-host');
 
-  const recommendedCommands = [];
+  const recommendedCommands = ['tensa install --auto'];
   if (detectedClients.length > 0) {
     recommendedCommands.push(
       `tensa install ${detectedClients.map(c => `--${c}`).join(' ')}`

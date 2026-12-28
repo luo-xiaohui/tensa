@@ -231,6 +231,7 @@ test('deep probe coalesces, caches for 15s, refreshes and reports independent la
   const backend = createGeminiDesktopBackend({
     paths: getDataPaths(root), driver: fakeCua([]), nativeDriver: { isNativeAvailable: () => true },
     adminClient: { async health() { admin++; return { ok: true }; } },
+    isScreenLocked: async () => false,
     probeServices: {
       desktopVersion: async () => '1.23', cuaInstalled: () => true, guardOptions,
       probeCuaDaemon: async () => ({ windows: [] }),
@@ -255,7 +256,7 @@ test('deep probe coalesces, caches for 15s, refreshes and reports independent la
   assert.ok(result.checks.launcher.ok && result.checks.aiTz.ok && result.checks.accessibility.ok && result.checks.cuaDaemon.ok);
   assert.match(result.warnings.join(' '), /198\.18\./);
   assert.equal(buildGeminiDiagnostics({ probe: result }).chips[1].label, '驱动 auto → 混合（Native 优先 + CUA 可选辅助）');
-  assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，CUA 可选辅助）');
+  assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，可选屏幕辅助模式）');
   t.mock.timers.tick(14_999);
   assert.equal((await backend.probe()).probedAt, result.probedAt);
   assert.deepEqual([admin, probes, tun], [1, 1, 1]);
@@ -396,7 +397,7 @@ for (const kind of ['draft', 'selection', 'title', 'chip']) {
 test('an installed app with unreadable version and an AX timeout still allows CUA', async t => {
   const root = temporary(t);
   const backend = createGeminiDesktopBackend({
-    paths: getDataPaths(root), driver: fakeCua([]),
+    paths: getDataPaths(root), driver: fakeCua([]), isScreenLocked: async () => false,
     adminClient: { async health() { return { ok: true }; } },
     probeServices: {
       desktopVersion: async () => '', appInstalled: () => true, cuaInstalled: () => true,

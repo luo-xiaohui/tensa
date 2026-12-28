@@ -359,7 +359,7 @@ test('G-U1: Workspace permission popover renders interactive buttons & passes pe
     const Widgets = createSharedWidgets(UI);
     const adapter = createHostAdapter({ React: harness.R });
     const session = {
-      sessionId: 'sess_claude_1',
+      sessionId: 'sess_claude_1', backendSessionId: 'native',
       title: 'Claude Task',
       backend: 'claude',
       status: 'completed',
@@ -611,10 +611,11 @@ test('G-U3: Thinking block lazy-mounts before first open, stays mounted on close
 // G-U4: Context Popover Cache Hit Rate & TTL Diagnostics
 // ============================================================================
 test('G-U4: computeCacheDiagnostics computes hit rates, drop hint, TTL, and window source labels without NaN', () => {
-  assert.equal(formatWindowSourceLabel('measured'), '实测');
-  assert.equal(formatWindowSourceLabel('config'), '配置阈值');
-  assert.equal(formatWindowSourceLabel('family'), '家族估算');
-  assert.equal(formatWindowSourceLabel(''), '家族估算');
+  assert.equal(formatWindowSourceLabel('observed'), '实测上报');
+  assert.equal(formatWindowSourceLabel('persisted'), '历史记录');
+  assert.equal(formatWindowSourceLabel('family-table'), '模型规格表');
+  assert.equal(formatWindowSourceLabel('fallback'), '默认估算');
+  assert.equal(formatWindowSourceLabel(''), '未上报');
 
   // Missing usage -> no NaN
   const empty = computeCacheDiagnostics([]);
@@ -644,14 +645,14 @@ test('G-U4: computeCacheDiagnostics computes hit rates, drop hint, TTL, and wind
         usage: { inputTokens: 8000, cacheReadTokens: 1000, cacheCreateTokens: 1000, cacheTtl: '5m' }
       }
     ],
-    { now, isRunning: false, compactSource: 'measured' }
+    { now, isRunning: false, windowSource: 'observed' }
   );
   assert.equal(Math.round(diag.latestPct), 10);
   assert.equal(Math.round(diag.dropPctPoints), 80);
   assert.ok(diag.dropHint.length > 0, 'should warn on >50pp cache drop');
   assert.equal(diag.ttlStatus, 'warm');
   assert.match(diag.ttlLabel, /约剩/);
-  assert.equal(diag.windowSourceLabel, '实测');
+  assert.equal(diag.windowSourceLabel, '实测上报');
 
   // Expired TTL (> 5m)
   const expired = computeCacheDiagnostics(
@@ -874,7 +875,7 @@ test('G-U8: getBindingSummary, clampIntDraft, daemon strip, advanced options, �
           platforms: {
             claude: { enabled: true, model: 'claude-sonnet-4-6', permission: 'workspace-exec', cacheTtl: '5m', autoCompactWindow: 0, strictSeatbelt: false },
             codex: { enabled: true, model: 'gpt-5.4', permission: 'workspace-exec', serviceTier: '' },
-            'gemini-desktop': { enabled: true, model: 'gemini-3-flash', permission: 'workspace-exec', maxConcurrent: 2 }
+            'gemini-desktop': { enabled: true, folderAccess: 'workspace', model: 'gemini-3-flash', permission: 'workspace-exec', maxConcurrent: 2 }
           }
         },
         probes: { claude: { ok: true }, codex: { ok: true }, 'gemini-desktop': { ok: true } },

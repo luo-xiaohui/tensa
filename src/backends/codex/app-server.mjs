@@ -1,5 +1,8 @@
+import { asExecutableCommand } from '../base.mjs';
+import { assertImageSupport, isolationArgs, modalitiesFor } from './config.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createStdioRpc, rpcError } from '../../shared/stdio-rpc.mjs';
@@ -11,6 +14,45 @@ import { statusPhaseForRunStatus } from '../../shared/status-phase.mjs';
 import { CODEX_ACCOUNT_SYNC } from '../../shared/constants.mjs';
 import { rateLimitsSignature } from '../../core/quota-guard.mjs';
 import { appServerEvents, codexFailure } from './app-server-events.mjs';
+
+import { groupThread, restoreThread, scheduleGrouping } from './history.mjs';
+
+export function groupInBackground({ codexBin, env }, work) {
+  const key = JSON.stringify([codexBin, env?.CODEX_HOME || env?.HOME]);
+  scheduleGrouping(key, () => withHistoryServer({ codexBin, env }, work, 6500));
+}
+
+export async function withHistoryServer({ codexBin, env }, work, budget = 45000) {
+  const { command, prefixArgs } = asExecutableCommand(codexBin);
+  const proc = spawn(command, [...prefixArgs, 'app-server', '--stdio', '--disable', 'plugins', ...isolationArgs()],
+    { cwd: homedir(), env, detached: true, stdio: 'pipe' });
+  proc.stderr.resume();
+  proc.stdin.on('error', () => {});
+  const rpc = createStdioRpc(proc, { onNotification() {}, onRequest: denyServerRequest });
+  const exited = new Promise(resolve => proc.once('exit', resolve));
+  const timer = setTimeout(() => rpc.fail(rpcError('rpc-timeout', '整理超时，请重试。')), budget);
+  let stopping;
+  // A timeout rejects the request, but the server may still be committing it.
+  rpc.stopAndWait = () => stopping ??= (async () => {
+    clearTimeout(timer);
+    rpc.end();
+    if (proc.pid) {
+      const dead = await terminateProcessGroup(proc.pid, { child: proc, signals: [['SIGTERM', 500], ['SIGKILL', 2000]] });
+      await exited;
+      if (!dead) while (isProcessGroupAlive(proc.pid)) await delay(100);
+    }
+    for (const pipe of proc.stdio) pipe?.destroy();
+  })();
+  try {
+    const server = await rpc.request('initialize', { clientInfo: { name: 'agy_subagents', version: '1' },
+      capabilities: { experimentalApi: false } }, 4000);
+    rpc.codexHome = server?.codexHome || env?.CODEX_HOME || env?.HOME;
+    rpc.notify('initialized');
+    return await work(rpc);
+  } finally {
+    await rpc.stopAndWait();
+  }
+}
 
 export function codexLastUsage(last) {
   const input = last?.inputTokens ?? last?.input_tokens;
@@ -104,7 +146,8 @@ export async function readCodexAccountLimits({
   if (signal?.aborted) return { ok: false, code: 'aborted' };
   let proc;
   try {
-    proc = spawnImpl(codexBin, ['app-server', '--stdio', ...args], { cwd, env, detached: true, stdio: 'pipe' });
+    const { command, prefixArgs } = asExecutableCommand(codexBin);
+    proc = spawnImpl(command, [...prefixArgs, 'app-server', '--stdio', ...args, ...isolationArgs()], { cwd, env, detached: true, stdio: 'pipe' });
   } catch (err) {
     return { ok: false, code: err?.code === 'ENOENT' ? 'codex-not-found' : 'spawn-failed' };
   }
@@ -163,6 +206,32 @@ export async function readCodexAccountLimits({
   return result;
 }
 
+// Bounded, best-effort discovery. A stale cursor or an older server must not block a turn.
+export async function readModelModalities(rpc) {
+  const result = new Map(), seen = new Set();
+  const deadline = Date.now() + 3000;
+  let cursor = null;
+  while (!seen.has(cursor) && seen.size < 32 && Date.now() < deadline) {
+    seen.add(cursor);
+    let page;
+    try {
+      page = await rpc.request('model/list', { cursor, limit: 100 }, Math.max(1, deadline - Date.now()));
+    } catch { break; }
+    if (!Array.isArray(page?.data)) break;
+    for (const entry of page.data) {
+      const modalities = modalitiesFor(entry);
+      if (!modalities) continue;
+      for (const id of [entry.model, entry.id]) {
+        if (typeof id === 'string' && id) result.set(id, modalities);
+      }
+    }
+    cursor = page.nextCursor ?? page.next_cursor;
+    if (cursor == null || cursor === '') return { modalities: result, complete: Date.now() <= deadline };
+    if (typeof cursor !== 'string') break;
+  }
+  return { modalities: result, complete: false };
+}
+
 const modes = {
   'read-only': ['read-only', 'readOnly'],
   'workspace-exec': ['workspace-write', 'workspaceWrite'],
@@ -177,7 +246,8 @@ export async function executeAppServer(ctx, options) {
   const source = isFork ? ctx.forkFromBackendSessionId : ctx.backendSessionId;
   if ((isFork || isResume) && !source) throw rpcError('missing-thread-id', 'Missing Codex thread ID');
   assertRunNotAborted(signal);
-  const proc = spawn(codexBin, ['app-server', '--stdio', ...args, '-c', 'agents.enabled=false',
+  const { command, prefixArgs } = asExecutableCommand(codexBin);
+  const proc = spawn(command, [...prefixArgs, 'app-server', '--stdio', ...args, ...isolationArgs(ctx.ephemeral), '-c', 'agents.enabled=false',
     '-c', 'sandbox_mode="' + sandbox + '"'], { cwd, env, detached: true, stdio: 'pipe' });
   const exit = new Promise(resolve => proc.once('close', () => resolve(true)));
   const stderrTail = Buffer.alloc(8192);
@@ -332,13 +402,15 @@ export async function executeAppServer(ctx, options) {
     } catch (err) { return classifySteerError(err); }
     finally { receipt.settled.resolve(); receipts.delete(commandId); }
   }
-  let result, transportError;
+  const history = ctx.settings?.platforms?.codex;
+  let result, transportError, ownedThread, restored = false;
+
   let initializeTimedOut = false;
   try {
     ctx.registerAbortHandler?.(cancellation.abort);
     if (proc.pid) await ctx.onProcessLaunched?.({ pid: proc.pid, pgid: proc.pid });
     assertRunNotAborted(signal);
-    await rpc.request('initialize', { clientInfo: { name: 'agy_subagents', version: '1' },
+    const server = await rpc.request('initialize', { clientInfo: { name: 'agy_subagents', version: '1' },
       capabilities: { experimentalApi: false } }, 30_000).catch(err => {
         initializeTimedOut = err?.code === 'rpc-timeout';
         throw err;
@@ -346,13 +418,29 @@ export async function executeAppServer(ctx, options) {
     rpc.notify('initialized');
     const config = await rpc.request('config/read', { cwd, includeLayers: false }, 30000);
     if (config?.config?.web_search !== webSearch) throw rpcError('policy-mismatch', 'Codex web_search policy mismatch');
+    events.setCompactLimit(config.config.model_auto_compact_token_limit);
+    // Older servers may only report the web search policy and lack model discovery.
+    const cfg = config.config;
+    const canProbe = cfg.features != null || cfg.notify != null || server?.codexHome != null
+      || /\d+\.\d+\.\d+/.test(server?.userAgent ?? '');
+    const modalities = canProbe ? (await readModelModalities(rpc)).modalities : new Map();
+    if (modalities.size) options.onModalities?.(modalities);
+    if (imagePaths.length) assertImageSupport(modalities.get(model) ?? options.resolveInputModalities?.(model) ?? options.inputModalities);
     const common = { cwd, approvalPolicy: 'never', ...(model && { model }),
       ...(runCfg.serviceTier && { serviceTier: runCfg.serviceTier }) };
     assertRunNotAborted(signal);
-    const thread = await rpc.request(isFork ? 'thread/fork' : isResume ? 'thread/resume' : 'thread/start', {
+    const openThread = () => rpc.request(isFork ? 'thread/fork' : isResume ? 'thread/resume' : 'thread/start', {
       ...common, sandbox, config: { web_search: webSearch },
-      ...(isFork || isResume ? { threadId: source, excludeTurns: true } : { ephemeral: !!ctx.ephemeral })
+      ...(isFork || isResume ? { threadId: source, excludeTurns: true, ...(isFork && ctx.ephemeral && { ephemeral: true }) } : { ephemeral: ctx.ephemeral === true })
     }, 30000);
+    const archived = source && options.isArchived?.(source);
+    if (archived) restored = await restoreThread(rpc, source);
+    const thread = await openThread().catch(async err => {
+      if (!source || archived || !/archiv|not found|no rollout|does not exist/i.test(err.message) ||
+          !await restoreThread(rpc, source).catch(() => false)) throw err;
+      restored = true;
+      return openThread();
+    });
     threadId = thread?.thread?.id;
     if (typeof threadId !== 'string' || !threadId || (isResume && !isFork && threadId !== source)) throw rpcError('thread-id-mismatch', 'Unexpected Codex thread ID');
     if (isFork && threadId === source) throw rpcError('fork-id-collision', 'Fork returned parent ID');
@@ -361,7 +449,9 @@ export async function executeAppServer(ctx, options) {
         (model && thread.model !== model) || !thread.cwd || realpathSync(thread.cwd) !== realpathSync(cwd)) {
       throw rpcError('policy-mismatch', 'Codex thread policy, model or working directory mismatch');
     }
-    if (!ctx.ephemeral) await ctx.onBackendSessionId?.(threadId, thread.model);
+    if (imagePaths.length && !model) assertImageSupport(modalities.get(thread.model) ?? options.resolveInputModalities?.(thread.model));
+    if (!isResume && !ctx.ephemeral) await ctx.onBackendSessionId?.(threadId, thread.model);
+    if (!ctx.ephemeral && thread.thread.originator === 'agy_subagents') ownedThread = thread.thread;
     if (isResume && !isFork) {
       await reconcileSteers(ctx, rpc, threadId).catch(() => ctx.onStatusLine?.('历史插话仍待核实。', 'warning'));
     }
@@ -385,6 +475,10 @@ export async function executeAppServer(ctx, options) {
     if (typeof turnId !== 'string' || !turnId) throw rpcError('invalid-turn', 'Missing Codex turn ID');
     for (const args of early.splice(0)) notification(...args);
     if (!stopped && !signal?.aborted) unregister = ctx.registerSteerHandler?.({ transport: 'codex-app-server', turnId, steer });
+    if (isResume && !ctx.ephemeral) await ctx.onBackendSessionId?.(threadId, thread.model);
+    if (ownedThread && (!isResume || isFork) && (history?.historyMode ?? 'section') === 'section') {
+      groupInBackground(options, server => groupThread(server, ownedThread, history, ctx.title || ctx.prompt));
+    }
     const turn = await terminal;
     if (turn instanceof Error) throw turn;
     if (turn.status === 'failed' || turn.error) result = codexFailure(turn.error || lastError, limits, isAuthFailure);
@@ -417,13 +511,21 @@ export async function executeAppServer(ctx, options) {
       result = codexFailure(lost && lastError ? lastError : transportError, limits, isAuthFailure, lost ? readStderr() : '');
     }
     for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) pipe.destroy();
-    const info = !ctx.ephemeral && threadId && readTelemetry?.(threadId);
+    if (isFork && restored) {
+      await ctx.restoreForkParent?.(() => withHistoryServer(options,
+        server => server.request('thread/archive', { threadId: source }, 4000))).catch(() => {});
+    }
+    const info = ctx.ephemeral !== true && threadId && readTelemetry?.(threadId);
     const freshRollout = !(isResume || isFork) || options.isFreshRolloutLimits?.(info) === true;
     if (!limits && info?.rate_limits && freshRollout) {
       ctx.onRateLimits?.(info.rate_limits, 'codex-rollout');
     }
     await usageStep.run(codexLastUsage(info?.last_token_usage), () => events.flush(() => info));
   }
+  if (ownedThread && history?.historyMode === 'archive' && !transportError && result.status !== 'cancel_unconfirmed') {
+    await withHistoryServer(options, rpc => rpc.request('thread/archive', { threadId }, 4000)).catch(() => {});
+  }
+  if (transportError?.code === 'invalid-images' && result.status === 'failed') throw transportError;
   if (result.status === 'completed') ctx.onStatusLine?.('已完成', 'done');
   else {
     const line = result.status === 'interrupted' ? '已中断'

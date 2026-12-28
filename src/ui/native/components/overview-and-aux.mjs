@@ -12,6 +12,7 @@
 
 import {
   BACKEND_LABEL,
+  computeContextPercentages, contextColor, fmtPct,
   formatModelLabel,
   getEffectiveStatus,
   isWaitingApproval
@@ -643,6 +644,12 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       const title = s.title || s.role || BACKEND_LABEL[s.backend] || s.sessionId;
       const modelLabel = formatModelLabel(s.backend, s.model);
       const waitingApproval = isWaitingApproval(s);
+      const needsInput = !s.archived && s.status !== 'archived'
+        && (st === 'input_required' || (running && s.latestStatusPhase === 'input_required'));
+      const needsAction = waitingApproval || needsInput;
+      const actionLabel = s.backend === 'gemini-desktop' && store.supportsMethod?.('attention.activateTarget') ? '切到 Gemini 处理' : '查看并处理';
+      const cw = s.contextWindow;
+      const { cwPct, warningPct } = computeContextPercentages(cw || {});
       const attention = ATTENTION_LABELS.get(s.latestStatusPhase) || ATTENTION_LABELS.get(st);
       const rawStatusLine = String(s.latestStatusLine || '');
       const tooltipStatusLine = st === 'interrupted' && (!rawStatusLine || /^(?:正在中止|正在停止)/.test(rawStatusLine))
@@ -681,6 +688,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         'data-active': activeAuxId === s.sessionId ? 'true' : undefined,
         'data-running': !isHostNative && running && s.latestRunId ? 'true' : undefined,
         'data-cancel-unconfirmed': cancelUnconfirmed ? 'true' : undefined,
+        'data-needs-action': needsAction ? 'true' : undefined,
         'data-waiting-approval': waitingApproval ? 'true' : undefined,
         'data-origin': isHostNative ? 'host-native' : undefined
       },
@@ -719,7 +727,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
             !cancelUnconfirmed && (st === 'paused_quota' || st === 'input_required' || st === 'auth_required') && attention
               && h('span', { className: 'asub-hist-status', 'data-tone': 'warn' }, attention),
             isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-native-badge' }, '内置'),
-            running && !cancelUnconfirmed && h(LiveIdleBadge, { session: s }),
+            running && !needsAction && h(LiveIdleBadge, { session: s }),
             waitingApproval && h('span', {
               className: 'asub-ov-approval',
               'data-tone': 'warn',
@@ -730,25 +738,27 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
               h('span', { className: 'asub-ov-approval-dot', 'aria-hidden': true }),
               '待审批'
             ),
-            (s.contextWindow?.usedPercent != null
+            (cwPct != null
               ? h(Widgets.SubagentContextRing, {
-                  pct: s.contextWindow.usedPercent,
+                  pct: cwPct,
+                  warningPct,
+                  color: contextColor(warningPct),
                   size: 13,
-                  title: `上下文 ${s.contextWindow.usedPercent}%`
+                  title: `上下文 ${fmtPct(cwPct)}`
                 })
               : (cachePct && h('span', { className: 'asub-ov-cache', title: '缓存命中率' }, `缓存 ${cachePct}`))),
-            modelLabel && h('span', {
+            !needsAction && modelLabel && h('span', {
               className: 'asub-model-pill',
               'data-backend': s.backend || undefined,
               title: `${BACKEND_LABEL[s.backend] || s.backend || ''} · ${modelLabel}`
             }, h('span', { className: 'asub-model-pill-txt' }, modelLabel))
           )
         ),
-        waitingApproval && !isHostNative && h('button', {
+        needsAction && !isHostNative && h('button', {
           type: 'button', className: 'asub-ov-approval-btn',
-          'aria-label': `前往处理 · ${title}`,
+          'aria-label': `${actionLabel} · ${title}`,
           onClick: e => handleApproval(e, s, title, st)
-        }, '前往处理'),
+        }, actionLabel),
         cancelUnconfirmed && canReleaseIsolated && h('button', {
           type: 'button',
           className: 'asub-ov-release',
@@ -837,7 +847,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           ...pills.map(p => h(actions?.openFullPage ? 'button' : 'span', {
             key: p.backend, className: 'asub-daemon-chip' + (actions?.openFullPage ? ' asub-daemon-chip-btn' : ''),
             'data-backend': p.backend, 'data-tone': p.tone, title: p.detail,
-            ...(actions?.openFullPage ? { type: 'button', onClick: () => actions.openFullPage({ tab: 'settings' }) } : {})
+            ...(actions?.openFullPage ? { type: 'button', onClick: () => actions.openFullPage({ tab: 'settings', settingsSection: 'health' }) } : {})
           }, p.label))),
         ...rowsWithHeads,
         overflow > 0 && h('button', {

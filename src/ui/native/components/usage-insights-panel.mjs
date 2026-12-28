@@ -11,7 +11,6 @@ import {
   backendShortName,
   coverageNote,
   fmtDuration,
-  fmtMetric,
   fmtPct,
   fmtPrice,
   fmtTokens,
@@ -23,7 +22,7 @@ import {
   supportsUsageInsights,
   usageChart
 } from '../../shared/usage-insights-model.mjs';
-import { fmtRelTime } from '../shared.mjs';
+import { fmtRelTime, fmtUsageMetric } from '../shared.mjs';
 
 const TABS = Object.freeze([['model', '按模型'], ['backend', '按后端'], ['session', '用量最高的会话'], ['price', '模型单价']]);
 
@@ -47,7 +46,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
     const last = chart.bars.length - 1;
     const peakAt = chart.bars.findIndex(bar => bar.value === chart.peak && chart.peak > 0);
     const shown = chart.bars[active];
-    const describe = bar => bar.parts.map(p => `${backendShortName(p.backend)} ${fmtMetric(metric, p.value)}`).join('，') || '没有记录';
+    const describe = bar => bar.parts.map(p => `${backendShortName(p.backend)} ${fmtUsageMetric(metric, p.value)}`).join('，') || '没有记录';
     const unit = chart.weekly ? '每周' : '每天';
     return h('div', { className: 'asub-usage-chart', 'data-testid': 'agysub-usage-trend' },
       h('div', { className: 'asub-usage-legend', 'data-testid': 'agysub-usage-legend' },
@@ -61,16 +60,20 @@ export function createUsageInsightsPanel({ R, h, store }) {
           'aria-label': `${bar.title}：${describe(bar)}`, onMouseEnter: () => setActive(i)
         },
           h('div', { className: 'asub-usage-bar', style: { height: `${bar.value / chart.max * 100}%` } },
-            i === peakAt && h('span', { className: 'asub-usage-peak', 'data-testid': 'agysub-usage-peak' }, fmtMetric(metric, bar.value)),
+            i === peakAt && h('span', { className: 'asub-usage-peak', 'data-testid': 'agysub-usage-peak' }, fmtUsageMetric(metric, bar.value)),
             bar.parts.toReversed().map(p => h('i', { key: p.backend, className: 'asub-usage-seg', 'data-series': p.backend, style: { flexGrow: p.value } }))),
           (last - i) % every === 0 && h('span', { className: 'asub-usage-bar-day', 'data-minor': (last - i) / every % 2 === 1 || undefined, 'aria-hidden': true }, bar.label)
         ))),
         shown && h('div', {
           className: 'asub-usage-tip', 'data-testid': 'agysub-usage-tip', 'aria-hidden': true,
-          'data-side': active > last / 2 ? 'left' : 'right', style: { '--at': `${(active + 0.5) / chart.bars.length * 100}%` }
+          'data-side': active > last / 2 ? 'left' : 'right',
+          style: {
+            '--peak-height': peakAt < 0 ? '100%' : `${chart.peak / chart.max * 100}%`,
+            '--at': `${(active + 0.5) / chart.bars.length * 100}%`
+          }
         },
           h('b', null, shown.title),
-          shown.parts.length ? shown.parts.map(p => h('span', { key: p.backend }, dot(p.backend), `${backendShortName(p.backend)} ${fmtMetric(metric, p.value)}`))
+          shown.parts.length ? shown.parts.map(p => h('span', { key: p.backend }, dot(p.backend), `${backendShortName(p.backend)} ${fmtUsageMetric(metric, p.value)}`))
             : h('span', null, '没有记录')))
     );
   }
@@ -94,8 +97,8 @@ export function createUsageInsightsPanel({ R, h, store }) {
         h('tbody', null, ...rows.map(row => h('tr', { key: row.backend + '|' + row.model, 'data-testid': 'agysub-usage-backend-' + row.backend },
           h('td', null, dot(row.backend), name(row)),
           h('td', { className: 'is-num is-strong' }, row.tokens == null ? dash() : fmtTokens(row.tokens)),
-          h('td', { className: 'is-num' }, row.cost == null ? dash() : fmtMetric('cost', row.cost) + (isPartialCost(row) ? '（部分）' : '')),
-          h('td', { className: 'is-num' }, fmtMetric('runs', row.runs)),
+          h('td', { className: 'is-num' }, row.cost == null ? dash() : fmtUsageMetric('cost', row.cost) + (isPartialCost(row) ? '（部分）' : '')),
+          h('td', { className: 'is-num' }, fmtUsageMetric('runs', row.runs)),
           h('td', { className: 'is-num' }, row.rate == null ? dash() : fmtPct(row.rate)),
           h('td', { className: 'is-num' }, row.average == null ? dash() : fmtDuration(row.average)))))));
   }
@@ -194,7 +197,9 @@ export function createUsageInsightsPanel({ R, h, store }) {
     const list = (...parts) => parts.filter(Boolean).join(' · ');
     const details = {
       tokens: total.tokens == null ? missing : list(total.hitRate != null && `缓存命中率 ${fmtPct(total.hitRate)}`, coverageNote(cells, 'tokens')),
-      cost: total.cost == null ? missing : list(isPartialCost(total) ? '有模型没有单价，只算了一部分' : total.estimated > 0 ? '按 API 单价折算' : '后端上报', coverageNote(cells, 'cost')),
+      cost: list(total.cost == null ? missing : total.estimated > 0 ? '按 API 单价估算' : '后端上报',
+        total.cost != null && coverageNote(cells, 'cost'), '订阅不扣费',
+        isPartialCost(total) && '有模型没有单价，只算了一部分'),
       runs: list(total.rate != null && `完成率 ${fmtPct(total.rate)}`, total.unfinished > 0 && `未完成 ${total.unfinished}`),
       duration: total.average == null ? '' : `平均每次 ${fmtDuration(total.average)}`
     };
@@ -231,7 +236,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
             'data-testid': 'agysub-usage-kpi-' + key, onClick: () => setPicked(key)
           },
             h('span', { className: 'asub-usage-kpi-label' }, label),
-            h('span', { className: 'asub-usage-kpi-value' }, (key === 'cost' && total.estimated > 0 ? '≈ ' : '') + fmtMetric(key, total[key])),
+            h('span', { className: 'asub-usage-kpi-value' }, (key === 'cost' && total.estimated > 0 ? '≈ ' : '') + fmtUsageMetric(key, total[key])),
             h('span', { className: 'asub-usage-kpi-detail' }, details[key])))),
         h('div', { className: 'asub-usage-card' },
           h(Chart, { key: metric + only + days, cells, metric, untilMs }),
@@ -244,6 +249,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
           ? h(Prices, { pricing: data.pricing, busy: pricingBusy, onRefresh: () => { void updatePrices({ refresh: true }); }, onAuto: auto => { void updatePrices({ auto }); } })
           : tab === 'session'
             ? h('div', { className: 'asub-usage-sessions', 'data-testid': 'agysub-usage-top-sessions' },
+              sessions.length === 0 && h('div', { className: 'asub-usage-empty' }, '当前筛选条件下暂无会话用量记录'),
               ...sessions.map(row => {
                 const title = String(row.title || row.sessionId).replace(/\s+/g, ' ');
                 return h('button', {

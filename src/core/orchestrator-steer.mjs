@@ -1,3 +1,4 @@
+import { verificationPlan, validateRoute } from './orchestrator-start.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { LIMITS, QUOTA_FOLLOW_UP_MESSAGE } from '../shared/constants.mjs';
@@ -26,14 +27,22 @@ function digestFields(operation, params, legacy = false) {
   };
   const runOnly = operation === 'run' ? {
     ...(!common.sessionId && params.ownerKey ? { ownerKey: params.ownerKey } : {}),
+    ...(params.verifyCommands !== undefined && { verifyCommands: verificationPlan(operation, params).digestPayload }),
     backend: params.backend || '',
     cwd: params.cwd ? resolve(String(params.cwd).trim()) : '',
+    ...(common.sessionId && params.model === '' && { clearModel: true }),
+    ...(common.sessionId && params.effort === '' && { clearEffort: true }),
     model: params.model || '',
     effort: params.effort || '',
     oneShot: Boolean(params.oneShot),
     ephemeral: Boolean(params.ephemeral),
     images: Array.isArray(params.images) ? params.images.map(path => String(path).trim()) : [],
     worktree: Boolean(params.worktree),
+    ...(params.worktreeFromSessionId !== undefined && {
+      worktreeFromSessionId: params.worktreeFromSessionId,
+      worktreeFromRunId: params.worktreeFromRunId,
+      expectedSnapshotHash: params.expectedSnapshotHash
+    }),
     worktreeBase: params.worktreeBase || '',
     includeUntracked: Array.isArray(params.includeUntracked) ? [...new Set(params.includeUntracked)].sort() : [],
     cacheTtl: params.cacheTtl || '',
@@ -185,6 +194,9 @@ export async function _idempotent(orch, operation, params, execute) {
   };
   const key = identity.idempotencyKey;
   if (!key) return launch(null, null);
+  for (const pending of orch.pendingDerivations?.values() ?? []) {
+    if (pending.idempotencyKey === key) await orch._waitForDerivation(pending);
+  }
   const sessionId = String(resolvedParams.sessionId || '').trim();
   let digestParams = resolvedParams;
   if (sessionId && typeof resolvedParams.allowWebSearch !== 'boolean') {
@@ -254,8 +266,9 @@ function checkExpectedRun(orch, sessionId, expectedRunId) {
 // Only accept follow-up fields from the already host-scoped subagent_run request.
 // Never forward UI queue promotion, wake overrides or caller-supplied command IDs.
 export async function dispatchFollowUp(orch, {
-  operation, sessionId, prompt, permission, expectedRunId, idempotencyKey, notifyOnComplete, fallback = 'queue'
+  operation, verifyCommands, sessionId, prompt, model, effort, permission, expectedRunId, idempotencyKey, notifyOnComplete, fallback = 'queue'
 }) {
+  verificationPlan(operation, { verifyCommands });
   if (!['enqueue', 'steer'].includes(operation) || typeof sessionId !== 'string' || !sessionId.trim() ||
       typeof prompt !== 'string' || !prompt.trim() ||
       (expectedRunId !== undefined && (typeof expectedRunId !== 'string' || !expectedRunId || expectedRunId.length > 128)) ||
@@ -265,7 +278,7 @@ export async function dispatchFollowUp(orch, {
   sessionId = sessionId.trim();
   const request = { sessionId, prompt, permission, commandId: idempotencyKey, notifyParent: notifyOnComplete !== false };
   if (operation === 'enqueue') {
-    return orch.enqueue({ ...request, expectedRunId });
+    return orch.enqueue({ ...request, expectedRunId, model, effort });
   }
   // Native transports accept token-shaped command IDs. Preserve opaque MCP keys
   // by mapping only out-of-alphabet keys into a namespace longer than 128 chars.
@@ -287,7 +300,8 @@ export async function dispatchFollowUp(orch, {
 }
 
 /** Takes one queued follow-up back. An item that was already sent stays sent and is reported as such. */
-export async function cancelOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision }) {
+export async function cancelOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision, verifyCommands }) {
+  verificationPlan('enqueue_cancel', { verifyCommands });
   if (typeof sessionId !== 'string' || !sessionId.trim() || typeof queueItemId !== 'string' || !queueItemId.trim()) {
     throw Object.assign(new Error('A sessionId and queueItemId are required to take a queued follow-up back.'), { code: 'invalid-follow-up' });
   }
@@ -296,7 +310,8 @@ export async function cancelOwnFollowUp(orch, { sessionId, queueItemId, expected
 }
 
 /** Lets a queue continue that a stop has paused. One resume releases every item the same stop held back. */
-export async function resumeOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision }) {
+export async function resumeOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision, verifyCommands }) {
+  verificationPlan('enqueue_resume', { verifyCommands });
   if (typeof sessionId !== 'string' || !sessionId.trim() || typeof queueItemId !== 'string' || !queueItemId.trim()) {
     throw Object.assign(new Error('A sessionId and queueItemId are required to resume a queued follow-up.'), { code: 'invalid-follow-up' });
   }
@@ -306,7 +321,7 @@ export async function resumeOwnFollowUp(orch, { sessionId, queueItemId, expected
 
 export async function enqueue(orch, {
   sessionId,
-  prompt,
+  prompt, model, effort,
   commandId = '',
   permission = '',
   notifyOnComplete,
@@ -320,9 +335,11 @@ export async function enqueue(orch, {
       code: 'invalid-follow-up'
     });
   }
+  validateRoute({ model, effort });
+  const route = model !== undefined || effort !== undefined ? { model, effort } : null;
   // Replayed commands must not consume admission slots or trip duplicate-dispatch.
   if (commandId) {
-    const existing = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId });
+    const existing = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId, route });
     if (existing?.runId) return { sessionId, runId: existing.runId, deduplicated: true, queued: existing };
     // Already queued is the answer, also when the run it was sent under has ended since.
     if (existing) return { sessionId, queued: existing };
@@ -330,14 +347,15 @@ export async function enqueue(orch, {
   }
   const session = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
   const release = await orch._reserve('enqueue', { sessionId, prompt: text, ownerKey: sessionOwnerKey(session || {}) });
-  let queued;
+  let queued, unlock;
   try {
+    if (session?.backend === 'codex') unlock = await orch.reserveCodexThread(session.backendSessionId);
     checkExpectedRun(orch, sessionId, expectedRunId);
     queued = await orch.db.call('enqueueFollowUp', {
       expectedRunId,
-      sessionId, prompt: text, revision: randomUUID(), commandId, permission, notifyParent
+      sessionId, prompt: text, revision: randomUUID(), commandId, permission, notifyParent, route
     });
-  } finally { release(); }
+  } finally { unlock?.(); release(); }
   if (queued.runId) return { sessionId, runId: queued.runId, deduplicated: true, queued };
   orch.eventBus.notifyFollowUpChange(sessionId);
   orch._scheduleFollowUp(sessionId);
@@ -352,7 +370,7 @@ export async function getQueuedFollowUp(orch, { sessionId }) {
 export function steer(orch, params) {
   const id = orch.activeSessionRuns.get(params.sessionId);
   const entry = orch.activeRuns.get(id);
-  if (!entry?.nativeCapable || entry.settling) return orch._steer(params);
+  if (!entry?.nativeCapable || entry.settling || entry.executionPhase) return orch._steer(params);
   // Register the barrier before the first await. A concurrent terminal frame
   // cannot publish success while a delivery is still being committed.
   const prev = entry.steerPending || Promise.resolve();
@@ -522,6 +540,9 @@ export async function _steer(orch, {
   if (activeRunId && (!activeEntry || activeEntry.status === 'cancel_unconfirmed')) {
     throw Object.assign(new Error('等待旧进程回收，暂不可插话。'), { code: 'cancel-unconfirmed' });
   }
+  if (activeEntry?.executionPhase === 'verifying') {
+    throw Object.assign(new Error('验收期间请使用 enqueue 排队。'), { code: 'steer-not-ready' });
+  }
   if (activeRunId && !session.backendSessionId) {
     throw Object.assign(new Error('子智能体首轮尚未建立后台会话，请等待 1–2 秒后重试，或使用 enqueue 排队。'), { code: 'steer-not-ready' });
   }
@@ -544,8 +565,25 @@ export async function _steer(orch, {
   }
   // Persist both the selected item and the hold before signalling cancellation.
   const release = promoteQueued ? null : await orch._reserve('enqueue', { sessionId, prompt: text, ownerKey: sessionOwnerKey(session) });
-  let queued;
+  let queued, unlock;
   try {
+    if (session.backend === 'codex') {
+      unlock = await orch.reserveCodexThread(session.backendSessionId);
+      const current = await orch.db.call('getSession', { sessionId });
+      if (!current || current.status === 'archived') {
+        throw Object.assign(new Error('会话已归档或不存在。'), { code: current ? 'session-archived' : 'session-not-found' });
+      }
+      if (current.backendSessionId !== session.backendSessionId || current.latestRunId !== session.latestRunId ||
+          current.permission !== session.permission || orch.activeSessionRuns.get(sessionId) !== activeRunId) {
+        throw Object.assign(new Error('等待插话时会话已变化，请刷新后重试。'), { code: 'run-mismatch' });
+      }
+      if (current.status === 'cancel_unconfirmed' || activeEntry?.status === 'cancel_unconfirmed') {
+        throw Object.assign(new Error('等待旧进程回收，暂不可插话。'), { code: 'cancel-unconfirmed' });
+      }
+      if (activeEntry?.executionPhase === 'verifying') {
+        throw Object.assign(new Error('验收期间请使用 enqueue 排队。'), { code: 'steer-not-ready' });
+      }
+    }
     checkExpectedRun(orch, sessionId, expectedRunId);
     queued = await orch.db.call('promoteQueuedFollowUp', {
       expectedRunId,
@@ -553,6 +591,7 @@ export async function _steer(orch, {
       revision: randomUUID(), notifyParent, fromRunId: activeRunId || ''
     });
   } finally {
+    unlock?.();
     release?.();
   }
   return orch._interruptSteer(sessionId, activeRunId, queued, commandId);
@@ -562,6 +601,15 @@ export async function _interruptSteer(orch, sessionId, activeRunId, queued, comm
   if (queued.wakeHoldFromRunId) orch._deferWake(queued.wakeHoldFromRunId);
   orch.eventBus.notifyFollowUpChange(sessionId);
   if (!activeRunId || queued.deduplicated) {
+    orch._scheduleFollowUp(sessionId);
+    return { sessionId, commandId, mode: 'queued', steered: false, queued };
+  }
+  const current = orch.activeRuns.get(activeRunId);
+  if (!current || current.executionPhase === 'verifying' || current.settling) {
+    if (queued.wakeHoldFromRunId) {
+      await orch.db.call('releaseWakeHold', { sessionId, fromRunId: queued.wakeHoldFromRunId }).catch(() => {});
+      orch._releaseWakeTransfer(queued.wakeHoldFromRunId);
+    }
     orch._scheduleFollowUp(sessionId);
     return { sessionId, commandId, mode: 'queued', steered: false, queued };
   }
@@ -650,6 +698,7 @@ export async function _dispatchFollowUp(orch, sessionId) {
     await orch._runRequest({
       sessionId,
       prompt: queued.text,
+      ...queued.modelChange,
       ...(queued.permission ? { permission: queued.permission } : {}),
       notifyOnComplete: queued.notifyParent,
       trustedUiWake: queued.notifyParent,

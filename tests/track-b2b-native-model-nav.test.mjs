@@ -566,12 +566,12 @@ test('B2b: PARTIAL_MISSING_CAPABILITIES, hybrid CUA probe decoupling, and UI zer
     assert.equal(hybridProbe.checks.cuaCompat.ok, true);
 
     // 3. UI diagnostics copy & zero warnings
-    assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，CUA 可选辅助）');
+    assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，可选屏幕辅助模式）');
     const hybridDiag = buildGeminiDiagnostics({ policy: { desktopDriver: 'auto' }, probe: hybridProbe });
     assert.equal(hybridDiag.chips.find(c => c.key === 'driver').label, '驱动 auto → 混合（Native 优先 + CUA 可选辅助）');
 
     const partialDiag = buildGeminiDiagnostics({ policy: { desktopDriver: 'auto' }, probe: partialProbe });
-    assert.equal(partialDiag.detail, '原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）');
+    assert.equal(partialDiag.detail, '原生驱动已完整就绪（极长历史会话定位可用屏幕辅助模式）');
 
     const checksView = geminiChecks({
       checks: {

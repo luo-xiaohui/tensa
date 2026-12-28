@@ -1,7 +1,11 @@
+import { terminateAndVerifyGroup } from '../shared/verification-process.mjs';
 import { LIMITS } from '../shared/constants.mjs';
 import { kernelProcessInfo, readProcessStartTime } from '../shared/peer-auth.mjs';
 import { isProcessGroupAlive, terminateProcessGroup } from '../shared/process-group.mjs';
 import { canonicalizeCwdIdentity } from './orchestrator-worktree.mjs';
+
+export const localVerification = meta => meta?.executionPhase === 'verifying';
+const desktopRecovery = meta => !localVerification(meta) && meta.backend === 'gemini-desktop';
 
 export function maxGlobalConcurrent(settings) {
   return Math.max(1, Number(settings.global.maxConcurrent) || LIMITS.DEFAULT_CONCURRENCY);
@@ -32,7 +36,8 @@ export function _startIsolatedSlotReaper(orch) {
   orch.isolatedSlotReaper = setInterval(() => {
     if (orch.stopping) return;
     for (const [runId, entry] of orch.activeRuns) {
-      if (entry.pendingFinalization) void orch._finishRun(runId, entry);
+      // Only published payloads are ready for retry after all snapshot pins are released.
+      if (entry.pendingFinalization && !entry.finalizing) void orch._finishRun(runId, entry);
     }
     for (const [runId, meta] of orch.unconfirmedRunsMeta) {
       if (meta.pendingRecovery) {
@@ -44,7 +49,7 @@ export function _startIsolatedSlotReaper(orch) {
       }
       if (meta.recovering || meta.reclaiming || !orch.isolatedSlots.has(runId)) continue;
       const pgid = Number(meta.pgid || meta.pid || 0);
-      if (meta.cleanupConfirmed || (meta.backend !== 'gemini-desktop' && pgid > 0 && !isProcessGroupAlive(pgid))) {
+      if (meta.cleanupConfirmed || (!desktopRecovery(meta) && pgid > 0 && !isProcessGroupAlive(pgid))) {
         orch.reclaimIsolatedSlot(runId);
       }
     }
@@ -58,7 +63,7 @@ export function _releaseRunSession(orch, runId, sessionId) {
 
 export function _releaseUnconfirmedRun(orch, runId, meta) {
   if (!orch.unconfirmedRunsMeta.delete(runId)) return false;
-  orch.backends[meta.backend]?.releaseIsolatedRun?.(runId);
+  if (!localVerification(meta)) orch.backends[meta.backend]?.releaseIsolatedRun?.(runId);
   orch._releaseRunSession(runId, meta.sessionId);
   if (orch.isolatedSlots.has(runId)) {
     orch._isolateSlot(runId, meta.backend, false);
@@ -72,7 +77,7 @@ async function settleIsolatedRun(orch, runId, mode = 'reclaim') {
   if (!meta) return false;
   const isManual = mode === 'manual';
   try {
-    if (isManual) await orch.backends[meta.backend]?.manualRelease?.(runId, meta.sessionId);
+    if (isManual && !localVerification(meta)) await orch.backends[meta.backend]?.manualRelease?.(runId, meta.sessionId);
     let persisted = await orch._writeFinalRun({
       preserveOutput: true,
       expectedStatus: 'cancel_unconfirmed',
@@ -86,7 +91,7 @@ async function settleIsolatedRun(orch, runId, mode = 'reclaim') {
         : '已确认任务停止。'
     });
     // A previous attempt may have committed before its reply was lost.
-    if (!persisted && meta.backend !== 'gemini-desktop' && (isManual || meta.cleanupConfirmed)) {
+    if (!persisted && !desktopRecovery(meta) && (isManual || meta.cleanupConfirmed)) {
       const saved = await orch.db.call('getRun', { runId, includeWakeHold: true }).catch(() => null);
       if (saved?.runId === runId && saved.sessionId === meta.sessionId && saved.status === 'interrupted') {
         if (saved.wakeHeld) orch._deferWake(runId);
@@ -120,7 +125,7 @@ export function reclaimIsolatedSlot(orch, runId) {
   const meta = orch.unconfirmedRunsMeta.get(runId);
   if (!meta || meta.recovering || !orch.isolatedSlots.has(runId) || meta.reclaiming) return false;
   const backend = orch.backends[meta.backend];
-  if (meta.backend === 'gemini-desktop' && backend?.cleanupReady && !backend.cleanupReady(runId)) return false;
+  if (desktopRecovery(meta) && backend?.cleanupReady && !backend.cleanupReady(runId)) return false;
   meta.cleanupConfirmed = true;
   meta.reclaiming = true;
   void settleIsolatedRun(orch, runId, 'reclaim').catch(() => {});
@@ -235,12 +240,13 @@ export async function reconcileOrphans(orch, { deferSlowRecovery = false }) {
     }
     orch.unconfirmedRunsMeta.set(row.run_id, {
       runId: row.run_id,
+      executionPhase: row.executionPhase,
       recovering: true, sessionId: row.session_id, backend: row.backend,
       pid: row.pid || 0, pgid: row.pgid || row.pid || 0,
       cwd: row.cwd || '', effectiveCwd, canonicalKey,
       worktreePath: row.worktree_path || '', permission: row.permission || 'workspace-exec'
     });
-    if (row.backend !== 'gemini-desktop') row.identity = orphanIdentity(row);
+    if (!localVerification(row) && !desktopRecovery(row)) row.identity = orphanIdentity(row);
   }
   const finish = () => orch._finishOrphanRecovery(staleRuns);
   return deferSlowRecovery ? finish : finish();
@@ -255,8 +261,8 @@ async function persistRecovery(orch, meta, payload, retry = false) {
     meta.pendingRecovery = null;
     meta.recovering = false;
     const { runId, sessionId, status } = payload;
-    if (status === 'interrupted') orch._releaseUnconfirmedRun(runId, meta);
-    else if (meta.backend === 'gemini-desktop') {
+    if (status === 'interrupted' || status === 'failed') orch._releaseUnconfirmedRun(runId, meta);
+    else if (desktopRecovery(meta)) {
       orch.backends['gemini-desktop']?.holdRecoveredRun?.(runId, orch.settingsStore.get(), () => {
         orch.reclaimIsolatedSlot(runId);
       }, sessionId);
@@ -275,8 +281,7 @@ async function persistRecovery(orch, meta, payload, retry = false) {
 
 export async function _finishOrphanRecovery(orch, staleRuns) {
   const results = [];
-  const worktreeRecovery = orch.worktrees.reconcileActiveWorktrees(orch.db).catch(() => []);
-  staleRuns.sort((left, right) => Number(left.backend === 'gemini-desktop') - Number(right.backend === 'gemini-desktop'));
+  staleRuns.sort((left, right) => Number(desktopRecovery(left)) - Number(desktopRecovery(right)));
   try {
     for (const row of staleRuns) {
       const meta = orch.unconfirmedRunsMeta.get(row.run_id);
@@ -285,7 +290,14 @@ export async function _finishOrphanRecovery(orch, staleRuns) {
           meta.sourceRepo = await orch.worktrees.inspectRepoIdentity(meta.effectiveCwd).catch(() => null);
         }
         let confirmedDead = true;
-        if (row.backend === 'gemini-desktop') {
+        if (localVerification(row)) {
+          if (row.pid || row.pgid) {
+            const procStartTimeUs = Number(row.proc_start_time?.replace(/^us:/, ''));
+            const cleanup = await terminateAndVerifyGroup({ pid: row.pid, pgid: row.pgid, procStartTimeUs });
+            confirmedDead = cleanup.exited;
+            if (cleanup.identityMismatch) row.identity = 'identity-mismatch';
+          }
+        } else if (row.backend === 'gemini-desktop') {
           if (row.status !== 'queued') confirmedDead = await orch._confirmGeminiRecovery(row.run_id);
         } else {
           if (row.identity === 'identity-matched') row.identity = orphanIdentity(row);
@@ -296,9 +308,9 @@ export async function _finishOrphanRecovery(orch, staleRuns) {
             (row.identity === 'identity-matched' && await terminateProcessGroup(meta.pgid));
         }
         const reused = row.identity === 'identity-mismatch';
-        const uncertain = confirmedDead && row.backend === 'gemini-desktop' &&
+        const uncertain = confirmedDead && desktopRecovery(row) &&
           orch.backends['gemini-desktop']?.unresolved?.(row.session_id, row.run_id);
-        const nextStatus = confirmedDead ? 'interrupted' : 'cancel_unconfirmed';
+        const nextStatus = confirmedDead ? (localVerification(row) ? 'failed' : 'interrupted') : 'cancel_unconfirmed';
         const errorCode = reused ? 'orphan-pid-reused' : uncertain ? 'submission-unknown' : confirmedDead ? 'daemon-restarted' : 'orphan-kill-unconfirmed';
         if (!confirmedDead) {
           const slotMeta = orch.isolatedSlotMeta.get(row.run_id);
@@ -308,8 +320,9 @@ export async function _finishOrphanRecovery(orch, staleRuns) {
           runId: row.run_id,
           sessionId: row.session_id,
           status: nextStatus,
-          ...(row.backend === 'gemini-desktop' && { expectedStatus: row.status, expectedBackend: row.backend }),
-          preserveOutput: row.status === 'cancel_unconfirmed',
+          ...(desktopRecovery(row) && { expectedStatus: row.status, expectedBackend: row.backend }),
+          stopQueue: localVerification(row),
+          preserveOutput: localVerification(row) || row.status === 'cancel_unconfirmed',
           errorCode,
           errorMessage: reused ? 'Orphan PID was reused; no signal sent. Keeping slot isolated.' :
             uncertain ? 'Gemini 投递结果待核实，重启后未重新派发。' : confirmedDead
@@ -328,7 +341,8 @@ export async function _finishOrphanRecovery(orch, staleRuns) {
       const meta = orch.unconfirmedRunsMeta.get(row.run_id);
       if (meta && !meta.pendingRecovery) meta.recovering = false;
     }
-    for (const { sessionId, exists } of await worktreeRecovery) {
+    const worktreeRecovery = await orch.worktrees.reconcileActiveWorktrees(orch.db).catch(() => []);
+    for (const { sessionId, exists } of worktreeRecovery) {
       if (exists !== false || orch.activeSessionRuns.has(sessionId) || orch.startingSessionRuns.has(sessionId)
           || orch.worktreeOpsInFlight.has(sessionId)) continue;
       try {

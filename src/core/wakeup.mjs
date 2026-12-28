@@ -268,8 +268,48 @@ export class WakeupManager {
     return { verified: false, conversationId: '', reason: 'owner_unverified' };
   }
 
+  // null leaves explicit waits and multi-run batches on the normal arm path.
+  transferSingleRunOwner(runId, owner, isCancelled = null, { held = false } = {}) {
+    return this._mutate(async () => {
+      if (owner?.verified !== true || !owner.conversationId) return { ok: false, reason: 'owner_unverified' };
+      if (this.shuttingDown) return { ok: false, reason: 'shutting_down' };
+      if (isCancelled?.()) return { ok: false, reason: 'cancelled' };
+      const source = [...this.batches.values()].find(b =>
+        b.autoSingle && b.state !== 'suppressed' && b.runIds.length === 1 && b.runIds[0] === runId);
+      if (!source) return null;
+      // Remember the original owner's batch too. Another wait may take it
+      // before this one times out and tries to arm an explicit wait.
+      if (source.ownerConversationId === owner.conversationId) {
+        return source.state === 'armed' ? { ok: true, batch: source, alreadyOwned: true } : null;
+      }
+      if (held || this.deferredRuns.has(runId)) return { ok: false, reason: 'wake_held' };
+      if (source.state === 'sending') return { ok: false, reason: 'source_sending' };
+      if (source.state === 'unknown') return { ok: false, reason: 'delivery_unknown' };
+      if (source.state !== 'armed') return { ok: false, reason: 'source_' + source.state };
+      if (!this.db) return { ok: false, reason: 'persistence_unavailable' };
+      try {
+        const result = await this.db.call('transferArmedSingleWake', {
+          batchId: source.batchId, expectedGeneration: source.generation, runId,
+          fromOwner: source.ownerConversationId, toOwner: owner.conversationId
+        });
+        if (!result.ok) return result;
+        const { batch } = result;
+        // A synchronous steer rebound can install a later generation while SQLite replies.
+        if (this.batches.get(batch.batchId)?.generation > batch.generation) {
+          return { ok: false, reason: 'source_changed' };
+        }
+        this.batches.set(batch.batchId, batch);
+        this._clearRetry(batch.batchId);
+        return result;
+      } catch {
+        return { ok: false, reason: 'persistence_failed' };
+      }
+    });
+  }
+
   async armBatch({
     batchId = '',
+    singleWakeClaim = null,
     runIds = [],
     mode = 'all',
     owner,
@@ -286,7 +326,7 @@ export class WakeupManager {
     if (!cleanRunIds.length) {
       return { wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'no_runs', batchId: '' };
     }
-    if (!owner?.verified || !owner.conversationId) {
+    if (owner?.verified !== true || !owner.conversationId) {
       return { wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'owner_unverified', batchId: '' };
     }
     if (!this.isPushCapable()) {
@@ -303,6 +343,20 @@ export class WakeupManager {
       const runIdsKey = canonicalRunIdsKey(cleanRunIds);
       const normMode = cleanRunIds.length === 1 ? 'all' : (mode === 'any' ? 'any' : 'all');
       const ownerConversationId = owner.conversationId;
+      // Another waiter may have taken over during this wait. Never mint a
+      // replacement or reset an in-flight delivery for a stale claimant.
+      if (singleWakeClaim) {
+        const claimedBatchId = singleWakeClaim.batch.batchId;
+        const live = this.batches.get(claimedBatchId);
+        if (!live || live.ownerConversationId !== ownerConversationId || live.runIdsKey !== runIdsKey) {
+          return fallback('source_changed');
+        }
+        if (live.state === 'unknown') return fallback('delivery_unknown');
+        if (!['armed', 'sending'].includes(live.state)) return fallback('source_' + live.state);
+        if (!singleWakeClaim.alreadyOwned) {
+          return { wakeArmed: true, wakeMode: 'push', wakeFallbackReason: null, batchId: claimedBatchId };
+        }
+      }
       const explicit = this.batches.get(batchId);
       if (explicit && explicit.ownerConversationId !== ownerConversationId) return fallback('batch_owner_mismatch');
 
@@ -543,19 +597,21 @@ export class WakeupManager {
       }
       const retryIdx = batch.attempts - 1;
       if (err?.code !== NATIVE_PUSH_UNAVAILABLE && !this.shuttingDown && retryIdx < this.retryDelaysMs.length) {
-        const delayMs = this.retryDelaysMs[retryIdx];
-        batch.state = 'armed';
-        const persisted = this._persistTransition(batch);
-        const timer = setTimeout(() => {
-          if (this.retryTimers.get(batch.batchId) !== timer) return;
-          this.retryTimers.delete(batch.batchId);
-          if (this._isCurrent(batch, generation, 'armed')) {
-            this._attemptDispatch(batch, generation, ready, pendingCount).catch(() => {});
-          }
-        }, delayMs);
-        if (typeof timer.unref === 'function') timer.unref();
-        this.retryTimers.set(batch.batchId, timer);
-        await persisted;
+        await this._mutate(async () => {
+          if (!this._isCurrent(batch, generation, 'sending')) return;
+          batch.state = 'armed';
+          await this._persistTransition(batch);
+          if (!this._isCurrent(batch, generation, 'armed')) return;
+          const timer = setTimeout(() => {
+            if (this.retryTimers.get(batch.batchId) !== timer) return;
+            this.retryTimers.delete(batch.batchId);
+            if (this._isCurrent(batch, generation, 'armed')) {
+              this._attemptDispatch(batch, generation, ready, pendingCount).catch(() => {});
+            }
+          }, this.retryDelaysMs[retryIdx]);
+          timer.unref?.();
+          this.retryTimers.set(batch.batchId, timer);
+        });
       } else {
         batch.state = 'failed';
         await this._persistTransition(batch);
