@@ -90,12 +90,17 @@ test('B1 physical fill and ring use a separate warning scale, with a quiet count
   assert.equal(button.children[0].props.color, contextColor(90));
   assert.equal(textOf(button), '45%');
   const banner = () => findByTestId(render(), 'agysub-ctx-handoff-banner');
-  assert.match(textOf(banner()), /已接近自动整理（当前上下文 45%）/);
-  assert.doesNotMatch(textOf(banner()), /90%/);
+  assert.equal(banner(), null);
   telemetry({ ...cw, compactWindow: null });
   assert.equal(banner(), null);
   telemetry({ ...cw, compactWindow: null, usedTokens: 340000 });
-  assert.match(textOf(banner()), /上下文已达 85%/);
+  assert.equal(banner(), null);
+  for (const disabled of [{ compactEnabled: false }, { compactSource: 'disabled' }]) {
+    telemetry({ ...cw, ...disabled, usedTokens: 319999 });
+    assert.equal(banner(), null);
+    telemetry({ ...cw, ...disabled, usedTokens: 320000 });
+    assert.match(textOf(banner()), /自动整理已关闭，上下文已达 80%，建议带摘要开新会话/);
+  }
   assert.match(textOf(body), /自动整理触发线200K自动整理次数已整理 3 次窗口来源未上报/);
   for (const attr of ['title', 'aria-label']) assert.match(button.props[attr], /45%.*约 200K 时自动整理 · 已整理 3 次$/);
   for (const compactCount of [0, undefined]) {

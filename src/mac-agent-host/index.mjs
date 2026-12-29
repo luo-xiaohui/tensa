@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
-  renameSync, unlinkSync, writeFileSync
+  readSync, realpathSync, renameSync, unlinkSync, writeFileSync
 } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { getDataPaths, getPluginRoot } from '../shared/constants.mjs';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { getDataPaths, getDefaultPluginDataDir, getLegacyPluginDataDir, getPluginRoot } from '../shared/constants.mjs';
 import { BUILD_ID, PLUGIN_VERSION } from '../shared/release.mjs';
 import { DEFAULT_HOST_CONNECTOR_ID, HOST_META_AUDIT_KEY } from '../shared/host-contract.mjs';
 import { AuditLog } from './audit-log.mjs';
@@ -42,26 +42,40 @@ function deployBridge(dir, source) {
   }
 }
 
-function isKnownTensaBridgeFile(filePath) {
-  let fd;
+function readOwnedFile(path, limit, mode) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid()) return false;
-    const text = readFileSync(fd, 'utf8');
-    return text.includes('/mcp/identify') && text.includes('X-Bridge-Instance-Id');
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid() || st.size > limit ||
+        (mode != null && (st.mode & 0o7777) !== mode)) throw Error('Unsafe bridge file');
+    const bytes = Buffer.alloc(st.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset);
+      if (!n) break;
+      offset += n;
+    }
+    if (offset !== st.size) throw Error('Bridge file changed while reading');
+    return bytes.subarray(0, offset);
+  } finally { closeSync(fd); }
 }
 
-function readArmedState(stateDir, connectorId, bridgeDir) {
+function readArmedRecord(stateDir) {
   try {
-    const data = JSON.parse(readFileSync(join(stateDir, 'bridge-armed.json'), 'utf8'));
-    return data?.v === 1 && data.connectorId === connectorId && data.bridgeDir === bridgeDir;
-  } catch { return false; }
+    const dir = lstatSync(stateDir);
+    if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o022)) return null;
+    const data = JSON.parse(readOwnedFile(join(stateDir, 'bridge-armed.json'), 16384, 0o600));
+    if (data?.v === 1 && typeof data.connectorId === 'string' && typeof data.bridgeDir === 'string' &&
+        (data.ownerEpoch === undefined || (Number.isSafeInteger(data.ownerEpoch) && data.ownerEpoch >= 0))) return data;
+  } catch {}
+  return null;
+}
+
+// Reject redirected ancestors within the home directory, including plugin_data itself.
+function checkHomePath(home, path) {
+  const rel = relative(home, path);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) ||
+      realpathSync(path) !== join(realpathSync(home), rel)) throw Error('Redirected bridge path');
 }
 
 function writeArmedState(stateDir, { connectorId, bridgeDir, ownerEpoch }) {
@@ -111,6 +125,8 @@ export class BuiltinMacAgentHost {
   #bridgeArtifactsOk = true;
   #bridgeError = null;
   #bridgeRepairTimer = null;
+  #armedSource = 'none';
+  #legacyBytes = null;
   running = false;
   port = 0;
 
@@ -156,6 +172,7 @@ export class BuiltinMacAgentHost {
     if (!otherDir || otherDir === this.bridgeDir) return;
     try {
       const safeDir = assertSafeExistingBridgeDir(otherDir, { enforceMode: false });
+      if (this.homeDir) checkHomePath(this.homeDir, safeDir);
       try {
         const current = readEndpoint(safeDir);
         if (Number(current?.ownerEpoch || 0) <= Number(this.ownerEpoch || 0)) {
@@ -183,6 +200,75 @@ export class BuiltinMacAgentHost {
   }
 
   get armed() { return this.running && this.#bridgeArtifactsOk && this.sessions.armed; }
+  get armedSource() { return this.armed ? this.#armedSource : 'none'; }
+  get legacyContinuityEligible() { return this.armedSource === 'legacy-inherited'; }
+
+  #syncLegacyBridge(stateDir) {
+    if (this.useLegacyBridgeDir || !this.legacyBridgeDir || this.legacyBridgeDir === this.bridgeDir) return;
+    try {
+      const dir = assertSafeExistingBridgeDir(this.legacyBridgeDir, { enforceMode: false });
+      if (this.homeDir) checkHomePath(this.homeDir, dir);
+      const path = join(dir, 'bridge.mjs');
+      const previous = readOwnedFile(path, 1024 * 1024);
+      if (!previous.includes('/mcp/identify') || !previous.includes('X-Bridge-Instance-Id')) return;
+      const source = readFileSync(this.bridgeSource);
+      const known = previous.equals(source);
+      if (!known) {
+        // Invalidate before replacement: otherwise a second restart would trust our fresh copy.
+        const file = join(stateDir, 'bridge-armed.json');
+        const before = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+        if (before) {
+          if (this.homeDir) checkHomePath(this.homeDir, stateDir);
+          const record = readArmedRecord(stateDir);
+          if (!record) return;
+          if (record.bridgeDir === dir) {
+            this.ownerLock?.assertHeld(this.ownerEpoch);
+            const current = lstatSync(file, { bigint: true });
+            if (current.dev !== before.dev || current.ino !== before.ino || current.ctimeNs !== before.ctimeNs) return;
+            unlinkSync(file);
+          }
+        }
+      }
+      deployBridge(dir, this.bridgeSource);
+      if (known && readOwnedFile(path, source.length, 0o700).equals(source)) {
+        this.#legacyBytes = source;
+      }
+    } catch {} // Optional compatibility must not prevent the primary host from starting.
+  }
+
+  #canInheritLegacy(record) {
+    if (!this.#legacyBytes || !this.homeDir || !this.ownerLock || this.useLegacyBridgeDir ||
+        record?.connectorId !== this.connectorId || record.bridgeDir !== this.legacyBridgeDir ||
+        !Number.isSafeInteger(this.ownerEpoch) || !Number.isSafeInteger(record.ownerEpoch) ||
+        record.ownerEpoch <= 0 || record.ownerEpoch > this.ownerEpoch) return false;
+    const root = getDefaultPluginDataDir(this.homeDir);
+    if (this.dataPaths.root !== root || this.dataPaths.stateDir !== join(root, 'state') ||
+        this.bridgeDir !== join(root, 'runtime', 'mac-agent-bridge') ||
+        this.legacyBridgeDir !== join(getLegacyPluginDataDir(this.homeDir), 'runtime', 'mac-agent-bridge')) return false;
+    try {
+      this.ownerLock.assertHeld(this.ownerEpoch);
+      checkHomePath(this.homeDir, join(this.dataPaths.stateDir, 'mac-agent-host'));
+      for (const dir of [this.bridgeDir, this.legacyBridgeDir]) {
+        checkHomePath(this.homeDir, dir);
+        assertSafeExistingBridgeDir(dir, { enforceMode: false });
+        if (!readOwnedFile(join(dir, 'bridge.mjs'), this.#legacyBytes.length, 0o700).equals(this.#legacyBytes)) return false;
+      }
+      if (lstatSync(join(this.legacyBridgeDir, 'endpoint.json'), { throwIfNoEntry: false })) return false;
+      const ep = readEndpoint(this.bridgeDir);
+      return ep.instanceId === this.instanceId && ep.ownerEpoch === this.ownerEpoch &&
+        ep.port === this.port && ep.token === this.#endpoint.token;
+    } catch { return false; }
+  }
+
+  recheckLegacyContinuity() {
+    if (this.#armedSource !== 'legacy-inherited') return;
+    const record = readArmedRecord(join(this.dataPaths.stateDir, 'mac-agent-host'));
+    if (!this.#canInheritLegacy(record)) {
+      this.sessions.armed = false;
+      this.#armedSource = 'none';
+    }
+  }
+
   get requiresResidency() { return this.running && this.persistent; }
 
   #checkBridgeArtifactsOnDisk() {
@@ -199,6 +285,8 @@ export class BuiltinMacAgentHost {
 
   ensureBridgeArtifacts({ repair = true } = {}) {
     if (!this.running || !this.#endpoint) return { ok: false, repaired: false, error: 'Host not running.' };
+    // All entry points, including maintenance timers, must revoke before any repair.
+    this.recheckLegacyContinuity();
     this.#bridgeCheckAt = Date.now();
     if (this.#checkBridgeArtifactsOnDisk()) {
       this.#bridgeArtifactsOk = true;
@@ -243,12 +331,15 @@ export class BuiltinMacAgentHost {
     const config = createHostConfig({ ...this.config, home: this.homeDir ?? this.config.home,
       stateDir, pluginDataDir: this.dataPaths.root });
     try {
-      const initiallyArmed = readArmedState(stateDir, this.connectorId, this.bridgeDir);
+      this.#armedSource = 'none';
+      this.#legacyBytes = null;
       this.sessions = new HostSessions({
         instanceId: this.instanceId,
-        initiallyArmed,
         onArmed: () => {
+          this.#armedSource = 'live';
+          this.#legacyBytes = null;
           try {
+            this.ownerLock?.assertHeld(this.ownerEpoch);
             writeArmedState(stateDir, {
               connectorId: this.connectorId, bridgeDir: this.bridgeDir, ownerEpoch: this.ownerEpoch
             });
@@ -271,19 +362,20 @@ export class BuiltinMacAgentHost {
       this.ownerLock?.assertHeld(this.ownerEpoch);
       deployBridge(this.bridgeDir, this.bridgeSource);
       publishEndpoint(this.bridgeDir, endpoint);
-      if (!this.useLegacyBridgeDir && this.legacyBridgeDir && this.legacyBridgeDir !== this.bridgeDir) {
-        try {
-          const safeLegacyDir = assertSafeExistingBridgeDir(this.legacyBridgeDir, { enforceMode: false });
-          if (isKnownTensaBridgeFile(join(safeLegacyDir, 'bridge.mjs'))) {
-            deployBridge(safeLegacyDir, this.bridgeSource);
-          }
-        } catch {}
-      }
+      this.#syncLegacyBridge(stateDir);
       this.#endpoint = endpoint;
       this.#bridgeArtifactsOk = true;
       this.#bridgeError = null;
       this.#bridgeCheckAt = Date.now();
       this.port = endpoint.port;
+      const record = readArmedRecord(stateDir);
+      if (record?.connectorId === this.connectorId && record.bridgeDir === this.bridgeDir) {
+        this.#armedSource = 'persisted';
+      } else if (this.#canInheritLegacy(record)) {
+        this.#armedSource = 'legacy-inherited';
+      }
+      if (this.#armedSource !== 'legacy-inherited') this.#legacyBytes = null;
+      this.sessions.armed = this.#armedSource !== 'none';
       this.running = true;
       this.#bridgeRepairTimer = setInterval(() => {
         if (this.running) this.ensureBridgeArtifacts({ repair: true });
@@ -353,6 +445,7 @@ export class BuiltinMacAgentHost {
     }
     return {
       running: this.running, armed: this.armed, port: this.port,
+      armedSource: this.armedSource, legacyContinuityEligible: this.legacyContinuityEligible,
       bridgeArtifactsOk: this.#bridgeArtifactsOk,
       bridgeError: this.#bridgeError,
       activeSessions: this.sessions?.size ?? 0, sharedSessions: this.sessions?.shared.size ?? 0,
@@ -398,6 +491,8 @@ export class BuiltinMacAgentHost {
       this.#bridgeRepairTimer = null;
     }
     this.running = false;
+    this.#armedSource = 'none';
+    this.#legacyBytes = null;
     this.port = 0;
     this.#endpoint = null;
     this.#bridgeArtifactsOk = false;

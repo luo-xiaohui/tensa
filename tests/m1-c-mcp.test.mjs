@@ -144,3 +144,40 @@ test('V08 missing run and unconfigured verification remain distinct', async () =
     assert.deepEqual(result, expected);
   }
 });
+
+test('subagent_wait exposes a newer turn without changing the requested result or its wait target', async t => {
+  const row = { runId, sessionId: 's', turn: 2, status: 'failed' };
+  const latest = { runId: 'new', status: 'running', turn: 3 };
+  const orch = {
+    db: { call: async (method, params) => {
+      if (method === 'getSession') {
+        assert.equal(params.sessionId, row.sessionId);
+        assert.equal(params.includeLatestRunSummary, true);
+        return { latestRunId: latest.runId, latestRunSummary: latest };
+      }
+      if (method === 'resolveWaitRuns') return [{ original: runId, runId }];
+      assert.equal(method, 'getRun');
+      assert.equal(params.runId, runId);
+      return row;
+    } },
+    eventBus: { deferredRuns: new Set(), resolveEffectiveRunId: id => id, flush: async () => {},
+      waitForRuns: async () => ({ reason: 'settled' }) },
+    _waitOutputPreview: async () => ({ output: '' })
+  };
+  const client = await proxy(t, (_, params) => wait(orch, params));
+  for (const [status, id, turn, newer] of [
+    ['failed', 'new', 3, true], ['interrupted', 'new', 4, true], ['completed', 'other', 2, false],
+    ['completed', 'older', 1, false], ['completed', runId, 3, false]
+  ]) {
+    row.status = status;
+    Object.assign(latest, { runId: id, turn });
+    const { results, stillRunning } = (await client.callTool({
+      name: 'subagent_wait', arguments: { runIds: [runId], waitMs: 0 }
+    })).structuredContent;
+    assert.deepEqual(stillRunning, []);
+    assert.equal(results[0].runId, runId);
+    assert.equal(results[0].status, status);
+    assert.equal('supersededBy' in results[0], newer);
+    if (newer) assert.deepEqual(results[0].supersededBy, latest);
+  }
+});

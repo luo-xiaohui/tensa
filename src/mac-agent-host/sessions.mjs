@@ -5,6 +5,7 @@ const IDLE_MS = 12 * 60 * 60 * 1000;
 export class Sessions {
   #entries = new Map();
   #armedNotified = false;
+  bridgeInitializations = 0;
   armed = false;
 
   constructor({ instanceId, now = Date.now, initiallyArmed = false, onArmed = null } = {}) {
@@ -35,6 +36,7 @@ export class Sessions {
     };
     this.#entries.set(sessionKey, session);
     if (arm && instanceId && instanceId === this.instanceId) {
+      this.bridgeInitializations++;
       this.armed = true;
       if (!this.#armedNotified) {
         this.#armedNotified = true;

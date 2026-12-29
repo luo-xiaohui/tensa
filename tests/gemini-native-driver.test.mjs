@@ -93,6 +93,25 @@ test('reply send-unknown: one send, no replay', async () => {
   assert.ok(!fb.calls.includes('fb.replyToConversation'));
 });
 
+test('unconfirmed sidebar navigation never replays the reply or advances from prepare to Send', async () => {
+  for (const command of ['prepare', 'send']) {
+    const fb = fakeRuntime();
+    const h = fakeHelper({ [command]: {
+      ok: false, code: 'selection-unconfirmed', phase: 'before-send', submitted: false,
+      uiMutated: true, navigationAttempted: true, fallbackSafe: false
+    } });
+    const result = await createNativeDriver(fb, opts(h)).replyToConversation({
+      convId: 'wanted', text: 'continue', onSubmitted: assert.fail,
+      ...(command === 'prepare' && { images: [{ relPath: 'a.png' }] })
+    });
+    assert.equal(result.code, 'selection-unconfirmed');
+    assert.equal(result.submitted, false);
+    assert.equal(result.uiMutated, true);
+    assert.deepEqual(h.log.map(c => c.cmd), [command]);
+    assert.ok(!fb.calls.includes('fb.replyToConversation'));
+  }
+});
+
 test('user draft and attachments are protected (no send, no fallback)', async () => {
   for (const extra of [{ draftLength: 5 }, { attachments: 1 }]) {
     const fb = fakeRuntime();
@@ -205,6 +224,15 @@ test('swift helper compiles with system swiftc and its tree format matches Node 
     const out = JSON.parse(execFileSync(bin, ['self-test'], { encoding: 'utf8' }));
     assert.deepEqual(out.failures, []);
     assert.equal(out.ok, true);
+    // The compiled helper runs the production focus flow against synthetic AX snapshots.
+    for (const scenario of ['first', 'late', 'third', 'unknown', 'wrong-title', 'draft', 'approval',
+      'menu', 'sheet', 'dialog', 'busy', 'missing', 'disabled', 'duplicate', 'namesake', 'offscreen-namesake',
+      'window-changed', 'row-unavailable', 'send-partial', 'left-customize']) {
+      assert.equal(out.focusPressCounts[scenario], 1, scenario);
+    }
+    for (const scenario of ['swallowed', 'both-ignored', 'inspect-partial', 'customize']) {
+      assert.equal(out.focusPressCounts[scenario], 2, scenario);
+    }
     const rows = parseSidebar(out.md);
     assert.deepEqual(rows.map(r => r.convId), ['c1', 'c2']);
     assert.equal(rows[0].status, 'In progress');
@@ -229,5 +257,35 @@ test('isolated text dispatch refuses residual and unverified folders before send
     await assert.rejects(driver.dispatchNewTask({ text: 'blind', memoryIsolated: true }), { code: 'folder-mismatch' });
     assert.ok(h.log.some(c => c.cmd === 'prepare'));
     assert.ok(!h.log.some(c => c.cmd === 'send'));
+  }
+});
+
+test('New chat from Customize requires fresh native proof at discovery and at the write snapshot', async () => {
+  const target = { pid: 42, windowId: 7, width: 1200, height: 800, subrole: 'AXStandardWindow',
+    minimized: false, hasSidebar: true, hasComposer: false, connectorPageSeen: true, safeCustomizePage: true };
+  const discover = { ok: true, candidates: [target], discoveryComplete: true, appCount: 1, blocked: false };
+  const source = snap('- [0] AXButton (New chat)\n- [1] AXButton (Back) [id=tab_stop_back_header_Connectors]',
+    { complete: true, draftLength: -1, safeCustomizePage: true, chatPage: false });
+  for (const [inventory, before, code] of [
+    [{}, {}, null],
+    [{ blocked: true }, {}, 'gemini-not-on-chat-page'],
+    [{ candidates: [target, { ...target, windowId: 8, subrole: 'AXDialog' }] }, {}, 'gemini-not-on-chat-page'],
+    [{ candidates: [{ ...target, safeCustomizePage: false }] }, {}, 'gemini-not-on-chat-page'],
+    [{}, { safeCustomizePage: false }, 'composer-unverified'],
+    [{}, { complete: false }, 'tree-incomplete'],
+    [{}, { draftLength: 4 }, 'draft-present'],
+    [{}, { approvalPending: true }, 'approval-pending'],
+    [{}, { attachments: 1 }, 'attachment-present']
+  ]) {
+    const fb = fakeRuntime();
+    fb.cachedWindow = null;
+    const h = fakeHelper({ discover: { ...discover, ...inventory },
+      snapshot: code ? { ...source, ...before } : [source, snap(AFTER)],
+      send: { ok: true, submitted: true, sendState: 'confirmed', started: true } });
+    const result = createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'test', shortTag: 't1' });
+    if (code) await assert.rejects(result, { code });
+    else assert.equal((await result).convId, 'new1');
+    assert.equal(h.log.filter(c => c.cmd === 'send').length, code ? 0 : 1);
+    assert.ok(!fb.calls.includes('fb.dispatchNewTask'));
   }
 });

@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { readEndpoint, verifyServerProof } from '../../mac-agent-host/discovery.mjs';
 import { MARCH } from '../../mac-agent-host/protocol.mjs';
-import { DEFAULT_HOST_CONNECTOR_ID, validateConnectorId } from '../../shared/host-contract.mjs';
+import { DEFAULT_HOST_CONNECTOR_ID, shSingleQuote, validateConnectorId } from '../../shared/host-contract.mjs';
 import { PLUGIN_VERSION } from '../../shared/release.mjs';
 import { getMacAgentPaths, MacAgentAdminClient, MacAgentEventsTailer } from './mac-agent-client.mjs';
 import { stillAliveCount } from './cancellation-proof.mjs';
@@ -26,11 +26,6 @@ function legacyInstalled(home) {
     return true;
   }
   return false;
-}
-
-function shSingleQuote(value) {
-  const str = String(value ?? '');
-  return /[\s"'$`\\]/.test(str) ? `'${str.replaceAll("'", "'\\''")}'` : str;
 }
 
 // A one-socket agent cannot reconnect between the proof and the bearer request.
@@ -280,7 +275,7 @@ export class MacAgentHostController {
     };
   }
 
-  snapshot() {
+  snapshot({ connectorSetup = false } = {}) {
     const mode = this.resolvedMode;
     const external = mode === 'external';
     const host = this.builtin;
@@ -295,6 +290,13 @@ export class MacAgentHostController {
       pid: external ? health?.pid ?? null : ok ? process.pid : null,
       version: external ? health?.version ?? null : PLUGIN_VERSION,
       armed: external ? !!health?.ok : !!activity?.armed,
+      // Only the owner-side coordinator needs session identity. Keep it out of UI/diagnostic snapshots.
+      ...(connectorSetup && !external && {
+        bridgeInitializations: host?.sessions?.bridgeInitializations ?? 0,
+        bridgeEpoch: host?.instanceId ?? null
+      }),
+      armedSource: activity?.armedSource ?? 'none',
+      legacyContinuityEligible: activity?.legacyContinuityEligible === true,
       bridgeArtifactsMissing: !external && mode === 'builtin' && !!host?.running && !bridgeArtifactsOk,
       useLegacyBridgeDir: Boolean(host?.useLegacyBridgeDir),
       bridgeMigration: this.#inspectBridgeMigration(),
@@ -539,21 +541,27 @@ export class MacAgentHostController {
   async verifyBridgeConnectivity() {
     const start = performance.now();
     const status = await this.health();
-    const { mode, port, armed, connectorId } = status;
-    const builtin = mode === 'builtin';
-    const result = { ok: false, mode, port, armed, connectorId, bridgeProtocol: null,
-      hostsysAbi: builtin ? this.builtin.hostsys.hostsysAbi : null,
-      bridgeMigration: this.#inspectBridgeMigration() };
+    const builtin = status.mode === 'builtin';
+    const instance = this.builtin?.instanceId;
+    let error = null, bridgeProtocol = null;
     try {
       if (!status.ok) throw Error(status.error || 'Mac host unavailable.');
       if (builtin) {
         const endpoint = readEndpoint(this.builtin.bridgeDir);
         await probeEndpoint(endpoint, this.builtin);
-        result.bridgeProtocol = endpoint.bridgeProtocol;
+        bridgeProtocol = endpoint.bridgeProtocol;
       }
-      result.ok = true;
-    } catch (error) { result.error = error instanceof SyntaxError ? 'Malformed bridge response or endpoint.' : error.message; }
-    return { ...result, rttMs: Math.round(performance.now() - start) };
+    } catch (err) { error = err instanceof SyntaxError ? 'Malformed bridge response or endpoint.' : err.message; }
+    if (builtin) this.builtin.recheckLegacyContinuity?.();
+    const latest = this.snapshot();
+    if (latest.mode !== status.mode || (builtin && this.builtin.instanceId !== instance)) {
+      error = 'Host changed during verification.';
+    }
+    const serviceOk = !error && latest.ok;
+    return { ...latest, ok: serviceOk, serviceOk, error: error || latest.error,
+      bridgeProtocol: serviceOk ? bridgeProtocol : null,
+      hostsysAbi: builtin ? this.builtin.hostsys.hostsysAbi : null,
+      rttMs: Math.round(performance.now() - start) };
   }
 
   async close() {

@@ -1,8 +1,35 @@
-export const PLUGIN_VERSION = '1.3.0';
+export const PLUGIN_VERSION = '1.3.1';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.3.1",
+    "date": "2026-12-29",
+    "summary": "大幅简化 Gemini 桌面端本机工具连接体验（支持老用户零步继承与纯 AX 一键安全预填），将全部会话交接升级为清爽居中弹窗并静默自动压缩场景的提示条，统一收紧全局按钮左对齐排布，同时修复从 Customize 页面派发任务、后台独立空间切换会话重试与续跑感知。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "Gemini 桌面端本机工具新增老用户零步继承与安全 AX 一键预填助手：自动导航到 Customize → Connectors → + Custom（兼容冷启动 Discover、记忆 Connectors 与详情页），通过原生编辑器选区插入准确填入名称、简介与启动命令并点亮 Next，权限勾选、Always allow 与最终连接完全由用户本人确认，同时提供四态引导卡片与可折叠 3 步手动配置。"
+      },
+      {
+        "type": "improve",
+        "text": "会话交接全面升级为统一居中弹窗（彻底消除内嵌双层滚动），普通共享工作区自动隐藏无效的独立工作区继承单选与空统计，常规注意项收纳折叠；正常开启自动压缩的会话不再在 80%+ 弹出底部黄条打扰，保留上下文菜单主动触发入口。"
+      },
+      {
+        "type": "improve",
+        "text": "全局收紧十余处被左右拉散的操作按钮栏（含本机工具管理栏、健康页深度自检、Codex 历史整理栏、侧栏底部、隔离槽位确认栏、只读提示条与版本更新条），统一改为紧凑左对齐；健康页 Gemini 桌面空间按钮在任务执行中显示「任务中」状态与说明，空闲后自动刷新恢复。"
+      },
+      {
+        "type": "fix",
+        "text": "修复 Gemini 桌面端停留在 Customize / Connectors / 连接器详情页时派发任务报 composer-not-mounted 或 tree-incomplete 的问题（支持无弹窗无草稿时安全切回 New chat），并在后台独立空间续聊切会话时增加一次严格 fail-closed 补点，降低 selection-unconfirmed 偶发率。"
+      },
+      {
+        "type": "fix",
+        "text": "subagent_wait 在目标会话已有更新轮次（如切号后从 UI 点击继续）时自动附带 supersededBy 续跑摘要，便于主代理及时感知并无缝衔接后续唤醒。"
+      }
+    ]
+  },
   {
     "version": "1.3.0",
     "date": "2026-12-29",

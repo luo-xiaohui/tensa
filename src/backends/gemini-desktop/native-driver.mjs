@@ -111,10 +111,10 @@ export function spawnObserver(helperPath, args, { signal, spawnImpl = spawn } = 
 
 /**
  * Pure window selection over raw AX facts returned by Swift `discover`.
- * Excludes NON_MAIN_TITLES, non-interactive windows, auth/connector pages,
+ * Excludes NON_MAIN_TITLES, non-interactive windows, auth and unverified connector pages,
  * prioritizes expectedPid/expectedWindowId, then hasComposer && !minimized, then larger area.
  */
-export function selectNativeMainWindow(candidates, { expectedPid = null, expectedWindowId = null } = {}) {
+export function selectNativeMainWindow(candidates, { expectedPid = null, expectedWindowId = null, allowCustomize = false } = {}) {
   const list = Array.isArray(candidates) ? candidates : [];
   const valid = list.filter(c => {
     if (!c || typeof c !== 'object') return false;
@@ -131,7 +131,10 @@ export function selectNativeMainWindow(candidates, { expectedPid = null, expecte
   const authSeen = interactive.some(c => c.authSeen === true && !c.hasComposer);
   const connectorPageSeen = interactive.some(c => c.connectorPageSeen === true && !c.hasComposer);
 
-  const eligible = interactive.filter(c => !c.authSeen && !c.connectorPageSeen && (c.hasComposer === true || c.hasSidebar === true));
+  const eligible = interactive.filter(c => !c.authSeen && (c.connectorPageSeen
+    ? allowCustomize && list.length === 1 && c.safeCustomizePage === true && c.hasSidebar === true
+      && c.subrole === 'AXStandardWindow' && c.minimized === false && !c.hasComposer
+    : c.hasComposer === true || c.hasSidebar === true));
   if (eligible.length === 0) {
     const thumbnail = !authSeen && !connectorPageSeen && valid.some(c =>
       isNonInteractiveWindow(c) && (c.minimized === true || c.hasComposer || c.hasSidebar)
@@ -423,12 +426,14 @@ export function createNativeDriver(runtime, opts = {}) {
     if (cmd === 'discover' && receipt?.ok && receipt.candidates?.some(c => c.minimized === null)) {
       receipt = { ...receipt, code: 'window-inventory-incomplete' };
     }
+    // The connector helper reports the exact failed step. Other commands use the operation name.
+    const stage = cmd === 'prepare-connector' ? receipt?.stage ?? cmd : cmd;
     if (inventoryRefusal(receipt)) {
       invalidateInventory();
       return { phase: 'before-send', submitted: false, uiMutated: false, ...receipt,
-        stage: cmd, ok: false, fallbackSafe: false, discoveryComplete: false };
+        stage, ok: false, fallbackSafe: false, discoveryComplete: false };
     }
-    return receipt?.ok === false ? { ...receipt, stage: cmd } : receipt;
+    return receipt?.ok === false ? { ...receipt, stage } : receipt;
   };
   const observe = opts.spawnObserver || ((args, o) => spawnObserver(helperPath, args, o));
   // Injected runners bypass verification. Production requires a verified helper.
@@ -487,8 +492,8 @@ export function createNativeDriver(runtime, opts = {}) {
     return true;
   };
 
-  const findMainWindow = async ({ launchIfMissing = false, autoLaunch = runtime.autoLaunch, signal = null, onStatus = null, expectedPid = null, expectedWindowId = null } = {}) => {
-    const cached = runtime.cachedWindow;
+  const findMainWindow = async ({ connector = false, launchIfMissing = false, autoLaunch = runtime.autoLaunch, signal = null, onStatus = null, expectedPid = null, expectedWindowId = null } = {}) => {
+    const cached = connector ? null : runtime.cachedWindow;
     if (cached?.pid && cached.windowId != null) {
       if (launchIfMissing && (cached.minimized || cached.is_minimized || cached.bounds || cached.width != null || cached.height != null)
           && isNonInteractiveWindow(cached)) throw thumbnailError();
@@ -535,9 +540,35 @@ export function createNativeDriver(runtime, opts = {}) {
           return { win: null, disc };
         }
       }
+      // A splash window may not expose AXMinimized yet. Only poll it, never use it as a target.
+      if (connector && duringLaunch && !disc?.blocked && disc?.appCount === 1 && disc.candidates?.length === 1
+          && (disc.ok || disc.code === 'window-inventory-incomplete')) {
+        const splash = disc.candidates[0];
+        if (splash && !splash.authSeen && splash.subrole !== 'AXStandardWindow'
+            && !NON_MAIN_TITLES.has(stripGeminiWindowPrefix(splash.title))) {
+          return { win: null, disc: { ...disc, initializing: true } };
+        }
+      }
       if (inventoryRefusal(disc)) throw Object.assign(new Error(disc.message || disc.code), disc);
       if (disc?.ok && Array.isArray(disc.candidates)) {
-        const picked = selectNativeMainWindow(disc.candidates, { expectedPid, expectedWindowId });
+        // This path never populates the chat cache or relaxes its connector-page guard.
+        if (connector) {
+          if (disc.blocked || disc.discoveryComplete !== true || disc.appCount !== 1 || disc.candidates.length > 1) {
+            throw Object.assign(new Error('Ambiguous connector window'), { code: 'connector-window-unavailable' });
+          }
+          const candidate = disc.candidates[0];
+          if (!candidate && duringLaunch) return { win: null, disc: { ...disc, initializing: true } };
+          if (candidate?.subrole !== 'AXStandardWindow' || candidate.authSeen || isNonInteractiveWindow(candidate)
+              || NON_MAIN_TITLES.has(stripGeminiWindowPrefix(candidate.title))
+              || !validStartUs(candidate.startUs) || !candidate.pid || !candidate.windowId) {
+            throw Object.assign(new Error('No eligible connector window'), { code: 'connector-window-unavailable' });
+          }
+          return { win: windowTargetPayload(candidate), disc };
+        }
+        const picked = selectNativeMainWindow(disc.candidates, {
+          expectedPid, expectedWindowId,
+          allowCustomize: disc.discoveryComplete === true && disc.appCount === 1 && disc.blocked === false
+        });
         if (picked.win) {
           const startUs = validStartUs(picked.win.startUs ?? runtime.cachedWindow?.expectedStartUs);
           const nextWin = {
@@ -587,7 +618,7 @@ export function createNativeDriver(runtime, opts = {}) {
         || (first.disc?.ok === true && !first.win);
       if (missingOrNotRunning && launchIfMissing && autoLaunch) {
         let recoveredAttempts = 0;
-        const MAX_DEADLOCK_RECOVERIES = 2;
+        const MAX_DEADLOCK_RECOVERIES = connector ? 0 : 2;
         let launch = null;
         let preLaunchRecovered = false;
         if (isConfirmedZeroWindow(first.disc) && typeof runtime._confirmPersistentDeadlockAsync === 'function') {
@@ -888,7 +919,10 @@ export function createNativeDriver(runtime, opts = {}) {
     if (snap.approvalPending === true) {
       return { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'approval-pending', error: 'A dialog waits for the user' };
     }
-    if (!Number.isFinite(snap.draftLength) || snap.draftLength < 0) {
+    // This snapshot precedes New chat only. Swift rechecks the window before
+    // navigating and verifies the destination composer independently before writing.
+    const fromCustomize = snap.complete === true && snap.safeCustomizePage === true && snap.draftLength === -1;
+    if (!fromCustomize && (!Number.isFinite(snap.draftLength) || snap.draftLength < 0)) {
       return {
         ok: false,
         phase: 'before-send',
@@ -1355,6 +1389,22 @@ export function createNativeDriver(runtime, opts = {}) {
           };
         });
       }, signal || undefined);
+      return outcome.res;
+    },
+
+    async prepareConnector({ connectorName, description, command, autoLaunch, signal, stillCurrent }) {
+      if (!available()) return { ok: false, code: 'native-unavailable' };
+      const outcome = await locked(signal, async () => {
+        await runtime.ensureIpPreflight();
+        const target = await findMainWindow({ connector: true, launchIfMissing: true, autoLaunch, signal });
+        const denied = await checkSessionGate(signal);
+        if (denied) return { res: denied };
+        if (signal.aborted || !stillCurrent()) return { res: { ok: false, code: 'host-changed' } };
+        invalidateInventory();
+        const res = await run('prepare-connector', { ...target, connectorName, description, command, timeoutMs: 22000 },
+          { timeoutMs: 26000, signal });
+        return { res };
+      });
       return outcome.res;
     },
 

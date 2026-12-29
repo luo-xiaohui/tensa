@@ -217,22 +217,29 @@ const popover = render => {
   if (!trigger.props['aria-expanded']) trigger.props.onClick();
   return byId(render(), 'ctx-handoff-btn');
 };
-const open = get => button(get('ctx-handoff-banner'), '生成交接草稿').props.onClick();
+const open = render => popover(render).props.onClick();
 const panel = 'context-handoff-panel', textarea = 'context-handoff-input', submit = 'context-handoff-submit';
 
 test('#23 context popover is available below 80% and without usage, dismissals apply to only this session and turn', async t => {
-  for (const pct of [79, 0]) {
+  for (const pct of [79, 0, 160, 190]) {
     const { render, get, calls } = setup(t, { pct });
     assert.equal(get('ctx-handoff-banner'), null);
-    await popover(render).props.onClick();
+    assert.equal(textOf(popover(render)), '带摘要开新会话');
+    await open(render);
     assert.deepEqual(calls, [[method, 'a', 'context']]);
     assert.equal(get(textarea).props.value, '原始目标');
     button(get(panel), '取消').props.onClick();
     assert.equal(get(panel), null);
   }
   const { get, session, run, store, select } = setup(t);
+  for (const detail of store.state.details.values()) {
+    Object.assign(detail.runs[0].usage, { compactEnabled: false, contextTokens: 160 });
+  }
   const banner = () => get('ctx-handoff-banner');
-  assert.match(textOf(banner()), /已接近自动整理（当前上下文 40%），建议换新会话交接/);
+  assert.match(textOf(banner()), /自动整理已关闭，上下文已达 80%，建议带摘要开新会话/);
+  await button(banner(), '带摘要开新会话').props.onClick();
+  assert.ok(get(panel));
+  button(get(panel), '取消').props.onClick();
   button(banner(), '×').props.onClick();
   assert.equal(banner(), null);
   select('other');
@@ -245,16 +252,22 @@ test('#23 context popover is available below 80% and without usage, dismissals a
 
 for (const web of [false, true]) {
   test('#23 review before same-backend handoff, new checkout, no cooldown bypass, web=' + web, async t => {
-    const { session, store, get, calls, loaded, drafts, dialog } = setup(t, { web });
+    const { session, store, get, calls, loaded, drafts, dialog, render } = setup(t, { web });
     store.state.status.backendHealth.codex = { state: 'cooldown', resetAtMs: Date.now() + 60000 };
     Object.assign(session, {
       effectiveCwd: '/old/sub', worktreePath: '/old', worktreeStatus: 'active',
       startFingerprint: { worktreeBase: 'snapshot', includeUntracked: ['example.txt'],
         mcpProfile: 'minimal', systemPrompt: '规则', cacheTtl: 'native-1h', allowWebSearch: true }
     });
-    const first = open(get);
+    const first = open(render);
     await first;
-    assert.match(textOf(get(panel)), /图片.*截断.*活跃 worktree.*独立工作树/);
+    assert.equal(byId(byClass(render(), 'asub-composer-banners'), panel), null);
+    assert.equal(get(panel).props.role, 'dialog');
+    assert.equal(get(panel).props['aria-modal'], 'true');
+    const notes = findAll(get(panel), n => n.type === 'details')[0];
+    assert.match(textOf(notes), /图片.*截断.*独立工作区/);
+    assert.ok(!notes.props.open);
+    assert.equal(get(textarea).props.rows, 8);
     assert.equal(get(textarea).props.value, summary.summaryPrompt);
     change(get(textarea), '  ');
     assert.ok(get(submit).props.disabled);
@@ -267,10 +280,13 @@ for (const web of [false, true]) {
     assert.equal(field(dialog(), 'worktree').props.checked, true);
     assert.equal(byId(dialog(), 'new-run-notice'), null);
     assert.deepEqual(calls, [[method, 'a', 'context']]);
+    assert.equal(get(panel), null);
+    await open(render);
+    change(get(textarea), '已编辑');
     const send = get(submit).props.onClick;
     await Promise.all([send(), send()]);
-    assert.equal(calls.length, 2);
-    const [name, { idempotencyKey, ...params }] = calls[1];
+    assert.equal(calls.length, 3);
+    const [name, { idempotencyKey, ...params }] = calls[2];
     assert.equal(name, 'runs.start');
     assert.ok(idempotencyKey);
     assert.deepEqual(params, {
@@ -287,10 +303,10 @@ for (const web of [false, true]) {
 
 test('#23 discards late or mismatched summaries even before React redraws, drops open panels on new turns', async t => {
   for (const drift of ['selected', 'row', 'detail', 'sessionId', 'backend', 'missing', 'mode']) {
-    const { get, select, store, session, run, calls } = setup(t);
+    const { get, select, store, session, run, calls, render } = setup(t);
     const gate = Promise.withResolvers();
     store.loadHandoffSummary = () => gate.promise;
-    const pending = open(get);
+    const pending = open(render);
     const reply = { ...summary };
     if (drift === 'selected') select('other');
     else if (drift === 'row') session.latestRunId = 'later';
@@ -304,8 +320,8 @@ test('#23 discards late or mismatched summaries even before React redraws, drops
     assert.equal(get(panel), null, drift);
     assert.deepEqual(calls, []);
   }
-  const { get, session, run } = setup(t);
-  await open(get);
+  const { get, session, run, render } = setup(t);
+  await open(render);
   assert.ok(get(panel));
   run.runId = session.latestRunId = 'r2';
   assert.equal(get(panel), null);
@@ -315,7 +331,7 @@ test('#23 reject worktree sources for both actions and retain the draft after un
   const { get, session, drafts, calls, render, store } = setup(t);
   session.worktreePath = '/managed/old/';
   session.cwd = '/managed/./old/child';
-  await open(get);
+  await open(render);
   await get(submit).props.onClick();
   await get('context-handoff-dialog').props.onClick();
   assert.equal(calls.length, 1);
@@ -446,8 +462,8 @@ test('context handoff through the store, UI router and SQLite starts only the re
     adapter: { currentConversationId: () => 'c' } });
   const render = () => expand(R.createElement(SubagentWorkspaceView, { initialSessionId: first.sessionId, conversationId: 'c' }));
   const get = id => byId(render(), id);
-  assert.match(textOf(get('ctx-handoff-banner')), /已接近自动整理（当前上下文 42\.5%）/);
-  await open(get);
+  assert.equal(get('ctx-handoff-banner'), null);
+  await open(render);
   assert.match(get(textarea).props.value, /原始目标[\s\S]*核心结论[\s\S]*85%（850 \/ 1000 tokens）/);
   change(get(textarea), '人工审阅后继续');
   assert.equal(executed.length, 1);
@@ -496,7 +512,7 @@ test('source and built native, standalone and embedded UI have no raw HTML, nati
     const rule = name === 'native-ui.js' || name === 'ui/app.css' ? forbidden : webBundleForbidden;
     assert.equal(content.match(rule)?.[0], undefined, name);
     if (!name.endsWith('.css')) {
-      for (const id of ['blocker-card', 'context-handoff-panel', 'workspace-model', 'new-run-notice']) {
+      for (const id of ['blocker-card', 'context-handoff-panel', 'quota-handoff-panel', 'workspace-handoff', 'workspace-model', 'new-run-notice']) {
         assert.ok(content.includes('agysub-' + id), name + ' missing ' + id);
       }
     }
@@ -530,7 +546,8 @@ test('keyboard activation restores permission focus and transfers context focus 
   const action = popover(render);
   document.activeElement = action;
   const pending = action.props.onClick({ detail: 0 });
-  const loading = findAll(render(), n => n.props.role === 'status' && textOf(n).includes('正在生成交接草稿'))[0];
+  const loading = get(panel);
+  assert.match(textOf(loading), /正在生成交接草稿/);
   const section = focusable();
   loading.props.ref(section);
   assert.equal(document.activeElement, section);
@@ -548,7 +565,8 @@ test('unified context handoff keeps its focus target through loading and does no
   store.state.status.supportedMethods.push('runs.handoff');
   store.loadHandoffPackage = async () => ({ ...summary, mode: 'context' });
   const pending = popover(render).props.onClick();
-  const loading = findAll(render(), n => n.props.role === 'status' && textOf(n).includes('正在读取交接信息'))[0];
+  const loading = get(panel);
+  assert.match(textOf(loading), /正在读取交接信息/);
   assert.equal(loading.props.tabIndex, -1);
   assert.equal(typeof loading.props.ref, 'function');
   await pending;

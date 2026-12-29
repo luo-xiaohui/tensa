@@ -222,8 +222,8 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 #app .alert-banner{
   display:flex;
   align-items:center;
-  justify-content:space-between;
-  gap:10px;
+  justify-content:flex-start;
+  gap:8px 12px;
   flex-wrap:wrap;
   padding:9px 16px;
   background:color-mix(in srgb,var(--error) 8%,var(--background));
@@ -232,7 +232,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   font-size:12.5px;
   line-height:1.45;
 }
-.alert-banner-text{flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
+.alert-banner-text{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
 .alert-banner-actions{display:inline-flex;align-items:center;gap:6px;flex:none}
 #app .alert-banner-btn{
   display:inline-flex;
@@ -517,7 +517,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
 .preferences{max-width:560px;margin:0 auto;padding:12px 14px 24px}
 .preferences p{margin:8px 0;font-size:12.5px;line-height:1.6;color:var(--muted-foreground)}
 .pref-open,.pref-title,.pref-version{display:flex;align-items:center;gap:8px;min-width:0}
-.pref-open{justify-content:space-between;flex-wrap:wrap;font-size:12.5px;color:var(--muted-foreground)}
+.pref-open{justify-content:flex-start;gap:8px 12px;flex-wrap:wrap;font-size:12.5px;color:var(--muted-foreground)}
 #app .pref-open .utility{height:28px;padding:0 11px;font-size:12.5px}
 .pref-title{justify-content:space-between;height:26px;margin:12px 2px 4px 8px}
 .pref-title h2{margin:0;font-size:12px;font-weight:600;color:var(--muted-foreground)}
@@ -685,7 +685,7 @@ details[open]>summary .web-details-chevron{transform:rotate(90deg);color:var(--f
 .asub-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;min-width:0}
 .asub-form-field{display:grid;gap:4px;min-width:0}
 .asub-form-label{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--foreground)}
-.asub-form-host-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:-6px}
+.asub-form-host-bar{display:flex;align-items:center;justify-content:flex-start;gap:8px 12px;flex-wrap:wrap;margin-top:-6px}
 .asub-form-subnote{font-size:11.5px;line-height:1.4;color:var(--muted-foreground)}
 .asub-form-hint{font-size:11px;line-height:1.35;color:var(--muted-foreground)}
 .asub-form-custom-model{margin-top:4px}

@@ -305,7 +305,7 @@ export const RELEASE_STYLES = `
 .asub-release-check:focus-visible{outline:none;box-shadow:var(--asub-ring,0 0 0 2px color-mix(in srgb,var(--foreground) 18%,transparent))}
 .asub-release-toggle{appearance:none;display:inline-flex;align-items:center;gap:3px;height:24px;padding:0 7px;border:0;border-radius:6px;background:transparent;color:var(--muted-foreground);font:inherit;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;box-sizing:border-box;transition:background-color var(--asub-fast,120ms) var(--asub-ease,ease),color var(--asub-fast,120ms) var(--asub-ease,ease)}
 .asub-release-update{margin-top:6px;padding:8px 10px;border-radius:9px;border:1px solid var(--asub-hairline-soft,var(--border));background:color-mix(in srgb,var(--primary,var(--foreground)) 5%,var(--card,var(--background)));display:flex;flex-direction:column;gap:5px;min-width:0}
-.asub-release-update-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;min-width:0}
+.asub-release-update-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:8px 12px;min-width:0}
 .asub-release-update-ver{font-size:12px;font-weight:600;color:var(--foreground)}
 .asub-release-update-actions{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
 .asub-release-update-link,.asub-release-update-btn,.asub-release-update-dismiss{appearance:none;display:inline-flex;align-items:center;height:24px;padding:0 8px;border-radius:6px;font:inherit;font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;text-decoration:none;cursor:pointer;box-sizing:border-box;transition:background-color var(--asub-fast,120ms) var(--asub-ease,ease),color var(--asub-fast,120ms) var(--asub-ease,ease)}

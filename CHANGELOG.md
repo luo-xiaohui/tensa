@@ -3,6 +3,23 @@
 All notable public releases of **Tensa** are documented in this file.
 Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/history/pre-1.0.md](docs/history/pre-1.0.md).
 
+## [1.3.1] - 2026-12-29
+
+A UX and reliability polish release: simplifies Gemini Desktop local tools setup with zero-step legacy bridge continuity and safe pure-AX connector prefill, redesigns session handoff into a calm modal dialog while silencing auto-compact banners, tightens left-aligned action bars across the UI, and hardens Gemini Customize-page recovery, background conversation switching, and wait continuity.
+
+### Added
+- **Gemini Desktop local tools zero-step legacy continuity & safe AX prefill assistant**: Upgrading users with an official legacy bridge inherit continuity automatically without reconfiguring. Fresh setups get a one-click pure-AX **打开 Gemini 并预填** assistant (zero clipboard, zero synthetic keystrokes) that navigates `Customize → Connectors → + Custom` (handling cold-start `Discover`, remembered `Connectors`, and connector details pages), fills Name, Description, and Command via native field-editor `AXSelectedText` insertion so `Next` enables reliably, and hands off all permission toggles, `Connect`, and `Always allow` confirmations to the user, backed by sanitized stage diagnostics in `daemon.log` and a collapsible 3-step manual fallback card.
+- **Session continuation visibility on `subagent_wait`**: When a session has already moved to a newer turn (for example after switching accounts and clicking Continue in the UI), `subagent_wait` includes `supersededBy: { runId, status, turn }` so coordinating agents detect manual resumes immediately while preserving secondary wakeup notifications.
+
+### Changed
+- **Calm modal session handoff & reduced context banner noise**: Replaced inline `36vh` nested-scroll handoff panels across workspace, context, and quota flows with a unified centered modal dialog (`.asub-handoff-dialog`). Shared-workspace sessions hide unavailable worktree inheritance radios and empty stats, and routine notes fold into a collapsible summary. Sessions with auto-compaction enabled no longer show a noisy yellow banner at 80%+ context (keeping the manual **带摘要开新会话** entry in the context popover).
+- **Consistent left-aligned action bars & busy Space indicator**: Replaced stretched `space-between` / auto-margin button rows across settings, diagnostics, Codex history actions, sidebar footer, isolated-slot confirmations, read-only bars, and update notices with compact left-aligned groups. The health card's Gemini Space control now indicates active tasks (`普通桌面 · 任务中`), explains why it is locked on hover, and auto-refreshes once idle.
+
+### Fixed
+- **Dispatching Gemini tasks from Customize / Connectors pages**: Added fail-closed `isSafeCustomizePage` guards and full-tree recovery scans so new tasks and conversation switches can safely leave clean `Customize`, `Connectors`, or connector details pages via `New chat` instead of failing with `composer-not-mounted` or `tree-incomplete`, while still blocking when `+ Custom` dialogs, drafts, or approvals are present.
+- **Background Space conversation-switch resilience**: Added one strictly fail-closed retry (up to 5.5s total polling) in `focusConversation()` when a single background `AXPress` is dropped and the window remains verified on the original selection with no draft or dialog, curbing intermittent `selection-unconfirmed` failures.
+- **Deterministic test timing**: Stabilized `tests/wave-u2-shell-nav.test.mjs` against 1ms clock-tick flakes on Intel x64 CI.
+
 ## [1.3.0] - 2026-12-29
 
 A major architectural simplification and reliability release: completely removes external `cua-driver` runtime support to converge Gemini Desktop on the built-in macOS Swift Native single-driver stack, adds 4-client memory isolation (`isolateMemory`), hardens offscreen long-history sidebar patrol, and fixes false folder-authorization and verification-card warnings.

@@ -73,13 +73,22 @@ export function useGeminiSpace(R, store, supported, { compact = false } = {}) {
     setStatus(null);
     const refresh = () => void run('status');
     refresh();
-    if (!compact) globalThis.window?.addEventListener?.('focus', refresh);
+    globalThis.window?.addEventListener?.('focus', refresh);
     return () => {
       session.current = null;
       reset();
-      if (!compact) globalThis.window?.removeEventListener?.('focus', refresh);
+      globalThis.window?.removeEventListener?.('focus', refresh);
     };
   }, [supported, compact]);
+
+  R.useEffect(() => {
+    if (!supported || !status?.busy || busyAction) return;
+    const timer = setTimeout(() => {
+      if (!globalThis.document?.hidden) void run('status');
+    }, 3000);
+    timer.unref?.();
+    return () => clearTimeout(timer);
+  }, [supported, status, busyAction]);
 
   const loading = !status || Boolean(busyAction);
   const locked = loading || status?.busy || status?.state === 'transitioning';

@@ -5,6 +5,53 @@
 const P = ':is(#app,.asub-page)';
 
 export const SETTINGS_STYLES = `
+.asub-host-tech-body{padding:0 20px 14px;display:flex;flex-direction:column;gap:8px}
+.asub-local-tools{margin:12px 20px 4px;padding:14px 16px;border-radius:12px;scroll-margin-top:16px;font-size:12.5px;line-height:1.55;transition:border-color .18s ease,box-shadow .18s ease,background-color .18s ease}
+.asub-local-tools[data-state=needs-setup]{border-color:color-mix(in srgb,var(--warning,#d97706) 52%,var(--asub-hairline));background:color-mix(in srgb,var(--warning,#d97706) 7%,var(--card,var(--background)))}
+.asub-local-tools[data-state=unavailable]{border-color:color-mix(in srgb,var(--destructive,#dc2626) 48%,var(--asub-hairline));background:color-mix(in srgb,var(--destructive,#dc2626) 6%,var(--card,var(--background)))}
+.asub-local-tools[data-highlight=true]{box-shadow:0 0 0 2px color-mix(in srgb,var(--warning,#d97706) 58%,transparent)}
+.asub-local-tools .asub-host-card-summary{margin-right:auto;font-size:13.5px;font-weight:600}
+.asub-tool-badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:99px;font-size:11.5px;font-weight:550;background:color-mix(in srgb,var(--foreground) 6%,transparent);color:var(--foreground)}
+.asub-tool-badge[data-tone=warn]{background:color-mix(in srgb,var(--warning,#d97706) 16%,transparent);color:var(--warning,#b45309)}
+.asub-tool-badge[data-tone=danger]{background:color-mix(in srgb,var(--destructive,#dc2626) 14%,transparent);color:var(--destructive,#dc2626)}
+.asub-tool-badge[data-tone=ok]{background:color-mix(in srgb,var(--asub-ok,#16a34a) 14%,transparent);color:var(--asub-ok,#15803d)}
+.asub-tool-action,.asub-check-detail.asub-tool-action{display:flex;flex-flow:row wrap;align-items:center;justify-content:flex-start;gap:8px 10px;min-width:0}
+.asub-tool-buttons{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;max-width:100%;min-width:0}
+.asub-tools-setup,.asub-tools-guide{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+.asub-tools-setup{margin-top:4px}
+.asub-tools-assistant{display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--asub-assist) 32%,var(--asub-hairline));border-radius:10px;background:color-mix(in srgb,var(--asub-assist) 7%,var(--card,var(--background)));overflow-wrap:anywhere}
+.asub-tools-assistant[data-tone=idle]{--asub-assist:var(--muted-foreground);border-color:var(--asub-hairline);background:var(--card,var(--background))}
+.asub-tools-assistant[data-tone=info]{--asub-assist:var(--info,#4285df)}
+.asub-tools-assistant[data-tone=ok]{--asub-assist:var(--success,#16a34a)}
+.asub-tools-assistant[data-tone=warn]{--asub-assist:var(--warning,#d97706)}
+.asub-tools-message{display:grid;gap:4px;min-width:0;line-height:1.6;color:var(--foreground)}
+.asub-tools-message>strong{font-size:13px;font-weight:600}
+.asub-tools-assistant[data-tone=warn] .asub-tools-message>strong{color:var(--asub-ctx-warn)}
+.asub-tools-assistant[data-tone=idle] .asub-tools-assistant-desc,.asub-tools-note{color:var(--muted-foreground)}
+.asub-tools-note{font-size:11.5px}
+.asub-tools-finish{display:grid;gap:3px;margin:0;padding-inline-start:1.5em;list-style:decimal}
+.asub-tools-finish li::marker{color:color-mix(in srgb,var(--asub-assist) 65%,var(--foreground));font-weight:600}
+.asub-tools-manual{min-width:0;border-radius:9px;border:1px solid var(--asub-hairline-soft,var(--asub-hairline));background:var(--asub-surface-1,var(--card))}
+.asub-tools-manual>summary{cursor:pointer;padding:9px 12px;border-radius:inherit;font-size:12px;font-weight:500;color:var(--foreground)}
+.asub-tools-manual>summary:hover{background:var(--asub-hover)}
+.asub-tools-manual>summary:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.asub-tools-manual>.asub-tools-guide{padding:4px 12px 12px}
+.asub-tools-lead{margin:0;color:var(--foreground);font-weight:500}
+.asub-tools-steps{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.asub-tools-steps>li{display:grid;grid-template-columns:20px minmax(0,1fr);gap:10px;align-items:start}
+.asub-step-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-top:1px;border-radius:99px;font-size:11px;font-weight:650;background:color-mix(in srgb,var(--warning,#d97706) 18%,transparent);color:var(--warning,#b45309)}
+.asub-local-tools[data-state=ready] .asub-step-num{background:color-mix(in srgb,var(--foreground) 10%,transparent);color:var(--foreground)}
+.asub-step-body{display:grid;gap:6px;min-width:0}
+.asub-step-body>strong{font-size:12.5px;font-weight:600;color:var(--foreground)}
+.asub-step-body>p{margin:0;color:var(--muted-foreground)}
+.asub-tools-setup .asub-mcp-fields{border:1px solid var(--asub-hairline-soft,var(--asub-hairline));border-radius:8px;background:var(--card,var(--background))}
+.asub-kbd{display:inline-block;padding:0 5px;margin:0 2px;border:1px solid var(--asub-hairline);border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.6;color:var(--foreground);background:var(--card,var(--background))}
+.asub-tools-extras{display:grid;gap:6px;padding-top:4px}
+.asub-tools-folders>summary{cursor:pointer;font-size:12px}
+.asub-tools-folders>p{margin:6px 0}
+.asub-tools-folders{color:var(--muted-foreground)}
+.asub-tools-foot{padding-top:8px;border-top:1px solid var(--asub-hairline-soft,var(--asub-hairline))}
+.asub-local-tools .asub-tool-action{color:var(--muted-foreground)}
 /* --- Frame --- */
 #app .settings-page{flex-direction:row;background:var(--background)}
 .asub-settings-layout{flex:1;min-height:0;min-width:0;display:flex;overflow:hidden}
@@ -64,8 +111,7 @@ ${P} .asub-space-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 ${P} .asub-history-mode{padding:13px 20px;border-top:1px solid var(--asub-hairline-soft)}
 ${P} .asub-history-mode label{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;justify-items:start;margin-bottom:5px}
 ${P} .asub-history-mode select{max-width:100%}
-${P} .asub-history-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-${P} .asub-history-actions [role=status]{margin-right:auto}
+${P} .asub-history-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-start;gap:8px 10px}
 
 /* A short confirmation that floats over the page and leaves by itself. */
 .asub-toast-slot{position:sticky;top:40px;z-index:20;display:flex;justify-content:center;height:0;pointer-events:none}
@@ -87,7 +133,7 @@ ${P} .asub-health-foot{margin-top:auto;padding-top:5px;min-height:29px;box-sizin
 ${P} .asub-health-space{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted-foreground)}
 ${P} .asub-health-space-error{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:12px;color:var(--warning,#a4570f)}
 ${P} .asub-health-card[data-backend=gemini-desktop] .asub-health-foot:has(.asub-health-ver){flex-wrap:nowrap}
-${P} .asub-health-card[data-backend=gemini-desktop] .asub-health-foot>.asub-daemon-chip-btn:last-child{margin-left:auto;flex:none}
+${P} .asub-health-card[data-backend=gemini-desktop] .asub-health-foot>.asub-daemon-chip-btn:last-child{flex:none}
 ${P} .asub-health-card[data-backend=gemini-desktop] .asub-health-ver{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 ${P} .asub-health-ver{min-height:0;padding:0;border:0;background:transparent;font-family:inherit;font-size:12px;color:color-mix(in srgb,var(--muted-foreground) 86%,transparent)}
 .asub-health-quotas{display:grid;grid-template-columns:auto minmax(56px, 1fr) auto auto;column-gap:8px;row-gap:6px;align-items:center;min-width:0;margin:3px 0 4px;font-size:12px;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
@@ -221,6 +267,10 @@ ${P} .asub-usage-session-row:hover{background:color-mix(in srgb,var(--foreground
   ${P} .asub-settings-tabs button[aria-current]{background:color-mix(in srgb,var(--foreground) 8%,transparent);color:var(--foreground)}
 }
 @media(max-width:560px){
+  .asub-local-tools{margin-inline:10px;padding:12px}
+  .asub-local-tools .asub-mcp-field-row{grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:7px 9px}
+  .asub-local-tools .asub-mcp-field-value{grid-area:2 / 1 / 3 / -1}
+  .asub-local-tools .asub-mcp-copy-btn{grid-area:1 / 2}
   ${P} .asub-settings-head{align-items:flex-start}
   ${P} .asub-settings-head h1{font-size:21px}
   ${P} .asub-setting-row{gap:10px;padding:13px 16px}

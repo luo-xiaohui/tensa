@@ -4,7 +4,7 @@ import { createClaudeNotifications } from './claude-notifications.mjs';
 import { watchRuns } from './run-watch.mjs';
 import { HostRegistry, SidecarLink } from './host-link.mjs';
 import { panelPreferences, scopePanel } from './host-scope.mjs';
-import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict, spaceRpcTimeout } from './ui-router.mjs';
+import { CONNECTOR_SETUP_METHODS, SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict, spaceRpcTimeout } from './ui-router.mjs';
 import { createClaudeConversationLookup } from './claude-conversation.mjs';
 import { createHostNativeSubagents } from './host-native-subagents.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -446,7 +446,7 @@ export class SubagentsDaemon {
       }
       if (safeCompare(provided, tok)) {
         meta.expiresAt = now + 12 * 3600_000;
-        return { ok: true, isConsoleSession: true, token: tok };
+        return { ok: true, isConsoleSession: true, embedded: meta.embedded === true, token: tok };
       }
     }
     return { ok: false, status: 401, error: 'Missing or invalid x-sidecar-token.' };
@@ -464,7 +464,7 @@ export class SubagentsDaemon {
     }
     const ticket = randomBytes(32).toString('hex');
     const ttlMs = 60_000;
-    this.consoleTickets.set(ticket, { expiresAt: now + ttlMs });
+    this.consoleTickets.set(ticket, { expiresAt: now + ttlMs, embedded: path === '/embed' });
     const qs = new URLSearchParams();
     if (tab) qs.set('tab', tab);
     if (sessionId) qs.set('session', sessionId);
@@ -495,6 +495,7 @@ export class SubagentsDaemon {
     if (!matchedKey) {
       return { ok: false, error: 'Invalid or expired console ticket.' };
     }
+    const { embedded } = this.consoleTickets.get(matchedKey);
     // Strict single-use consumption
     this.consoleTickets.delete(matchedKey);
 
@@ -508,7 +509,7 @@ export class SubagentsDaemon {
     }
     const token = randomBytes(32).toString('hex');
     const expiresAt = now + 12 * 3600_000;
-    this.consoleSessions.set(token, { expiresAt });
+    this.consoleSessions.set(token, { expiresAt, embedded });
     return { ok: true, token, expiresAt };
   }
 
@@ -1239,10 +1240,11 @@ export class SubagentsDaemon {
         try {
           const body = await this._readJsonBody(req);
           const picker = body?.method === 'workspaces.pickDirectory';
-          if ((picker || ['attention.activateTarget', 'gemini.authorizeFolder', 'codex.history.inspect', 'codex.history.organize',
+          const connector = CONNECTOR_SETUP_METHODS.includes(body?.method);
+          if ((picker || connector || ['attention.activateTarget', 'gemini.authorizeFolder', 'codex.history.inspect', 'codex.history.organize',
               'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall'].includes(body?.method)) &&
-              (!auth.isConsoleSession || !this._checkHostAndOrigin(req, { strictSameOrigin: true }).ok)) {
-            return sendJson(403, { error: '请在本机工作台执行此操作。' });
+              (!auth.isConsoleSession || (connector && auth.embedded) || !this._checkHostAndOrigin(req, { strictSameOrigin: true }).ok)) {
+            return sendJson(403, { error: '请在本机工作台执行此操作。', ...(connector && { code: 'forbidden-method' }) });
           }
           const hostKind = auth.isConsoleSession ? 'workbench' : 'antigravity';
           // Forward authenticated scope separately from any new-session preferences.
@@ -1684,7 +1686,7 @@ export class SubagentsDaemon {
           claude: createClaudeBackend({ paths: this.paths }),
           codex: createCodexBackend({ paths: this.paths }),
           'gemini-desktop': createGeminiDesktopBackend({
-            paths: this.paths, adminClient: this.macAgentController, hostController: this.macAgentController
+            paths: this.paths, logger: this.logger, adminClient: this.macAgentController, hostController: this.macAgentController
           }),
           agy: createAgyBackend({ paths: this.paths }),
           'direct-api': createDirectApiBackend()

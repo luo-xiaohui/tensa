@@ -136,7 +136,10 @@ const GUIDE = [
   ['cancel-unconfirmed orphan-kill-unconfirmed probe-cleanup-unconfirmed', 'stuck', USER, '没能确认任务已经停下。', '先别在同一个文件夹里派新的写任务。等 Tensa 确认，或在工作台里清理。'],
 
   // Setup
-  ['mac-agent-issue-failed mac-agent-bridge-offline host-not-connected', 'setup', USER, 'Gemini 连不上本机工具。', '在设置里看 Gemini 的“高级”，确认 MCP 扩展已接好，再重试。'],
+  ['mac-agent-issue-failed mac-agent-bridge-offline host-not-connected host-changed', 'setup', USER, 'Gemini 连不上本机工具。', '在设置里打开 Gemini 桌面端，按「本机工具」提示完成连接后再重试。'],
+  ['connector-tab-timeout', 'setup', USER, '等待 Gemini 切换到 Connectors 超时。', '请在 Customize 中手动选择 Connectors，再点「+ Custom」。'],
+  ['connector-prefill-unverified', 'setup', USER, '未能确认 Gemini 已接受预填内容。', '请核对 Name 和 Command。若 Next 仍为灰色，请手动重新粘贴完整命令。'],
+  ['connector-window-unavailable', 'setup', USER, '找不到可用的 Gemini 主窗口，无法自动预填连接器。', '请打开或保留一个 Gemini 主窗口，再重试或按页面步骤手动填写。'],
   ['mac-agent-lease-expired', 'stuck', USER, '休眠或锁屏时间过长，本机工具凭据已失效。', '请打开 Gemini 桌面端查看进展，再决定续聊或新开任务。'],
   ['ax-not-trusted', 'setup', USER, 'Tensa 没有辅助功能权限，操作不了 Gemini。', '在系统设置的“隐私与安全性 → 辅助功能”里打开 node（Tensa 的后台进程）的开关，再重试。'],
   ['gemini-launcher-required launcher-not-found', 'setup', USER, '找不到设置里指定的 Gemini 启动器。', '在设置里检查启动器路径。'],

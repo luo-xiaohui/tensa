@@ -258,7 +258,7 @@ test('diagnostics-model translates geminiChecks semantically and exports structu
   const details = formatMacAgentHostDetails(hostInfo);
   assert.equal(details.ok, true);
   assert.equal(details.tone, 'ok');
-  assert.equal(details.summary, '内置主机在线 · 已连接桥接');
+  assert.equal(details.summary, '已就绪');
   assert.deepEqual(details.kpis, [
     { key: 'activeSessions', label: '活跃会话', value: 2 },
     { key: 'activeRuns', label: '活跃任务', value: 1 }
@@ -288,7 +288,7 @@ test('diagnostics-model translates geminiChecks semantically and exports structu
   assert.equal(byKey.nativeBinary.detail, '签名校验通过');
   assert.equal(byKey.accessibility.label, '辅助功能权限');
   assert.equal(byKey.accessibility.detail, '已授权');
-  assert.equal(byKey.macAgentHost.detail, '内置主机在线 · 已连接桥接');
+  assert.equal(byKey.macAgentHost.detail, '已就绪');
 });
 
 test('SettingsIndex opens one page at a time, marks it, and offers the way home and back', () => {

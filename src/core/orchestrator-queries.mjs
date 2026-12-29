@@ -578,13 +578,17 @@ export async function wait(orch, {
     const failure = explainFailure(row, events);
 
     if (!sessions.has(row.sessionId)) {
-      sessions.set(row.sessionId, await orch.db.call('getSession', { sessionId: row.sessionId }));
+      sessions.set(row.sessionId, await orch.db.call('getSession', { sessionId: row.sessionId, includeLatestRunSummary: true }));
     }
     const session = sessions.get(row.sessionId);
+    // Linked handoffs already resolve to their effective run. An independent follow-up
+    // is informational only and must not change wait satisfaction or wake acknowledgements.
+    const latest = session?.latestRunSummary;
     const wt = session?.worktree;
     results.push({
       runId: row.runId,
       sessionId: row.sessionId,
+      ...(latest && latest.runId !== row.runId && latest.turn > row.turn ? { supersededBy: latest } : {}),
       ...(wt && wt.status !== 'cleaned' ? { worktree: {
         status: wt.status, ...worktreeCounts(session), snapshotHash: session.worktreeReview?.snapshotHash || wt.snapshot_hash || ''
       } } : {}),

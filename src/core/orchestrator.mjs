@@ -1565,7 +1565,11 @@ export class Orchestrator {
     }
     await Promise.allSettled([...this.followUpDrains.values()].map(drain => drain.promise));
     const ids = [...this.activeRuns.keys()];
-    await Promise.allSettled(ids.map(runId => this.abort({ runId })));
+    // Signal queued turns before releasing the connector gate so shutdown cannot start a new turn.
+    await Promise.allSettled([
+      ...ids.map(runId => this.abort({ runId })),
+      this.backends['gemini-desktop']?.cancelConnectorSetup?.()
+    ]);
     // Wait for background run promises to finish finalizeRun() BEFORE daemon closes SQLite DB!
     if (this.runPromises.size > 0) {
       await Promise.race([

@@ -191,7 +191,7 @@ func isStrayBlank(_ value: String?) -> Bool {
     return value.unicodeScalars.allSatisfy { $0.properties.isWhitespace || $0.value == 0x200B }
 }
 func mayClearBlank(_ tree: LiveTree) -> Bool {
-    guard resolveComposer(tree, mode: "reply") == nil, tree.menus.isEmpty,
+    guard !hasCustomizeMarker(tree.nodes), resolveComposer(tree, mode: "reply") == nil, tree.menus.isEmpty,
           !awaitsApproval(tree.nodes), attachmentChipIndices(in: tree.nodes).isEmpty else { return false }
     let status = attachmentStatus(in: tree.nodes)
     return !status.busy && status.error == nil
@@ -455,7 +455,10 @@ func windowTitle(_ nodes: [NodeInfo]) -> String {
     if let r = w.label.range(of: " — ") { return String(w.label[r.upperBound...]).trimmingCharacters(in: .whitespaces) }
     return w.label.trimmingCharacters(in: .whitespaces)
 }
-func isNewChatWindow(_ nodes: [NodeInfo]) -> Bool { newChatTitles.contains(norm(windowTitle(nodes))) }
+func isNewChatWindow(_ nodes: [NodeInfo]) -> Bool {
+    // Customize may retain the title of the chat it overlays.
+    newChatTitles.contains(norm(windowTitle(nodes))) && !hasCustomizeMarker(nodes)
+}
 func isTaskModeButton(_ n: NodeInfo) -> Bool {
     n.role == "AXButton" && n.enabled && n.ident == "chat-input-mode-assign" && ["task", "任务"].contains(norm(n.label))
 }
@@ -600,7 +603,9 @@ func evaluateNewChatRetry(
         || folderNow.chipLabel != initialFolder.chipLabel || folderNow.hasDisabledRemove != initialFolder.hasDisabledRemove {
         return .refuse("folder-present")
     }
-    if let code = resolveComposer(tree, mode: "reply") {
+    if hasCustomizeMarker(tree.nodes) {
+        guard isSafeCustomizePage(tree) else { return .stop }
+    } else if let code = resolveComposer(tree, mode: "reply") {
         return protectionCodes.contains(code) ? .refuse(code) : .stop
     }
     guard tree.selection.reliable && tree.selection == initialSelection else { return .stop }
@@ -646,7 +651,8 @@ func executeNewChatPressFlow(
     let fresh = refreshTree()
     if isReady(fresh) { return .opened }
     let canNav = fresh.complete && !isNewChatWindow(fresh.nodes) && leaveGuard(fresh.nodes) == nil
-        && resolveComposer(fresh, mode: "reply") == nil && canNavigateCurrent(fresh)
+        && (hasCustomizeMarker(fresh.nodes) ? isSafeCustomizePage(fresh) : resolveComposer(fresh, mode: "reply") == nil)
+        && canNavigateCurrent(fresh)
     switch evaluateNewChatRetry(
         presses: presses,
         tree: fresh,
@@ -1268,7 +1274,7 @@ func sendIdentityProof(_ nodes: [NodeInfo], complete: Bool, selection: Selection
 
 /// All three checks use the same snapshot, including raw headings before Markdown truncation.
 func confirmFocusGate(_ nodes: [NodeInfo], selection: SelectionState, target: FocusTarget) -> Bool {
-    guard !target.convId.isEmpty, selection.id == target.convId else { return false }
+    guard !target.convId.isEmpty, selection.id == target.convId, !hasCustomizeMarker(nodes) else { return false }
     let rows = target.rows(nodes)
     guard rows.count == 1 else { return false }
     let title = stripSidebarStatus(nodes[rows[0]].label)
@@ -1464,6 +1470,7 @@ struct ScannedTree<Element> {
     var truncated = false
     var historyTruncated = false
     var controlsComplete = false
+    var skippedStale = false
     var sidebarBounded = false
     var ioError = false
     var selection: SelectionState = .none
@@ -1719,7 +1726,7 @@ func boundedOutlineChildren(_ outline: AXUIElement, allChildren: [AXUIElement], 
     return (picked, true)
 }
 
-enum TreeScope { case window, channelB, menu }
+enum TreeScope { case window, channelB, menu, connector }
 
 func hasPrimaryControl(_ nodes: [NodeInfo]) -> Bool {
     nodes.contains { n in
@@ -1762,6 +1769,7 @@ func scanTree<E>(
     deadline: Date,
     scope: TreeScope = .window,
     targetConvId: String = "",
+    fullWindow: Bool = false,
     now: () -> Date = { Date() },
     readNode: (E, Date) throws -> (NodeInfo, [E]),
     readMenuActions: (E, Date) throws -> [String] = { _, _ in [] },
@@ -1815,7 +1823,7 @@ func scanTree<E>(
     // Lane C: preorder traversal of chrome/sidebar/composer, deferring heavy history containers.
     do {
         while let frame = cStack.popLast() {
-            if scope == .window && emitted >= cSoftCap {
+            if scope == .window && !fullWindow && emitted >= cSoftCap {
                 cDrained = false
                 // Merge remaining C stack into H preserving tail priority (bottom of cStack pops first in H).
                 hStack.append(frame)
@@ -1839,11 +1847,13 @@ func scanTree<E>(
             var children: [E]
             do {
                 (node, children) = try readNode(frame.el, deadline)
-            } catch ReadFailure.staleElement where (frame.inSidebar || frame.history || frame.inScrollArea) && visited > 1 {
+            } catch ReadFailure.staleElement where scope != .connector && (frame.inSidebar || frame.history || frame.inScrollArea) && visited > 1 {
+                tree.skippedStale = true
                 if frame.inSidebar { tree.sidebarBounded = true }
                 continue
             }
             node.inSidebar = frame.inSidebar || node.ident.hasPrefix("sidebar.") || node.role == "AXOutline"
+                || (scope == .connector && (node.ident == "sidebar" || node.inSidebar))
             node.parent = frame.parentSlot
             guard markMenuScope(&node, insideMenu: frame.menu) else { continue }
             let childInScrollArea = frame.inScrollArea || node.role == "AXScrollArea"
@@ -1874,7 +1884,7 @@ func scanTree<E>(
                 slots[slotIdx].node = node
                 emitted += 1
             }
-            let isDeferredHistory = scope == .window && !node.inSidebar && !node.inMenu
+            let isDeferredHistory = scope == .window && !fullWindow && !node.inSidebar && !node.inMenu
                 && node.role != "AXWindow" && visited > 1 && !children.isEmpty
                 && (node.role == "AXWebArea" || children.count >= 24
                     || (node.role == "AXScrollArea" && children.count >= 12))
@@ -1946,6 +1956,7 @@ func scanTree<E>(
                 do {
                     (node, children) = try readNode(frame.el, hDeadline)
                 } catch ReadFailure.staleElement where visited > 1 {
+                    tree.skippedStale = true
                     if frame.inSidebar { tree.sidebarBounded = true }
                     continue
                 } catch ReadFailure.expired {
@@ -2021,14 +2032,25 @@ func scanTree<E>(
 }
 
 func readTree(_ root: AXUIElement, maxElements: Int, deadline: Date, scope: TreeScope = .window,
-              targetConvId: String = "") -> LiveTree {
+              targetConvId: String = "", fullWindow: Bool = false) -> LiveTree {
     scanTree(
         root,
         maxElements: maxElements,
         deadline: deadline,
         scope: scope,
         targetConvId: targetConvId,
-        readNode: { el, dl in try infoAndChildren(el, deadline: dl) },
+        fullWindow: fullWindow,
+        readNode: { el, dl in
+            var (node, children) = try infoAndChildren(el, deadline: dl)
+            if scope == .connector {
+                if node.role == "AXGroup" || node.role == "AXScrollArea" {
+                    node.inSidebar = try checkedAttribute(el, kAXSubroleAttribute, deadline: dl) as? String == "AXSidebar"
+                }
+                // Built-in rows can have static-text children with the same name as a user connector.
+                if node.ident.hasPrefix("tab_stop_item_row_") && node.ident.hasSuffix("_mcp") { children = [] }
+            }
+            return (node, children)
+        },
         readMenuActions: { el, dl in
             try prepareRead(el, deadline: dl)
             var raw: CFArray?
@@ -2042,7 +2064,8 @@ func readTree(_ root: AXUIElement, maxElements: Int, deadline: Date, scope: Tree
     )
 }
 
-func press(_ e: AXUIElement) -> Bool { AXUIElementPerformAction(e, kAXPressAction as CFString) == .success }
+func pressError(_ e: AXUIElement) -> AXError { AXUIElementPerformAction(e, kAXPressAction as CFString) }
+func press(_ e: AXUIElement) -> Bool { pressError(e) == .success }
 
 // MARK: - Commands
 
@@ -2054,6 +2077,7 @@ func out(_ obj: [String: Any]) {
 
 // One instance per invocation, shared by navigation, model changes, writes and the entry-point catch.
 final class OperationContext {
+    var connectorStage: String?
     var uiMutated = false
     var navigationAttempted = false
     var modelSwitchAttempted = false
@@ -2097,7 +2121,7 @@ final class OperationContext {
         let seconds: TimeInterval
         switch command {
         case "send": seconds = 45
-        case "prepare", "choose-folder": seconds = 28
+        case "prepare", "choose-folder", "prepare-connector": seconds = 28
         case "paste-image": seconds = 32.0
         case "discover": seconds = 9
         case "space-status": seconds = 3
@@ -2129,6 +2153,7 @@ final class OperationContext {
     }
 
     func addEvidence(to fields: inout [String: Any]) {
+        if let connectorStage { fields["stage"] = connectorStage }
         fields["baselineAttachments"] = baselineAttachments
         fields["attachmentCount"] = attachmentCount
         fields["readComplete"] = readComplete
@@ -2299,11 +2324,14 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
             if minimized == nil { discoveryComplete = false }
             let isMain = read(w, kAXMainAttribute) as? Bool == true || (mainWin.map { CFEqual(w, $0) } ?? false)
             let isFocused = read(w, kAXFocusedAttribute) as? Bool == true || (focusedWin.map { CFEqual(w, $0) } ?? false)
-            let tree = readTree(w, maxElements: 300, deadline: min(ctx.deadline, Date().addingTimeInterval(1.5)))
+            var tree = readTree(w, maxElements: 300, deadline: min(ctx.deadline, Date().addingTimeInterval(1.5)))
+            if tree.needsCustomizeRescan && windows.count == 1 && !inventory.blocked {
+                tree = readTree(w, maxElements: 4000, deadline: min(ctx.deadline, Date().addingTimeInterval(4)), fullWindow: true)
+            }
             let hasComposer = tree.nodes.contains(where: isMainInputControl)
             let hasSidebar = hasSidebarNode(tree.nodes)
             let authSeen = isAuthScreen(tree.nodes, hasComposer: hasComposer)
-            let connectorPageSeen = isConnectorDetailsPage(tree.nodes, hasComposer: hasComposer)
+            let connectorPageSeen = !hasComposer && hasCustomizeMarker(tree.nodes)
             var candidate: [String: Any] = [
                 "pid": Int(pid),
                 "windowId": Int(wid),
@@ -2317,6 +2345,7 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
                 "hasComposer": hasComposer,
                 "authSeen": authSeen,
                 "connectorPageSeen": connectorPageSeen,
+                "safeCustomizePage": connectorPageSeen && isSafeCustomizePage(tree),
                 "hasSidebar": hasSidebar
             ]
             if let startUs { candidate["startUs"] = Int64(startUs) }
@@ -2369,6 +2398,17 @@ struct DriverWindow {
             && getWindowFn?(root, &id) == .success && id == windowId
     }
 
+    func canLeaveCustomize(_ tree: LiveTree) -> Bool {
+        isSafeCustomizePage(tree) && singleUnblockedWindow()
+    }
+
+    func singleUnblockedWindow() -> Bool {
+        guard sameWindow(), let inv = try? verifiedInventory(pid, deadline: deadline, checkSheets: true),
+              inv.complete, !inv.blocked, inv.windows.count == 1, inv.minimized.first == false,
+              CFEqual(inv.windows[0], root) else { return false }
+        return true
+    }
+
     func requireInteractive(checkSession: Bool = true) throws {
         if let code = sessionBlockCode(readSessionState(), checkSession: checkSession) {
             throw DriverError.code(code, "macOS session unavailable")
@@ -2405,20 +2445,23 @@ struct DriverWindow {
     func read(until end: Date = .distantFuture, beforeSend: Bool = true, targetConvId: String = "",
               allowControlsComplete: Bool = false) -> LiveTree {
         let cap = min(deadline, end)
-        func scan() -> LiveTree {
-            readTree(root, maxElements: maxElements, deadline: min(cap, Date().addingTimeInterval(4)),
-                     targetConvId: targetConvId)
+        func scan(fullWindow: Bool = false) -> LiveTree {
+            readTree(root, maxElements: fullWindow ? 4000 : maxElements, deadline: min(cap, Date().addingTimeInterval(4)),
+                     targetConvId: targetConvId, fullWindow: fullWindow)
         }
         var tree = scan()
         if beforeSend {
             for delay in [0.08, 0.18] {
                 let acceptableTruncated = allowControlsComplete && tree.truncated && tree.controlsComplete
                     && !tree.timedOut && !tree.ioError
-                guard tree.ioError || tree.timedOut || (tree.truncated && !acceptableTruncated),
+                // Large connector lists look like chat history. Retry from the root with the
+                // full window budget, without deferral or the unselected-history shortcut.
+                let retryCustomize = tree.needsCustomizeRescan
+                guard retryCustomize || tree.ioError || tree.timedOut || (tree.truncated && !acceptableTruncated),
                       cap.timeIntervalSinceNow > delay + 0.25 else { break }
                 Thread.sleep(forTimeInterval: delay)
                 guard Date() < cap else { break }
-                tree = scan()
+                tree = scan(fullWindow: retryCustomize)
             }
         }
         return tree
@@ -2445,7 +2488,8 @@ func snapshotFields(_ t: LiveTree) -> [String: Any] {
         "stillUploading": detectUploadBusy(in: t.nodes), "approvalPending": awaitsApproval(t.nodes),
         "attachments": attachmentChipIndices(in: t.nodes).count, "folders": t.nodes.filter(isFolderChip).count,
         "newChat": isNewChatWindow(t.nodes), "leaveBlocked": leaveGuard(t.nodes) ?? "",
-        "controls": recognizedControls(t.nodes), "chatPage": !isConnectorDetailsPage(t.nodes, hasComposer: composer != nil)
+        "controls": recognizedControls(t.nodes), "chatPage": composer != nil || !hasCustomizeMarker(t.nodes),
+        "safeCustomizePage": isSafeCustomizePage(t)
     ]
     switch t.selection {
     case .selected(_, let source): fields["selectionSource"] = source.rawValue
@@ -2579,7 +2623,9 @@ extension OperationContext {
     /// Conversations can only be told apart by their sidebar rows, so a task opens the sidebar and leaves it open.
     /// Changes nothing else in the window. When it does not open, the callers refuse as before.
     func openSidebar(_ w: DriverWindow, tree t: inout LiveTree, targetConvId: String = "", allowControlsComplete: Bool = false) {
-        guard !awaitsApproval(t.nodes), let i = collapsedSidebarToggle(t.nodes), prepareAX(t.elements[i], until: deadline), press(t.elements[i]) else { return }
+        guard !awaitsApproval(t.nodes), let i = collapsedSidebarToggle(t.nodes) else { return }
+        if hasCustomizeMarker(t.nodes) && !w.canLeaveCustomize(t) { return }
+        guard prepareAX(t.elements[i], until: deadline), press(t.elements[i]) else { return }
         _ = poll(3) { end in
             let now = w.read(until: end, targetConvId: targetConvId, allowControlsComplete: allowControlsComplete)
             guard now.complete || (allowControlsComplete && now.controlsComplete), collapsedSidebarToggle(now.nodes) == nil else { return false }
@@ -2587,6 +2633,37 @@ extension OperationContext {
             return true
         }
     }
+}
+
+// AXPress can report failure even when SwiftUI accepts the click. Only a verified
+// destination ends the wait, and only a fresh, unchanged source permits a second press.
+func executeFocusPressFlow(
+    initialSelection: SelectionState, fromCustomize: Bool, target: FocusTarget,
+    otherTitles: Set<String>, allowControlsComplete: Bool,
+    pressFirst: () -> Bool, pollAfterPress: (TimeInterval, (LiveTree) -> Bool) -> Bool,
+    refreshTree: () -> LiveTree, canLeave: () -> Bool, attemptSecond: (Int) -> Bool
+) -> Bool {
+    func usable(_ tree: LiveTree) -> Bool {
+        tree.complete || (allowControlsComplete && tree.controlsComplete)
+    }
+    func confirmed(_ tree: LiveTree) -> Bool {
+        usable(tree) && !target.ambiguous(tree.nodes, otherTitles: otherTitles)
+            && confirmFocusGate(tree.nodes, selection: tree.selection, target: target)
+    }
+    _ = pressFirst()
+    if pollAfterPress(3, confirmed) { return true }
+    let fresh = refreshTree()
+    if confirmed(fresh) { return true }
+    guard usable(fresh), !fresh.skippedStale, fresh.selection.reliable, fresh.selection == initialSelection,
+          hasCustomizeMarker(fresh.nodes) == fromCustomize,
+          !target.ambiguous(fresh.nodes, otherTitles: otherTitles),
+          fresh.menus.isEmpty, !fresh.nodes.contains(where: { blockingWindow($0.role, "", $0.ident) || isStopButton($0) }),
+          !isAuthScreen(fresh.nodes, hasComposer: false),
+          fromCustomize ? isSafeCustomizePage(fresh) : !hasPendingApproval(fresh.nodes),
+          canLeave() else { return false }
+    let hits = target.rows(fresh.nodes)
+    guard hits.count == 1, let idx = hits.first, fresh.nodes[idx].enabled, attemptSecond(idx) else { return false }
+    return pollAfterPress(2.5, confirmed)
 }
 
 func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTarget, allowFocus: Bool,
@@ -2602,9 +2679,12 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
         ctx.openSidebar(w, tree: &t, targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
     }
     if target.ambiguous(t.nodes) { return ctx.failure("conversation-ambiguous", "Duplicate target rows") }
-    if confirmFocusGate(t.nodes, selection: t.selection, target: target) { return nil }
-    if t.selection.id == target.convId {
-        return ctx.failure("selection-unconfirmed", "Selected conversation identity could not be confirmed")
+    // Customize can retain the previously selected row while hiding its conversation.
+    if !hasCustomizeMarker(t.nodes) {
+        if confirmFocusGate(t.nodes, selection: t.selection, target: target) { return nil }
+        if t.selection.id == target.convId {
+            return ctx.failure("selection-unconfirmed", "Selected conversation identity could not be confirmed")
+        }
     }
     guard allowFocus else {
         return ctx.failure("conversation-not-selected", "Target conversation is not selected", fallbackAllowed: true)
@@ -2617,6 +2697,9 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
         guard t.selection.reliable else { return ctx.failure("selection-unconfirmed", "Source selection is uncertain") }
         if let code = leaveGuard(t.nodes) {
             return ctx.failure(code, "Source composer contains user content")
+        }
+        if hasCustomizeMarker(t.nodes) {
+            return w.canLeaveCustomize(t) ? nil : ctx.failure("composer-unverified", "Cannot safely leave Customize")
         }
         guard canNavigate(t, deadline: ctx.deadline, allowControlsComplete: allowControlsComplete) else {
             return ctx.failure("composer-unverified", "Cannot verify empty source composer")
@@ -2651,12 +2734,33 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
     guard scroll.permitsWrite() else { return finish(nil) }
     ctx.uiMutated = true
     ctx.navigationAttempted = true
-    _ = press(row)
-    guard ctx.poll(3, { end in
-        t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
-        return (t.complete || (allowControlsComplete && t.controlsComplete))
-            && !target.ambiguous(t.nodes) && confirmFocusGate(t.nodes, selection: t.selection, target: target)
-    }) else { return finish(ctx.failure("selection-unconfirmed", "Could not verify target after navigation")) }
+    let initialSelection = t.selection
+    let confirmed = executeFocusPressFlow(
+        initialSelection: initialSelection, fromCustomize: hasCustomizeMarker(t.nodes), target: target,
+        otherTitles: otherTitles, allowControlsComplete: allowControlsComplete,
+        pressFirst: { press(row) },
+        pollAfterPress: { seconds, confirmed in
+            ctx.poll(seconds) { end in
+                t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
+                return confirmed(t)
+            }
+        },
+        refreshTree: {
+            t = w.read(targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
+            return t
+        },
+        canLeave: {
+            // Customize already verifies window identity and external sheets in leaveRefusal.
+            !active() && scroll.permitsWrite() && (hasCustomizeMarker(t.nodes) || w.singleUnblockedWindow())
+                && leaveRefusal() == nil
+        },
+        attemptSecond: { idx in
+            guard prepareAX(t.elements[idx], until: ctx.deadline), scroll.permitsWrite() else { return false }
+            _ = press(t.elements[idx])
+            return true
+        }
+    )
+    guard confirmed else { return finish(ctx.failure("selection-unconfirmed", "Could not verify target after navigation")) }
     return finish(nil)
 }
 
@@ -3293,7 +3397,9 @@ extension OperationContext {
         let w = try DriverWindow(a, ctx: self)
         try w.requireInteractive()
         var t = w.read()
-        guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+        guard t.complete else {
+            return failure("tree-incomplete", "Incomplete AX tree", extra: ["reason": t.timedOut ? "timed-out" : t.ioError ? "ipc" : "truncated"])
+        }
         if let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
         openSidebar(w, tree: &t)
         clearStrayBlank(w, tree: &t)
@@ -3959,10 +4065,14 @@ extension OperationContext {
                         detourConvId: String = "") -> [String: Any]? {
         if let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
         if !isNewChatWindow(t.nodes) || forceNewChat {
-            if let code = resolveComposer(t, mode: "reply") ?? leaveGuard(t.nodes) {
-                return failure(code, "Current composer holds user content")
+            if hasCustomizeMarker(t.nodes) {
+                guard w.canLeaveCustomize(t) else { return failure("composer-unverified", "Cannot safely leave Customize") }
+            } else {
+                if let code = resolveComposer(t, mode: "reply") ?? leaveGuard(t.nodes) {
+                    return failure(code, "Current composer holds user content")
+                }
+                guard canNavigate(t, deadline: deadline) else { return failure("composer-unverified", "Cannot verify empty composer") }
             }
-            guard canNavigate(t, deadline: deadline) else { return failure("composer-unverified", "Cannot verify empty composer") }
             if forceNewChat && isNewChatWindow(t.nodes) && t.selection == .none {
                 if media { navigationAttempted = true }
                 guard detourFromZombieNewChat(w, tree: &t, preferredConvId: detourConvId) else {
@@ -4002,7 +4112,9 @@ extension OperationContext {
                     t = w.read()
                     return t
                 },
-                canNavigateCurrent: { fresh in canNavigate(fresh, deadline: deadline) },
+                canNavigateCurrent: { fresh in
+                    hasCustomizeMarker(fresh.nodes) ? w.canLeaveCustomize(fresh) : canNavigate(fresh, deadline: deadline)
+                },
                 pressSecond: { fresh in
                     guard let nc2 = findNewChatIndex(fresh), fresh.nodes[nc2].enabled,
                           prepareAX(fresh.elements[nc2], until: deadline) else { return nil }
@@ -4757,9 +4869,630 @@ final class ConversationObserver {
     }
 }
 
+// MARK: - Local connector. Only navigation has a press operation. The user owns the dialog.
+enum ConnectorNav: String, CaseIterable {
+    case expand = "sidebar_toggle", customize = "Customize"
+    case back = "tab_stop_back_header_Connectors", connectors = "customize_tab_connectors"
+    case create = "tab_stop_Custom"
+
+    func matches(_ n: NodeInfo) -> Bool {
+        guard n.role == "AXButton", !n.inMenu else { return false }
+        if self == .customize {
+            return n.inSidebar && !n.ident.hasPrefix(conversationPrefix)
+                && (n.ident.isEmpty || n.ident.hasPrefix("sidebar."))
+                && ["Customize", "自定义", "自訂"].contains(n.desc)
+        }
+        return n.ident == rawValue
+    }
+}
+
+let connectorFields = ["custom_mcp_local_name_text_field", "custom_mcp_local_description_text_field",
+                       "custom_mcp_local_command_text_field"]
+let connectorNext = "custom_mcp_url_next_button"
+let connectorLocal = "custom_mcp_server_config_tab"
+let connectorCloud = "custom_mcp_app_link_tab"
+let connectorToggle = "custom_mcp_allow_full_file_access_toggle"
+let connectorCancel = "custom_mcp_url_cancel_button"
+let unsupportedForm = "connector-form-unsupported"
+let unverifiedForm = "connector-prefill-unverified"
+
+func connectorPressAccepted(_ error: AXError, for action: ConnectorNav) -> Bool {
+    error == .success || (action == .customize && (error == .attributeUnsupported || error == .failure))
+}
+// Gemini 1.159 can open Customize despite -25205 or -25200. Verify the destination before proceeding.
+func press(_ e: AXUIElement, for action: ConnectorNav) -> Bool {
+    connectorPressAccepted(pressError(e), for: action)
+}
+
+func connectorError(_ code: String = unsupportedForm) -> DriverError { .code(code, "Connector setup stopped") }
+
+func connectorIndex(_ nodes: [NodeInfo], _ id: String, roles: [String] = ["AXButton"]) throws -> Int {
+    let hits = nodes.indices.filter { nodes[$0].ident == id }
+    guard hits.count == 1, let i = hits.first, roles.contains(nodes[i].role) else { throw connectorError() }
+    return i
+}
+
+func connectorTab(_ nodes: [NodeInfo]) -> Int? {
+    guard let i = try? connectorIndex(nodes, ConnectorNav.connectors.rawValue),
+          ConnectorNav.connectors.matches(nodes[i]), nodes[i].enabledExplicit, nodes[i].enabled else { return nil }
+    return i
+}
+
+func sameConnectorTab(_ a: LiveTree, _ b: LiveTree) -> Bool {
+    guard let i = connectorTab(a.nodes), let j = connectorTab(b.nodes) else { return false }
+    return a.nodes[i].selected == b.nodes[j].selected && CFEqual(a.elements[i], b.elements[j])
+}
+
+func connectorListReady(_ nodes: [NodeInfo]) -> Bool {
+    let headings = nodes.filter { $0.role == "AXHeading" && ["custom apps", "自定义应用", "自訂應用程式"].contains(norm($0.label)) }
+    let reset = nodes.filter { $0.ident == "customize_connectors_reset_mcp_button" }
+    // The empty list can omit the entire section. A partial section means the list is still loading.
+    guard let tab = connectorTab(nodes), nodes[tab].selected else { return false }
+    return headings.count == reset.count && headings.count <= 1
+        && nodes.contains { ConnectorNav.create.matches($0) && $0.enabledExplicit && $0.enabled }
+        && !nodes.contains { $0.role == "AXProgressIndicator" && !$0.inSidebar }
+}
+
+func connectorExists(_ nodes: [NodeInfo], name: String) -> Bool {
+    nodes.contains { n in
+        guard !n.inSidebar, !n.ident.hasPrefix("sidebar."), ["AXStaticText", "AXButton"].contains(n.role),
+              !(n.ident.hasPrefix("tab_stop_item_row_") && n.ident.hasSuffix("_mcp")) else { return false }
+        return [n.label, n.desc, n.title, n.value].contains { $0 == name || $0 == "@" + name }
+    }
+}
+
+// Require each field to remain empty until its turn, including when SwiftUI replaces the controls.
+func connectorForm(_ nodes: [NodeInfo], values: [String], written: Int) throws -> (fields: [Int], ready: Bool) {
+    let local = try connectorIndex(nodes, connectorLocal)
+    let cloud = try connectorIndex(nodes, connectorCloud)
+    let next = try connectorIndex(nodes, connectorNext)
+    _ = try connectorIndex(nodes, connectorCancel)
+    _ = try connectorIndex(nodes, connectorToggle, roles: ["AXCheckBox", "AXToggle"])
+    let fields = try connectorFields.map { try connectorIndex(nodes, $0, roles: ["AXTextField"]) }
+    guard nodes[local].selected, !nodes[cloud].selected,
+          !nodes.contains(where: { ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"].contains($0.role)
+              && !connectorFields.contains($0.ident) }) else { throw connectorError() }
+    for (offset, i) in fields.enumerated() {
+        guard nodes[i].enabled else { throw connectorError() }
+        if offset < written {
+            guard nodes[i].value.utf8.elementsEqual(values[offset].utf8) else { throw connectorError(unverifiedForm) }
+        } else if !nodes[i].value.isEmpty { throw connectorError("connector-form-not-empty") }
+    }
+    if written == 0 && (!nodes[next].enabledExplicit || nodes[next].enabled) { throw connectorError() }
+    return (fields, written == fields.count && nodes[next].enabledExplicit && nodes[next].enabled)
+}
+
+func hasCustomizeMarker(_ nodes: [NodeInfo]) -> Bool {
+    isConnectorDetailsPage(nodes, hasComposer: false)
+        || nodes.contains(where: ConnectorNav.connectors.matches) || nodes.contains(where: ConnectorNav.back.matches)
+}
+
+extension ScannedTree {
+    var needsCustomizeRescan: Bool {
+        (!complete || skippedStale) && hasCustomizeMarker(nodes) && !nodes.contains { $0.role == "AXTextArea" }
+    }
+}
+
+func isSafeCustomizePage(_ tree: LiveTree) -> Bool {
+    let nodes = tree.nodes
+    guard tree.complete, !tree.skippedStale, tree.selection.reliable, tree.menus.isEmpty,
+          hasCustomizeMarker(nodes), !isAuthScreen(nodes, hasComposer: false),
+          !nodes.contains(where: { $0.role == "AXTextArea" || blockingWindow($0.role, "", $0.ident)
+              || $0.ident.hasPrefix("custom_mcp_") || isStopButton($0) }),
+          composerGuard(nodes, expectAttachments: 0) == nil else { return false }
+    // composerGuard rejects awaitsApproval (including Always allow + Cancel).
+    // Only the persistent permission choice by itself may remain.
+    return !nodes.contains { isPendingApprovalControl($0) && !["always allow", "始终允许"].contains(norm($0.label)) }
+}
+
+func connectorBusy(_ nodes: [NodeInfo]) -> Bool {
+    if nodes.contains(where: isStopButton) || awaitsApproval(nodes) { return true }
+    // Connector details expose persistent "Always allow" choices even when no approval is pending.
+    let composer = nodes.contains { isComposer($0, mode: "reply") }
+    if !composer && hasCustomizeMarker(nodes) { return false }
+    return leaveGuard(nodes) != nil || hasPendingApproval(nodes)
+}
+
+// A rejected or incomplete sample breaks a pair. Polling never repeats a mutation.
+func waitConnectorTree(until deadline: Date, interval: TimeInterval = 0.08,
+                       failure: String = unsupportedForm, read: (Date) throws -> LiveTree,
+                       pair: ((LiveTree, LiveTree) -> Bool)? = nil,
+                       accepts: ([NodeInfo]) throws -> Bool) throws -> LiveTree {
+    var previous: LiveTree?
+    while Date() < deadline {
+        let tree = try read(deadline)
+        guard tree.menus.isEmpty, !tree.nodes.contains(where: { ["AXSheet", "AXDialog", "AXSystemDialog"].contains($0.role) })
+        else { throw connectorError() }
+        if tree.timedOut || Date() >= deadline { break }
+        if tree.complete, try accepts(tree.nodes) {
+            guard let pair else { return tree }
+            if let previous, pair(previous, tree) { return tree }
+            previous = tree
+        } else { previous = nil }
+        Thread.sleep(forTimeInterval: min(interval, max(0, deadline.timeIntervalSinceNow)))
+    }
+    throw connectorError(failure)
+}
+
+func connectorRangeAtStart(_ raw: CFTypeRef?) throws -> Bool {
+    var range = CFRange()
+    guard let raw, CFGetTypeID(raw) == AXValueGetTypeID(),
+          AXValueGetType(raw as! AXValue) == .cfRange,
+          AXValueGetValue(raw as! AXValue, .cfRange, &range) else { throw connectorError(unverifiedForm) }
+    return range.location == 0 && range.length == 0
+}
+
+// Retry field discovery only. A focus request and text insertion each happen at most once.
+func waitForFieldEditor<Field>(until deadline: Date, interval: TimeInterval = 0.05,
+                                 rebind: () throws -> Field?) throws -> Field {
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: min(interval, max(0, deadline.timeIntervalSinceNow)))
+        guard Date() < deadline else { break }
+        if let field = try rebind(), Date() < deadline { return field }
+    }
+    throw connectorError(unverifiedForm)
+}
+
+func prepareConnector(_ args: [String: Any], ctx: OperationContext) throws -> [String: Any] {
+    ctx.connectorStage = "init"
+    let keys: Set<String> = ["connectorName", "description", "command", "timeoutMs", "pid", "windowId", "expectedStartUs"]
+    guard Set(args.keys).isSubset(of: keys),
+          let name = args["connectorName"] as? String, name.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z"#, options: .regularExpression) != nil,
+          let description = args["description"] as? String, let command = args["command"] as? String,
+          [description, command].allSatisfy({ !$0.isEmpty && $0.utf8.count <= 8192 && $0.rangeOfCharacter(from: .controlCharacters) == nil })
+    else { throw connectorError("invalid-params") }
+    let values = [name, description, command]
+    let end = min(ctx.deadline, Date().addingTimeInterval(Double(max(1, args["timeoutMs"] as? Int ?? 22000)) / 1000))
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").filter { !$0.isTerminated }
+    guard AXIsProcessTrusted(), apps.count == 1, let app = apps.first else { throw connectorError("connector-window-unavailable") }
+    let pid = app.processIdentifier
+    let initial = geminiInventory(pid, deadline: end, checkSheets: true)
+    guard initial.complete, !initial.blocked, initial.windows.count == 1, let main = initial.windows.first,
+          attr(main, kAXSubroleAttribute) as? String == "AXStandardWindow",
+          let mainID = axElementWindowId(main), let start = processStartUs(pid) else { throw connectorError("connector-window-unavailable") }
+    if args["pid"] != nil || args["windowId"] != nil || args["expectedStartUs"] != nil {
+        guard args["pid"] as? Int == Int(pid), args["windowId"] as? Int == Int(mainID),
+              parseExpectedStartUs(args) == start else { throw connectorError("window-identity-mismatch") }
+    }
+    let w = try DriverWindow(["pid": Int(pid), "windowId": Int(mainID), "expectedStartUs": NSNumber(value: start),
+                              "exactStartUs": true], ctx: ctx)
+    try w.requireInteractive()
+    ctx.connectorStage = "activate"
+    guard Date() < end, app.isActive || app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps]) else { throw connectorError("activation-failed") }
+    let activationEnd = min(end, Date().addingTimeInterval(1.5))
+    while !app.isActive && Date() < activationEnd { RunLoop.current.run(until: Date().addingTimeInterval(0.04)) }
+    guard app.isActive else { throw connectorError("activation-failed") }
+    var dialog: AXUIElement?
+    func inventory(until deadline: Date) throws -> GeminiInventory {
+        guard Date() < end, w.sameWindow(), app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, sessionBlockCode(readSessionState()) == nil else {
+            throw connectorError("connector-interrupted")
+        }
+        let inv = geminiInventory(pid, deadline: deadline, checkSheets: true)
+        guard inv.windows.count <= 2, app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              w.sameWindow(), !inv.complete || inv.windows.contains(where: { CFEqual($0, main) })
+        else { throw connectorError("connector-interrupted") }
+        return inv
+    }
+    func checkFocus(until deadline: Date) throws {
+        let inv = try inventory(until: deadline)
+        guard inv.complete, let focus = inv.focused, CFEqual(focus, dialog ?? main),
+              inv.windows.count == (dialog == nil ? 1 : 2), dialog != nil || !inv.blocked,
+              Date() < deadline else { throw connectorError("connector-interrupted") }
+    }
+    func readConnectorTree(until deadline: Date) throws -> LiveTree {
+        try checkFocus(until: deadline)
+        return readTree(dialog ?? main, maxElements: 4000, deadline: deadline, scope: .connector)
+    }
+    func waitFor(until deadline: Date? = nil, interval: TimeInterval = 0.08,
+                 failure: String = unsupportedForm, pair: ((LiveTree, LiveTree) -> Bool)? = nil,
+                 _ predicate: ([NodeInfo]) throws -> Bool) throws -> LiveTree {
+        let limit = deadline ?? Date().addingTimeInterval(3)
+        return try waitConnectorTree(until: min(end, limit), interval: interval, failure: failure,
+                                     read: readConnectorTree, pair: pair) { nodes in
+            if dialog == nil && connectorBusy(nodes) { throw connectorError("busy") }
+            return try predicate(nodes)
+        }
+    }
+    func navigate(_ action: ConnectorNav, _ tree: LiveTree, until limit: Date? = nil) throws {
+        let deadline = limit ?? end
+        let hits = tree.nodes.indices.filter { action.matches(tree.nodes[$0]) }
+        guard dialog == nil, hits.count == 1, let i = hits.first, tree.nodes[i].enabled else { throw connectorError() }
+        try checkFocus(until: deadline)
+        let el = tree.elements[i]
+        var current = try infoAndChildren(el, deadline: deadline).0
+        current.inSidebar = tree.nodes[i].inSidebar
+        guard action.matches(current), current.ident == tree.nodes[i].ident, current.enabled, app.isActive, Date() < deadline,
+              (action != .connectors && action != .create) || current.enabledExplicit else { throw connectorError() }
+        if action == .connectors && current.selected { return }
+        ctx.uiMutated = true
+        guard press(el, for: action) else { throw connectorError() }
+    }
+
+    ctx.connectorStage = "open-customize"
+    var tree = try waitFor { _ in true }
+    if !tree.nodes.contains(where: ConnectorNav.back.matches) && !tree.nodes.contains(where: ConnectorNav.connectors.matches) {
+        if collapsedSidebarToggle(tree.nodes) != nil {
+            try navigate(.expand, tree)
+            tree = try waitFor { $0.contains(where: ConnectorNav.customize.matches) }
+        }
+        try navigate(.customize, tree)
+        tree = try waitFor(until: Date().addingTimeInterval(5), failure: "connector-tab-timeout") {
+            connectorTab($0) != nil || $0.contains(where: ConnectorNav.back.matches)
+        }
+    }
+    // The details page may already be open or restored by the Customize sidebar button.
+    if connectorTab(tree.nodes) == nil && tree.nodes.contains(where: ConnectorNav.back.matches) {
+        try navigate(.back, tree)
+    }
+    // Discover may rebuild the buttons. Compare only consecutive samples from the current render.
+    ctx.connectorStage = "wait-connectors-tab"
+    tree = try waitFor(until: Date().addingTimeInterval(5), interval: 0.15,
+                       failure: "connector-tab-timeout", pair: sameConnectorTab) { connectorTab($0) != nil }
+    ctx.connectorStage = "select-connectors"
+    let selectEnd = min(end, Date().addingTimeInterval(7))
+    for attempt in 0...2 {
+        guard let tab = connectorTab(tree.nodes) else { throw connectorError() }
+        if tree.nodes[tab].selected { break }
+        guard Date() < selectEnd else { throw connectorError("connector-tab-timeout") }
+        try navigate(.connectors, tree, until: selectEnd)
+        do {
+            tree = try waitFor(until: min(selectEnd, Date().addingTimeInterval(attempt == 0 ? 1.2 : 1.5)),
+                               failure: "connector-tab-timeout") { nodes in
+                guard let i = connectorTab(nodes) else { return false }
+                return nodes[i].selected
+            }
+            break
+        } catch DriverError.code("connector-tab-timeout", _) where attempt < 2 {
+            tree = try waitFor(until: min(selectEnd, Date().addingTimeInterval(0.8)), interval: 0.15,
+                               failure: "connector-tab-timeout", pair: sameConnectorTab) { nodes in
+                guard !nodes.contains(where: { $0.ident == "customize_tab_skills" && $0.selected })
+                else { throw connectorError("connector-interrupted") }
+                return connectorTab(nodes) != nil
+            }
+        }
+    }
+    // Both checks share a single budget, including the pause for asynchronous list hydration.
+    ctx.connectorStage = "wait-connectors-list"
+    let listEnd = min(end, Date().addingTimeInterval(5))
+    for sample in 0...1 {
+        if sample == 1 { Thread.sleep(forTimeInterval: min(0.3, max(0, listEnd.timeIntervalSinceNow))) }
+        tree = try waitFor(until: listEnd, connectorListReady)
+        if connectorExists(tree.nodes, name: name) { throw connectorError("connector-already-exists") }
+    }
+    ctx.connectorStage = "open-dialog"
+    try navigate(.create, tree)
+
+    ctx.connectorStage = "wait-dialog"
+    let dialogEnd = min(end, Date().addingTimeInterval(3))
+    repeat {
+        Thread.sleep(forTimeInterval: 0.06)
+        let inv = try inventory(until: dialogEnd)
+        // AXWindows may be between generations while the separate config window appears.
+        if !inv.complete { continue }
+        guard let focus = inv.focused, inv.windows.contains(where: { CFEqual($0, focus) })
+        else { throw connectorError("connector-interrupted") }
+        if inv.windows.count == 1 { continue }
+        guard inv.windows.count == 2, let candidate = inv.windows.first(where: { !CFEqual($0, main) }),
+              attr(candidate, kAXRoleAttribute) as? String == "AXWindow",
+              attr(candidate, kAXSubroleAttribute) as? String == "AXUnknown" else { throw connectorError() }
+        if CFEqual(focus, candidate) { dialog = candidate; break }
+    } while Date() < dialogEnd
+    guard dialog != nil else { throw connectorError() }
+    tree = try waitFor { nodes in
+        if nodes.contains(where: { $0.ident == connectorCloud && $0.selected }) { throw connectorError() }
+        return nodes.contains { $0.ident == connectorLocal && $0.selected }
+            && nodes.contains { $0.ident == connectorCloud && !$0.selected }
+            && connectorFields.allSatisfy { id in nodes.contains { $0.ident == id } }
+    }
+
+    func writable(_ el: AXUIElement, _ key: String, until limit: Date? = nil) -> Bool {
+        var flag = DarwinBoolean(false)
+        return prepareAX(el, until: limit ?? end)
+            && AXUIElementIsAttributeSettable(el, key as CFString, &flag) == .success && flag.boolValue
+    }
+    func requireEmpty(_ el: AXUIElement, _ id: String, until limit: Date? = nil) throws {
+        guard writable(el, kAXValueAttribute, until: limit), attr(el, kAXIdentifierAttribute) as? String == id,
+              attr(el, kAXRoleAttribute) as? String == "AXTextField",
+              let text = attr(el, kAXValueAttribute) as? String else { throw connectorError(unverifiedForm) }
+        guard text.isEmpty else { throw connectorError("connector-form-not-empty") }
+    }
+    func emptyField(_ tree: LiveTree, offset: Int, editorDeadline: Date? = nil) throws -> AXUIElement {
+        let deadline = editorDeadline ?? end
+        let form = try connectorForm(tree.nodes, values: values, written: offset)
+        // Check all remaining fields before changing even the first one.
+        for index in offset..<form.fields.count {
+            let el = tree.elements[form.fields[index]]
+            try requireEmpty(el, connectorFields[index], until: deadline)
+            // AXSelectedText is exposed only once AppKit attaches the field editor.
+            guard writable(el, kAXFocusedAttribute, until: deadline) else { throw connectorError(unverifiedForm) }
+        }
+        try checkFocus(until: deadline)
+        let el = tree.elements[form.fields[offset]]
+        try requireEmpty(el, connectorFields[offset], until: deadline)
+        guard app.isActive, Date() < deadline else { throw connectorError("connector-interrupted") }
+        return el
+    }
+    // Next can enable with only Command populated. Use the field editor for all three bindings.
+    let fillStages = ["fill-name", "fill-description", "fill-command"]
+    for offset in values.indices {
+        ctx.connectorStage = fillStages[offset]
+        if offset > 0 { tree = try waitFor { _ in true } }
+        let beforeFocus = try emptyField(tree, offset: offset)
+        ctx.uiMutated = true
+        _ = AXUIElementSetAttributeValue(beforeFocus, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+
+        // Focus can rebuild the field and AXFocused may not echo true. Rebind in the same focused dialog.
+        let editorEnd = min(end, Date().addingTimeInterval(0.6))
+        let el: AXUIElement = try waitForFieldEditor(until: editorEnd) {
+            let fresh = try waitFor(until: editorEnd, failure: unverifiedForm) { _ in true }
+            let field = try emptyField(fresh, offset: offset, editorDeadline: editorEnd)
+            return writable(field, kAXSelectedTextAttribute, until: editorEnd) ? field : nil
+        }
+        let rangeKey = kAXSelectedTextRangeAttribute
+        if try !connectorRangeAtStart(attr(el, rangeKey)) {
+            var zero = CFRange(location: 0, length: 0)
+            guard writable(el, rangeKey), let range = AXValueCreate(.cfRange, &zero) else { throw connectorError(unverifiedForm) }
+            try checkFocus(until: end)
+            try requireEmpty(el, connectorFields[offset])
+            guard AXUIElementSetAttributeValue(el, rangeKey as CFString, range) == .success,
+                  try connectorRangeAtStart(attr(el, rangeKey)) else { throw connectorError(unverifiedForm) }
+        }
+        try checkFocus(until: end)
+        guard writable(el, kAXSelectedTextAttribute), try connectorRangeAtStart(attr(el, rangeKey)) else {
+            throw connectorError(unverifiedForm)
+        }
+        try requireEmpty(el, connectorFields[offset])
+        guard app.isActive, Date() < end else { throw connectorError("connector-interrupted") }
+        ctx.uiMutated = true
+        guard AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, values[offset] as CFString) == .success
+        else { throw connectorError(unverifiedForm) }
+        if (attr(el, kAXValueAttribute) as? String)?.utf8.elementsEqual(values[offset].utf8) != true {
+            // A stale handle permits a fresh read only, never another insertion.
+            let fresh = try waitFor(until: Date().addingTimeInterval(1), failure: unverifiedForm) { _ in true }
+            _ = try connectorForm(fresh.nodes, values: values, written: offset + 1)
+        }
+    }
+    ctx.connectorStage = "verify-next"
+    let verifyEnd = min(end, Date().addingTimeInterval(2))
+    _ = try waitFor(until: verifyEnd, interval: 0.08, failure: unverifiedForm, pair: { _, _ in true }) { nodes in
+        try connectorForm(nodes, values: values, written: values.count).ready
+    }
+    return ["ok": true, "phase": "awaiting-user"]
+}
+
+func testConnector(_ check: (Bool, String) -> Void) {
+    var bindings = 0
+    do {
+        let editor: Int = try waitForFieldEditor(until: Date().addingTimeInterval(1), interval: 0) {
+            bindings += 1
+            return bindings == 3 ? bindings : nil
+        }
+        check(editor == 3 && bindings == 3, "connector-late-field-editor")
+    } catch { check(false, "connector-late-field-editor") }
+    let expired: Int? = try? waitForFieldEditor(until: .distantPast) { 1 }
+    check(expired == nil, "connector-editor-timeout")
+    for action in ConnectorNav.allCases {
+        check(connectorPressAccepted(.success, for: action)
+            && connectorPressAccepted(.attributeUnsupported, for: action) == (action == .customize)
+            && connectorPressAccepted(.failure, for: action) == (action == .customize)
+            && !connectorPressAccepted(.cannotComplete, for: action)
+            && !connectorPressAccepted(.apiDisabled, for: action)
+            && !connectorPressAccepted(.invalidUIElement, for: action), "connector-press-" + action.rawValue)
+    }
+    let disallowed = [connectorToggle, connectorNext, connectorCancel, "customize_connectors_reset_mcp_button",
+                      "CustomizeAppDetails.DisconnectButton", "CustomizeAppDetails.MoreOptionsButton",
+                      "Delete", "Connect", "Always allow", "Allow", "consent", connectorLocal, connectorCloud]
+    for id in disallowed {
+        let trap = NodeInfo(role: "AXButton", ident: id, inSidebar: true, desc: "自定义")
+        check(!ConnectorNav.allCases.contains { $0.matches(trap) }, "connector-no-press-" + id)
+    }
+    for desc in ["Customize", "自定义", "自訂"] {
+        check(ConnectorNav.customize.matches(NodeInfo(role: "AXButton", inSidebar: true, desc: desc))
+              && !ConnectorNav.customize.matches(NodeInfo(role: "AXButton", desc: desc)), "connector-sidebar-" + desc)
+    }
+    check(!ConnectorNav.customize.matches(NodeInfo(role: "AXButton", ident: "sidebar.conversation.a",
+                                                  inSidebar: true, desc: "Customize")), "connector-ignore-chat")
+    let list = [NodeInfo(role: "AXButton", ident: ConnectorNav.connectors.rawValue, selected: true),
+                NodeInfo(role: "AXButton", ident: ConnectorNav.create.rawValue)]
+    var tab = list[0]
+    tab.selected = false
+    check(connectorTab([tab]) == 0 && connectorTab([tab, tab]) == nil, "connector-unique-tab")
+    tab.enabledExplicit = false
+    check(connectorTab([tab]) == nil, "connector-unknown-enabled")
+    tab.enabledExplicit = true
+    tab.enabled = false
+    check(connectorTab([tab]) == nil, "connector-disabled-tab")
+    var zero = CFRange(location: 0, length: 0), other = CFRange(location: 0, length: 1)
+    check((try? connectorRangeAtStart(AXValueCreate(.cfRange, &zero))) == true
+        && (try? connectorRangeAtStart(AXValueCreate(.cfRange, &other))) == false
+        && (try? connectorRangeAtStart(nil)) == nil
+        && (try? connectorRangeAtStart("invalid" as CFString)) == nil, "connector-selection-range")
+    let heading = NodeInfo(role: "AXHeading", label: "Custom apps")
+    let reset = NodeInfo(role: "AXButton", ident: "customize_connectors_reset_mcp_button")
+    check(connectorListReady(list) && !connectorListReady(list + [heading])
+        && connectorListReady(list + [heading, reset]) && !connectorListReady(list + [NodeInfo(role: "AXProgressIndicator")]),
+        "connector-list-loading")
+    let allow = NodeInfo(role: "AXButton", label: "Always allow")
+    let details = [NodeInfo(role: "AXButton", ident: ConnectorNav.back.rawValue), allow]
+    check(!connectorBusy(details) && !connectorBusy(list + [allow]) && connectorBusy([allow])
+        && connectorBusy(details + [NodeInfo(role: "AXButton", label: "Cancel")])
+        && connectorBusy(details + [NodeInfo(role: "AXButton", ident: "stop_button")])
+        && connectorBusy(details + [NodeInfo(role: "AXTextArea", label: "Assign a task")]), "connector-permission-vs-approval")
+    let source = LiveTree(nodes: [NodeInfo(role: "AXWindow", label: "New chat")] + details)
+    check(isSafeCustomizePage(source) && !isNewChatWindow(source.nodes) && isSafeCustomizePage(LiveTree(nodes: list))
+        && isSafeCustomizePage(LiveTree(nodes: [NodeInfo(role: "AXGroup", ident: "CustomizeAppDetails.tools")]))
+        && !isSafeCustomizePage(LiveTree(nodes: [allow]))
+        && resolveComposer(source, mode: "reply") == "composer-not-mounted", "customize-source-only")
+    check(!isSafeCustomizePage(LiveTree(nodes: details, truncated: true, controlsComplete: true))
+        && !isSafeCustomizePage(LiveTree(nodes: details, skippedStale: true))
+        && !isSafeCustomizePage(LiveTree(nodes: details, timedOut: true))
+        && !isSafeCustomizePage(LiveTree(nodes: details, ioError: true))
+        && !isSafeCustomizePage(LiveTree(nodes: details, selection: .unknown(reason: "partial"))), "customize-incomplete")
+    let unsafe = ["AXMenu", "AXSheet", "AXDialog", "AXSystemDialog", "AXTextArea"].map { NodeInfo(role: $0) } + [
+        NodeInfo(role: "AXTextArea", value: "draft", inSidebar: true), NodeInfo(role: "AXTextArea", label: "Ask Gemini"),
+        NodeInfo(role: "AXButton", label: "Sign in"), NodeInfo(role: "AXButton", ident: "stop_button"),
+        NodeInfo(role: "AXButton", label: "Cancel"), NodeInfo(role: "AXButton", label: "Allow once"),
+        NodeInfo(role: "AXButton", label: "Remove attachment"), NodeInfo(role: "AXTextField", ident: connectorFields[0])]
+    for node in unsafe {
+        let blocked = LiveTree(nodes: details + [node])
+        check(!isSafeCustomizePage(blocked) && evaluateNewChatRetry(presses: 1, tree: blocked,
+            initialSelection: .none, initialFolder: source.folder, canNav: true) != .retry,
+            "customize-block-" + node.role + node.label)
+    }
+    for singleWindow in [true, false] {
+        var presses = 0
+        let outcome = executeNewChatPressFlow(initialSelection: .none, initialFolder: source.folder,
+            pressFirst: { presses += 1; return false }, pollAfterPress: { _ in presses == 2 },
+            refreshTree: { source }, canNavigateCurrent: { _ in singleWindow },
+            pressSecond: { _ in presses += 1; return true })
+        check(singleWindow ? (outcome == .opened && presses == 2) : (outcome == .pressFailed && presses == 1),
+              "customize-retry-window")
+    }
+    var reads = 0, evaluations = 0
+    let recovered = try? waitConnectorTree(until: Date().addingTimeInterval(1), interval: 0, read: { _ in
+        reads += 1
+        return LiveTree(nodes: list, ioError: reads == 1)
+    }) { nodes in
+        evaluations += 1
+        return connectorListReady(nodes)
+    }
+    check(recovered != nil && reads == 2 && evaluations == 1, "connector-retry-incomplete")
+    for role in ["AXMenu", "AXSheet", "AXDialog", "AXSystemDialog"] {
+        reads = 0
+        let unsafe = try? waitConnectorTree(until: Date().addingTimeInterval(1), interval: 0, read: { _ in
+            reads += 1
+            return LiveTree(nodes: [NodeInfo(role: role)], ioError: reads == 1)
+        }) { _ in true }
+        check(unsafe == nil && reads == 1, "connector-stop-" + role)
+    }
+    let name = "tensa-host"
+    check(connectorExists([NodeInfo(role: "AXStaticText", label: name)], name: name)
+        && !connectorExists([NodeInfo(role: "AXStaticText", label: name, inSidebar: true)], name: name)
+        && !connectorExists([NodeInfo(role: "AXButton", label: name, ident: "tab_stop_item_row_host_mcp")], name: name)
+        && !connectorExists([NodeInfo(role: "AXButton", label: name + "-other")], name: name), "connector-exists")
+    let values = [name, "description", "/bin/node /tmp/bridge.mjs"]
+    var form = connectorFields.map { NodeInfo(role: "AXTextField", ident: $0) }
+    form.append(NodeInfo(role: "AXButton", ident: connectorNext, enabled: false))
+    form.append(NodeInfo(role: "AXButton", ident: connectorLocal, selected: true))
+    form.append(NodeInfo(role: "AXButton", ident: connectorCloud))
+    form.append(NodeInfo(role: "AXButton", ident: connectorCancel))
+    form.append(NodeInfo(role: "AXCheckBox", ident: connectorToggle))
+    func decision(_ nodes: [NodeInfo], _ written: Int) -> String {
+        do { return try connectorForm(nodes, values: values, written: written).ready ? "ready" : "pending" }
+        catch DriverError.code(let code, _) { return code }
+        catch { return "failure" }
+    }
+    check(decision(form + [NodeInfo(role: "AXTextField", label: "Server ID")], 0) == unsupportedForm &&
+          decision(form + [form[1]], 0) == unsupportedForm && decision(Array(form.dropFirst()), 0) == unsupportedForm,
+          "connector-unsupported")
+    var cloudForm = form
+    cloudForm[4].selected = false
+    cloudForm[5].selected = true
+    check(decision(cloudForm, 0) == unsupportedForm, "connector-no-tab-switch")
+    for offset in values.indices {
+        check(decision(form, offset) == "pending", "connector-writing")
+        form[offset].value = "user"
+        check(decision(form, offset) == "connector-form-not-empty", "connector-preserve")
+        form[offset].value = values[offset]
+        var lost = form
+        lost[offset].value = ""
+        check(decision(lost, offset + 1) == unverifiedForm, "connector-lost-after-focus-" + String(offset))
+    }
+    check(decision(form, 3) == "pending", "connector-next-disabled")
+    form[3].enabled = true
+    check(decision(form, 3) == "ready", "connector-user-handoff")
+    for offset in 0..<2 {
+        var missing = form
+        missing[offset].value = ""
+        check(decision(missing, 3) == unverifiedForm, "connector-next-with-missing-metadata-" + String(offset))
+    }
+    reads = 0
+    let verified = try? waitConnectorTree(until: Date().addingTimeInterval(1), interval: 0, read: { _ in
+        reads += 1
+        var sample = form
+        sample[3].enabledExplicit = reads != 2
+        return LiveTree(nodes: sample, ioError: reads == 4)
+    }, pair: { _, _ in true }) { nodes in
+        try connectorForm(nodes, values: values, written: 3).ready
+    }
+    check(verified != nil && reads == 6, "connector-two-consecutive-ready")
+    form[0].value = "edited"
+    check(decision(form, 3) == unverifiedForm, "connector-changed")
+}
+
+func testFocusPressFlow(_ check: (Bool, String) -> Void) -> [String: Int] {
+    let target = FocusTarget(["convId": "wanted", "expectedTitle": "Wanted"])
+    let row = NodeInfo(role: "AXButton", label: "Wanted", ident: "sidebar.conversation.wanted")
+    let composer = NodeInfo(role: "AXTextArea", label: "Ask Gemini")
+    let original = SelectionState.selected(id: "old", source: .outline)
+    let source = LiveTree(nodes: [composer, row], selection: original)
+    let destination = LiveTree(nodes: [NodeInfo(role: "AXWindow", label: "Wanted"), row, composer],
+                               selection: .selected(id: "wanted", source: .outline))
+    var counts: [String: Int] = [:]
+    func scenario(_ name: String, _ fresh: LiveTree, first: Bool = false, second: Bool = true,
+                  customize: Bool = false, allowPartial: Bool = false, permitted: Bool = true,
+                  prepared: Bool = true, otherTitles: Set<String> = [], expected: Int = 1, success: Bool = false) {
+        var presses = 0, reads = 0
+        var waits: [TimeInterval] = []
+        let ok = executeFocusPressFlow(
+            initialSelection: customize ? .none : original, fromCustomize: customize, target: target,
+            otherTitles: otherTitles, allowControlsComplete: allowPartial,
+            // Simulate an AX error even on a click that took effect.
+            pressFirst: { presses += 1; return false },
+            pollAfterPress: { seconds, confirmed in
+                waits.append(seconds)
+                return confirmed((presses == 1 ? first : second) ? destination : source)
+            },
+            refreshTree: { reads += 1; return fresh },
+            canLeave: { permitted && leaveGuard(fresh.nodes) == nil },
+            attemptSecond: { idx in
+                guard prepared else { return false }
+                check(fresh.nodes[idx].ident == row.ident, "focus-fresh-row-" + name)
+                presses += 1
+                return true
+            })
+        counts[name] = presses
+        check(ok == success && presses == expected && reads == (first ? 0 : 1)
+              && waits == (expected == 2 ? [3, 2.5] : [3]), "focus-" + name)
+    }
+    scenario("first", source, first: true, success: true)
+    scenario("late", destination, success: true)
+    scenario("swallowed", source, expected: 2, success: true)
+    scenario("both-ignored", source, second: false, expected: 2)
+    scenario("window-changed", source, permitted: false)
+    scenario("row-unavailable", source, prepared: false)
+    scenario("offscreen-namesake", source, otherTitles: ["Wanted"])
+    scenario("third", LiveTree(nodes: source.nodes, selection: .selected(id: "other", source: .outline)))
+    scenario("unknown", LiveTree(nodes: source.nodes, selection: .unknown(reason: "partial")))
+    scenario("wrong-title", LiveTree(nodes: source.nodes, selection: destination.selection))
+    scenario("missing", LiveTree(nodes: [composer], selection: original))
+    scenario("disabled", LiveTree(nodes: [composer, NodeInfo(role: "AXButton", label: row.label, ident: row.ident,
+                                                          enabled: false)], selection: original))
+    scenario("draft", LiveTree(nodes: [NodeInfo(role: "AXTextArea", label: "Ask Gemini", value: "draft"), row],
+                               selection: original))
+    for (name, blocker) in [
+        ("approval", NodeInfo(role: "AXButton", label: "Allow once")),
+        ("menu", NodeInfo(role: "AXMenu")), ("sheet", NodeInfo(role: "AXSheet")),
+        ("dialog", NodeInfo(role: "AXSystemDialog")), ("busy", NodeInfo(role: "AXButton", ident: "stop_button")),
+        ("duplicate", row), ("namesake", NodeInfo(role: "AXButton", label: row.label, ident: "sidebar.conversation.other"))
+    ] {
+        scenario(name, LiveTree(nodes: source.nodes + [blocker], selection: original))
+    }
+    let partial = LiveTree(nodes: source.nodes, truncated: true, controlsComplete: true, selection: original)
+    scenario("send-partial", partial)
+    scenario("inspect-partial", partial, allowPartial: true, expected: 2, success: true)
+    let customize = LiveTree(nodes: [row, NodeInfo(role: "AXButton", ident: ConnectorNav.back.rawValue),
+                                     NodeInfo(role: "AXButton", label: "Always allow")])
+    scenario("customize", customize, customize: true, expected: 2, success: true)
+    scenario("left-customize", LiveTree(nodes: source.nodes), customize: true)
+    return counts
+}
+
 func selfTest() -> [String: Any] {
     var failures: [String] = []
     func check(_ c: Bool, _ name: String) { if !c { failures.append(name) } }
+    testConnector(check)
+    let focusPressCounts = testFocusPressFlow(check)
     var batch = RefreshBatch([:])
     check(!batch.dirty && batch.mark(at: 100) == 300 && batch.dirty, "debounce")
     check(batch.mark(at: 250) == 450 && batch.mark(at: 810) == 900 && batch.mark(at: 901) == 900, "max-wait")
@@ -5853,6 +6586,24 @@ func selfTest() -> [String: Any] {
           && skipTree.controlsComplete
           && !skipTree.nodes.contains(where: { $0.label == "msg-4997" }), "lane-skip-unselected")
 
+    // A connector scroll area is not chat history. Simulate a slow deferred pass
+    // and verify a full rescan still sees the last control and enforces hard limits.
+    let listRoot = MockElem(NodeInfo(role: "AXWindow"), [
+        MockElem(NodeInfo(role: "AXButton", ident: ConnectorNav.connectors.rawValue)),
+        MockElem(NodeInfo(role: "AXScrollArea"), overflowBranches)])
+    func scanList(full: Bool, limit: Int = 1200) -> ScannedTree<MockElem> {
+        let start = Date()
+        var count = 0
+        return scanTree(listRoot, maxElements: limit, deadline: start.addingTimeInterval(4), fullWindow: full,
+            now: { start.addingTimeInterval(count >= 3 ? 3 : 0) },
+            readNode: { el, _ in count += 1; return (el.info, el.children) })
+    }
+    let deferredList = scanList(full: false), fullList = scanList(full: true)
+    check(deferredList.historyTruncated && deferredList.needsCustomizeRescan && !deferredList.controlsComplete
+        && fullList.complete && fullList.historyScanned == 0 && fullList.nodes.contains(where: isSendButton)
+        && !isSafeCustomizePage(LiveTree(nodes: fullList.nodes)) && scanList(full: true, limit: 900).truncated,
+        "customize-rescan-no-hidden-composer")
+
     // 6. controls-complete-gate: missing composer or low H scan yields controlsComplete == false
     let noComposerWindow = MockElem(NodeInfo(role: "AXWindow", label: "Gemini"), [
         MockElem(NodeInfo(role: "AXScrollArea"), longHistoryChildren)
@@ -6015,7 +6766,7 @@ func selfTest() -> [String: Any] {
     check(isQuotaLimitMenuLabel("已达到使用上限") && isQuotaLimitMenuLabel("额度已用完") && isQuotaLimitMenuLabel("配额已满"), "quota-zh-labels")
 
     let md = nodes.enumerated().map { renderLine($0.offset, $0.element) }.joined(separator: "\n")
-    return ["ok": failures.isEmpty, "failures": failures, "waveAChecks": waveAChecks, "md": md]
+    return ["ok": failures.isEmpty, "failures": failures, "waveAChecks": waveAChecks, "focusPressCounts": focusPressCounts, "md": md]
 }
 
 // MARK: - Wave A2 Session State & Display Keep-Awake
@@ -6162,6 +6913,7 @@ do {
         if forWrite && tree.complete { ctx.openSidebar(window, tree: &tree, targetConvId: targetConvId) }
         out(snapshotFields(tree))
     case "inspect": out(try inspect(a, ctx: ctx))
+    case "prepare-connector": out(try prepareConnector(a, ctx: ctx))
     case "prepare": out(try ctx.prepare(a))
     case "paste-image": out(try ctx.pasteImage(a))
     case "detach-folder": out(try ctx.detachFolder(a))

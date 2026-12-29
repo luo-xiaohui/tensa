@@ -34,6 +34,7 @@ import { createTempImageView, gcExpiredTempImageViews } from './temp-image-view.
 import { relaySession } from './relay-session.mjs';
 import { assertIsolatedWorkspace, desktopRunSettings, canViewInPlace, planFolderAccess } from './folder-access.mjs';
 import { checkAuthorizableFolder, createFolderAuthorization } from './folder-authorization.mjs';
+import { createConnectorSetup } from './connector-setup.mjs';
 import { createGeminiAccountReader } from './account.mjs';
 import { chooseVisionRoute } from './vision-folder.mjs';
 import { diffWorkspace, snapshotWorkspace } from './workspace-changes.mjs';
@@ -1049,6 +1050,7 @@ export function createGeminiDesktopBackend({
   paths = getDataPaths(),
   adminClient = new MacAgentAdminClient(),
   hostController = null,
+  logger,
   driver: suppliedDriver,
   nativeDriver: suppliedNative,
   probeServices = {},
@@ -1256,7 +1258,7 @@ export function createGeminiDesktopBackend({
   const slotWaiters = [];
   let spaceOperation = null;
   const guiBusy = () => activeSlots > 0 || slotWaiters.length > 0 || isolatedRuns.size > 0 || Boolean(spaceOperation);
-  const spaceBusy = () => guiBusy() || folderAuthorization.active;
+  const spaceBusy = () => guiBusy() || folderAuthorization.active || connectorSetup.active;
   const spaceStates = new Set(['shared-space', 'isolated-fullscreen', 'isolated-space', 'minimized',
     'not-running', 'needs-activation', 'ax-not-trusted', 'transitioning', 'unknown']);
 
@@ -1365,11 +1367,18 @@ export function createGeminiDesktopBackend({
   }
 
   const activeTags = new Set();
+  const connectorSetup = createConnectorSetup({
+    logger,
+    getDriver: () => driver,
+    snapshot: () => hostController?.snapshot?.({ connectorSetup: true }),
+    autoLaunch: () => liveSettings?.platforms?.['gemini-desktop']?.autoLaunch !== false,
+    isBusy: () => guiBusy() || folderAuthorization.active
+  });
   const folderAuthorization = createFolderAuthorization({
     getDriver: () => driver,
     account: () => createGeminiAccountReader().read()?.fp || '',
     autoLaunch: () => liveSettings?.platforms?.['gemini-desktop']?.autoLaunch !== false,
-    isBusy: guiBusy,
+    isBusy: () => guiBusy() || connectorSetup.active,
     validate: path => checkAuthorizableFolder(path, {
       isProtected: folder => findGeminiProtectedPath(folder, { pluginDataDir: paths.root })
     })
@@ -1435,6 +1444,9 @@ export function createGeminiDesktopBackend({
       const gdSettings = settings?.platforms?.['gemini-desktop'];
       const hostSettingsKey = `${resolveHostMode(settings)}|${resolveConnectorId(settings)}|${gdSettings?.hostPort ?? ''}|${gdSettings?.hostStrictSession ?? ''}|${gdSettings?.useLegacyBridgeDir === true}`;
       const hostChanged = hostSettingsKey !== lastHostSettingsKey;
+      if (connectorSetup.active && (gdSettings?.enabled === false || (lastHostSettingsKey !== '' && hostChanged))) {
+        void connectorSetup.cancel();
+      }
       lastHostSettingsKey = hostSettingsKey;
       hostController?.onSettingsUpdated?.(settings);
       const changed = runtime.updateLaunchGuards?.(guards);
@@ -1485,6 +1497,12 @@ export function createGeminiDesktopBackend({
       return { ...result, ...(lastMetrics ? { lastMetrics } : {}), ...(checked && { versionCheck: checked }) };
     },
 
+    prepareConnector() {
+      if (liveSettings?.platforms?.['gemini-desktop']?.enabled === false) return { ok: false, code: 'backend-disabled' };
+      return connectorSetup.start();
+    },
+    connectorSetupStatus: connectorSetup.status,
+    cancelConnectorSetup: connectorSetup.cancel,
     authorizeFolder(path, options) {
       if (liveSettings?.platforms?.['gemini-desktop']?.enabled === false) {
         return { ok: false, code: 'backend-disabled', message: 'Gemini Desktop 已停用，请先在设置里启用。' };
@@ -1493,7 +1511,7 @@ export function createGeminiDesktopBackend({
     },
     folderAuthorizationStatus: () => folderAuthorization.status(),
     /** Work outside runs that a restart would interrupt. */
-    hasPendingWork: () => folderAuthorization.active || Boolean(spaceOperation),
+    hasPendingWork: () => connectorSetup.active || folderAuthorization.active || Boolean(spaceOperation),
     spaceStatus: () => spaceRequest('spaceStatus'),
     isolateSpace: options => spaceRequest('isolateSpace', options),
     recallSpace: options => spaceRequest('recallSpace', options),
@@ -1596,8 +1614,13 @@ export function createGeminiDesktopBackend({
       }).catch(() => {});
 
       // A task would navigate away from the dialog the user is answering.
-      while (folderAuthorization.active && !callerSignal?.aborted) {
-        await folderAuthorization.whenIdle(callerSignal, () => onStatusLine('正在等待文件夹授权完成…', 'queued'));
+      while ((connectorSetup.active || folderAuthorization.active) && !callerSignal?.aborted) {
+        if (connectorSetup.active) {
+          onStatusLine('正在等待 Gemini 本机工具配置完成…', 'queued');
+          await connectorSetup.whenIdle(callerSignal);
+        } else {
+          await folderAuthorization.whenIdle(callerSignal, () => onStatusLine('正在等待文件夹授权完成…', 'queued'));
+        }
       }
       const slotAcquired = await acquireGeminiSlot(maxConcurrent, callerSignal, (active, max) => {
         onStatusLine(spaceOperation ? '正在等待 Gemini 空间操作完成…' : `等待 Gemini Desktop 并发槽位 (${active}/${max})…`, 'queued');

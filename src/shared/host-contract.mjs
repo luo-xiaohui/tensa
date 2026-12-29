@@ -7,6 +7,11 @@ export const HOST_META_AUDIT_KEY = 'tensa/auditId';
 export const PREVIOUS_META_AUDIT_KEY = 'agy-subagents/auditId';
 export const LEGACY_META_AUDIT_KEY = 'mac-agent-mcp/auditId';
 
+export function shSingleQuote(value) {
+  const str = String(value ?? '');
+  return /^[a-zA-Z0-9_./-]+$/.test(str) ? str : `'${str.replaceAll("'", "'\\''")}'`;
+}
+
 export const RW_HOME_PATHS = Object.freeze([
   '.mac-agent-mcp',
   '.claude',

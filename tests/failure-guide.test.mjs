@@ -39,6 +39,12 @@ test('every failure seen in real use has an explanation and a next step', () => 
 const evidence = (sent, extra = {}) => [{ type: 'delivery_warning', payload: { code: FAILURE_EVIDENCE, sent, ...extra } }];
 const gemini = (errorCode, events, status = 'failed') => explainFailure({ backend: 'gemini-desktop', status, errorCode }, events);
 
+test('unverified connector form asks for a manual check and paste without promising success', () => {
+  const hint = failureHint('connector-prefill-unverified');
+  assert.match(hint, /核对 Name 和 Command.*Next.*手动重新粘贴/);
+  assert.doesNotMatch(hint, /已连接|已填好|自动重试/);
+});
+
 test('a refused delivery rollback tells the user why image retries stopped', () => {
   assert.match(failureHint('delivery-rollback-unavailable'), /补图/);
 });

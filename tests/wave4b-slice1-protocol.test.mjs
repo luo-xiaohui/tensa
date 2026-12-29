@@ -274,6 +274,7 @@ test('#12 #14 #15 MCP and panel cannot open local UI or land changes', async t =
   const call = rpc(daemon);
   const panel = createPanelCall({ getHostCapabilities: () => ({ serverResources: true, serverTools: true }), getHostContext: () => ({}) });
   for (const method of ['workspaces.pickDirectory', 'attention.activateTarget', 'gemini.authorizeFolder',
+    'gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup',
     'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall', 'apply_worktree', 'cleanup_worktree', 'worktree.apply', 'worktree.cleanup', 'ui.rpc']) {
     await assert.rejects(call(method, {}), { code: 'forbidden-method' });
     await assert.rejects(call('panel.read', { method }), { code: 'host-scope-denied' });
@@ -527,7 +528,18 @@ test('#15 HTTP and local RPC share the owner lock and recover from cancellation 
   assert.equal((await http('/api/rpc', base, daemon.uiToken, 'gemini.authorizeFolder')).status, 403);
   assert.equal((await http('/api/rpc', 'null', token, 'gemini.authorizeFolder')).status, 403);
   assert.equal((await http('/api/rpc', base, token, 'gemini.authorizeFolder')).status, 200);
-  for (const method of ['gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall']) {
+  const embedUrl = daemon._issueConsoleTicket({ path: '/embed' }).url;
+  const embed = daemon._exchangeConsoleTicket(new URLSearchParams(new URL(embedUrl).hash.slice(1)).get('ticket'));
+  assert.ok(embed.ok);
+  for (const method of ['gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup']) {
+    for (const auth of [embed.token, daemon.uiToken]) {
+      const denied = await http('/api/rpc', base, auth, method);
+      assert.equal(denied.status, 403);
+      assert.equal(denied.body.code, 'forbidden-method');
+    }
+  }
+  for (const method of ['gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup',
+    'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall']) {
     assert.equal((await http('/api/rpc', base, daemon.uiToken, method)).status, 403);
     for (const origin of ['', 'null', 'http://localhost:34123', 'https://example.com']) {
       assert.equal((await http('/api/rpc', origin, token, method)).status, 403);

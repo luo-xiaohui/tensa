@@ -414,7 +414,7 @@ test('未上报速率和 Token 时只展示有效统计和交接操作，有数�
     usageSummary: { cwPct: null, totalTokens: 0, effectiveTps: 0, completedMs: 59000, ...overrides }
   });
   const { ctxPopBody, speedPopBody } = bodies();
-  assert.equal(textOf(ctxPopBody), '当前后端未上报上下文与 Token 用量生成交接草稿（新开会话）');
+  assert.equal(textOf(ctxPopBody), '当前后端未上报上下文与 Token 用量带摘要开新会话');
   assert.ok(!byClass(ctxPopBody, 'asub-tel-row'));
   const button = findByTestId(ctxPopBody, 'agysub-ctx-handoff-btn');
   assert.equal(button.type, 'button');
@@ -525,7 +525,7 @@ test('唤醒主对话按钮为 30x30 铃铛图标并位于右侧操作区，不�
   const { renderComposer } = createWorkspaceComposer({ UI, Widgets, store, adapter: {}, LiveElapsed: () => null, renderError: () => null });
   const renderBar = enabled => render(() => renderComposer({
     view: { selectedId: 's', session, latestRun: { runId: 'r', status: 'completed' }, isDocked: false, isRunning: false, isReadOnlyNative: false, sending: false, composerDisabledReason: '' },
-    route: null, transferPanel: null, preview: null, forkConfirm: null,
+    route: null, transfer: null, preview: null, forkConfirm: null,
     scroll: { stickToBottom: true, unseenCount: 0, stickRef: { current: true }, setStickToBottom() {}, setUnseenCount() {}, scrollRef: { current: null } },
     quota: {}, resumeAfterQuota: null, handoff: null, selectSession() {}, contextHandoff: null, blocker: null, fillReply() {}, usageSummary: { totalTokens: 0, totalMs: 0, effectiveTps: 0 },
     wakeParent: { showWakeParent: true, effectiveWakeParent: enabled, setWakeParentOverrideBySession() {} },

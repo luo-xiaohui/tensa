@@ -225,7 +225,7 @@ test('I04 Workspace renders real evidence, derives through RpcStore and locks un
   findAll(findByTestId(draw(),'agysub-workspace-handoff'),n=>n.type==='select')[0].props.onChange({target:{value:'claude'}});
   const card=findByTestId(draw(),'agysub-workspace-handoff');
   assert.ok(textOf(card).includes(failureHint('unsafe-worktree')),textOf(card));
-  await findAll(card,n=>n.type==='button'&&textOf(n)==='在新建配置中调整')[0].props.onClick();
+  await findAll(card,n=>n.type==='button'&&textOf(n)==='更多配置')[0].props.onClick();
   assert.equal(draft.lockPermission,'read-only');
   assert.equal(draft.permission,'read-only');
   const locked=await rpc.request('runs.start',{...draft,permission:'full-access'});

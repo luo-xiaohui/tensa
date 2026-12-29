@@ -30,7 +30,7 @@ import { createWorkspaceHeader, useDockedMenu } from './workspace-header.mjs';
 import { clearBlockerDrafts, getBlockerQuestion } from './blocker-question-card.mjs';
 import { workspaceRoute } from '../../shared/unified-model-picker.mjs';
 import { handoffParams, sourceDirectory } from './handoff-params.mjs';
-import { renderWorkspaceHandoff, reviewedHash } from './workspace-handoff.mjs';
+import { reviewedHash } from './workspace-handoff.mjs';
 import { failureHint } from '../../../shared/failure-guide.mjs';
 import { useContextHandoff } from './context-handoff.mjs';
 import { createWorkspaceComposer } from './workspace-composer.mjs';
@@ -1804,7 +1804,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           ),
 
           renderComposer({
-            transferPanel: renderWorkspaceHandoff(UI, {
+            transfer: activeTransfer && {
               draft: activeTransfer, settings: store.state.settings, busy: transferBusy,
               running: isRunning || detailRunning || isInboxRunning(selectedRow),
               status: effectiveStatus === 'cancel_unconfirmed' ? effectiveStatus : runs.find(run => run.runId === activeTransfer?.runId)?.status,
@@ -1815,7 +1815,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
               },
               cancel: closeTransfer, submit: params => startTransfer(params),
               dialog: onOpenNewRunDraft ? params => startTransfer(params, true) : null
-            }),
+            },
             view, route, preview: interactive && sourceRun && unified ? () => openHandoff(sourceRun) : null,
             forkConfirm: forkArmed ? { handleFork, cancel: () => setArmedAction(null), permission: forkPermission,
               text: composeWithQuotes(draft) || '请基于当前上下文继续独立分析并给出改进建议。' } : null,

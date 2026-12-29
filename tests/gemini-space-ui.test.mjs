@@ -9,6 +9,13 @@ import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import { createMiniReact, createStore, findAll, findByTestId, textOf } from './gemini-settings-harness.mjs';
 
 const jargon = /mac-agent-host|\/private\/tmp|AXMainWindow|NSOpenPanel|AXFullScreen|Connected Folders|RPC|UDS|MCP/;
+function proseText(node) {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(proseText).join('');
+  if (node.props?.['data-testid'] === 'agysub-copy-field-name-value') return '';
+  return proseText(node.children);
+}
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const get = (tree, id) => findByTestId(tree, 'agysub-gemini-' + id);
 function setup(policy = {}) {
@@ -42,7 +49,8 @@ test('quiet mode hides authorization, restores scope and preserves legacy fields
     ok: true, mode: 'builtin', connectorId: 'mac-agent-host', bridgePath: '/private/tmp/bridge.mjs'
   } };
   let tree = settings();
-  assert.doesNotMatch(textOf(tree), jargon);
+  assert.doesNotMatch(proseText(tree), jargon);
+  assert.equal(textOf(findByTestId(tree, 'agysub-copy-field-name-value')), 'mac-agent-host');
   assert.equal(get(tree, 'mode-group').props.role, 'radiogroup');
   assert.ok(get(tree, 'mode-off').props.checked);
   assert.ok(get(tree, 'minimize-tip') && get(tree, 'space'));
@@ -63,7 +71,7 @@ test('quiet mode hides authorization, restores scope and preserves legacy fields
   assert.equal(get(tree, 'folder-access').props.value, 'home');
   assert.equal(get(tree, 'folder-access-readonly').props['aria-checked'], true);
   assert.ok(!findAll(tree, n => /agysub-gemini-(vision|relay)/.test(n.props?.['data-testid'])).length);
-  assert.doesNotMatch(textOf(tree), jargon);
+  assert.doesNotMatch(proseText(tree), jargon);
   findByTestId(tree, 'agysub-settings-save').props.onClick();
   await settle();
   for (const [key, value] of Object.entries(legacy)) assert.deepEqual(saves[0].platforms['gemini-desktop'][key], value);

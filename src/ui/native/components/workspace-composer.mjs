@@ -2,12 +2,18 @@ import { lineIcon } from '../../shared/line-icon.mjs';
 import { createUnifiedModelPicker } from '../../shared/unified-model-picker.mjs';
 import { createBlockerQuestionCard } from './blocker-question-card.mjs';
 import { resizeDraft } from './workspace-helpers.mjs';
+import { renderSummaryDialog } from './handoff-dialog.mjs';
+import { renderWorkspaceHandoff } from './workspace-handoff.mjs';
 import { renderContextHandoff } from './context-handoff.mjs';
 import { createQuotaReminder } from './quota-reminder.mjs';
 import {
   BACKEND_LABEL, PERMISSION_OPTIONS, permissionBadge, minPermission, evaluateTurnPermissionOption,
   computeCacheDiagnostics, fmtUsageMetric, fmtCompactNum, fmtPct, contextColor, speedColor
 } from '../shared.mjs';
+
+function isCompactDisabled(usage) {
+  return usage.compactSource === 'disabled' || usage.compactEnabled === false;
+}
 
 export function queueItemState(item, index) {
   const code = item.error?.code;
@@ -42,7 +48,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
       windowSource: usageSummary.windowSource
     });
     const { tickPct, compactCount, cwUsed, cwCompact, compactSource, warningPct, cwPct, costUsd } = usageSummary;
-    const disabled = compactSource === 'disabled' || usageSummary.compactEnabled === false;
+    const disabled = isCompactDisabled(usageSummary);
     const trigger = !disabled && cwCompact > 0 ? fmtCompactNum(cwCompact).toUpperCase() : '';
     const sourceNote = compactSource === 'configured' ? '（按配置）' : compactSource === 'observed' ? '（实测）' : '';
     const triggerText = disabled ? '已关闭' : trigger && trigger + sourceNote;
@@ -122,7 +128,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
       contextHandoff && h('button', {
         type: 'button', className: 'asub-tel-handoff', 'data-testid': 'agysub-ctx-handoff-btn',
         disabled: view.sending || contextHandoff.loading || Boolean(contextHandoff.draft), onClick: contextHandoff.open
-      }, lineIcon(h, 'branch', 15), '生成交接草稿（新开会话）')
+      }, lineIcon(h, 'branch', 15), '带摘要开新会话')
     );
 
     // Speed Popover Body
@@ -157,7 +163,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
   }
 
   function renderComposer({
-    view, route, transferPanel, preview, forkConfirm, scroll, quota, resumeAfterQuota, handoff, quotaRetryBusy = false, selectSession, contextHandoff, blocker, fillReply, onAnswerChange, usageSummary,
+    view, route, transfer, preview, forkConfirm, scroll, quota, resumeAfterQuota, handoff, quotaRetryBusy = false, selectSession, contextHandoff, blocker, fillReply, onAnswerChange, usageSummary,
     wakeParent: { showWakeParent, effectiveWakeParent, setWakeParentOverrideBySession },
     input: { inputRef, draft, updateDraft, quotes, updateQuotes },
     notices: { wsNotice, setWsNotice, actionError, setActionError },
@@ -246,7 +252,18 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
       );
     }
 
+    const error = renderError(actionError, '', null, false, () => setActionError(null));
+    const contextPanel = renderContextHandoff(UI, contextHandoff, usageSummary.cwPct, sending,
+      usageSummary.warningPct, isCompactDisabled(usageSummary), error);
+    const editingContext = contextHandoff?.draft || contextHandoff?.loading;
+    const modal = transfer ? renderWorkspaceHandoff(UI, { ...transfer, error })
+      : handoff?.draft ? renderSummaryDialog(UI, handoff, {
+        quota: true, busy: sending || quotaRetryBusy, disabled: Boolean(composerDisabledReason), error,
+        backend: session.backend, permission: handoff.permission
+      }) : editingContext && contextPanel;
+
     return h('div', { className: 'asub-composer-wrap' },
+      !isReadOnlyNative && modal,
       !stickToBottom && h('button', {
         type: 'button',
         className: 'asub-jump-bottom',
@@ -298,7 +315,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           h('span', null, wsNotice),
           h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': '关闭提示', onClick: () => setWsNotice('') }, h(UI.Icon, { name: 'close', size: 12 }))
         ),
-        renderError(actionError, '', null, false, () => setActionError(null)),
+        !modal && error,
         actionError?.conflict?.sessionId && typeof selectSession === 'function' && h('button', { className: 'asub-conflict-jump', type: 'button', 'data-testid': 'agysub-conflict-jump',
             onClick: () => {
               const sid = actionError.conflict.sessionId;
@@ -359,27 +376,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
             onClick: () => { void resumeAfterQuota('clear'); }
           }, '解除冷却')
         )),
-        handoff?.draft && h('section', {
-          className: 'asub-handoff', 'data-testid': 'agysub-quota-handoff-panel', 'aria-label': '跨号摘要续跑'
-        },
-          h('strong', null, `审阅交接草稿 · 将在 ${BACKEND_LABEL[session.backend] || session.backend} 新建会话`),
-          ...handoff.draft.warnings.map((warning, i) => h('div', { key: i, className: 'asub-handoff-warning' }, warning)),
-          handoff.draft.isolated && h('div', null, '将创建独立工作树，原工作树中的未提交改动留在原目录。'),
-          h('textarea', {
-            'data-testid': 'agysub-quota-handoff-input', 'aria-label': '交接草稿', rows: 5,
-            value: handoff.draft.text, disabled: sending || quotaRetryBusy, onChange: e => handoff.edit(e.target.value)
-          }),
-          h('div', { className: 'asub-composer-actions' },
-            h(UI.Button, {
-              variant: 'default', size: 'sm', 'data-testid': 'agysub-quota-handoff-submit',
-              disabled: sending || quotaRetryBusy || Boolean(composerDisabledReason) || !handoff.draft.text.trim(), onClick: handoff.submit
-            }, '确认以新会话继续'),
-            h(UI.Button, { variant: 'ghost', size: 'sm', disabled: sending || quotaRetryBusy, onClick: handoff.cancel }, '取消')
-          )
-        ),
-        // Keep the handoff warning ahead of automatic cleanup, like the ring color.
-        transferPanel,
-        renderContextHandoff(UI, contextHandoff, usageSummary.cwPct, sending, usageSummary.warningPct),
+        !modal && contextPanel,
         queueItems.length > 0 && h('div', { className: 'asub-queue-list', 'aria-label': '排队追问' },
           ...queueItems.map(renderQueueItem)
         ),

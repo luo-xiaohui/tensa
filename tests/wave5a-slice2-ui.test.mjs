@@ -260,7 +260,13 @@ for (const web of [false, true]) {
     store.state.status.backendHealth.codex.hitAt = 456;
     await first;
     const panel = control('-panel');
-    assert.match(textOf(panel), /含图片.*内容截断.*活跃 worktree.*独立工作树/);
+    assert.equal(panel.props.role, 'dialog');
+    assert.equal(panel.props['aria-modal'], 'true');
+    assert.equal(control('-input').props.rows, 8);
+    assert.equal(textOf(control('-submit')), '开始新会话');
+    const notes = findAll(panel, n => n.type === 'details')[0];
+    assert.ok(!notes.props.open);
+    assert.match(textOf(notes), /含图片.*内容截断.*独立工作区/);
     assert.equal(control('-input').props.value, '待核对的原指令');
     control('-input').props.onChange({ target: { value: '   ' } });
     assert.equal(control('-submit').props.disabled, true);

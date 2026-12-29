@@ -317,6 +317,7 @@ export function useQuotaRecovery(R, {
 
   const handoff = eligible ? {
     draft: activeDraft,
+    permission: pendingPermBySession[selectedId] || latestRun?.permission || session.permission || session.startFingerprint?.permission,
     open: () => resumeAfterQuota('preview'),
     edit: text => setDraft(prev => prev && { ...prev, text }),
     cancel: () => setDraft(null),

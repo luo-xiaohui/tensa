@@ -13,13 +13,16 @@ import {
 } from '../shared.mjs';
 import { formatQuotaHealthPills } from '../../shared/attention-inbox.mjs';
 import { createQuotaReminder } from './quota-reminder.mjs';
+import { failureHint } from '../../../shared/failure-guide.mjs';
+import { DEFAULT_HOST_CONNECTOR_ID, LEGACY_HOST_CONNECTOR_ID, shSingleQuote } from '../../../shared/host-contract.mjs';
 import { folderCompareKey, foldersOverlap } from '../../../shared/relay-folders.mjs';
 import { AGY_DEFAULT_MODEL, effortLabel, effortOptionLabel } from '../../../shared/model-catalog.mjs';
 import { renderReleaseInfo } from '../../shared/release-info.mjs';
 import { createStorageCleanupPanel } from './storage-cleanup-panel.mjs';
 import { createUsageInsightsPanel } from './usage-insights-panel.mjs';
 import { createIsolatedSlotsNotice } from './isolated-slots.mjs';
-import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails, healthLabels, geminiChecks, cooldownLabel } from '../../shared/diagnostics-model.mjs';
+import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails, hasGeminiTechnicalText, localToolsState, healthLabels, geminiChecks, cooldownLabel } from '../../shared/diagnostics-model.mjs';
+import { isEmbedConsole } from '../../shared/api.mjs';
 import { SETTINGS_PAGES, settingsPage, useSettingsPage } from '../../shared/settings-index.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
 import { quotaWindows } from '../../shared/attention-inbox.mjs';
@@ -43,49 +46,10 @@ export const MODEL_OPTIONS = MODEL_CATALOG;
 /** A native modal closes on the same Escape keydown, so the page behind it must not react. */
 export const hasOpenDialog = doc => Boolean(doc?.querySelector?.('dialog[open]'));
 
-export function buildGeminiMcpReadiness({ macHost = null, hostVerifyResult = null, connectorId = '' } = {}) {
-  const mode = typeof macHost?.mode === 'string' ? macHost.mode : '';
-  const port = Number.isFinite(macHost?.port) && macHost.port > 0 ? Number(macHost.port) : 0;
-  const normConnector = String(connectorId || '').trim();
-
-  const hostOnline = macHost?.ok === true && (mode === 'builtin' || mode === 'external');
-  const step1 = {
-    key: 'host',
-    label: '宿主状态',
-    ready: hostOnline,
-    icon: hostOnline ? '✓' : '○',
-    text: hostOnline ? `✓ 宿主在线${port > 0 ? ` · 端口 ${port}` : ''}` : '○ 宿主未就绪'
-  };
-
-  let step2;
-  if (mode === 'builtin' && macHost?.armed === true) {
-    step2 = { key: 'bridge', label: '桥接状态', ready: true, icon: '✓', text: '✓ 桥接已挂载' };
-  } else if (mode === 'external' && macHost?.ok === true && macHost?.armed === true) {
-    step2 = { key: 'bridge', label: '桥接状态', ready: true, icon: '✓', text: '✓ 外部主机可用' };
-  } else {
-    step2 = { key: 'bridge', label: '桥接状态', ready: false, icon: '○', text: '○ 等待 Gemini 挂载' };
-  }
-
-  const snap = hostVerifyResult?._snapshot || null;
-  const snapMode = snap ? snap.mode : (typeof hostVerifyResult?.mode === 'string' ? hostVerifyResult.mode : '');
-  const snapPort = snap ? Number(snap.port || 0) : (Number.isFinite(hostVerifyResult?.port) ? Number(hostVerifyResult.port) : 0);
-  const snapConnector = snap ? String(snap.connectorId || '').trim() : normConnector;
-  const verifyMatches = hostVerifyResult?.ok === true
-    && snapMode === mode
-    && snapPort === port
-    && snapConnector === normConnector;
-  const rttSuffix = Number.isFinite(hostVerifyResult?.rttMs) ? ` · ${Math.round(hostVerifyResult.rttMs)} ms` : '';
-  const step3 = verifyMatches
-    ? { key: 'verify', label: '连通验证', ready: true, icon: '✓', text: `✓ 本次连通验证通过${rttSuffix}` }
-    : { key: 'verify', label: '连通验证', ready: false, icon: '○', text: '○ 尚未验证' };
-
-  return [step1, step2, step3];
-}
-
 export function buildSaveFeedbackMessage({ saveResult = null, probes = null, daemonStatus = null } = {}) {
   const macHost = saveResult?.macAgentHost
-    || probes?.['gemini-desktop']?.checks?.macAgentHost
     || daemonStatus?.macAgentHost
+    || probes?.['gemini-desktop']?.checks?.macAgentHost
     || null;
   if (macHost?.fallbackReason === 'active-work') {
     return {
@@ -105,13 +69,11 @@ export const GEMINI_HOST_MODE_OPTIONS = Object.freeze([
   { value: 'external', label: '使用已安装的外部工具' }
 ]);
 const GEMINI_HOST_MODE_SET = new Set(GEMINI_HOST_MODE_OPTIONS.map(option => option.value));
-const DEFAULT_GEMINI_HOST_CONNECTOR_ID = 'mac-agent-host';
 
 // Diagnostics and copied values come from the local service. Keep the original for copying.
 function geminiDisplayText(text, fallback = '请检查 Gemini 连接后重试。') {
-  if (text === DEFAULT_GEMINI_HOST_CONNECTOR_ID) return '默认名称';
-  return /mac-agent-host|\/private\/tmp|AXMainWindow|NSOpenPanel|AXFullScreen|Connected Folders|RPC|UDS|MCP/.test(text)
-    ? fallback : text;
+  if (text === LEGACY_HOST_CONNECTOR_ID) return '旧版名称';
+  return hasGeminiTechnicalText(text) ? fallback : text;
 }
 const AGY_DEFAULT_CONCURRENCY = 3;
 const AGY_MAX_CONCURRENCY = 32;
@@ -157,7 +119,7 @@ const DEFAULT_PLATFORM_POLICY = Object.freeze({
     desktopDriver: 'native',
     hostMode: 'auto',
     hostPort: 0,
-    hostConnectorId: DEFAULT_GEMINI_HOST_CONNECTOR_ID,
+    hostConnectorId: DEFAULT_HOST_CONNECTOR_ID,
     hostStrictSession: false,
     autoImages: true,
     structuredDelivery: true,
@@ -195,8 +157,8 @@ function normalizeGeminiHostPort(raw) {
 }
 
 function normalizeGeminiHostConnectorId(raw, { trim = true } = {}) {
-  if (typeof raw !== 'string') return DEFAULT_GEMINI_HOST_CONNECTOR_ID;
-  return trim ? (raw.trim() || DEFAULT_GEMINI_HOST_CONNECTOR_ID) : raw;
+  if (typeof raw !== 'string') return DEFAULT_HOST_CONNECTOR_ID;
+  return trim ? (raw.trim() || DEFAULT_HOST_CONNECTOR_ID) : raw;
 }
 
 export function buildGeminiDiagnostics({ policy, probe, probing = false, probeError = '' } = {}) {
@@ -233,36 +195,6 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
     { key: 'status', testId: 'agysub-gemini-diag-status', label: statusLabel, tone: statusTone },
     { key: 'driver', testId: 'agysub-gemini-diag-driver', label: driverLabel, tone: driverTone }
   ];
-
-  const macHost = probe?.checks?.macAgentHost;
-  if (macHost && typeof macHost === 'object') {
-    let hostLabel = '本机工具 · 未连接';
-    let hostTone = 'warn';
-    if (macHost.ok === false) {
-      hostLabel = macHost.mode === 'builtin' && macHost.armed === false
-        ? '内置主机 · 未连接桥接'
-        : '本机工具 · 未就绪';
-      hostTone = 'warn';
-    } else if (macHost.mode === 'builtin') {
-      if (macHost.armed === false) {
-        hostLabel = '内置主机 · 未连接桥接';
-        hostTone = 'warn';
-      } else {
-        hostLabel = macHost.port ? `内置主机 :${macHost.port}` : '内置主机';
-        hostTone = 'ok';
-      }
-    } else if (macHost.mode === 'external') {
-      const isFallback = macHost.configuredMode === 'auto' && Boolean(macHost.fallbackReason);
-      hostLabel = isFallback ? '外部回退' : '外部主机';
-      hostTone = isFallback ? 'muted' : 'ok';
-    }
-    chips.push({
-      key: 'mac-agent-host',
-      testId: 'agysub-gemini-diag-host',
-      label: hostLabel,
-      tone: hostTone
-    });
-  }
 
   const metrics = probe?.lastMetrics;
   const attachmentIssue = {
@@ -350,7 +282,7 @@ function resolvePlatformPolicy(draft, bk) {
     merged.hostPort = normalizeGeminiHostPort(merged.hostPort);
     merged.hostConnectorId = typeof merged.hostConnectorId === 'string'
       ? merged.hostConnectorId
-      : DEFAULT_GEMINI_HOST_CONNECTOR_ID;
+      : DEFAULT_HOST_CONNECTOR_ID;
     merged.hostStrictSession = Boolean(merged.hostStrictSession);
     merged.autoImages = merged.autoImages !== false;
     merged.structuredDelivery = merged.structuredDelivery !== false;
@@ -373,7 +305,7 @@ function ensurePlatformPolicy(draft, bk) {
       draft.platforms[bk].hostPort = normalizeGeminiHostPort(draft.platforms[bk].hostPort);
       draft.platforms[bk].hostConnectorId = typeof draft.platforms[bk].hostConnectorId === 'string'
         ? draft.platforms[bk].hostConnectorId
-        : DEFAULT_GEMINI_HOST_CONNECTOR_ID;
+        : DEFAULT_HOST_CONNECTOR_ID;
       draft.platforms[bk].hostStrictSession = Boolean(draft.platforms[bk].hostStrictSession);
       draft.platforms[bk].autoImages = draft.platforms[bk].autoImages !== false;
       draft.platforms[bk].structuredDelivery = draft.platforms[bk].structuredDelivery !== false;
@@ -494,8 +426,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     }, pending === action ? '整理中…' : label);
     return h('div', { className: 'asub-setting-helper asub-history-actions', 'data-testid': 'agysub-codex-history-actions' },
       h('span', { role: 'status' }, feedback || `检测到 ${info.total} 条 Tensa 历史对话`),
-      info?.ungroupedCount > 0 && button('move_to_section', `移入 ${info.sectionName || sectionName} 分组`),
-      info?.archivableCount > 0 && button('archive_completed', '归档已完成'));
+      h('span', { className: 'asub-tool-buttons' },
+        info?.ungroupedCount > 0 && button('move_to_section', `移入 ${info.sectionName || sectionName} 分组`),
+        info?.archivableCount > 0 && button('archive_completed', '归档已完成')));
   }
 
   function CodexHistory({ policy, patchDraft }) {
@@ -644,9 +577,12 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const refreshingQuotaRef = R.useRef(false);
     const [verifyingHost, setVerifyingHost] = R.useState(false);
     const verifyingHostRef = R.useRef(false);
-    const [hostVerifyResult, setHostVerifyResult] = R.useState(null);
+    const [manageTools, setManageTools] = R.useState(false);
+    const [updateTools, setUpdateTools] = R.useState(false);
     const [copiedKey, setCopiedKey] = R.useState('');
     const copiedTimerRef = R.useRef(null);
+    const [highlightTools, setHighlightTools] = R.useState(false);
+    const highlightTimerRef = R.useRef(null);
     const [testNotifState, setTestNotifState] = R.useState({ status: 'idle', text: '' });
     const testNotifTimerRef = R.useRef(null);
     const [saving, setSaving] = R.useState(false);
@@ -682,7 +618,102 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       ? maintenanceDate.toLocaleString()
       : '';
     const buildDrift = Boolean(daemonStatus?.buildDrift);
-    const checks = geminiChecks(probes?.['gemini-desktop']);
+    const geminiProbe = probes?.['gemini-desktop'];
+    const macHost = daemonStatus?.macAgentHost ?? geminiProbe?.checks?.macAgentHost;
+    const [failedCheck, setFailedCheck] = R.useState(null);
+    const toolsState = localToolsState(macHost && failedCheck === macHost ? { ...macHost, serviceOk: false } : macHost);
+    const [setupState, setSetupState] = R.useState(null);
+    const [manualOpenOverride, setManualOpenOverride] = R.useState(null);
+    const setupRequest = R.useRef(0);
+    const preparing = setupState?.phase === 'preparing';
+    const waiting = setupState?.phase === 'awaiting-user';
+    const canPrepare = adapter?.embedded !== true && !(adapter?.web && isEmbedConsole()) && macHost?.mode === 'builtin'
+      && ['gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup']
+        .every(method => store.supportsMethod?.(method) === true);
+    const assisting = canPrepare && (preparing || waiting);
+    const connection = assisting ? { state: 'needs-setup', tone: 'warn', label: waiting ? '等待确认' : '正在预填…' }
+      : verifyingHost ? localToolsState(null) : toolsState;
+    const checks = geminiChecks(geminiProbe, macHost && connection);
+    const toolsVisible = page === 'backends' && !(collapsedOverrides['gemini-desktop'] ??
+      (geminiProbe?.available === false && !probeError && draft?.global?.defaultBackend !== 'gemini-desktop'));
+    const configuring = toolsVisible && toolsState.state === 'needs-setup';
+    const refreshHost = async () => {
+      try { return await store.loadStatus?.(); } catch { return null; }
+    };
+    const requestSetup = async method => {
+      const id = ++setupRequest.current;
+      if (method === 'gemini.prepareConnector') setSetupState({ phase: 'preparing' });
+      let reply;
+      try { reply = await store.request(method, {}); } catch (err) { reply = { code: err?.code }; }
+      if (id !== setupRequest.current) return;
+      setSetupState(reply?.state || { phase: 'done', code: reply?.code || 'unavailable' });
+    };
+    R.useEffect(() => {
+      if (!canPrepare || (!toolsVisible && !assisting)) return;
+      let closed = false, timer, misses = 0;
+      const poll = async () => {
+        const id = setupRequest.current;
+        let state;
+        try { state = (await store.request('gemini.connectorSetupStatus', {}))?.state; } catch { /* retry briefly */ }
+        if (closed || id !== setupRequest.current) return;
+        if (!state && (!assisting || ++misses < 3)) {
+          if (assisting) timer = setTimeout(poll, 1200);
+          return;
+        }
+        misses = 0;
+        if (state?.phase === 'preparing' || state?.phase === 'awaiting-user') {
+          setSetupState(state);
+          timer = setTimeout(poll, 1000);
+        } else if (assisting) {
+          setSetupState(state?.phase === 'done' ? state : { phase: 'done', code: 'unavailable' });
+          if (state?.result === 'connected') {
+            setManageTools(false);
+            setUpdateTools(false);
+            setMsg({ tone: 'ok', text: '本机工具已连接' });
+            setFailedCheck(null);
+            void refreshHost();
+          }
+        }
+      };
+      if (assisting) timer = setTimeout(poll, 750);
+      else void poll(); // Resume a pending handoff after reopening settings.
+      return () => { closed = true; clearTimeout(timer); };
+    }, [canPrepare, toolsVisible, assisting]);
+    R.useEffect(() => {
+      if (page !== 'health' && page !== 'backends') return;
+      const refresh = () => {
+        if (!globalThis.document?.hidden) void refreshHost();
+      };
+      refresh();
+      globalThis.window?.addEventListener?.('focus', refresh);
+      globalThis.document?.addEventListener?.('visibilitychange', refresh);
+      return () => {
+        globalThis.window?.removeEventListener?.('focus', refresh);
+        globalThis.document?.removeEventListener?.('visibilitychange', refresh);
+      };
+    }, [page]);
+    R.useEffect(() => {
+      if (!configuring) return;
+      const deadline = Date.now() + 20000;
+      let attempts = 0;
+      const timer = setInterval(() => {
+        if (!globalThis.document?.hidden && Date.now() <= deadline) void refreshHost();
+        if (++attempts >= 10 || Date.now() >= deadline) clearInterval(timer);
+      }, 2000);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    }, [configuring]);
+    R.useEffect(() => () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    }, []);
+    R.useEffect(() => {
+      setManualOpenOverride(null);
+    }, [setupState?.code, manageTools, updateTools]);
+    R.useEffect(() => {
+      setManageTools(false);
+      setUpdateTools(false);
+      setSetupState(previous => previous?.phase === 'done' ? null : previous);
+    }, [page, macHost?.armed, macHost?.armedSource, macHost?.mode, macHost?.connectorId, macHost?.useLegacyBridgeDir]);
     const prevChecksAutoOpenRef = R.useRef(Boolean(checks?.open));
     R.useEffect(() => {
       const autoOpen = Boolean(checks?.open);
@@ -741,7 +772,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         if (!silentMsg && okLabel) setMsg({ tone: 'ok', text: okLabel });
         return true;
       } catch {
-        setMsg({ tone: 'err', text: `${fallbackPrefix} ${value}` });
+        setMsg({ tone: 'err', text: `${fallbackPrefix} ${geminiDisplayText(value, '')}` });
         return false;
       }
     };
@@ -753,6 +784,148 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       copiedTimerRef.current = setTimeout(() => setCopiedKey(curr => (curr === key ? '' : curr)), 1500);
       copiedTimerRef.current?.unref?.();
       return true;
+    };
+    const renderLocalTools = () => {
+      const ready = toolsState.state === 'ready';
+      const compatible = macHost?.mode === 'builtin' && macHost.armedSource === 'legacy-inherited';
+      const setup = assisting || configuring || (ready && manageTools && updateTools);
+      const foldManual = canPrepare && !dirty;
+      const failed = Boolean(setupState?.code);
+      const tone = preparing ? 'info' : waiting ? 'ok' : failed ? 'warn' : 'idle';
+      const setupHint = failed && ({
+        'activation-failed': '请手动将 Gemini 主窗口切到前台后重试，或按下方步骤手动填写。',
+        'forbidden-method': '请在独立本机工作台或 Antigravity 控制台中使用自动预填，或按下方步骤手动填写。',
+        'connector-already-exists': '已有同名配置。请先检查连接，需要替换时再自行决定是否删除旧项。',
+        busy: 'Gemini 正在执行任务或等待其他操作，请等结束后再试。',
+        'gemini-busy': '请等 Gemini 当前任务结束后再试。',
+        'connector-form-not-empty': '表单已有内容，已停止填写。请核对后手动补全。',
+        'connector-form-unsupported': '当前表单与预期不同，请按下方步骤手动配置。',
+        'connector-tab-timeout': failureHint('connector-tab-timeout'),
+        'connector-prefill-unverified': failureHint('connector-prefill-unverified'),
+        'ax-not-trusted': '请在系统设置中检查辅助功能权限，也可以按下方步骤手动填写。',
+        'connector-interrupted': '窗口已切换或关闭，已停止填写。请检查 Gemini 中的表单。',
+        'connector-window-unavailable': '请保留一个 Gemini 主窗口并关闭其他弹窗，或按下方步骤手动填写。',
+        'connector-timeout': '等待超时，请检查 Gemini 窗口中的配置。',
+        cancelled: '已停止助手。要关闭表单，请在 Gemini 中点「Cancel」。'
+      }[setupState.code] || '自动配置未完成，请检查 Gemini 窗口并按下方步骤手动填写。');
+      const id = macHost?.connectorId?.trim() || normalizeGeminiHostConnectorId(
+        liveSettings?.platforms?.['gemini-desktop']?.hostConnectorId, { trim: true });
+      const path = macHost?.bridgePath?.trim();
+      const command = macHost?.bridgeCommand?.trim() || (path ? 'node ' + shSingleQuote(path) : '');
+      const copyField = (label, value, testId, { literal = false } = {}) => {
+        const display = literal
+          ? (value || '等待配置')
+          : (geminiDisplayText(value, '点击复制后粘贴到 Gemini') || '等待配置');
+        return h('div', { className: 'asub-mcp-field-row' },
+          h('span', { className: 'asub-mcp-field-label' }, label),
+          h('code', {
+            className: 'asub-mcp-field-value',
+            'data-testid': `${testId}-value`
+          }, display),
+          h('button', {
+            type: 'button', className: 'asub-mcp-copy-btn', 'aria-label': '复制' + label,
+            'data-testid': testId, disabled: !value, onClick: () => copyWithKey(testId, value, label + '已复制')
+          }, copiedKey === testId ? '已复制' : '复制'));
+      };
+      const check = h(UI.Button, {
+        type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-verify-host-bridge',
+        onClick: handleVerifyHostBridge, disabled: verifyingHost
+      }, connection.state === 'unavailable' ? '重试' : '检查连接');
+      const renderAssistant = () => h('div', { className: 'asub-tools-assistant', 'data-tone': tone },
+        h('div', { className: 'asub-tools-message', role: 'status' },
+          h('strong', null, preparing ? '一键自动填表' : waiting ? '已为你填好名称、简介和启动命令'
+            : failed ? '自动预填未完成' : '一键自动填表（推荐）'),
+          waiting ? h('ol', { className: 'asub-tools-finish' },
+            h('li', null, '在 Gemini 弹窗中勾选 ', h('strong', null, '「Allow full file access」'), '。'),
+            h('li', null, '点击已点亮的 ', h('strong', null, '「Next」'), '，阅读说明后点 ', h('strong', null, '「Connect」'), '。'),
+            h('li', null, '连上后建议在详情页将权限设为 ', h('strong', null, '「Always allow」'), '，切回本页会自动转绿。'))
+            : h('span', { className: 'asub-tools-assistant-desc' }, preparing
+              ? '正在打开 Gemini 并自动填写表单，请暂时不要切换窗口…'
+              : setupHint || '自动打开 Gemini 连接器表单并填好名称、简介和启动命令；你只需勾选「Allow full file access」→ 点「Next」→「Connect」，连上后建议在详情页将权限设为「Always allow」以减少弹窗。')),
+        assisting ? h('div', { className: 'asub-tool-buttons' }, check,
+          h(UI.Button, { type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-cancel-connector',
+            onClick: () => requestSetup('gemini.cancelConnectorSetup') }, '取消'))
+          : h('div', { className: 'asub-tool-action' },
+            h(UI.Button, { type: 'button', variant: 'primary', size: 'sm', 'data-testid': 'agysub-prepare-connector',
+              onClick: () => requestSetup('gemini.prepareConnector') }, failed ? '重试自动预填' : '打开 Gemini 并预填'),
+            h('span', { className: 'asub-tools-note' }, failed ? '也可以展开下方手动配置复制填写' : '权限与最终连接均由你本人确认')));
+      const renderManual = () => h('div', { className: 'asub-tools-guide' },
+        h('ol', { className: 'asub-tools-steps' },
+          h('li', null,
+            h('span', { className: 'asub-step-num', 'aria-hidden': 'true' }, '1'),
+            h('div', { className: 'asub-step-body' },
+              h('strong', null, '打开 Gemini 主窗口连接器入口'),
+              h('p', null, '点击左侧「Customize（自定义）」→ 顶部「Connectors（连接器）」→ 右上角「+ Custom」，保持第一个「本地」标签。'))),
+          h('li', null,
+            h('span', { className: 'asub-step-num', 'aria-hidden': 'true' }, '2'),
+            h('div', { className: 'asub-step-body' },
+              h('strong', null, '复制以下两项填入表单（Description 可留空）'),
+              h('p', null, 'Name 必须与下面完全一致，Gemini 会据此生成对应的 @ 调用名。'),
+              h('div', { className: 'asub-mcp-fields', 'data-testid': 'agysub-gemini-mcp-fields' },
+                copyField('Name（名称）', id, 'agysub-copy-field-name', { literal: true }),
+                copyField('Command（命令）', command, 'agysub-copy-bridge-cmd')))),
+          h('li', null,
+            h('span', { className: 'asub-step-num', 'aria-hidden': 'true' }, '3'),
+            h('div', { className: 'asub-step-body' },
+              h('strong', null, '勾选权限并完成关联'),
+              h('p', null, '勾选「Allow full file access」（用于让本地连接脚本读取 Tensa 端点，实际任务读写范围仍由 Tensa 严格限制在项目目录内），点「Next」，阅读确认后点「Connect」。连上后建议在详情页将权限设为「Always allow」以减少弹窗。')))),
+        h('div', { className: 'asub-tools-extras' },
+          h('details', { className: 'asub-tools-folders' },
+            h('summary', null, '已有同名旧配置？'),
+            h('p', null, '旧项仍可用时可以保留。若确需更换命令，当前版本不支持直接编辑，请在 Connectors 页底部「Custom apps」里点击旧项右侧的「... → Delete」删除后，再点右上角「+ Custom」重新添加。')),
+          h('details', { className: 'asub-tools-folders' },
+            h('summary', null, '看到自定义沙盒或 Server ID 表单？'),
+            h('p', null, '若表单包含「Server ID」，请把上面的名称填进 Server ID；若显示「Customize Sandbox」，选自定义沙盒并按 ',
+              h('kbd', { className: 'asub-kbd' }, '⌘⇧G'),
+              ' 添加下方目录（只读权限即可），同时勾选「Allow outbound network access」允许出站网络访问。'),
+            h('div', { className: 'asub-mcp-fields' },
+              copyField('只读目录', macHost?.endpointDir, 'agysub-copy-sandbox-paths')))));
+      return h('section', {
+        className: 'asub-host-card asub-local-tools', 'data-testid': 'agysub-gemini-host-guide',
+        'aria-label': '本机工具', 'data-state': connection.state,
+        'data-highlight': highlightTools ? 'true' : undefined
+      },
+        h('div', { className: 'asub-host-card-head' },
+          h('span', { className: 'asub-host-card-summary' }, '本机工具'),
+          h('span', { className: 'asub-tool-badge', 'data-tone': connection.tone, role: 'status' },
+            h('span', { className: 'asub-status-dot', 'data-tone': connection.tone, 'aria-hidden': 'true' }),
+            h('span', null, connection.label)),
+          ready && !assisting && h(UI.Button, {
+            type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-manage-local-tools',
+            'aria-expanded': manageTools, onClick: () => {
+              if (manageTools) setSetupState(null);
+              setManageTools(!manageTools);
+              setUpdateTools(false);
+            }
+          }, manageTools ? '收起' : '管理'),
+          !ready && !setup && check),
+        ready && !assisting && manageTools && h('div', { className: 'asub-tool-action' },
+          compatible && h('span', null, '正在兼容旧版配置，可以继续使用。'),
+          h('div', { className: 'asub-tool-buttons' },
+            macHost?.mode === 'builtin' && h(UI.Button, {
+              type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-update-local-tools',
+              'aria-expanded': updateTools, onClick: () => {
+                if (updateTools) setSetupState(null);
+                setUpdateTools(!updateTools);
+              }
+            }, updateTools ? '收起配置' : compatible ? '更新配置' : '查看配置'),
+            !setup && check)),
+        setup && h('div', { className: 'asub-tools-setup' },
+          canPrepare && dirty && !assisting && h('p', { className: 'asub-tools-lead' },
+            '有未保存的设置，请先保存后再自动预填。下方仍可复制当前生效的名称和命令。'),
+          (foldManual || assisting) && renderAssistant(),
+          foldManual
+            ? h('details', {
+                className: 'asub-tools-manual',
+                open: manualOpenOverride ?? failed,
+                onToggle: e => setManualOpenOverride(Boolean(e?.currentTarget?.open))
+              },
+              h('summary', null, '手动配置（展开查看 3 步指引与复制项）'), renderManual())
+            : h(R.Fragment, null,
+              h('p', { className: 'asub-tools-lead' }, '完成以下 3 步后，Gemini 就能在后台读写项目文件并提交结果：'),
+              renderManual()),
+          !assisting && h('div', { className: 'asub-tool-action asub-tools-foot' },
+            h('span', null, '在 Gemini 中点完 Connect 后，切回本页可查看连接状态。'), check)));
     };
     const handleTestNotification = async () => {
       if (testNotifState.status === 'sending' || typeof store.request !== 'function') return;
@@ -776,46 +949,18 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       verifyingHostRef.current = true;
       setVerifyingHost(true);
       try {
-        const res = await store.request('macAgentHost.verify', {});
-        const currentMacHost = store.state.probes?.['gemini-desktop']?.checks?.macAgentHost || store.state.status?.macAgentHost || null;
-        const rawNormalized = res && typeof res === 'object' ? res : { ok: false, error: '未收到验证响应' };
-        const verifiedConnectorId = (typeof rawNormalized.connectorId === 'string' && rawNormalized.connectorId.trim())
-          ? rawNormalized.connectorId.trim()
-          : (typeof currentMacHost?.connectorId === 'string' && currentMacHost.connectorId.trim()
-            ? currentMacHost.connectorId.trim()
-            : '');
-        const normalized = {
-          ...rawNormalized,
-          _snapshot: {
-            mode: typeof rawNormalized.mode === 'string' && rawNormalized.mode ? rawNormalized.mode : (typeof currentMacHost?.mode === 'string' ? currentMacHost.mode : ''),
-            port: Number.isFinite(rawNormalized.port) && rawNormalized.port > 0
-              ? Number(rawNormalized.port)
-              : (Number.isFinite(currentMacHost?.port) && currentMacHost.port > 0 ? Number(currentMacHost.port) : 0),
-            connectorId: verifiedConnectorId
-          }
-        };
-        setHostVerifyResult(normalized);
-        if (normalized.ok) {
-          const modeLabel = normalized.mode === 'builtin'
-            ? '内置主机'
-            : (normalized.mode === 'external' ? '外部主机' : (normalized.mode || '未知模式'));
-          const parts = [
-            `本机工具连通正常（${modeLabel}）`,
-            Number.isFinite(normalized.port) && normalized.port > 0 ? `端口 ${normalized.port}` : '',
-            Number.isFinite(normalized.rttMs) ? `RTT ${Math.round(normalized.rttMs)} ms` : '',
-            normalized.armed === false ? '未连接桥接' : (normalized.armed === true ? '桥接已就绪' : '')
-          ].filter(Boolean);
-          setMsg({ tone: normalized.armed === false ? 'warn' : 'ok', text: parts.join(' · ') });
-        } else {
-          setMsg({ tone: 'err', text: geminiDisplayText(normalized.error) || '本机工具连通性验证失败' });
+        const result = await store.request('macAgentHost.verify', {});
+        const fresh = await refreshHost();
+        const host = fresh?.macAgentHost ?? result;
+        const state = localToolsState(host);
+        setFailedCheck(result?.ok ? null : (fresh?.macAgentHost ?? macHost));
+        if (!assisting && result?.ok && state.state === 'ready') {
+          setMsg({ tone: 'ok', text: '本机工具' + state.label });
         }
       } catch (err) {
-        const raw = String(err?.message || '');
-        const text = (err?.code === 'method-not-found' || raw.startsWith('Unsupported RPC method:'))
-          ? '后台守护进程尚在旧版本，暂不支持本机工具连通性验证。'
-          : (geminiDisplayText(raw) || '本机工具连通性验证失败');
-        setHostVerifyResult({ ok: false, error: text });
-        setMsg({ tone: 'err', text });
+        await refreshHost();
+        setMsg({ tone: 'err', text: err?.code === 'method-not-found'
+          ? '请更新后台服务后再检查连接。' : '连接检查失败，请重试。' });
       } finally {
         verifyingHostRef.current = false;
         setVerifyingHost(false);
@@ -833,12 +978,23 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       checks?.open ? `gemini:${checks.passed}:${checks.warnings.length}` : '',
       ...unavailableBackends.map(bk => `unavail:${bk}`)
     ].filter(Boolean).join('|');
-    const scrollToBackendCard = bk => {
+    const scrollToBackendCard = ({ bk, tools }) => {
       const scrollCard = () => {
         const el = typeof document !== 'undefined'
-          ? document.querySelector?.(`[data-testid="agysub-backend-card-${bk}"]`)
+          ? document.querySelector?.(tools ? '[data-testid="agysub-gemini-host-guide"]' : `[data-testid="agysub-backend-card-${bk}"]`)
           : null;
         el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        if (tools) {
+          setHighlightTools(true);
+          if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+          highlightTimerRef.current = setTimeout(() => setHighlightTools(false), 1800);
+          highlightTimerRef.current?.unref?.();
+          const primary = el?.querySelector?.('[data-testid="agysub-prepare-connector"]:not(:disabled)') ??
+            el?.querySelector?.('.asub-tools-assistant button:not(:disabled)') ??
+            el?.querySelector?.('[data-testid="agysub-copy-field-name"]:not(:disabled)') ??
+            el?.querySelector?.('button:not(:disabled)');
+          primary?.focus?.({ preventScroll: true });
+        }
       };
       if (typeof globalThis.requestAnimationFrame === 'function') globalThis.requestAnimationFrame(scrollCard);
       else scrollCard();
@@ -904,7 +1060,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     R.useEffect(() => {
       void store.loadSettings().catch(err => setLoadError(err?.message || '读取配置失败'));
       if (!store.state.probes && !store.state.probeError) void store.loadProbes(false).catch(() => {});
-      if (typeof store.loadStatus === 'function') void store.loadStatus().catch(() => {});
+      if (page !== 'health' && page !== 'backends') void refreshHost();
       if (typeof store.request === 'function' && (typeof store.supportsMethod !== 'function' || store.supportsMethod('update.status'))) {
         void store.request('update.status', { autoCheck: true }).then(res => {
           if (res && typeof res === 'object' && !res.error) setUpdateInfo(res);
@@ -929,9 +1085,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
 
     R.useEffect(() => {
       if (page === 'backends' && pendingJumpRef.current) {
-        const bk = pendingJumpRef.current;
+        const target = pendingJumpRef.current;
         pendingJumpRef.current = null;
-        scrollToBackendCard(bk);
+        scrollToBackendCard(target);
       }
     }, [page]);
 
@@ -1519,9 +1675,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       if (targets != null) detailStatusItems.push({ key: 'cdp', label: `CDP ${targets}` });
     }
     const hasDetails = detailStatusItems.length > 0 || Boolean(bindingSummary);
-    const jumpToBackendCard = bk => {
+    const jumpToBackendCard = (bk, tools = false) => {
       setCollapsedOverrides(prev => ({ ...prev, [bk]: false }));
-      pendingJumpRef.current = bk;
+      pendingJumpRef.current = { bk, tools };
       settingsPage.open('backends');
     };
 
@@ -1642,7 +1798,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   : h('div', { className: 'asub-health-quota', 'data-tone': quota.tone }, quota.detail)),
                 showSpace && h('div', { className: 'asub-health-space', role: 'status' },
                   h('i', { className: 'asub-status-dot', 'aria-hidden': true, 'data-tone': space.isolated ? 'ok' : 'muted' }),
-                  space.isolated ? '独立桌面空间' : space.status?.state === 'shared-space' ? '普通桌面' : space.summary),
+                  (space.isolated ? '独立桌面空间' : space.status?.state === 'shared-space' ? '普通桌面' : space.summary)
+                    + (space.status?.busy ? ' · 任务中' : '')),
                 h('div', { className: 'asub-health-perm' }, permission),
                 showSpace && space.error && h('div', {
                   className: 'asub-health-space-error', role: 'alert', title: space.error
@@ -1676,11 +1833,14 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       const verText = /^\d/.test(String(info.version)) ? `v${info.version}` : String(info.version);
                       return h('span', { className: 'asub-health-ver', title: `版本 ${verText}` }, verText);
                     })()
-                    : h('span', { className: 'asub-health-err' }, agyUnavailableHint || probeError || info?.error || (probing || missing ? '等待探测结果' : '暂无版本信息')),
+                    : h('span', { className: 'asub-health-err' }, agyUnavailableHint ||
+                      (bk === 'gemini-desktop' ? geminiDisplayText(probeError || info?.error) : probeError || info?.error) ||
+                      (probing || missing ? '等待探测结果' : '暂无版本信息')),
                   showSpace && (space.isolated || space.status?.state === 'shared-space') && h('button', {
                     type: 'button', className: 'asub-daemon-chip asub-daemon-chip-btn',
                     'data-testid': 'agysub-health-gemini-space',
-                    title: space.isolated ? '召回桌面' : '移到独立空间',
+                    title: space.status?.busy ? 'Gemini 正在执行任务，空闲后可切换桌面空间'
+                      : space.isolated ? '召回桌面' : '移到独立空间',
                     disabled: space.locked || space.status.ok === false || !(space.isolated ? space.status.canRecall : space.status.canIsolate),
                     onClick: e => {
                       e.stopPropagation();
@@ -1724,11 +1884,16 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   'data-tone': tone
                 },
                   h('span', { className: 'asub-status-dot', 'data-tone': tone, 'aria-hidden': 'true' }),
-                  h('span', { className: 'asub-check-label', title: item.meta || undefined }, item.key === 'macAgentHost' ? '本机工具' : item.label),
-                  h('span', { className: 'asub-check-detail' },
+                  h('span', { className: 'asub-check-label', title: item.meta || undefined }, item.label),
+                  h('span', { className: item.action ? 'asub-check-detail asub-tool-action' : 'asub-check-detail' },
                     h('span', { className: 'asub-check-conclusion' }, geminiDisplayText(item.detail)),
                     item.meta && h('span', { className: 'asub-check-meta', title: item.meta }, item.meta),
-                    item.hint && h('span', { className: 'asub-check-hint' }, item.key === 'macAgentHost' ? '请在 Gemini 高级设置中检查本机工具连接。' : item.hint)
+                    item.hint && h('span', { className: 'asub-check-hint' }, item.hint),
+                    item.action && h(UI.Button, {
+                      type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-local-tools-action',
+                      onClick: connection.state === 'needs-setup'
+                        ? () => jumpToBackendCard('gemini-desktop', true) : handleVerifyHostBridge
+                    }, item.action)
                   )
                 );
               }),
@@ -2171,6 +2336,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).enabled = val; })
             })
           },
+            bk === 'gemini-desktop' && renderLocalTools(),
             h(Row, {
               label: '默认模型',
               rightElement: h('select', {
@@ -2404,68 +2570,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               })
             }),
             bk === 'gemini-desktop' && (() => {
-              const macHost = probes?.['gemini-desktop']?.checks?.macAgentHost || daemonStatus?.macAgentHost || null;
               const hostDetails = formatMacAgentHostDetails(macHost);
-              const desiredMode = normalizeGeminiHostMode(p.hostMode);
-              const desiredModeText = desiredMode === 'builtin' ? '内置' : (desiredMode === 'external' ? '外部' : '自动');
-              const effectiveMode = macHost?.mode || '';
-              const effectiveModeText = effectiveMode === 'builtin'
-                ? '内置主机'
-                : (effectiveMode === 'external'
-                  ? '外部主机'
-                  : (effectiveMode === 'unavailable' ? '离线' : '待探测'));
-              const expectsBuiltin = desiredMode === 'builtin' || effectiveMode === 'builtin';
-              const isUnarmedBuiltin = expectsBuiltin && macHost?.armed === false;
-              const bridgePath = typeof macHost?.bridgePath === 'string' ? macHost.bridgePath.trim() : '';
-              const bridgeCmd = (typeof macHost?.bridgeCommand === 'string' && macHost.bridgeCommand.trim())
-                ? macHost.bridgeCommand.trim()
-                : (bridgePath ? `node ${bridgePath}` : '');
-              const bridgeBin = (() => {
-                if (bridgeCmd && bridgePath) {
-                  const idx = bridgeCmd.lastIndexOf(bridgePath);
-                  if (idx > 0) {
-                    const head = bridgeCmd.slice(0, idx).replace(/['"\s]+$/, '').replace(/^['"]+/, '').trim();
-                    if (head) return head;
-                  }
-                }
-                return bridgePath ? 'node' : bridgeCmd;
-              })();
-              const endpointDir = typeof macHost?.endpointDir === 'string' ? macHost.endpointDir.trim() : '';
-              const connectorName = normalizeGeminiHostConnectorId(p.hostConnectorId, { trim: true });
-              const readinessSteps = buildGeminiMcpReadiness({ macHost, hostVerifyResult, connectorId: connectorName });
-              const mcpFields = [
-                { key: 'name', label: '名称', value: connectorName, testId: 'agysub-copy-field-name', ok: '连接器名称已复制' },
-                { key: 'cmd', label: '命令', value: bridgeBin, testId: 'agysub-copy-field-cmd', ok: '启动命令已复制' },
-                { key: 'args', label: bridgePath ? '参数' : '参数（整条命令）', value: bridgePath || bridgeCmd, testId: 'agysub-copy-field-args', ok: '桥接参数已复制' },
-                { key: 'dir', label: '只读目录', value: endpointDir, testId: 'agysub-copy-sandbox-paths', ok: '沙盒只读目录已复制' }
-              ];
-              const portLabel = Number.isFinite(macHost?.port) && macHost.port > 0
-                ? `${macHost.port}${macHost.portMode === 'fixed' ? '（固定）' : (macHost.portMode === 'dynamic' ? '（动态）' : '')}`
-                : '未分配';
-              const guideHint = isUnarmedBuiltin
-                ? '待在 Gemini.app 中填入参数'
-                : (effectiveMode === 'builtin'
-                  ? `内置 · ${portLabel}`
-                  : (effectiveMode === 'external' ? '外部兼容' : effectiveModeText));
-              const modeHint = desiredMode !== 'auto' && effectiveMode && desiredMode !== effectiveMode
-                ? `期望${desiredModeText} → 实际${effectiveModeText}`
-                : (desiredMode === 'auto' && effectiveMode ? `自动模式（当前${effectiveModeText}）` : '');
-              const verifySummary = hostVerifyResult
-                ? (hostVerifyResult.ok
-                  ? [
-                      '连通正常',
-                      Number.isFinite(hostVerifyResult.port) && hostVerifyResult.port > 0 ? `端口 ${hostVerifyResult.port}` : '',
-                      Number.isFinite(hostVerifyResult.rttMs) ? `RTT ${Math.round(hostVerifyResult.rttMs)} ms` : '',
-                      hostVerifyResult.armed === false ? '未连接桥接' : ''
-                    ].filter(Boolean).join(' · ')
-                  : `验证失败 · ${geminiDisplayText(hostVerifyResult.error) || '未知错误'}`)
-                : '';
-              const stepTone = step => {
-                if (step.ready) return 'ok';
-                if (String(step.text || '').startsWith('!')) return step.key === 'verify' ? 'error' : 'warn';
-                return 'idle';
-              };
-              const stepText = step => String(step.text || '').replace(/^[✓○!]\s*/, '');
+              const knownId = [DEFAULT_HOST_CONNECTOR_ID, LEGACY_HOST_CONNECTOR_ID].includes(p.hostConnectorId);
               const guards = normalizeLaunchGuards(p.launchGuards, { trim: false });
               const launcherTrim = guards.launcherAppPath.trim();
               const tunTrim = guards.requireTunPrefix.trim();
@@ -2482,8 +2588,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               },
                 h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
                   h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
-                  h('span', null, '高级'),
-                  h('span', { className: 'asub-advanced-hint' }, isUnarmedBuiltin ? '待连接本机工具' : geminiDisplayText(hostDetails.summary))
+                  h('span', null, '高级')
                 ),
                 h('div', { className: 'asub-advanced-body' },
                   h(Row, {
@@ -2552,15 +2657,16 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                         className: 'asub-field',
                         'aria-label': '连接器名称',
                         'data-testid': 'agysub-gemini-host-connector',
-                        value: !editingConnector && p.hostConnectorId === DEFAULT_GEMINI_HOST_CONNECTOR_ID ? DEFAULT_GEMINI_HOST_CONNECTOR_ID : '',
+                        value: !editingConnector && knownId ? p.hostConnectorId : '',
                         onChange: e => {
                           const name = e.target.value;
                           setEditingConnector(name === '');
                           patchDraft(d => { ensurePlatformPolicy(d, bk).hostConnectorId = name; });
                         }
-                      }, h('option', { value: DEFAULT_GEMINI_HOST_CONNECTOR_ID }, '默认名称'),
+                      }, h('option', { value: DEFAULT_HOST_CONNECTOR_ID }, '默认名称'),
+                      p.hostConnectorId === LEGACY_HOST_CONNECTOR_ID && h('option', { value: LEGACY_HOST_CONNECTOR_ID }, '旧版名称'),
                       h('option', { value: '' }, '自定义名称')),
-                      (editingConnector || p.hostConnectorId !== DEFAULT_GEMINI_HOST_CONNECTOR_ID) && h('input', {
+                      (editingConnector || !knownId) && h('input', {
                         type: 'text',
                         className: 'asub-field asub-field-lg asub-field-mono',
                         'aria-label': '自定义连接器名称',
@@ -2574,168 +2680,23 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       })
                     )
                   }),
-                  h('details', {
-                    className: 'asub-disclosure asub-advanced-details',
-                    'data-testid': 'agysub-gemini-host-guide'
-                  },
-                    h('summary', { className: 'asub-disclosure-summary asub-advanced-summary' },
-                      h(UI.Icon, { name: 'chevron_right', size: 13, className: 'asub-disclosure-chev asub-advanced-chev' }),
-                      h('span', null, 'Gemini.app 扩展设置'),
-                      h('span', {
-                        className: 'asub-advanced-hint',
-                        'data-testid': 'agysub-gemini-host-guide-summary'
-                      }, guideHint)
-                    ),
-                    h('div', { className: 'asub-advanced-body asub-mcp-guide-body' },
-                      h('div', {
-                        className: 'asub-mcp-readiness',
-                        role: 'list',
-                        'aria-label': 'Gemini 连接状态',
-                        'data-testid': 'agysub-gemini-mcp-readiness'
-                      },
-                        ...readinessSteps.map(step => {
-                          const tone = stepTone(step);
-                          return h('div', {
-                            key: step.key,
-                            role: 'listitem',
-                            className: 'asub-mcp-readiness-item',
-                            'data-ready': step.ready ? 'true' : 'false',
-                            'data-tone': tone,
-                            'data-testid': `agysub-gemini-mcp-step-${step.key}`
-                          },
-                            h('div', { className: 'asub-mcp-readiness-head' },
-                              h('span', { className: 'asub-status-dot', 'data-tone': tone === 'error' ? 'danger' : (tone === 'idle' ? 'muted' : tone), 'aria-hidden': 'true' }),
-                              h('span', { className: 'asub-mcp-readiness-label' }, step.label)
-                            ),
-                            h('span', { className: 'asub-mcp-readiness-val', 'data-tone': tone }, stepText(step))
-                          );
-                        })
-                      ),
-                      h('div', {
-                        className: 'asub-host-card',
-                        'data-testid': 'agysub-gemini-host-residency'
-                      },
-                        h('div', { className: 'asub-host-card-head' },
-                          h('span', { className: 'asub-status-dot', 'data-tone': hostDetails.tone, 'aria-hidden': 'true' }),
-                          h('span', { className: 'asub-host-card-summary' }, geminiDisplayText(hostDetails.summary)),
-                          modeHint && h('span', { className: 'asub-host-card-mode' }, modeHint)
-                        ),
-                        hostDetails.kpis.length > 0 && h('div', { className: 'asub-host-kpis' },
-                          ...hostDetails.kpis.map(kpi => h('span', { key: kpi.key, className: 'asub-host-kpi' },
-                            h('span', { className: 'asub-host-kpi-label' }, kpi.label),
-                            h('span', { className: 'asub-host-kpi-val' }, String(kpi.value))
-                          ))
-                        ),
-                        hostDetails.techItems.length > 0 && h('details', { className: 'asub-disclosure asub-host-tech' },
-                          h('summary', { className: 'asub-disclosure-summary asub-host-tech-summary' },
-                            h(UI.Icon, { name: 'chevron_right', size: 12, className: 'asub-disclosure-chev' }),
-                            h('span', null, '技术详情（端口 · 常驻策略 · 桥接路径）')
-                          ),
-                          h('div', { className: 'asub-host-tech-list' },
-                            ...hostDetails.techItems.map(ti => h('div', { key: ti.key, className: 'asub-host-tech-row' },
-                              h('span', { className: 'asub-host-tech-key' }, ti.label),
-                              h('span', { className: 'asub-host-tech-val' }, geminiDisplayText(ti.value, '请复制下方的配置参数'))
-                            ))
-                          )
-                        )
-                      ),
-                      isUnarmedBuiltin && h('div', {
-                        role: 'status',
-                        className: 'asub-mcp-callout',
-                        'data-testid': 'agysub-gemini-host-unarmed'
-                      },
-                        h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
-                        h('span', null, hostDetails.bridgeLabel, '。请在 Gemini 扩展设置中填入下方参数，再点击「验证连通性」。')
-                      ),
-                      p.useLegacyBridgeDir === true && h('div', {
-                        role: 'status',
-                        className: 'asub-mcp-callout',
-                        'data-testid': 'agysub-gemini-legacy-bridge-warn'
-                      },
-                        h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
-                        h('span', null, '当前正在使用旧版插件桥接目录。卸载或更名旧插件时宿主可能自动清理该目录，建议切至 Tensa 默认路径并更新 Gemini.app 扩展参数。 '),
-                        h('button', {
-                          type: 'button',
-                          className: 'asub-mcp-copy-btn',
-                          'data-testid': 'agysub-switch-default-bridge',
-                          onClick: () => patchDraft(d => {
-                            ensurePlatformPolicy(d, 'gemini-desktop').useLegacyBridgeDir = false;
-                          })
-                        }, '切换至 Tensa 默认路径（需保存）')
-                      ),
-                      p.useLegacyBridgeDir !== true && macHost?.bridgeMigration?.warningCode === 'legacy-bridge-script-present' && h('div', {
-                        role: 'status',
-                        className: 'asub-mcp-callout',
-                        'data-testid': 'agysub-gemini-bridge-migration-hint'
-                      },
-                        h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
-                        h('span', null, macHost.bridgeMigration.fallbackAvailable
-                          ? '检测到旧目录仍残留 bridge.mjs（当前已兼容回退至 Tensa 默认端点）。建议将 Gemini.app 扩展命令更新为下方推荐路径。 '
-                          : '检测到旧目录残留 bridge.mjs，建议将 Gemini.app 扩展命令更新为 Tensa 默认桥接路径。 '),
-                        macHost.bridgeMigration.recommendedCommand && h('button', {
-                          type: 'button',
-                          className: 'asub-mcp-copy-btn',
-                          'data-testid': 'agysub-copy-recommended-bridge-cmd',
-                          onClick: () => copyWithKey('bridge-migration-cmd', macHost.bridgeMigration.recommendedCommand, '推荐桥接命令已复制', '复制失败，请手动复制')
-                        }, copiedKey === 'bridge-migration-cmd' ? '已复制' : '复制推荐命令')
-                      ),
-                      h('div', { className: 'asub-mcp-config-card' },
-                        h('div', { className: 'asub-mcp-config-head' },
-                          h('span', { className: 'asub-mcp-config-title' }, 'Gemini.app 扩展配置参数'),
-                          h('button', {
-                            type: 'button',
-                            className: 'asub-mcp-copy-btn',
-                            'data-testid': 'agysub-copy-bridge-cmd',
-                            disabled: !bridgeCmd,
-                            onClick: () => copyWithKey('bridge-cmd', bridgeCmd, '桥接命令已复制', '复制失败，请手动复制')
-                          }, copiedKey === 'bridge-cmd' ? '已复制' : '复制完整命令')
-                        ),
-                        h('div', {
-                          className: 'asub-mcp-fields',
-                          'data-testid': 'agysub-gemini-mcp-fields'
-                        },
-                          ...mcpFields.map(field => h('div', {
-                            key: field.key,
-                            className: 'asub-mcp-field-row',
-                            'data-testid': `agysub-gemini-mcp-field-${field.key}`
-                          },
-                            h('span', { className: 'asub-mcp-field-label' }, field.label),
-                            h('code', { className: 'asub-mcp-field-value' }, geminiDisplayText(field.value, '点击复制后粘贴到 Gemini') || '（等待探测）'),
-                            h('button', {
-                              type: 'button',
-                              className: 'asub-mcp-copy-btn',
-                              'data-testid': field.testId,
-                              disabled: !field.value,
-                              onClick: () => copyWithKey(`mcp-${field.key}`, field.value, field.ok, '复制失败，请手动复制')
-                            }, copiedKey === `mcp-${field.key}` ? '已复制' : '复制')
-                          ))
-                        )
-                      ),
-                      h('div', { className: 'asub-mcp-footer' },
-                        verifySummary
-                          ? h('div', {
-                              role: 'status',
-                              className: 'asub-mcp-verify-status',
-                              'data-tone': hostVerifyResult?.ok ? 'ok' : 'error',
-                              'data-testid': 'agysub-verify-host-result'
-                            },
-                              h('span', {
-                                className: 'asub-status-dot',
-                                'data-tone': hostVerifyResult?.ok ? 'ok' : 'danger',
-                                'aria-hidden': 'true'
-                              }),
-                              h('span', null, verifySummary)
-                            )
-                          : h('span', { className: 'asub-mcp-footer-hint' }, '在 Gemini.app 自定义扩展中填入上方参数后，可点击右侧验证连通性'),
-                        h(UI.Button, {
-                          type: 'button',
-                          variant: 'secondary',
-                          size: 'sm',
-                          'data-testid': 'agysub-verify-host-bridge',
-                          disabled: verifyingHost,
-                          onClick: handleVerifyHostBridge
-                        }, verifyingHost ? '验证中…' : '验证连通性')
-                      )
+                  h('details', { className: 'asub-disclosure asub-host-tech', 'data-testid': 'agysub-host-technical' },
+                    h('summary', { className: 'asub-disclosure-summary asub-host-tech-summary' },
+                      h(UI.Icon, { name: 'chevron_right', size: 12, className: 'asub-disclosure-chev' }), '本机工具技术详情'),
+                    h('div', { className: 'asub-host-tech-body' },
+                      h('div', { className: 'asub-host-kpis' },
+                        ...hostDetails.kpis.map(kpi => h('span', { key: kpi.key, className: 'asub-host-kpi' },
+                          h('span', { className: 'asub-host-kpi-label' }, kpi.label),
+                          h('span', { className: 'asub-host-kpi-val' }, String(kpi.value))))),
+                      h('div', { className: 'asub-host-tech-list' },
+                        ...hostDetails.techItems.map(item => h('div', { key: item.key, className: 'asub-host-tech-row' },
+                          h('span', { className: 'asub-host-tech-key' }, item.label),
+                          h('span', { className: 'asub-host-tech-val' }, geminiDisplayText(item.value, '请使用配置中的复制按钮'))))),
+                      hostDetails.error && h('span', null, geminiDisplayText(hostDetails.error)),
+                      p.useLegacyBridgeDir && h(UI.Button, {
+                        type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-switch-default-bridge',
+                        onClick: () => patchDraft(d => { ensurePlatformPolicy(d, bk).useLegacyBridgeDir = false; })
+                      }, '切换至默认路径（需保存）')
                     )
                   ),
                   p.folderAccess !== 'off' && h('div', null,

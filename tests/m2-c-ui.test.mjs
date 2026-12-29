@@ -11,7 +11,8 @@ import { buildRunSegments, createSharedWidgets } from '../src/ui/native/shared.m
 import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import { sameTurnProps } from '../src/ui/native/components/workspace-helpers.mjs';
 import { resetCrossBackendHandoffParams } from '../src/ui/native/components/handoff-params.mjs';
-import { inheritanceReason } from '../src/ui/native/components/workspace-handoff.mjs';
+import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
+import { inheritanceReason, renderWorkspaceHandoff } from '../src/ui/native/components/workspace-handoff.mjs';
 import { createNewRunForm, createNewRunDialog } from '../src/ui/shared/new-run-dialog.mjs';
 
 const source = { backend: 'claude', sessionId: 's', runId: 'r', prompt: '任务', cwd: '/project', worktree: true,
@@ -128,14 +129,22 @@ test('workbench renders one reviewed handoff and submits a fresh receipt', async
   assert.equal(input().props.value, '留在原会话的草稿');
   store.loadHandoffPackage = original;
   await actions().at(-1).props.onClick();
-  assert.match(textOf(panel()), /本轮改动 2.*通过.*仅带摘要继续.*未合并/);
+  assert.match(textOf(panel()), /2 个文件改动 · 验证通过.*仅带摘要继续.*继承未合并改动（独立工作区）/);
   assert.doesNotMatch(textOf(panel()), jargon);
   const select = backend => findAll(panel(), n => n.type === 'select')[0].props.onChange({ target: { value: backend } });
   const inherit = () => findAll(panel(), n => n.props.type === 'radio')[1];
+  const risk = () => findAll(panel(), n => n.props.className === 'asub-handoff-warning');
+  assert.equal(risk().length, 1);
+  assert.match(textOf(risk()), /未合并的改动/);
+  inherit().props.onChange();
+  assert.equal(risk().length, 0);
   select('gemini-desktop');
   assert.ok(inherit().props.disabled);
+  assert.equal(inherit().props.checked, false);
+  assert.match(textOf(panel()), /Gemini 桌面端只能带摘要继续。/);
+  assert.equal(risk().length, 1);
   select('codex');
-  const submit = () => findAll(panel(), n => n.type === 'button' && textOf(n) === '立即交接启动')[0].props.onClick();
+  const submit = () => findAll(panel(), n => n.type === 'button' && textOf(n) === '开始新会话')[0].props.onClick();
   const deliver = store.request;
   const keys = [];
   store.request = async (_, params) => {
@@ -160,4 +169,95 @@ test('workbench renders one reviewed handoff and submits a fresh receipt', async
   assert.equal(submitted.retryOfSessionId, undefined);
   adapter.embedded = true;
   assert.equal(actions().length, 0);
+});
+
+function handoffView({ pkg = {}, isolated = false, busy = false, status, cancel, dialog, submit } = {}) {
+  const { R, expand } = createMiniReact();
+  return expand(renderWorkspaceHandoff(createUiKit({ React: R }), {
+    draft: {
+      mode: 'handoff', turn: 3, pkg, text: '已审阅的任务', targetBackend: 'claude',
+      source: { ...source, worktree: isolated, isolated, permission: 'full-access' }
+    },
+    settings: createDefaultSettings(), busy, status, cancel, dialog, submit
+  }));
+}
+
+test('shared handoff omits unavailable choices and empty stats, folds routine notes, preserves read-only lock', () => {
+  let launch, configuration;
+  const tree = handoffView({
+    pkg: {
+      changes: { changeCount: 0, mixedOwnership: true }, hasImages: true, requiresOriginal: true, incomplete: true,
+      warnings: ['shared-workspace'], continuation: { canStartWritable: false, canInheritWorktree: false }
+    },
+    submit: params => { launch = params; }, dialog: params => { configuration = params; }
+  });
+  const card = findByTestId(tree, 'agysub-workspace-handoff');
+  assert.equal(card.props.role, 'dialog');
+  assert.equal(card.props['aria-modal'], 'true');
+  assert.equal(card.props.className, 'asub-dialog-card asub-handoff-dialog');
+  assert.deepEqual(card.children.map(c => c.props.className), ['asub-dialog-head', 'asub-handoff-body', 'asub-dialog-foot']);
+  assert.match(textOf(card.children[0]), /第 3 轮交接只读×/);
+  assert.equal(textOf(card.children[2]), '更多配置取消开始新会话');
+  assert.equal(findAll(card, n => n.props.type === 'radio').length, 0);
+  assert.doesNotMatch(textOf(card), /独立工作区|暂无|验证情况|改动统计|个文件改动/);
+  assert.doesNotMatch(textOf(card), jargon);
+  const notes = findAll(card, n => n.type === 'details');
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].props.className, 'asub-handoff-notes');
+  assert.ok(!notes[0].props.open);
+  assert.equal(textOf(notes[0].children[0]), '交接前注意（4 项）');
+  assert.match(textOf(notes), /其他任务.*记录不完整.*摘要只含文字.*部分内容已隐藏/);
+  assert.equal(findAll(card, n => n.props.className === 'asub-handoff-warning').length, 0);
+  const start = findByTestId(card, 'agysub-workspace-handoff-submit');
+  assert.equal(start.props.className, 'primary');
+  start.props.onClick();
+  findByTestId(card, 'agysub-workspace-handoff-dialog').props.onClick();
+  assert.equal(launch.permission, 'read-only');
+  assert.equal(configuration.lockPermission, 'read-only');
+  assert.deepEqual(configuration, { ...launch, lockPermission: 'read-only' });
+});
+
+test('only active, unconfirmed or unmerged sources show one direct warning', () => {
+  for (const status of ['running', 'cancel_unconfirmed', 'completed']) {
+    const tree = handoffView({ status, isolated: true, pkg: { changes: { changeCount: 0 } } });
+    assert.equal(findAll(tree, n => n.type === 'details').length, 0);
+    assert.equal(findAll(tree, n => n.props.type === 'radio').length, 2);
+    const warnings = findAll(tree, n => n.props.className === 'asub-handoff-warning');
+    assert.equal(warnings.length, status === 'completed' ? 0 : 1);
+    assert.doesNotMatch(textOf(tree), jargon);
+  }
+  const tree = handoffView({ status: 'running', isolated: true, pkg: { changes: { changeCount: 1 } } });
+  const warnings = findAll(tree, n => n.props.className === 'asub-handoff-warning');
+  assert.equal(warnings.length, 1);
+  assert.match(textOf(warnings), /仍在运行.*未合并/);
+});
+
+test('handoff closes on plain Escape, backdrop or close controls only while idle', () => {
+  for (const busy of [true, false]) {
+    let closes = 0;
+    const shade = handoffView({ busy, cancel: () => closes++ });
+    const card = shade.children[0];
+    const esc = { key: 'Escape', preventDefault() {}, stopPropagation() {} };
+    card.props.onKeyDown({ ...esc, isComposing: true });
+    shade.props.onClick({ target: card, currentTarget: shade });
+    assert.equal(closes, 0);
+    card.props.onKeyDown(esc);
+    shade.props.onClick({ target: shade, currentTarget: shade });
+    for (const button of findAll(card, n => n.type === 'button' && ['×', '取消'].includes(textOf(n)))) {
+      assert.equal(button.props.disabled, busy);
+      button.props.onClick();
+    }
+    assert.equal(closes, busy ? 0 : 4);
+  }
+});
+
+test('handoff keeps header and footer outside the flexible scrolling body', () => {
+  assert.doesNotMatch(NATIVE_STYLES, /\.asub-(?:handoff|transfer)\{|\.asub-handoff[^{}]*\{[^}]*max-height:36vh/);
+  assert.match(NATIVE_STYLES, /\.asub-handoff-dialog\{[^}]*width:min\(94vw,560px\)[^}]*display:flex;flex-direction:column;overflow:hidden/);
+  assert.match(NATIVE_STYLES, /\.asub-handoff-body\{flex:1 1 auto;min-height:0;[^}]*overflow-y:auto/);
+  assert.match(NATIVE_STYLES, /\.asub-handoff-body textarea\{[^}]*min-height:170px;flex:1 1 auto/);
+  for (const file of ['workspace-handoff', 'handoff-dialog', 'context-handoff', 'workspace-composer']) {
+    assert.doesNotMatch(readFileSync(new URL('../src/ui/native/components/' + file + '.mjs', import.meta.url), 'utf8'),
+      /innerHTML|window\.confirm|backdrop-filter|node:|⚠/);
+  }
 });

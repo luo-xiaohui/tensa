@@ -16,16 +16,24 @@ export function cooldownLabel(health, now) {
   return '预计 ' + (health.resetLabel || '稍后') + ' 恢复' + remaining;
 }
 
-function macAgentHostChipLabel(hostInfo) {
-  if (!hostInfo || typeof hostInfo !== 'object') return '';
-  if (!hostInfo.ok || hostInfo.mode === 'unavailable') return '主机离线';
-  if (hostInfo.mode === 'builtin') {
-    return hostInfo.armed === false ? '主机未连接' : '内置主机';
+export function hasGeminiTechnicalText(text) {
+  return /mac-agent-host|mac-agent-mcp|\bmcp\b|\brpc\b|\buds\b/i.test(text) ||
+    /\/private\/tmp|AX[A-Z]|NSOpenPanel|Connected Folders/.test(text);
+}
+
+// A service probe alone cannot establish a Gemini connection.
+export function localToolsState(host, checking = false) {
+  if (checking || !host || typeof host.ok !== 'boolean') {
+    return { state: 'checking', tone: 'muted', label: '正在检查连接…' };
   }
-  if (hostInfo.mode === 'external') {
-    return hostInfo.fallbackReason ? '外部回退' : '外部主机';
+  if (!host.ok || host.serviceOk === false || !['builtin', 'external'].includes(host.mode) || host.bridgeArtifactsMissing) {
+    return { state: 'unavailable', tone: 'danger', label: '暂时不可用', action: '重试' };
   }
-  return '主机离线';
+  if (host.mode === 'builtin' && host.armed !== true) {
+    return { state: 'needs-setup', tone: 'warn', label: '需要连接 Gemini', action: '去连接' };
+  }
+  const live = host.mode === 'builtin' && host.armedSource === 'live';
+  return { state: 'ready', tone: 'ok', label: live ? '已连接' : '已就绪' };
 }
 
 export function formatMacAgentHostSummary(hostInfo) {
@@ -79,41 +87,10 @@ export function formatMacAgentHostSummary(hostInfo) {
 }
 
 export function formatMacAgentHostDetails(hostInfo) {
-  if (!hostInfo || typeof hostInfo !== 'object') {
-    return {
-      ok: false,
-      tone: 'muted',
-      statusLabel: '未检测',
-      bridgeLabel: '',
-      summary: '未检测',
-      kpis: [],
-      techItems: [],
-      error: ''
-    };
-  }
-  const isOffline = !hostInfo.ok || hostInfo.mode === 'unavailable';
-  const isBuiltin = !isOffline && hostInfo.mode === 'builtin';
-  const isExternal = !isOffline && hostInfo.mode === 'external';
-  const statusLabel = isOffline
-    ? '主机离线'
-    : isBuiltin
-      ? '内置主机在线'
-      : isExternal
-        ? (hostInfo.fallbackReason ? '外部回退在线' : '外部主机在线')
-        : '主机离线';
-  const bridgeLabel = isBuiltin
-    ? (hostInfo.armed === true ? '已连接桥接' : '未连接桥接')
-    : (typeof hostInfo.armed === 'boolean' ? (hostInfo.armed ? '已连接' : '未连接') : '');
-  const tone = isOffline
-    ? 'danger'
-    : (isBuiltin && hostInfo.armed === false) || (isExternal && Boolean(hostInfo.fallbackReason))
-      ? 'warn'
-      : 'ok';
+  const connection = localToolsState(hostInfo);
+  hostInfo ||= {};
+  const isBuiltin = hostInfo.mode === 'builtin';
   const error = !hostInfo.ok && typeof hostInfo.error === 'string' ? hostInfo.error.trim() : '';
-  const summaryParts = [statusLabel, bridgeLabel].filter(Boolean);
-  if (error) summaryParts.push(error);
-  const summary = summaryParts.join(' · ') || '未检测';
-
   const kpis = [];
   if (hostInfo.activeSessions != null || hostInfo.activeRuns != null) {
     kpis.push(
@@ -155,11 +132,9 @@ export function formatMacAgentHostDetails(hostInfo) {
   }
 
   return {
-    ok: !isOffline && (isBuiltin ? hostInfo.armed !== false : true),
-    tone,
-    statusLabel,
-    bridgeLabel,
-    summary,
+    ok: connection.state === 'ready',
+    tone: connection.tone,
+    summary: connection.label,
     kpis,
     techItems,
     error
@@ -350,10 +325,7 @@ export function healthLabels(backend, settings, probe, permissions) {
       (probe?.acp?.available == null ? '' : probe.acp.available ? ' · ACP 可用' : ' · ACP 不可用'),
     'gemini-desktop': describeGeminiDriver(policy.desktopDriver, probe).short
   }[backend];
-  const hostChip = backend === 'gemini-desktop' && probe?.checks?.macAgentHost
-    ? macAgentHostChipLabel(probe.checks.macAgentHost)
-    : '';
-  return ['上限 ' + title(ceiling) + ' · 默认 ' + title(effective), rank(limit) < rank(platform) && '受全局上限限制', protocol, hostChip].filter(Boolean);
+  return ['上限 ' + title(ceiling) + ' · 默认 ' + title(effective), rank(limit) < rank(platform) && '受全局上限限制', protocol].filter(Boolean);
 }
 
 export function appBaseName(rawPath, fallback = 'Gemini.app') {
@@ -408,9 +380,9 @@ function checkActionHint(key, c, ok) {
   return '';
 }
 
-export function geminiChecks(probe) {
-  if (!probe?.checks && !probe?.warnings?.length) return null;
-  const checks = probe.checks || {};
+export function geminiChecks(probe, connection = probe?.checks?.macAgentHost && localToolsState(probe.checks.macAgentHost)) {
+  if (!probe?.checks && !probe?.warnings?.length && !connection) return null;
+  const checks = probe?.checks || {};
   const specs = [];
   if (checks.clashTun?.skipped !== true) {
     const prefix = String(checks.clashTun?.prefix || '').trim();
@@ -425,7 +397,7 @@ export function geminiChecks(probe) {
     ['nativeBinary', '原生桌面辅助组件', {}],
     ['accessibility', '辅助功能权限', {}]
   );
-  const items = specs.map(([key, label, extra]) => {
+  const items = (probe?.checks ? specs : []).map(([key, label, extra]) => {
     const c = checks[key];
     const ok = !!c?.ok && !(key === 'accessibility' && (c.axTrusted === false || c.windowTimedOut ||
       (c.appRunning !== false && (c.windowReachable === false || c.observerCapable === false))));
@@ -440,23 +412,13 @@ export function geminiChecks(probe) {
       hint: checkActionHint(key, c, ok)
     };
   });
-  const macHost = probe.checks?.macAgentHost;
-  if (macHost && typeof macHost === 'object') {
-    const hostDetails = formatMacAgentHostDetails(macHost);
-    const ok = Boolean(macHost.ok) && (macHost.mode !== 'builtin' || macHost.armed !== false);
+  if (connection) {
     items.push({
-      key: 'macAgentHost',
-      label: 'MCP 主机',
-      ok,
-      tone: hostDetails.tone,
-      detail: hostDetails.summary,
-      meta: '',
-      hint: ok ? '' : (macHost.mode === 'builtin' && macHost.armed === false
-        ? '请在下方 Gemini 的「高级 → Gemini.app MCP 扩展接入配置」里完成桥接验证'
-        : '请检查本机 MCP 主机状态并重新探测')
+      key: 'macAgentHost', label: '本机工具', ok: connection.state === 'ready',
+      tone: connection.tone, detail: connection.label, action: connection.action
     });
   }
-  const warnings = probe.warnings || [];
+  const warnings = probe?.warnings || [];
   const passed = items.filter(it => it.ok).length;
   return { items, warnings, passed, open: passed < items.length || warnings.length > 0 };
 }

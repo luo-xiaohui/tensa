@@ -12,13 +12,13 @@ import {
 } from '../src/ui/web/dispatch-form.mjs';
 import {
   describeGeminiDriver,
+  localToolsState,
   describeRecoverableError,
   healthLabels
 } from '../src/ui/shared/diagnostics-model.mjs';
 import { formatRunStartError } from '../src/ui/shared/new-run-dialog.mjs';
 import { panelFailure } from '../src/ui/web/panel-api.mjs';
 import {
-  buildGeminiMcpReadiness,
   buildSaveFeedbackMessage
 } from '../src/ui/native/components/settings-view.mjs';
 
@@ -112,58 +112,19 @@ test('describeRecoverableError covers composer-cleanup-required, 401, 403, netwo
   assert.ok(formatted.includes('工作目录无效'));
 });
 
-test('Gemini MCP 3-step readiness reflects real state and invalidates verify snapshot on change', () => {
-  const baseHost = { ok: true, mode: 'builtin', port: 43120, armed: true };
-  const verified = {
-    ok: true,
-    mode: 'builtin',
-    port: 43120,
-    rttMs: 18,
-    _snapshot: { mode: 'builtin', port: 43120, connectorId: 'mac-agent-host' }
-  };
-
-  const stepsOk = buildGeminiMcpReadiness({
-    macHost: baseHost,
-    hostVerifyResult: verified,
-    connectorId: 'mac-agent-host'
-  });
-  assert.equal(stepsOk.length, 3);
-  assert.equal(stepsOk[0].text, '✓ 宿主在线 · 端口 43120');
-  assert.equal(stepsOk[1].text, '✓ 桥接已挂载');
-  assert.equal(stepsOk[2].text, '✓ 本次连通验证通过 · 18 ms');
-  assert.ok(!stepsOk.some(s => s.text.includes('首调已验通')));
-
-  // Port change invalidates step 3 automatically
-  const stepsPortChanged = buildGeminiMcpReadiness({
-    macHost: { ...baseHost, port: 43121 },
-    hostVerifyResult: verified,
-    connectorId: 'mac-agent-host'
-  });
-  assert.equal(stepsPortChanged[2].ready, false);
-  assert.equal(stepsPortChanged[2].text, '○ 尚未验证');
-
-  // Connector ID change invalidates step 3 automatically
-  const stepsConnectorChanged = buildGeminiMcpReadiness({
-    macHost: baseHost,
-    hostVerifyResult: verified,
-    connectorId: 'custom-host'
-  });
-  assert.equal(stepsConnectorChanged[2].ready, false);
-  assert.equal(stepsConnectorChanged[2].text, '○ 尚未验证');
-
-  // External host armed -> 外部主机可用
-  const stepsExternal = buildGeminiMcpReadiness({
-    macHost: { ok: true, mode: 'external', port: 43200, armed: true },
-    hostVerifyResult: null,
-    connectorId: 'mac-agent-host'
-  });
-  assert.equal(stepsExternal[1].text, '✓ 外部主机可用');
-  assert.equal(stepsExternal[2].text, '○ 尚未验证');
-
-  // Offline host
-  const stepsOffline = buildGeminiMcpReadiness({ macHost: { ok: false, mode: 'unavailable' } });
-  assert.equal(stepsOffline[0].text, '○ 宿主未就绪');
-  assert.equal(stepsOffline[1].text, '○ 等待 Gemini 挂载');
+test('local tools distinguish a healthy service, saved eligibility and a live handshake', () => {
+  const host = { ok: true, mode: 'builtin', armed: true };
+  assert.equal(localToolsState(null).state, 'checking');
+  assert.equal(localToolsState(host, true).state, 'checking');
+  assert.equal(localToolsState(host).label, '已就绪');
+  assert.equal(localToolsState({ ...host, armedSource: 'live' }).label, '已连接');
+  for (const armedSource of ['persisted', 'legacy-inherited']) {
+    const state = localToolsState({ ...host, armedSource, bridgeMigration: { warningCode: 'legacy-bridge-script-present' } });
+    assert.deepEqual(state, { state: 'ready', tone: 'ok', label: '已就绪' });
+  }
+  assert.equal(localToolsState({ ...host, armed: false, serviceOk: true }).state, 'needs-setup');
+  assert.equal(localToolsState({ ...host, ok: false }).action, '重试');
+  assert.equal(localToolsState({ ...host, mode: 'external', fallbackReason: 'legacy-installation' }).tone, 'ok');
 });
 
 test('honest save feedback never claims immediate effect and warns on active-work fallback', () => {
@@ -232,13 +193,13 @@ test('workspace empty state trial run, native example copy, liveEventsVersion, a
 
   const settingsSrc = readSrc('src/ui/native/components/settings-view.mjs');
   assert.ok(settingsSrc.includes('describeGeminiDriver'));
-  assert.ok(settingsSrc.includes('verifiedConnectorId'));
+  assert.ok(settingsSrc.includes('macHost?.connectorId'));
   assert.match(settingsSrc, /'data-testid': 'agysub-immediate-badge' }, '立即生效'/);
   assert.equal(settingsSrc.match(/立即生效/g).length, 1);
   assert.ok(!settingsSrc.includes('即时生效'));
   assert.ok(settingsSrc.includes('未检测到的平台（'));
   assert.ok(settingsSrc.includes('agysub-default-backend-quick-switch'));
-  assert.ok(settingsSrc.includes('agysub-gemini-mcp-readiness'));
+  assert.ok(settingsSrc.includes('agysub-local-tools-action'));
   assert.ok(settingsSrc.includes('agysub-gemini-mcp-fields'));
 
   const daemonSrc = readSrc('src/core/daemon.mjs');

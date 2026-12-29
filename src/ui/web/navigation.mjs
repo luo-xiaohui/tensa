@@ -1,4 +1,5 @@
 import React,{createElement as h} from 'react';
+import {hasGeminiTechnicalText} from '../shared/diagnostics-model.mjs';
 import {renderReleaseInfo} from '../shared/release-info.mjs';
 import {settingsDestination} from './panel-api.mjs';
 import {formatModelLabel} from '../native/shared.mjs';
@@ -88,9 +89,10 @@ export function geminiPanelHealth(p){
   if(p?.available===true)return {ready:true,text:'就绪'};
   if(p?.available==null)return null;
   const directReason=(typeof p?.error==='string'&&p.error.trim())||(typeof p?.reason==='string'&&p.reason.trim())||'';
-  const hostReason=p?.checks?.macAgentHost?.ok===false?'MCP 主机未就绪':'';
-  const reason=directReason||hostReason;
-  return {ready:false,text:reason?`不可用 · ${reason}`:'不可用'};
+  if (hasGeminiTechnicalText(directReason) || (!directReason && p?.checks?.macAgentHost?.ok === false)) {
+    return {ready:false,text:'本机工具暂时不可用'};
+  }
+  return {ready:false,text:directReason?`不可用 · ${directReason}`:'不可用'};
 }
 
 /** The ⋯ menu of the host panel. It looks like the one of an open session. */

@@ -659,3 +659,55 @@ test('inline edit cancel exits edit mode without deleting item, and read-only na
   assert.equal(roUi.find('queue-steer'), undefined);
   await h.complete(first);
 });
+
+test('wait keeps an unlinked quota pause and points to the latest same-session turn only', async t => {
+  const h = await fixture(t);
+  const first = await h.start();
+  const { sessionId } = first;
+  const read = (...runIds) => h.orch.wait({ runIds, waitMs: 0, noNativeWake: true });
+  await h.complete(first, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
+  const paused = (await read(first.runId)).results[0];
+  assert.equal(paused.status, 'paused_quota');
+  assert.equal('supersededBy' in paused, false);
+  h.orch.quotaGuard.clear('codex');
+  const second = await h.store.request('runs.start', { sessionId, prompt: '继续', notifyOnComplete: true });
+  assert.deepEqual(h.links(), []);
+  const old = await read(first.runId);
+  assert.deepEqual(old.stillRunning, []);
+  assert.equal(old.results[0].status, paused.status);
+  assert.equal(old.results[0].runId, first.runId);
+  assert.deepEqual(old.results[0].supersededBy, { runId: second.runId, status: 'running', turn: 2 });
+  await h.complete(await h.at(1));
+  const third = await h.store.request('runs.start', { sessionId, prompt: 'more' });
+  await h.complete(await h.at(2));
+  const { results } = await read(first.runId, second.runId, third.runId);
+  assert.equal(results.length, 3);
+  for (const r of results.slice(0, 2)) {
+    assert.deepEqual(r.supersededBy, { runId: third.runId, status: 'completed', turn: 3 });
+  }
+  assert.equal('supersededBy' in results[2], false);
+});
+
+for (const enabled of [true, false]) {
+  test('UI quota resume after the pause already woke the parent honors wake toggle ' + enabled, async t => {
+    const h = await fixture(t);
+    const first = await h.start();
+    await h.arm(first);
+    await h.complete(first, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
+    await until(() => h.pushes.length === 1);
+    await h.store.loadStatus();
+    await h.refresh(first.sessionId);
+    const ui = workspace(h.store, first.sessionId, 'other');
+    if (!enabled) ui.toggle().onClick();
+    ui.find('quota-resume').onClick();
+    const next = await h.at(1);
+    assert.equal(next.sessionId, first.sessionId);
+    const wait = await h.orch.wait({ runIds: [first.runId], waitMs: 0, noNativeWake: true });
+    assert.deepEqual(wait.stillRunning, [next.runId]);
+    assert.equal('supersededBy' in wait.results[0], false);
+    await h.complete(next);
+    if (enabled) await until(() => h.pushes.length === 2);
+    assert.deepEqual(h.pushes.map(p => [p.owner, ...p.ready]),
+      enabled ? [['parent', first.runId], ['parent', next.runId]] : [['parent', first.runId]]);
+  });
+}

@@ -118,7 +118,7 @@ export function createSurfaceErrorBoundary(R, h = R?.createElement) {
           'data-testid': `agysub-error-boundary-${surface}`,
           style: compact
             ? { display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '2px 6px', fontSize: '12px', color: 'var(--error, #c93b3b)' }
-            : { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '8px 10px', margin: '4px 0', borderRadius: '8px', border: '1px solid var(--border, currentColor)', fontSize: '12px', color: 'var(--foreground, inherit)', background: 'var(--card, transparent)' }
+            : { display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '8px 12px', padding: '8px 10px', margin: '4px 0', borderRadius: '8px', border: '1px solid var(--border, currentColor)', fontSize: '12px', color: 'var(--foreground, inherit)', background: 'var(--card, transparent)' }
         },
           h('span', {
             className: 'asub-err-boundary-msg',

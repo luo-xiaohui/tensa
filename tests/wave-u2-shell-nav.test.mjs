@@ -161,8 +161,9 @@ test('quota click overrides the last settings section only for explicit health n
 });
 
 test('Overview ring displays actual usage and colors by unrounded, capped compact-window usage', t => {
+  const base = Date.now() - 300_000;
   const { Widgets, overview } = surfaces(t, [96.6, 123, -1, undefined].map((usedTokens, i) =>
-    row(String(i), { contextWindow: { usedPercent: 36, compactWindow: 100, usedTokens } })));
+    row(String(i), { updatedAt: base - i * 1000, contextWindow: { usedPercent: 36, compactWindow: 100, usedTokens } })));
   const seen = [];
   const ring = Widgets.SubagentContextRing;
   Widgets.SubagentContextRing = props => { seen.push(props); return ring(props); };

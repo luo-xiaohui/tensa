@@ -44,6 +44,10 @@ async function reviewProjectState(orch, cwd, { shared = false, state } = {}) {
 
 export const VALID_UI_HOST_KINDS = Object.freeze(['workbench', 'antigravity', 'claude', 'codex']);
 
+export const CONNECTOR_SETUP_METHODS = Object.freeze([
+  'gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup'
+]);
+
 export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'clipboard.copy',
   'nativeSubagents.report',
@@ -92,6 +96,7 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'gemini.space.status',
   'gemini.space.isolate',
   'gemini.space.recall',
+  ...CONNECTOR_SETUP_METHODS,
   'gemini.authorizeFolder',
   'gemini.folderAuthorization',
   'slots.releaseIsolated',
@@ -109,7 +114,7 @@ export function spaceRpcTimeout(request) {
     ? Math.max(1000, Math.min(30_000, request.deadlineMs - Date.now())) : 30_000;
 }
 
-export const isMutation = method => method === 'codex.history.organize' || /^(sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|space\.(isolate|recall))|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
+export const isMutation = method => method === 'codex.history.organize' || /^(sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|prepareConnector|cancelConnectorSetup|space\.(isolate|recall))|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
 
 export function sanitizeConflict(conflict) {
   if (!conflict || typeof conflict !== 'object' || Array.isArray(conflict)) return null;
@@ -335,17 +340,21 @@ export class UiRpcRouter {
           throw Object.assign(new Error('请重新选择整理方式。'), { code: 'invalid-params' });
         }
       }
-      if (method.startsWith('gemini.space.')) {
-        if (sess.isConsoleSession === false || (sess.hostKind && sess.hostKind !== 'workbench')) {
+      const connector = CONNECTOR_SETUP_METHODS.includes(method);
+      if (connector || method.startsWith('gemini.space.')) {
+        const wrongHost = connector
+          ? !['workbench', 'antigravity', 'agy'].includes(sess.hostKind ?? this.hostKind ?? 'antigravity')
+          : sess.hostKind && sess.hostKind !== 'workbench';
+        if (sess.isConsoleSession === false || wrongHost) {
           throw Object.assign(new Error('请在本机工作台执行此操作。'), { code: 'forbidden-method' });
         }
         if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length) {
-          throw Object.assign(new Error('切换桌面无需额外参数。'), { code: 'invalid-params' });
+          throw Object.assign(new Error('此操作无需额外参数。'), { code: 'invalid-params' });
         }
       }
       const derived = params?.worktreeFromSessionId !== undefined || params?.worktreeFromRunId !== undefined;
       const handoff = method === 'runs.handoff' || method === 'sessions.handoffSummary' || derived;
-      const authenticatedHost = sess.hostKind ?? this.hostKind ?? '';
+      const authenticatedHost = sess.hostKind ?? this.hostKind ?? (connector ? 'antigravity' : '');
       if ((handoff || isMutation(method) || method.startsWith('worktree.') || method === 'runs.queue.get' || method === 'runs.verify') &&
           method !== 'sessions.archive' &&
           [params.sessionId, params.runId, params.parentSessionId, params.sourceSessionId, params.retryOfSessionId, params.worktreeFromSessionId, params.worktreeFromRunId, params.queueId].some(nativeTarget)) {
@@ -379,7 +388,7 @@ export class UiRpcRouter {
             sess.includeArchived = !!params.includeArchived;
           }
         }
-        const scope = history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
+        const scope = connector || history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
         reply = await this.remote('ui.rpc', {method, params, ...scope, ...timing});
         if (method === 'sessions.list') reply = this._withConversationTitles(reply);
         if (revision) reply.revision = revision;
@@ -734,6 +743,14 @@ export class UiRpcRouter {
         } else {
           reply = { ok: false, code: 'not-supported', message: '当前环境不支持 Gemini 桌面空间切换。' };
         }
+      } else if (connector) {
+        const backend = this.orchestrator?.backends?.['gemini-desktop'];
+        const action = method.slice('gemini.'.length);
+        const disabled = action === 'prepareConnector' && (this.orchestrator?.stopping || backend?.enabled === false
+          || this.settingsStore?.get?.()?.platforms?.['gemini-desktop']?.enabled === false);
+        if (disabled || typeof backend?.[action] !== 'function') reply = { ok: false, code: 'not-supported' };
+        else if (action === 'connectorSetupStatus') reply = { ok: true, state: backend.connectorSetupStatus() };
+        else reply = await backend[action]();
       } else if (method === 'gemini.authorizeFolder' || method === 'gemini.folderAuthorization') {
         const gemini = this.orchestrator?.backends?.['gemini-desktop'];
         if (typeof gemini?.authorizeFolder !== 'function') {

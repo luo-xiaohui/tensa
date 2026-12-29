@@ -1781,7 +1781,7 @@ const handlers = {
     }
   },
 
-  getSession({ sessionId, includeOwnerKey = false }) {
+  getSession({ sessionId, includeOwnerKey = false, includeLatestRunSummary = false }) {
     const row = stmt('SELECT * FROM sessions WHERE session_id = ?').get(sessionId);
     if (!row) return null;
     const worktree = stmt('SELECT * FROM worktrees WHERE session_id = ?').get(sessionId) || null;
@@ -1822,7 +1822,10 @@ const handlers = {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       worktree,
-      latestRunId: latestRun?.run_id || null
+      latestRunId: latestRun?.run_id || null,
+      ...(includeLatestRunSummary && latestRun ? { latestRunSummary: {
+        runId: latestRun.run_id, status: latestRun.status, turn: latestRun.turn
+      } } : {})
     };
   },
 
