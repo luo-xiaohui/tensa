@@ -60,7 +60,7 @@ if (args[0] === '--version') {
     mode: statSync(settingsFile).mode & 0o777,
     settings: JSON.parse(readFileSync(settingsFile, 'utf8')),
     runId: process.env.AGY_SUBAGENT_RUN_ID, depth: process.env.AGY_SUBAGENT_DEPTH,
-    privateEnv: process.env.ANTIGRAVITY_S1_TEST_SECRET
+    memory: process.env.AGY_DISABLE_MEMORY, privateEnv: process.env.ANTIGRAVITY_S1_TEST_SECRET
   });
   if (scenario.hold === 'descendant') {
     console.log(JSON.stringify(${JSON.stringify(init())}));
@@ -755,4 +755,12 @@ test('agy stream parser emits rich tool targets, action labels, live status line
 
   assert.ok(statuses.some(s => /正在联网搜索 "2-3 Trees" OpenDSA/.test(s.text)));
   assert.ok(statuses.some(s => /正在读取 \/repo\/a\.mjs:10-40/.test(s.text)));
+});
+
+test('agy stream-json opts into memory isolation per run', async t => {
+  const { backend, context, traces } = fixture(t);
+  for (const memoryIsolated of [true, false]) {
+    await backend.execute(context({ startFingerprint: { memoryIsolated } }));
+    assert.equal(traces().at(-1).memory, memoryIsolated ? '1' : undefined);
+  }
 });

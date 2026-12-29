@@ -760,7 +760,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       args.push('-c', `web_search="${webSearch}"`);
       // Capture only the shared config flags, never exec-specific flags or subcommands.
       const appServerArgs = args.slice(configStart);
-      args.push(...isolationArgs(ephemeral));
+      args.push(...isolationArgs(ephemeral, startFingerprint?.memoryIsolated));
       if (model) args.push('-m', model);
       if (effort) {
         if (!SAFE_TOML_TOKEN_RE.test(effort)) {

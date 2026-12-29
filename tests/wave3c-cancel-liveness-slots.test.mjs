@@ -19,6 +19,7 @@ import { EventBus } from '../src/core/event-bus.mjs';
 import { Orchestrator } from '../src/core/orchestrator.mjs';
 
 const backend = 'gemini-desktop';
+const appIdentity = { pid: process.pid, startUs: kernelProcessInfo(process.pid)?.startUs ?? 1, windowId: 7 };
 const settings = { platforms: { [backend]: { hostMode: 'builtin', maxConcurrent: 6 } } };
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const success = { ok: true, stopped: true, clickedStop: true };
@@ -171,14 +172,14 @@ for (const source of ['proof','dispatch']) test('fresh registry and controller r
 test('six concurrent conversations: two complete sidebar reads may contain five other active runs', async t => {
   const { launch, driver, orch } = await fixture(t);
   let id = 0;
-  driver.dispatchNewTask = async () => ({ok:true,submitted:true,convId:'c'+ ++id});
+  driver.dispatchNewTask = async () => ({ok:true,submitted:true,appIdentity,convId:'c'+ ++id});
   const runs = await Promise.all(Array.from({length:6}, () => launch()));
   assert.equal(orch.heldSlots,6);
   driver.stopConversation = async () => ({code:'conversation-not-found'});
   const reads = [];
   driver.getSidebarEvidence = async () => {
     reads.push(Date.now());
-    return { complete:true,sidebarBounded:false,rows:runs.slice(1).map(r => ({
+    return { ...appIdentity,ok:true,complete:true,sidebarBounded:false,rows:runs.slice(1).map(r => ({
       convId:r.dispatch().convId,title:'[GD:'+r.dispatch().shortTag+']',status:'In progress'
     })) };
   };
@@ -192,7 +193,7 @@ test('six concurrent conversations: two complete sidebar reads may contain five 
 });
 
 test('idle requires two approval-free observations, tag or bounded sidebar vetoes absence', async () => {
-  const key = {convId:'c',shortTag:'mine',foreignIds:[]};
+  const key = {convId:'c',shortTag:'mine',foreignIds:[],appIdentity};
   const idle = {ok:true,stopped:true,alreadyStopped:true,hasPendingApproval:false};
   const start = Date.now();
   let calls = 0;
@@ -202,7 +203,7 @@ test('idle requires two approval-free observations, tag or bounded sidebar vetoe
   assert.ok(Date.now()-start>=800);
   for (const sidebarBounded of [true,false]) {
     const driver = {stopConversation: async () => ({code:'conversation-not-found'}),
-      getSidebarEvidence:async () => ({complete:true,sidebarBounded,rows:[{convId:'x',title:sidebarBounded?'':'[GD:mine:T2]'}]})};
+      getSidebarEvidence:async () => ({...appIdentity,ok:true,complete:true,sidebarBounded,rows:[{convId:'x',title:sidebarBounded?'':'[GD:mine:T2]'}]})};
     assert.equal(await desktopStop(driver,key),null);
   }
 });
@@ -403,9 +404,9 @@ test('Wave3 blind-review P1: desktopStop handles conversation-not-visible and re
   let rows = [];
   const driver = {
     async stopConversation() { return { ok: false, code: 'conversation-not-visible' }; },
-    async getSidebarEvidence() { return { ok: true, complete: true, sidebarBounded: false, rows }; }
+    async getSidebarEvidence() { return { ...appIdentity, ok: true, complete: true, sidebarBounded: false, rows }; }
   };
-  const key = { convId: 'c-gone', shortTag: 'aaaaaaaaaa', foreignIds: [], appIdentity: null };
+  const key = { convId: 'c-gone', shortTag: 'aaaaaaaaaa', foreignIds: [], appIdentity };
   // Empty sidebar (e.g. collapsed) MUST NOT prove conversation-absent
   assert.equal(await desktopStop(driver, key), null);
   // Non-empty complete sidebar without target proves conversation-absent

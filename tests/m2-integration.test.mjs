@@ -65,7 +65,7 @@ async function setup(t, execute, backend) {
 
 // Unix socket pairs supplied by child_process avoid binding a listening address.
 // Inject only the peer handshake and route actual JSON lines through both daemon endpoints.
-function channel(t,daemon,role,capabilities={handoffV1:true,verificationV1:true}) {
+function channel(t,daemon,role,capabilities={memoryIsolationV1:true,handoffV1:true,verificationV1:true}) {
   const frames = [];
   const dispatch=daemon._processUdsMessage.bind(daemon);
   t.mock.method(daemon,'_processUdsMessage',async (msg,ctx)=>{
@@ -487,7 +487,7 @@ test('I08 concurrent quota handoffs commit one receipt and one link',async t=>{
 
 test('I09 large private evidence is projected before UDS, absolute paths never span pages',async t=>{
   const {daemon,db,cwd,orch,run,finish,router}=await setup(t);
-  const caps={handoffV1:true};
+  const caps={memoryIsolationV1:true,handoffV1:true};
   const frames=channel(t,daemon,'mcp',caps);
   const request=(method,params)=>daemon._callOwnerUds(method,params);
   const sessionId='big',runId='big-run',permission='read-only';

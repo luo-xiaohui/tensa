@@ -59,3 +59,17 @@ test('absolute path quoted in a summary stays private without moving the cursor'
   assert.equal(result.structuredContent.totalChars, text.length);
   assert.equal(result.structuredContent.text.split('\n')[1].length, text.length);
 });
+
+test('only subagent_run accepts isolation and preserves all three request states', async t => {
+  const calls = [];
+  const client = await proxy(t, async (_, params) => { calls.push(params); return { runId: 'r' }; });
+  const tools = (await client.listTools()).tools;
+  const schema = name => tools.find(t => t.name === name).inputSchema.properties;
+  assert.equal(schema('subagent_fork').isolateMemory, undefined);
+  assert.equal(schema('subagent_run').isolateMemory.type, 'boolean');
+  assert.equal(schema('subagent_run').isolateMemory.default, undefined);
+  for (const extra of [{}, { isolateMemory: false }, { isolateMemory: true }]) {
+    await client.callTool({ name: 'subagent_run', arguments: { prompt: 'review', cwd: '/tmp', ...extra } });
+    assert.equal(calls.at(-1).isolateMemory, extra.isolateMemory);
+  }
+});

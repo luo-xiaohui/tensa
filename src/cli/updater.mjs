@@ -461,13 +461,14 @@ function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi } = 
   return { version, minSchemaVersion: Number.isSafeInteger(build.minSchemaVersion) && build.minSchemaVersion > 0 ? build.minSchemaVersion : null };
 }
 
-async function accessibility(result, { dataDir, home, probeNativeAx }) {
+async function accessibility(result, { dataDir, home, geminiHost = false, probeNativeAx }) {
   try {
+    if (probeNativeAx === false) return;
     const settingsPath = getDataPaths(dataDir, home ? { home } : undefined).settingsJson;
     const cfg = existsSync(settingsPath) && readJson(settingsPath).platforms?.['gemini-desktop'];
-    if (probeNativeAx === false) return;
-    if (!probeNativeAx && cfg?.desktopDriver !== 'native' &&
-        (cfg?.hostMode !== 'builtin' || cfg?.desktopDriver === 'cua')) return;
+    const geminiIntent = process.platform === 'darwin' && cfg?.enabled !== false
+      && (geminiHost || cfg?.hostMode === 'builtin');
+    if (!probeNativeAx && !geminiIntent) return;
     const probe = typeof probeNativeAx === 'function' ? probeNativeAx : probeNativeAccessibilityPostUpgrade;
     const status = await probe(result.currentDir);
     if (status?.ok && status.axTrusted === false) {

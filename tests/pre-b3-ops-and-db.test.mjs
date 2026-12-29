@@ -38,11 +38,11 @@ function makeFakePluginRoot(t, {
   writeFileSync(join(root, 'dist/mcp-server.mjs'), 'export {};\n');
   writeFileSync(join(root, 'sidecars/core/main.mjs'), 'export {};\n');
   writeFileSync(join(root, 'dist/peercred.node'), 'fake-addon');
-  writeFileSync(join(root, 'skills/universal.md'), '---\nname: agy-subagents\n---\n# Universal\n');
-  writeFileSync(join(root, 'assets/Subagents.icns'), 'icns-placeholder');
+  writeFileSync(join(root, 'skills/universal.md'), '---\nname: tensa\n---\n# Universal\n');
+  writeFileSync(join(root, 'assets/Tensa.icns'), 'icns-placeholder');
 
   if (includeLauncher) {
-    const launcherPath = join(root, 'dist/subagents-launcher');
+    const launcherPath = join(root, 'dist/tensa-launcher');
     writeFileSync(launcherPath, '#!/bin/sh\nexit 0\n');
     chmodSync(launcherPath, 0o755);
   }
@@ -145,7 +145,7 @@ test('DB migration: repairs latest submission-unknown run and session, preserves
 // 2. scripts/universal.mjs: ensureBuilt() and --doctor hardening
 // ============================================================================
 
-test('universal.mjs ensureBuilt() checks dist/subagents-launcher, dist/gemini-native-driver, and stamp on darwin', async t => {
+test('universal.mjs ensureBuilt() checks dist/tensa-launcher, dist/gemini-native-driver, and stamp on darwin', async t => {
   const complete = makeFakePluginRoot(t);
   assert.equal(ensureBuilt({ pluginRoot: complete, platform: 'darwin' }), true);
 
@@ -269,26 +269,29 @@ test('Docs de-personalization: SKILL.md and rules/AGENTS.md contain no personal 
   const forbidden = ['/Users/alice', 'Custom Gemini.app', '198.18.0.1', '~/.config/ai-tz'];
   const targets = [
     ['skills/tensa/SKILL.md', readFileSync(resolve(ROOT, 'skills/tensa/SKILL.md'), 'utf8')],
-    ['rules/AGENTS.md', readFileSync(resolve(ROOT, 'rules/AGENTS.md'), 'utf8')]
+    ['rules/AGENTS.md', readFileSync(resolve(ROOT, 'rules/AGENTS.md'), 'utf8')],
+    ['README.md', readFileSync(resolve(ROOT, 'README.md'), 'utf8')],
+    ['README.zh-CN.md', readFileSync(resolve(ROOT, 'README.zh-CN.md'), 'utf8')],
+    ['skills/universal.md', readFileSync(resolve(ROOT, 'skills/universal.md'), 'utf8')]
   ];
 
   for (const [rel, text] of targets) {
     for (const token of forbidden) {
       assert.equal(text.includes(token), false, `${rel} must not contain personal/hardcoded token: ${token}`);
     }
+    assert.doesNotMatch(text, /\b(?:cua-driver|verify:cua)\b/i, `${rel} must not reference legacy cua-driver/verify:cua`);
   }
 
   const skill = targets[0][1];
   const rules = targets[1][1];
 
-  // SKILL.md documents generic launchGuards, v7.23.0+ native Swift driver, optional cua-driver, and Codex account/quotaSync metadata
+  // SKILL.md documents generic launchGuards, v7.23.0+ native Swift driver, and Codex account/quotaSync metadata
   assert.match(skill, /\/Applications\/Gemini\.app/);
   assert.match(skill, /platforms\.gemini-desktop\.launchGuards/);
   assert.match(skill, /launcherAppPath/);
   assert.match(skill, /requireTunPrefix/);
   assert.match(skill, /timezoneFile/);
   assert.match(skill, /dist\/gemini-native-driver/);
-  assert.match(skill, /cua-driver/);
   assert.match(skill, /backendHealth\.codex\.account/);
   assert.match(skill, /\bfp8\b/);
   assert.match(skill, /\bswitchedAt\b/);

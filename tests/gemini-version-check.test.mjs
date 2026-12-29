@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { createVersionCheck, readVersionCheck } from '../src/backends/gemini-desktop/version-check.mjs';
 import { formatDoctorResult } from '../src/cli/format.mjs';
@@ -11,6 +12,42 @@ import { buildGeminiDiagnostics } from '../src/ui/native/components/settings-vie
 
 const whole = { composer: true, model: true, newChat: true };
 const view = (over = {}, rest = {}) => ({ ok: true, complete: true, chatPage: true, controls: { ...whole, ...over }, ...rest });
+
+test('injected drivers isolate version checks and use explicit readers for failure evidence', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'version-injected-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let looks = 0;
+  const driver = { async checkInterface() { looks++; return view(); } };
+  const backendFor = readers => createGeminiDesktopBackend({
+    driver, paths: { stateDir: dir, geminiDir: dir },
+    adminClient: { health: async () => ({ ok: true }) },
+    probeServices: {
+      appInstalled: () => false, verifyHelper: () => ({ ok: true }),
+      runProbe: async () => ({ ok: true, axTrusted: true }), ...readers
+    }
+  });
+  async function fail(backend) {
+    const events = [];
+    backend.executeTurn = async () => { throw Object.assign(Error('blocked'), { code: 'draft-present' }); };
+    await assert.rejects(backend.execute({ onEvent: e => events.push(e), onStatusLine() {} }), { code: 'draft-present' });
+    assert.equal(events.length, 1);
+    return events[0].payload;
+  }
+
+  const isolated = backendFor({});
+  const first = await isolated.probe({}, { forceRefresh: true });
+  assert.equal(first.version, 'built-in');
+  assert.equal(first.versionCheck, undefined);
+  assert.equal((await fail(isolated)).geminiVersion, undefined);
+  assert.equal(looks, 0);
+
+  const explicit = backendFor({ desktopVersion: async () => '2.0.0', runningVersion: async () => '1.2.3' });
+  const second = await explicit.probe({}, { forceRefresh: true });
+  assert.equal(second.pendingVersion, '2.0.0');
+  assert.equal(second.versionCheck.result, 'passed');
+  assert.equal((await fail(explicit)).geminiVersion, '1.2.3');
+  assert.equal(looks, 1);
+});
 
 function fixture(t, { version = '1.2.3', looks = [view()], file } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'version-'));

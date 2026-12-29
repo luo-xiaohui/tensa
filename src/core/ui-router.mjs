@@ -1,3 +1,4 @@
+import { MEMORY_SOURCE } from '../shared/memory-isolation.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -588,6 +589,10 @@ export class UiRpcRouter {
         const request = runParams(method, input);
         if (reviewed) {
           const pkg = await this.orchestrator.buildQuotaHandoffSummary({ runId: reviewed, mode: 'handoff' });
+          const db = this.orchestrator.db ?? this.orchestrator._db;
+          const source = await db.call('getSession', { sessionId: pkg.sessionId });
+          if (!source) throw Object.assign(new Error('Handoff session unavailable.'), { code: 'session-not-found' });
+          request[MEMORY_SOURCE] = source;
           if (!request.sessionId) request[HANDOFF_LINEAGE] = reviewed;
           if (!pkg.continuation?.canStartWritable) request.permission = 'read-only';
         }

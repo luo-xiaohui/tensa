@@ -1,14 +1,15 @@
 import { join } from 'node:path';
 import { probeProcessIdentity } from './process-liveness.mjs';
-import { verifyPaneSubmission } from './cua-ax-parsers.mjs';
+import { verifyPaneSubmission } from './ax-parsers.mjs';
 import { exactSidebarHit, recordForeignSidebarRows } from './submission-verifier.mjs';
-import { cancellationProof, drained, stopped, proofStore } from './cancellation-proof.mjs';
+import { cancellationProof, drained, stopped, proofStore, completeAppIdentity, matchesAppIdentity } from './cancellation-proof.mjs';
 import { findDispatch, neverStarted } from './dispatch-journal.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function absent(snapshot, key) {
-  return snapshot && snapshot.ok !== false && snapshot.complete === true && snapshot.sidebarBounded === false &&
+  return matchesAppIdentity(snapshot, key.appIdentity) && snapshot.ok === true &&
+    snapshot.complete === true && snapshot.sidebarBounded === false &&
     !snapshot.truncated && !snapshot.timedOut && !snapshot.ioError &&
     Array.isArray(snapshot.rows) && snapshot.rows.length > 0 &&
     snapshot.rows.every(row => row?.convId && row.convId !== key.convId &&
@@ -63,13 +64,18 @@ export async function desktopStop(driver, key, taskRoot = '') {
   let first;
   try { first = await stop(); } catch (error) { first = { code: error.code }; }
   if (['conversation-not-found', 'conversation-not-visible'].includes(first?.code) && driver.getSidebarEvidence) {
-    const a = await driver.getSidebarEvidence(args);
+    if (!completeAppIdentity(key.appIdentity)) return null;
+    const read = async () => {
+      try { return await driver.getSidebarEvidence(args); } catch { return null; }
+    };
+    const a = await read();
     if (!absent(a, key)) return null;
     const start = Date.now();
     await sleep(305);
-    const b = await driver.getSidebarEvidence(args);
+    const b = await read();
     const intervalMs = Date.now() - start;
-    return intervalMs >= 300 && absent(b, key) ? { kind: 'conversation-absent', complete: true, intervalMs } : null;
+    if (intervalMs < 300 || !absent(b, key) || !matchesAppIdentity(b, a)) return null;
+    return { kind: 'conversation-absent', complete: true, intervalMs };
   }
   const isClearedRollback = sample => sample?.ok === true && sample.stopped === true
     && sample.rolledBackToNewChat === true && sample.restoredPromptCleared === true;

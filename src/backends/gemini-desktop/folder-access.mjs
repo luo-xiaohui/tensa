@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -48,4 +48,27 @@ export function canViewInPlace(images, { cwd, folder }) {
     try { path = realpathSync.native(join(root, image.relPath)); } catch { return false; }
     return isInsideFolder(path, root) && (!folder || isInsideFolder(path, real(folder)));
   });
+}
+
+export function desktopRunSettings(settings, isolated) {
+  return isolated === true ? { ...settings, folderAccess: 'off', folderAccessReadOnly: false,
+    visionAutoConnect: false, relayFolders: [], tempImageView: false } : settings;
+}
+
+export function assertIsolatedWorkspace(cwd, home = homedir()) {
+  const blocked = () => Object.assign(new Error('Memory isolation requires a dedicated workspace outside client data directories.'),
+    { code: 'cwd-blocked-by-guardrail' });
+  try {
+    if (!isAbsolute(cwd)) throw blocked();
+    const key = p => resolve(p).normalize('NFD').toLowerCase();
+    const roots = [home, realpathSync.native(home)].map(key);
+    for (const path of new Set([resolve(cwd), realpathSync.native(cwd)])) {
+      const dir = key(path);
+      if (dir === '/' || dir === '/users' || roots.some(root => isInsideFolder(root, dir)) ||
+          /\/(?:\.claude|\.codex|\.gemini)(?:\/|$)/.test(dir)) throw blocked();
+      for (const name of ['.gemini', '.claude', '.codex']) {
+        if (lstatSync(join(path, name), { throwIfNoEntry: false })) throw blocked();
+      }
+    }
+  } catch { throw blocked(); }
 }

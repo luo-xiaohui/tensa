@@ -1,3 +1,4 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
@@ -7,10 +8,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
-import { GuardedCuaDriver, createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
-import { CuaGeminiDriver, parseSidebar, stripSidebarStatusSuffix } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
+import { parseSidebar } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { canonicalPayloadForHmac } from '../src/backends/gemini-desktop/mac-agent-client.mjs';
 import { createGeminiSelectedConversationReader, createGeminiThinkingReader, GeminiThinkingPoller, GeminiThinkingStream } from '../src/backends/gemini-desktop/thinking-stream.mjs';
 import { EventBus } from '../src/core/event-bus.mjs';
@@ -767,7 +767,7 @@ test('stepLimitPaused auto-continue failure does not consume quota or advance la
   assert.equal(new Set(texts.map(text => text.split(':T2')[0])).size, 1);
 });
 
-test('parseSidebar and stripSidebarStatusSuffix handle English and Chinese status suffixes with ASCII/CJK commas', () => {
+test('parseSidebar and handles English and Chinese status suffixes with ASCII/CJK commas', () => {
   const tree = [
     '- [10] AXButton (Task A, Needs attention) [id=sidebar.conversation.c1]',
     '- [11] AXButton (任务 B，需要注意) [id=sidebar.conversation.c2]',
@@ -794,137 +794,6 @@ test('parseSidebar and stripSidebarStatusSuffix handle English and Chinese statu
       ['c9', 'Task I', 'Ready']
     ]
   );
-  assert.equal(stripSidebarStatusSuffix('任务 B，需要注意'), '任务 B');
-  assert.equal(stripSidebarStatusSuffix('任务 C, 需要处理'), '任务 C');
-  assert.equal(stripSidebarStatusSuffix('任务 D，进行中'), '任务 D');
-  assert.equal(stripSidebarStatusSuffix('任务 E, 运行中'), '任务 E');
-  assert.equal(stripSidebarStatusSuffix('任务 F，就绪'), '任务 F');
-  assert.equal(stripSidebarStatusSuffix('任务 G, 已完成'), '任务 G');
-  assert.equal(stripSidebarStatusSuffix('Task A, Needs attention'), 'Task A');
-});
-
-test('CuaGeminiDriver refuses skipFocus fast path when wantTitle is empty and falls back to focusConversation', async () => {
-  let sidebarScans = 0;
-  let running = false;
-  let draft = false;
-  const app = {
-    async getState(opts = {}) {
-      if (opts.query === 'AXButton') {
-        sidebarScans += 1;
-        return { tree_markdown: '- [25] AXButton (Unique Task, Ready) [id=sidebar.conversation.c_target]' };
-      }
-      if (opts.query === 'Try again') return { tree_markdown: '' };
-      return {
-        tree_markdown: [
-          '- [1] AXWindow "Gemini — Unique Task"',
-          '- [2] AXTextArea (What’s next?)',
-          ...(running ? ['- [3] AXButton (Stop response) [id=stop_button]'] : []),
-          ...(draft ? ['- [4] AXButton (Send) [id=send_button]'] : [])
-        ].join('\n')
-      };
-    },
-    async click(index) {
-      if (index === 4) { running = true; draft = false; }
-      else if (index === 3) { running = false; }
-    },
-    async setValue() { draft = true; }
-  };
-  const clock = { time: 0 };
-  const driver = new CuaGeminiDriver({
-    readSelectedConversation: async () => ({
-      ok: true,
-      convId: 'c_target',
-      title: '',
-      windowTitle: '',
-      tagMatched: true,
-      timedOut: false
-    })
-  });
-  driver.cachedWindow = { pid: 1234, windowId: 20 };
-  driver.cursorDisabled = true;
-  driver.ensureIpPreflight = () => ({ ok: true });
-  driver.callCua = async (tool, { script }) => {
-    assert.equal(tool, 'run_script');
-    const value = await runInNewContext('(async () => {\n' + script + '\n})()', {
-      Date: { now: () => clock.time },
-      cua: {
-        getApp: async () => app,
-        sleep: async ms => { clock.time += ms; }
-      }
-    });
-    return { value };
-  };
-
-  // Because title and windowTitle are both empty, fast path MUST NOT skipFocus — it must fall back to focusConversation
-  const insp = await driver.inspectConversation({ convId: 'c_target', shortTag: 'tag1' });
-  assert.equal(insp.ok, true);
-  assert.ok(sidebarScans >= 1, 'inspectConversation must fall back to focusConversation when wantTitle is empty');
-
-  const beforeReplyScans = sidebarScans;
-  const rep = await driver.replyToConversation({ convId: 'c_target', text: 'hello', shortTag: 'tag1' });
-  assert.equal(rep.ok, true);
-  assert.equal(rep.submitted, true);
-  assert.ok(sidebarScans > beforeReplyScans, 'replyToConversation must fall back to focusConversation when wantTitle is empty');
-
-  const beforeStopScans = sidebarScans;
-  const stopped = await driver.stopConversation({ convId: 'c_target', shortTag: 'tag1' });
-  assert.equal(stopped.ok, true);
-  assert.equal(stopped.stopped, true);
-  assert.ok(sidebarScans > beforeStopScans, 'stopConversation must fall back to focusConversation when wantTitle is empty');
-});
-
-test('skipFocus fast path does not misclassify titles containing the word "selected" as sidebar selection drift', async () => {
-  let draft = false;
-  let sidebarScans = 0;
-  const app = {
-    async getState({ query }) {
-      if (query === 'AXButton') {
-        sidebarScans += 1;
-        return {
-          tree_markdown: [
-            '- [10] AXButton (Review selected files) [id=sidebar.conversation.c_sel_1]',
-            '- [11] AXButton (Review selected files) [id=sidebar.conversation.c_sel_2]'
-          ].join('\n')
-        };
-      }
-      return {
-        tree_markdown: [
-          '- [1] AXWindow "Gemini — Review selected files"',
-          '- [2] AXButton (Tab) [selected=true]',
-          '- [3] AXTextArea (What’s next?)',
-          ...(draft ? ['- [4] AXButton (Send) [id=send_button]'] : [])
-        ].join('\n')
-      };
-    },
-    async click(index) { if (index === 4) draft = false; },
-    async setValue() { draft = true; }
-  };
-  const clock = { time: 0 };
-  const driver = new CuaGeminiDriver({
-    readSelectedConversation: async () => ({
-      ok: true,
-      convId: 'c_sel_1',
-      title: 'Review selected files',
-      windowTitle: 'Gemini — Review selected files',
-      tagMatched: false,
-      timedOut: false
-    })
-  });
-  driver.cachedWindow = { pid: 1234, windowId: 20 };
-  driver.cursorDisabled = true;
-  driver.ensureIpPreflight = () => ({ ok: true });
-  driver.callCua = async (tool, { script }) => {
-    assert.equal(tool, 'run_script');
-    const value = await runInNewContext('(async () => {\n' + script + '\n})()', {
-      Date: { now: () => clock.time },
-      cua: { getApp: async () => app, sleep: async ms => { clock.time += ms; } }
-    });
-    return { value };
-  };
-  const rep = await driver.replyToConversation({ convId: 'c_sel_1', text: 'check again', shortTag: 'sel123' });
-  assert.equal(rep.ok, true);
-  assert.equal(rep.submitted, true);
-  assert.equal(sidebarScans, 0, 'duplicate-title fast path must succeed without false selection-drifted fallback');
 });
 
 for (const stepLimitPaused of [true,false]) {
@@ -947,18 +816,15 @@ for (const stepLimitPaused of [true,false]) {
 
 for (const stepLimitPaused of [true, false]) {
   test('delivery while an automatic '+(stepLimitPaused?'continuation':'nudge')+' is queued prevents a late send', async t => {
-    const gui = new CuaGeminiDriver();
+    const gui = new DesktopRuntime();
     const gate = Promise.withResolvers();
     const busy = gui.withGuiLock(() => gate.promise);
     let sent = 0;
-    gui._replyTaskTextUnlocked = gui._runOnConversationUnlocked = async () => {
-      sent++;
-      return { ok: true, submitted: true };
-    };
+    const native = queuedNative(gui, async () => { sent++; return {ok:true, submitted:true}; });
     const fixture = await backendFixture(t, null, { driver: {
       getSidebar: async () => [{convId:'fixture',status:'Ready'}],
       inspectConversation: async () => ({ok:true,parsed:{stepLimitPaused}}),
-      replyToConversation: args => gui.replyToConversation(args)
+      replyToConversation: args => native.replyToConversation(args)
     } });
     try {
       await fixture.advance(45_000);
@@ -994,7 +860,7 @@ test('a late step-limit snapshot cannot continue after the answer was delivered'
 
 test('valid delivery cancels a queued getSidebar immediately, cleans up abort listeners, and prevents late nudges', async t => {
   const { getEventListeners } = await import('node:events');
-  const cua = new CuaGeminiDriver();
+  const runtime = new DesktopRuntime();
   const holdLock = Promise.withResolvers();
   const sidebarSignals = [];
   const nudges = [];
@@ -1012,7 +878,7 @@ test('valid delivery cancels a queued getSidebar immediately, cleans up abort li
           if (sidebarCalls === 1) {
             return [{ convId: 'fixture', status: 'Ready' }];
           }
-          const pending = cua.withGuiLock(async () => {
+          const pending = runtime.withGuiLock(async () => {
             sidebarRanAfterQueue += 1;
             return [{ convId: 'fixture', status: 'Ready' }];
           }, signal);
@@ -1042,14 +908,14 @@ test('valid delivery cancels a queued getSidebar immediately, cleans up abort li
     }
 
     // Hold the GUI lock so the second getSidebar deterministically queues on _guiWaiters.
-    lockHolder = cua.withGuiLock(async () => {
+    lockHolder = runtime.withGuiLock(async () => {
       await holdLock.promise;
     });
 
     await fixture.advance(45_000);
     const queuedSignal = sidebarSignals[1];
     assert.equal(sidebarCalls, 2);
-    assert.equal(cua._guiWaiters.length, 1);
+    assert.equal(runtime._guiWaiters.length, 1);
     assert.equal(sidebarRanAfterQueue, 0);
     assert.ok(queuedSignal, 'queued getSidebar must receive an AbortSignal');
     assert.ok(getEventListeners(queuedSignal, 'abort').length >= 1, 'queued waiter should attach an abort listener');
@@ -1063,7 +929,7 @@ test('valid delivery cancels a queued getSidebar immediately, cleans up abort li
       { status: 'completed', finalText: 'final result' },
       'valid delivery must return immediately without waiting for the queued getSidebar lock'
     );
-    assert.equal(cua._guiWaiters.length, 0, 'queued getSidebar waiter must be removed on delivery');
+    assert.equal(runtime._guiWaiters.length, 0, 'queued getSidebar waiter must be removed on delivery');
     assert.equal(sidebarRanAfterQueue, 0);
     assert.equal(queuedSignal.aborted, true, 'queued getSidebar signal must be aborted on delivery');
     assert.equal(getEventListeners(queuedSignal, 'abort').length, 0, 'abort listener on queued getSidebar signal must be cleaned up');
@@ -1074,7 +940,7 @@ test('valid delivery cancels a queued getSidebar immediately, cleans up abort li
     // Release the queue and advance time well past another nudge window: no late inspect or nudge may fire.
     holdLock.resolve();
     await lockHolder;
-    assert.equal(cua._guiLocked, false);
+    assert.equal(runtime._guiLocked, false);
 
     await fixture.advance(120_000);
     fixture.abort();
@@ -1093,11 +959,11 @@ test('valid delivery cancels a queued getSidebar immediately, cleans up abort li
 
 for (const outcome of ['inline', 'conflict', 'abort']) {
   test('queued probe ignores partial and foreign receipts, then handles ' + outcome, async t => {
-    const gui = new CuaGeminiDriver();
+    const gui = new DesktopRuntime();
     const gate = Promise.withResolvers();
     const busy = gui.withGuiLock(() => gate.promise);
-    gui._execScriptUnlocked = async () => { throw Error('unexpected desktop access'); };
-    const f = await backendFixture(t, null, {driver:{ getSidebar: args => gui.getSidebar(args) }});
+    const native = queuedNative(gui, assert.fail);
+    const f = await backendFixture(t, null, {driver:{ getSidebar: args => native.getSidebar(args) }});
     const resultPath = join(f.outbox, 'RESULT.md');
     try {
       await f.advance(45_000);
@@ -1134,18 +1000,15 @@ for (const outcome of ['inline', 'conflict', 'abort']) {
 }
 
 test('recheck delivery on queue admission even before the filesystem notification', async t => {
-  const gui = new CuaGeminiDriver();
+  const gui = new DesktopRuntime();
   const gate = Promise.withResolvers();
   const busy = gui.withGuiLock(() => gate.promise);
   let sends = 0;
-  gui._replyTaskTextUnlocked = gui._runOnConversationUnlocked = async () => {
-    sends++;
-    return {ok:true,submitted:true};
-  };
+  const native = queuedNative(gui, async () => { sends++; return {ok:true,submitted:true}; });
   const f = await backendFixture(t, null, {driver:{
     getSidebar: async () => [{convId:'fixture',status:'Ready'}],
     inspectConversation: async () => ({ok:true,parsed:{stepLimitPaused:true}}),
-    replyToConversation: args => gui.replyToConversation(args)
+    replyToConversation: args => native.replyToConversation(args)
   }});
   await f.advance(45_000);
   assert.equal(gui._guiWaiters.length,1);
@@ -1159,13 +1022,13 @@ test('recheck delivery on queue admission even before the filesystem notificatio
 });
 
 test('delivery during an admitted inspection leaves its run signal and lock intact until it returns', async t => {
-  const gui = new CuaGeminiDriver();
+  const gui = new DesktopRuntime();
   const gate = Promise.withResolvers();
   let signals, active, sends = 0;
-  gui._runOnConversationUnlocked = ({signal}) => { active = signal; return gate.promise; };
+  const native = queuedNative(gui, (_, args, {signal}) => { active = signal; return gate.promise; });
   const f = await backendFixture(t, null, {driver:{
     getSidebar: async () => [{convId:'fixture',status:'Ready'}],
-    inspectConversation: args => { signals = args; return gui.inspectConversation(args); },
+    inspectConversation: args => { signals = args; return native.inspectConversation(args); },
     replyToConversation: async () => { sends++; return {ok:true,submitted:true}; }
   }});
   try {
@@ -1183,7 +1046,6 @@ test('delivery during an admitted inspection leaves its run signal and lock inta
   assert.equal(gui._guiLocked,false);
   assert.equal(sends,0);
 });
-
 
 for (const proof of ['DONE.json', 'unrelated.md']) {
   test('delivery proof emitted during run shutdown: ' + proof, async t => {
@@ -1222,24 +1084,14 @@ for (const variant of ['run', 'handoff', 'other bytes', 'missing']) {
   });
 }
 
-for (const kind of ['native','cua']) for (const stepLimitPaused of [true,false]) {
-  test('image verification on automatic '+kind+' '+(stepLimitPaused?'continue':'nudge'),async t=>{
+for (const stepLimitPaused of [true,false]) {
+  test('image verification on automatic native '+(stepLimitPaused?'continue':'nudge'),async t=>{
     const win={pid:123,windowId:234};
     let sends=0, attempts=0;
     const sent=()=>{ sends++; return {ok:true,submitted:true}; };
-    const gui=kind==='native'?createNativeDriver({
+    const gui=createNativeDriver({
       cachedWindow:win,withGuiLock:fn=>fn(),ensureIpPreflight:async()=>{}
-    },{runHelper:async cmd=>{assert.equal(cmd,'send');return sent();}})
-      :new GuardedCuaDriver({checkSessionState:async()=>({ok:true,ready:true})});
-    if (kind==='cua') {
-      gui.cachedWindow=win;
-      gui.ensureIpPreflight=gui.disableAgentCursor=async()=>{};
-      gui._locateReplyConversationUnlocked=async()=>({ok:true,title:"task",win});
-      t.mock.method(CuaGeminiDriver.prototype,'callCua',async(tool,args)=>{
-        if (tool==='list_windows') return {windows:[{pid:123,window_id:234,bounds:{width:900,height:700}}]};
-        return {value:args.script.includes('[GD:')?sent():{ok:true,title:'task',prepared:true}};
-      });
-    }
+    },{runHelper:async cmd=>{assert.equal(cmd,'send');return sent();}});
     const f=await backendFixture(t,null,{image:true,driver:{
       getSidebar:async()=>[{convId:'fixture',status:'Ready'}],
       inspectConversation:async()=>({ok:true,parsed:{stepLimitPaused}}),
@@ -1254,4 +1106,10 @@ for (const kind of ['native','cua']) for (const stepLimitPaused of [true,false])
     assert.equal(attempts,1);
     assert.equal((await f.result).errorCode,'image-temp-tampered');
   });
+}
+
+function queuedNative(runtime, runHelper) {
+  runtime.cachedWindow = {pid:12,windowId:2};
+  runtime.ensureIpPreflight = async () => {};
+  return createNativeDriver(runtime, {runHelper});
 }

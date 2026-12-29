@@ -21,13 +21,14 @@ test('P0-4: resolveClaudeHandshakeTimeoutMs scales under high load and clamps to
   assert.equal(resolveClaudeHandshakeTimeoutMs({ load1: 40, cpus: 8 }), 90_000);
 });
 
-test('P0-4: Claude handshake-timeout retries once safely before prompt write and rotates new session ID', async t => {
+async function runClaude(t, startFingerprint = {}, retry = false) {
   const root = makeTempDir(t);
   const cwd = join(root, 'repo');
   mkdirSync(cwd, { recursive: true });
   const counterFile = join(root, 'attempts.txt');
   const seenSessionIdsFile = join(root, 'session-ids.txt');
   const fakeBin = join(root, 'fake-claude.mjs');
+  const capture = join(root, 'launch.json');
 
   writeFileSync(fakeBin, `#!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
@@ -38,13 +39,14 @@ if (args.includes('--version')) {
   console.log('2.1.337 (Claude Code)');
   process.exit(0);
 }
+writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ args, memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY }));
 const count = existsSync(${JSON.stringify(counterFile)}) ? Number(readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0;
 writeFileSync(${JSON.stringify(counterFile)}, String(count + 1));
 const sidIdx = args.indexOf('--session-id');
 const sid = sidIdx >= 0 ? args[sidIdx + 1] : '';
 appendFileSync(${JSON.stringify(seenSessionIdsFile)}, sid + '\\n');
 
-if (count === 0) {
+if (${retry} && count === 0) {
   // First attempt stalls before firing SessionStart hook
   setInterval(() => {}, 1000);
 } else {
@@ -83,7 +85,7 @@ if (count === 0) {
     model: 'claude-opus-5-5',
     permission: 'read-only',
     backendSessionId: '00000000-0000-4000-8000-000000000001',
-    startFingerprint: {},
+    startFingerprint,
     settings: createDefaultSettings(),
     signal: new AbortController().signal,
     modelWindows: { resolve: () => ({}) },
@@ -97,6 +99,21 @@ if (count === 0) {
 
   assert.equal(res.status, 'completed');
   assert.match(res.finalText, /^retry-ok:/);
+  return { counterFile, seenSessionIdsFile, reportedIds, statuses, ...JSON.parse(readFileSync(capture, 'utf8')) };
+}
+
+test('Claude memory isolation is opt-in and keeps a single user settings source', async t => {
+  for (const memoryIsolated of [false, true]) {
+    const { args, memory } = await runClaude(t, { memoryIsolated });
+    assert.equal(args.filter(arg => arg === '--setting-sources').length, 1);
+    assert.equal(args[args.indexOf('--setting-sources') + 1], 'user');
+    assert.equal(memory, memoryIsolated ? '1' : undefined);
+  }
+});
+
+test('P0-4: Claude handshake-timeout retries once safely before prompt write and rotates new session ID', async t => {
+  const { counterFile, seenSessionIdsFile, reportedIds, statuses, memory } = await runClaude(t, {}, true);
+  assert.equal(memory, undefined);
   assert.equal(Number(readFileSync(counterFile, 'utf8')), 2);
   const seen = readFileSync(seenSessionIdsFile, 'utf8').trim().split('\n');
   assert.equal(seen.length, 2);

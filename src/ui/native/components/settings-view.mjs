@@ -99,12 +99,6 @@ export function buildSaveFeedbackMessage({ saveResult = null, probes = null, dae
 export const BACKEND_KEYS = ['claude', 'codex', 'agy', 'gemini-desktop'];
 export const GEMINI_VISION_FOLDERS_MAX = 12;
 export const GEMINI_RELAY_FOLDERS_MAX = 2;
-export const GEMINI_DESKTOP_DRIVER_OPTIONS = Object.freeze([
-  { value: 'auto', label: '自动（原生优先，可选屏幕辅助模式）' },
-  { value: 'cua', label: '屏幕辅助模式' },
-  { value: 'native', label: '原生驱动' }
-]);
-const GEMINI_DESKTOP_DRIVER_SET = new Set(GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => option.value));
 export const GEMINI_HOST_MODE_OPTIONS = Object.freeze([
   { value: 'auto', label: '自动（保留已有连接，新安装使用内置工具）' },
   { value: 'builtin', label: '使用内置工具' },
@@ -160,7 +154,7 @@ const DEFAULT_PLATFORM_POLICY = Object.freeze({
     permissionCeiling: 'full-access',
     maxConcurrent: 2,
     autoLaunch: true,
-    desktopDriver: 'auto',
+    desktopDriver: 'native',
     hostMode: 'auto',
     hostPort: 0,
     hostConnectorId: DEFAULT_GEMINI_HOST_CONNECTOR_ID,
@@ -186,9 +180,8 @@ export function normalizeLaunchGuards(raw, { trim = true } = {}) {
   };
 }
 
-export function normalizeGeminiDesktopDriver(raw) {
-  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  return GEMINI_DESKTOP_DRIVER_SET.has(value) ? value : 'auto';
+export function normalizeGeminiDesktopDriver(_raw) {
+  return 'native';
 }
 
 export function normalizeGeminiHostMode(raw) {
@@ -210,14 +203,6 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
   const driver = normalizeGeminiDesktopDriver(policy?.desktopDriver);
   const autoImages = policy?.autoImages !== false;
   const structuredDelivery = policy?.structuredDelivery !== false;
-  const activeRaw = typeof probe?.activeDriver === 'string'
-    ? probe.activeDriver
-    : typeof probe?.driver === 'string'
-      ? probe.driver
-      : typeof probe?.effectiveDriver === 'string'
-        ? probe.effectiveDriver
-        : '';
-  const activeDriver = activeRaw.trim().toLowerCase();
 
   let statusLabel = '待探测';
   let statusTone = 'muted';
@@ -242,9 +227,7 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
 
   const driverInfo = describeGeminiDriver(driver, probe);
   const driverLabel = driverInfo.long;
-  const driverTone = driverInfo.tone === 'warn'
-    ? (driver === 'cua' && (probe?.available === false || probe?.checks?.cuaCompat?.ok === false) ? 'err' : 'warn')
-    : (driverInfo.tone === 'neutral' ? 'muted' : 'ok');
+  const driverTone = driverInfo.tone === 'warn' ? 'warn' : (driverInfo.tone === 'neutral' ? 'muted' : 'ok');
 
   const chips = [
     { key: 'status', testId: 'agysub-gemini-diag-status', label: statusLabel, tone: statusTone },
@@ -301,30 +284,9 @@ export function buildGeminiDiagnostics({ policy, probe, probing = false, probeEr
        ...(metrics.inlineResult ? ['单次文件交付'] : []),
        ...(metrics.pickupMs == null ? [] : ['回收 ' + Math.round(metrics.pickupMs) + ' 毫秒'])].join(' · ')
     : '';
-  const cuaCompat = probe?.checks?.cuaCompat;
-  const nativeFallbackReady = !probe?.available
-    && cuaCompat?.ok === false
-    && probe?.checks?.nativeBinary?.ok === true
-    && probe?.checks?.accessibility?.axTrusted === true
-    && driver !== 'native';
-  const fallbackGuide = '可将桌面驱动切至原生驱动以继续运行';
-  let detail = probeError
+  const detail = probeError
     ? String(probeError)
     : (!probe?.available && probe?.error ? String(probe.error) : summary);
-  if (!probeError && nativeFallbackReady) {
-    detail = detail ? `${detail}；${fallbackGuide}` : fallbackGuide;
-  } else if (!probeError && probe?.available && !detail && cuaCompat) {
-    const notices = [];
-    if (cuaCompat.versionMismatch) {
-      notices.push('cua-driver CLI 与守护进程版本不一致，建议重启守护进程');
-    }
-    if (Array.isArray(cuaCompat.deprecatedTools) && cuaCompat.deprecatedTools.length > 0) {
-      notices.push(`检测到已弃用的屏幕辅助工具：${cuaCompat.deprecatedTools.join(', ')}`);
-    }
-    if (notices.length > 0) detail = notices.join('；');
-  } else if (!probeError && probe?.available && !detail && probe?.checks?.cuaOptional && probe.checks.cuaOptional.active !== true) {
-    detail = '原生驱动已完整就绪（极长历史会话定位可用屏幕辅助模式）';
-  }
 
   const versionLine = [versionCheckText(probe?.versionCheck),
     probe?.pendingVersion && `${probe.pendingVersion} 已下载，重启 Gemini 后生效。`].filter(Boolean).join('');
@@ -1711,19 +1673,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       )
                     : !probeError && info?.version
                     ? (() => {
-                      const baseVer = /^\d/.test(String(info.version)) ? `v${info.version}` : String(info.version);
-                      const geminiDriverCfg = bk === 'gemini-desktop'
-                        ? normalizeGeminiDesktopDriver(liveSettings?.platforms?.['gemini-desktop']?.desktopDriver)
-                        : '';
-                      const cuaActive = bk === 'gemini-desktop' && (
-                        info?.checks?.cuaOptional?.active === true
-                        || geminiDriverCfg === 'cua'
-                        || info?.activeDriver === 'cua'
-                        || info?.driver === 'cua'
-                      );
-                      const cuaVerRaw = cuaActive ? (info?.checks?.cuaCompat?.version || info?.checks?.cuaOptional?.version || '') : '';
-                      const cuaVer = cuaVerRaw ? (/^v/i.test(String(cuaVerRaw)) ? String(cuaVerRaw) : `v${cuaVerRaw}`) : '';
-                      const verText = cuaVer ? `${baseVer} · cua ${cuaVer}` : baseVer;
+                      const verText = /^\d/.test(String(info.version)) ? `v${info.version}` : String(info.version);
                       return h('span', { className: 'asub-health-ver', title: `版本 ${verText}` }, verText);
                     })()
                     : h('span', { className: 'asub-health-err' }, agyUnavailableHint || probeError || info?.error || (probing || missing ? '等待探测结果' : '暂无版本信息')),
@@ -2559,19 +2509,6 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                         ensurePlatformPolicy(d, 'gemini-desktop').structuredDelivery = Boolean(val);
                       })
                     })
-                  }),
-                  h(Row, {
-                    label: '操作 Gemini 的方式',
-                    description: '自动模式优先使用原生驱动，需要定位很长的旧会话时可用屏幕辅助模式。',
-                    rightElement: h('select', {
-                      className: 'asub-field',
-                      'aria-label': 'Gemini Desktop 桌面驱动',
-                      'data-testid': 'agysub-gemini-desktop-driver',
-                      value: p.desktopDriver,
-                      onChange: e => patchDraft(d => {
-                        ensurePlatformPolicy(d, 'gemini-desktop').desktopDriver = normalizeGeminiDesktopDriver(e.target.value);
-                      })
-                    }, ...GEMINI_DESKTOP_DRIVER_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)))
                   }),
                   geminiDiag && h('div', {
                     className: 'asub-daemon-strip asub-gemini-diag-strip',

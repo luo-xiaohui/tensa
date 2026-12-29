@@ -2,23 +2,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createNativeDriver, execHelper, spawnObserver, isFallbackSafe } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createNativeDriver, execHelper, spawnObserver, isZeroMutationFailure } from '../src/backends/gemini-desktop/native-driver.mjs';
 
 const SIDEBAR = '- [0] AXButton (Old task) [id=sidebar.conversation.old selected]\n- [1] AXTextArea (Assign a task)';
 const AFTER = '- [0] AXButton (New [GD:t1], In progress) [id=sidebar.conversation.new1]\n- [1] AXButton (Old task) [id=sidebar.conversation.old]';
 const snap = (md, extra = {}) => ({ ok: true, md, selectedConvId: (/id=sidebar\.conversation\.(\S+) selected/.exec(md) || [])[1] || '', hasStop: false, draftLength: 0, attachments: 0, ...extra });
 
-function fakeFallback(withGuiLock) {
+function fakeRuntime(withGuiLock) {
   const calls = [];
   const fb = {
     autoLaunch: true, cachedWindow: { pid: 42, windowId: 7 }, calls, lockSignals: [],
     async withGuiLock(fn, signal) { fb.lockSignals.push(signal); return withGuiLock ? withGuiLock(fn, signal) : fn(); },
     async ensureIpPreflight() { return { ok: true }; },
     async findMainWindow() { return { pid: 42, windowId: 7 }; },
-    async dispatchNewTask() { calls.push('fb.dispatchNewTask'); return { ok: true, backend: 'cua' }; },
-    async replyToConversation() { calls.push('fb.replyToConversation'); return { ok: true, backend: 'cua' }; },
-    async inspectConversation() { calls.push('fb.inspectConversation'); return { ok: true, backend: 'cua' }; },
-    async stopConversation() { calls.push('fb.stopConversation'); return { ok: true, backend: 'cua' }; },
+    async dispatchNewTask() { calls.push('fb.dispatchNewTask'); return { ok: true, backend: 'unexpected' }; },
+    async replyToConversation() { calls.push('fb.replyToConversation'); return { ok: true, backend: 'unexpected' }; },
+    async inspectConversation() { calls.push('fb.inspectConversation'); return { ok: true, backend: 'unexpected' }; },
+    async stopConversation() { calls.push('fb.stopConversation'); return { ok: true, backend: 'unexpected' }; },
     async getSidebar() { calls.push('fb.getSidebar'); return []; }
   };
   return fb;
@@ -38,7 +38,7 @@ const opts = (h, extra = {}) => ({ runHelper: h.runHelper, identityTimeoutMs: 50
 const OK_SEND = { ok: true, submitted: true, sendState: 'confirmed', started: true };
 
 test('AbortSignal is forwarded as withGuiLock second argument for every locked op', async () => {
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const h = helper({ snapshot: snap(SIDEBAR), send: OK_SEND, stop: { ok: true, stopped: true } });
   const d = createNativeDriver(fb, opts(h));
   const signal = new AbortController().signal;
@@ -50,11 +50,11 @@ test('AbortSignal is forwarded as withGuiLock second argument for every locked o
   assert.ok(fb.lockSignals.every(s => s === signal));
 });
 
-test('lock aborts while helper send is in flight -> send-unknown, never retried, no cua', async () => {
+test('lock aborts while helper send is in flight -> send-unknown, never retried, no delegation', async () => {
   for (const op of ['dispatchNewTask', 'replyToConversation']) {
     const ac = new AbortController();
     // Lock implementation that rejects on abort even though fn is still running (deadlock recovery / cancel).
-    const fb = fakeFallback((fn, signal) => new Promise((res, rej) => {
+    const fb = fakeRuntime((fn, signal) => new Promise((res, rej) => {
       signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
       fn().then(res, rej);
     }));
@@ -70,7 +70,7 @@ test('lock aborts while helper send is in flight -> send-unknown, never retried,
 });
 
 test('lock failure after confirmed send still reports the submission', async () => {
-  const fb = fakeFallback(async fn => { await fn(); throw new Error('lock release failed'); });
+  const fb = fakeRuntime(async fn => { await fn(); throw new Error('lock release failed'); });
   const h = helper({ snapshot: [snap(SIDEBAR), snap(AFTER)], send: OK_SEND });
   const res = await createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x', shortTag: 't1' });
   assert.equal(res.submitted, true);
@@ -80,20 +80,20 @@ test('lock failure after confirmed send still reports the submission', async () 
 
 test('post-send identity faults (sleep throws, snapshots fail, abort) never turn into an error', async () => {
   let h = helper({ snapshot: [snap(SIDEBAR), new Error('ax hung')], send: OK_SEND });
-  let res = await createNativeDriver(fakeFallback(), opts(h, { sleep: async () => { throw new Error('timer'); } })).dispatchNewTask({ text: 'x' });
+  let res = await createNativeDriver(fakeRuntime(), opts(h, { sleep: async () => { throw new Error('timer'); } })).dispatchNewTask({ text: 'x' });
   assert.equal(res.submitted, true);
   assert.equal(res.identityPending, true);
   // Caller cancels right after Send: take at most one bounded post-abort snapshot (never keep polling), keep the confirmed result.
   const ac = new AbortController();
   h = helper({ snapshot: [snap(SIDEBAR), snap(SIDEBAR)], send: () => { ac.abort(); return OK_SEND; } });
-  res = await createNativeDriver(fakeFallback(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', signal: ac.signal });
+  res = await createNativeDriver(fakeRuntime(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', signal: ac.signal });
   assert.equal(res.submitted, true);
   assert.equal(res.identityPending, true);
   assert.equal(h.log.filter(c => c === 'snapshot').length, 2);
   // If that single post-abort snapshot sees the new row with our exact tag, convId binds so cancellation can target it.
   const ac2 = new AbortController();
   h = helper({ snapshot: [snap(SIDEBAR), snap(AFTER)], send: () => { ac2.abort(); return OK_SEND; } });
-  res = await createNativeDriver(fakeFallback(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', shortTag: 't1', signal: ac2.signal });
+  res = await createNativeDriver(fakeRuntime(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', shortTag: 't1', signal: ac2.signal });
   assert.equal(res.submitted, true);
   assert.equal(res.identityPending, false);
   assert.equal(res.convId, 'new1');
@@ -102,7 +102,7 @@ test('post-send identity faults (sleep throws, snapshots fail, abort) never turn
   const ac3 = new AbortController();
   const UNRELATED = '- [0] AXButton (Unrelated chat) [id=sidebar.conversation.unrelated]\n- [1] AXButton (Old task) [id=sidebar.conversation.old]\n';
   h = helper({ snapshot: [snap(SIDEBAR), snap(UNRELATED)], send: () => { ac3.abort(); return OK_SEND; } });
-  res = await createNativeDriver(fakeFallback(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', shortTag: 't1', signal: ac3.signal });
+  res = await createNativeDriver(fakeRuntime(), opts(h, { identityTimeoutMs: 5000 })).dispatchNewTask({ text: 'x', shortTag: 't1', signal: ac3.signal });
   assert.equal(res.submitted, true);
   assert.equal(res.identityPending, true);
   assert.equal(res.convId, '');
@@ -110,16 +110,16 @@ test('post-send identity faults (sleep throws, snapshots fail, abort) never turn
 });
 
 test('clean helper refusal + later lock error is not misreported as send-unknown', async () => {
-  const fb = fakeFallback(async fn => { await fn(); throw new Error('lock broke'); });
+  const fb = fakeRuntime(async fn => { await fn(); throw new Error('lock broke'); });
   const h = helper({ snapshot: snap(SIDEBAR), send: { ok: false, phase: 'before-send', code: 'draft-present' } });
   await assert.rejects(createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x' }),
     e => e.message === 'lock broke' && !e.submissionUnconfirmed);
 });
 
-test('aborted caller is not silently handed to the cua fallback', async () => {
+test('aborted caller receives ABORT_ERR on a concurrent zero-mutation refusal', async () => {
   const ac = new AbortController();
   const h = helper({ send: () => { ac.abort(); return { ok: false, phase: 'before-send', code: 'ax-not-trusted', uiMutated: false, fallbackSafe: true }; } });
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   await assert.rejects(createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x', signal: ac.signal }), { code: 'ABORT_ERR' });
   assert.deepEqual(fb.calls, []);
 });
@@ -159,7 +159,7 @@ test('observer spawn failure surfaces as error instead of crashing', async () =>
 });
 
 test('observeConversation surfaces helper refusal and clears stale window', async () => {
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const d = createNativeDriver(fb, {
     runHelper: async () => ({ ok: true }),
     spawnObserver: async function* () { yield { ok: false, code: 'gemini-window-not-found', phase: 'before-send' }; }
@@ -173,7 +173,7 @@ test('round 1: cancel concurrent with a successful snapshot/discover never start
   {
     const ac = new AbortController();
     const h = helper({ snapshot: () => { ac.abort(); return snap(SIDEBAR); }, send: OK_SEND });
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     await assert.rejects(createNativeDriver(fb, opts(h)).dispatchNewTask({ convId: 'old', text: 'x', signal: ac.signal }), { code: 'ABORT_ERR' });
     assert.deepEqual(h.log, ['snapshot']);
     assert.deepEqual(fb.calls, []);
@@ -185,7 +185,7 @@ test('round 1: cancel concurrent with a successful snapshot/discover never start
       discover: () => { ac.abort(); return { ok: true, candidates: [{ pid: 1, windowId: 2, width: 800, height: 600, hasComposer: true }] }; },
       send: OK_SEND
     });
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     fb.cachedWindow = null;
     await assert.rejects(createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x', signal: ac.signal }), { code: 'ABORT_ERR' });
     assert.deepEqual(h.log, ['discover']);
@@ -193,11 +193,11 @@ test('round 1: cancel concurrent with a successful snapshot/discover never start
   }
 });
 
-test('round 1: unexpected connected folder blocks native text submit (no send, no cua)', async () => {
+test('round 1: unexpected connected folder blocks native text submit (no send, no delegation)', async () => {
   const folderMd = SIDEBAR + '\n- [2] AXButton (Remove) [help="Remove this selection"]\n- [3] AXButton (photos)';
   for (const s of [snap(folderMd), snap(SIDEBAR, { folders: 1 })]) {
     const h = helper({ snapshot: s, send: OK_SEND });
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     const run = createNativeDriver(fb, opts(h)).dispatchNewTask({ convId: 'old', text: 'x' });
     const res = await run.catch(e => e);
     assert.equal(res.code, 'folder-present', 'dispatchNewTask');
@@ -206,13 +206,13 @@ test('round 1: unexpected connected folder blocks native text submit (no send, n
   }
   // replyToConversation delegates atomic folder guard to Swift send(mode: reply)
   const h = helper({ send: { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'folder-present' } });
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const res = await createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x' });
   assert.equal(res.code, 'folder-present', 'replyToConversation');
   assert.deepEqual(fb.calls, []);
 });
 
-test('round 1: inconsistent helper receipts are never retried or handed to cua', async () => {
+test('round 1: inconsistent helper receipts are never retried or handed to another driver', async () => {
   const before = { ok: false, phase: 'before-send', code: 'x', uiMutated: false, fallbackSafe: true };
   const unknown = [
     { ...before, submitted: true }, { ...before, sendState: 'unknown' }, { ...before, submissionUnconfirmed: true },
@@ -221,34 +221,34 @@ test('round 1: inconsistent helper receipts are never retried or handed to cua',
   ];
   for (const r of unknown) {
     const h = helper({ snapshot: snap(SIDEBAR), send: () => r });
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     await assert.rejects(createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x' }),
       e => e.code === 'send-unknown' && e.submissionUnconfirmed === true, JSON.stringify(r));
     assert.equal(h.log.filter(c => c === 'send').length, 1);
     assert.deepEqual(fb.calls, []);
   }
-  // Text written but not pressed: an error for the caller, never cua (which would see our text as a draft).
+  // Text written but not pressed: an error for the caller, never another driver (which would see our text as a draft).
   const h = helper({ snapshot: snap(SIDEBAR), send: { ...before, code: 'send-not-ready', textWritten: true } });
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const res = await createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x' });
   assert.equal(res.code, 'send-not-ready');
   assert.equal(res.fallbackSafe, false);
   assert.deepEqual(fb.calls, []);
-  assert.equal(isFallbackSafe(before), true);
-  assert.equal(isFallbackSafe({ ...before, clickedStop: true }), false);
+  assert.equal(isZeroMutationFailure(before), true);
+  assert.equal(isZeroMutationFailure({ ...before, clickedStop: true }), false);
 });
 
-test('round 1: stop receipt claiming fallbackSafe after clicking is not re-run via cua', async () => {
+test('round 1: stop receipt claiming fallbackSafe after clicking is not re-run via another driver', async () => {
   const h = helper({ stop: { ok: false, phase: 'before-send', fallbackSafe: true, clickedStop: true, code: 'x' } });
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const res = await createNativeDriver(fb, opts(h)).stopConversation({ convId: 'old' });
   assert.equal(res.clickedStop, true);
   assert.deepEqual(fb.calls, []);
 });
 
-test('stop re-checks cancellation after resolveWindow (no helper, no cua)', async () => {
+test('stop re-checks cancellation after resolveWindow (no helper, no delegation)', async () => {
   const ac = new AbortController();
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   fb.cachedWindow = null;
   const h = helper({
     discover: () => {
@@ -264,10 +264,10 @@ test('stop re-checks cancellation after resolveWindow (no helper, no cua)', asyn
   assert.deepEqual(fb.calls, []);
 });
 
-test('requireVisionFolder without visionFolder -> vision-unconfirmed, never sent (native or cua)', async () => {
+test('requireVisionFolder without visionFolder -> vision-unconfirmed, never sent (native or another driver)', async () => {
   for (const extra of [{}, { images: ['/a.png'] }, { visionFolder: '' }]) {
     const h = helper({ snapshot: snap(SIDEBAR), send: OK_SEND });
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     const d = createNativeDriver(fb, opts(h));
     await assert.rejects(d.dispatchNewTask({ text: 'x', requireVisionFolder: true, ...extra }), { code: 'vision-unconfirmed' });
     const r = await d.replyToConversation({ convId: 'old', text: 'x', requireVisionFolder: true, ...extra });
@@ -276,27 +276,29 @@ test('requireVisionFolder without visionFolder -> vision-unconfirmed, never sent
     assert.deepEqual(h.log, []);
     assert.deepEqual(fb.calls, []);
   }
-  // B2c: with a folder the request runs native-first via prepare -> send(skipPrep), falling back only on zero-mutation pre-UI refusal.
-  const fb = fakeFallback();
+  // B2c: with a folder the request runs native-first via prepare -> send(skipPrep), stopping at the first refusal.
+  const fb = fakeRuntime();
   const h = helper({
     prepare: { ok: false, phase: 'before-send', code: 'ax-not-trusted', uiMutated: false, fallbackSafe: true }
   });
-  await createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x', requireVisionFolder: true, visionFolder: '/tmp/v' });
-  assert.deepEqual(fb.calls, ['fb.dispatchNewTask']);
+  await assert.rejects(createNativeDriver(fb, opts(h)).dispatchNewTask({
+    text: 'x', requireVisionFolder: true, visionFolder: '/tmp/v'
+  }), {code:'ax-not-trusted', uiMutated:false});
+  assert.deepEqual(fb.calls, []);
   assert.deepEqual(h.log, ['prepare']);
 });
 
-test('helper task-mode / model / title refusals fall back to cua; protection refusals do not', async () => {
+test('model, title and protection refusals never dispatch through runtime', async () => {
   for (const code of ['new-chat-failed', 'task-mode-missing', 'no-textarea', 'model-mismatch', 'model-selector-missing', 'not-new-task', 'title-changed']) {
     const h = helper({ snapshot: snap(SIDEBAR), send: { ok: false, phase: 'before-send', code, uiMutated: false, fallbackSafe: true } });
-    const fb = fakeFallback();
-    const res = await createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x', modelLabel: 'Neon High' });
-    assert.equal(res.backend, 'cua', code);
+    const fb = fakeRuntime();
+    await assert.rejects(createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x', modelLabel: 'Neon High' }), {code});
+    assert.deepEqual(fb.calls, []);
     assert.equal(h.log.filter(c => c === 'send').length, 1);
   }
   for (const code of ['draft-present', 'folder-present', 'attachment-present', 'composer-unverified']) {
     const h = helper({ snapshot: snap(SIDEBAR), send: { ok: false, phase: 'before-send', code, uiMutated: false, fallbackSafe: true } });
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     await assert.rejects(createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x' }), { code });
     assert.deepEqual(fb.calls, []);
   }

@@ -155,6 +155,9 @@ test('quiet mode suppresses old authorization prompts in the current turn', () =
   assert.match(textOf(expand(render())), /不占用剪贴板/);
   payload.visionMode = 'paste';
   assert.match(textOf(expand(render())), /粘贴/);
+  payload.folderAccess = { reason: 'unchecked', suggest: ['/a'] };
+  assert.ok(!findByTestId(expand(render()), 'agysub-folder-authorize'));
+  payload.folderAccess = { reason: 'not-authorized', suggest: ['/a'] };
   store.state.settings.platforms['gemini-desktop'].folderAccess = 'off';
   assert.ok(!findByTestId(expand(render()), 'agysub-folder-authorize'));
 });

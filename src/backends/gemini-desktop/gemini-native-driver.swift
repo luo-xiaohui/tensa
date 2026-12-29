@@ -16,15 +16,15 @@
 //   observe  {pid, parentPid, windowId, intervalMs, durationMs, maxElements, debounceMs, maxWaitMs}
 //            One JSON line on stdin, then keep stdin open for the lifetime of the NDJSON stream.
 //
-// Safety contract (mirrors CuaGeminiDriver):
+// Safety contract (enforced by the native macOS Accessibility driver):
 //   * Only write into a verified empty composer. After any attempted mutation, never allow
 //     fallback, even when AX reports a timeout. Never clear a possibly user-edited draft.
 //   * Once AXPress on Send is attempted, any non-confirmed outcome is sendState "unknown"; the
 //     helper never presses Send twice and never re-types the prompt.
 //   * Approval controls are only reported, never pressed.
 //
-// The tree is rendered in the same "- [i] AXRole (label) [id=... selected disabled]" line format the
-// cua-driver produces, so Node reuses parseSidebar / parseConversationState / countAttachmentMarkers.
+// The tree is rendered in the "- [i] AXRole (label) [id=... selected disabled]" line format expected by
+// Node's ax-parsers.mjs (parseSidebar / parseConversationState / countAttachmentMarkers).
 
 import ApplicationServices
 import Cocoa
@@ -65,7 +65,7 @@ func renderLine(_ index: Int, _ n: NodeInfo) -> String {
     if !n.ident.isEmpty { attrs.append("id=\(n.ident)") }
     if n.selected { attrs.append("selected") }
     if !n.enabled { attrs.append("disabled") }
-    // Same help="..." attribute the cua tree carries, so Node's folderControls() sees folder chips.
+    // Emit help="..." so Node's ax-parsers.mjs folderControls() sees folder chips.
     if !n.help.isEmpty && n.role == "AXButton" && !n.ident.hasPrefix("sidebar.") {
         attrs.append("help=\"" + oneLine(n.help, limit: 120).replacingOccurrences(of: "\"", with: "'") + "\"")
     }
@@ -425,6 +425,11 @@ func pickFolder(in menuNodes: [NodeInfo], candidates: [String]) -> (match: Folde
     }
     return unavailable
 }
+func folderFallbackCode(_ match: FolderMenuMatch) -> String {
+    if case .disabled = match { return "folder-unavailable" }
+    return "folder-not-authorized"
+}
+
 func folderMenuRowCount(_ menuNodes: [NodeInfo]) -> Int {
     menuNodes.filter { $0.role == "AXMenuItem" && normalizedFolderPath($0.value).hasPrefix("/") }.count
 }
@@ -441,7 +446,7 @@ func treeComplete(timedOut: Bool, truncated: Bool, ioError: Bool = false) -> Boo
     !timedOut && !truncated && !ioError
 }
 
-// New-task (Gemini "Task" mode) identity. Mirrors cua-driver NEW_TASK_PREP: window title "New chat",
+// New-task (Gemini "Task" mode) identity (matched by Node's ax-parsers.mjs): window title "New chat",
 // then the Task mode button (id=chat-input-mode-assign) turns the "Ask Gemini" chat composer into
 // "Assign a task". We never type into a plain chat composer in "new" mode.
 let newChatTitles: Set<String> = ["new chat", "新建对话", "新对话"]
@@ -1835,6 +1840,7 @@ func scanTree<E>(
             do {
                 (node, children) = try readNode(frame.el, deadline)
             } catch ReadFailure.staleElement where (frame.inSidebar || frame.history || frame.inScrollArea) && visited > 1 {
+                if frame.inSidebar { tree.sidebarBounded = true }
                 continue
             }
             node.inSidebar = frame.inSidebar || node.ident.hasPrefix("sidebar.") || node.role == "AXOutline"
@@ -1940,6 +1946,7 @@ func scanTree<E>(
                 do {
                     (node, children) = try readNode(frame.el, hDeadline)
                 } catch ReadFailure.staleElement where visited > 1 {
+                    if frame.inSidebar { tree.sidebarBounded = true }
                     continue
                 } catch ReadFailure.expired {
                     if now() >= deadline {
@@ -2349,7 +2356,7 @@ struct DriverWindow {
         self.pid = pid
         windowId = wid
         startUs = processStartUs(pid)
-        root = try findWindow(pid: pid, windowId: wid, expectedStartUs: parseExpectedStartUs(args), exact: ctx.media, deadline: ctx.deadline)
+        root = try findWindow(pid: pid, windowId: wid, expectedStartUs: parseExpectedStartUs(args), exact: ctx.media || args["exactStartUs"] as? Bool == true, deadline: ctx.deadline)
         maxElements = clampedMaxElements(args["maxElements"] as? Int ?? defaultMaxElements)
         deadline = ctx.deadline
     }
@@ -2478,15 +2485,31 @@ func scrollValue(current: Double, rowMid: Double, viewMid: Double, contentHeight
     return min(1, max(0, current + (rowMid - viewMid) / range))
 }
 
+// Once the user takes over, even the deferred restoration must leave the scrollbar alone.
+final class SidebarScrollGuard {
+    private let active: () -> Bool
+    private(set) var interrupted = false
+
+    init(active: @escaping () -> Bool) { self.active = active }
+
+    func permitsWrite() -> Bool {
+        if active() { interrupted = true }
+        return !interrupted
+    }
+
+    func write(_ action: () -> Bool) -> Bool { permitsWrite() && action() }
+}
+
 /// The sidebar only builds the rows on screen, and long lists are read in part. A row further away is
 /// either missing or listed without a frame, and pressing it does nothing. Scrolls it into view and
 /// re-reads the tree. Returns how to put the list back, or nil when nothing moved.
 func revealSidebarRow(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTarget, allowControlsComplete: Bool,
-                      otherTitles: inout Set<String>, ctx: OperationContext) -> (() -> Void)? {
+                      otherTitles: inout Set<String>, scroll: SidebarScrollGuard, ctx: OperationContext) -> (() -> Void)? {
     var restore: (() -> Void)?
     var fromTop = false
     var found: (bar: AXUIElement, position: Double)?
     for _ in 0..<24 {
+        guard scroll.permitsWrite() else { return restore }
         let hit = target.rows(t.nodes).first
         let visible = hit.map { axFrame(t.elements[$0]).height >= 1 } == true
         if visible && (!target.needsUniqueTitle() || restore == nil || !t.sidebarBounded) { break }
@@ -2529,12 +2552,12 @@ func revealSidebarRow(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTa
         if restore == nil {
             restore = {
                 if !prepareAX(bar, until: ctx.deadline)
-                    || AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: current)) != .success {
+                    || !scroll.write({ AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: current)) == .success }) {
                     ctx.uiMutated = true
                 }
             }
         }
-        guard AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: value)) == .success else { break }
+        guard scroll.write({ AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: value)) == .success }) else { break }
         Thread.sleep(forTimeInterval: 0.25)
         t = w.read(targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
         guard t.complete || (allowControlsComplete && t.controlsComplete) else { break }
@@ -2542,7 +2565,7 @@ func revealSidebarRow(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTa
     if let found, t.complete || (allowControlsComplete && t.controlsComplete),
        target.rows(t.nodes).first.map({ axFrame(t.elements[$0]).height < 1 }) ?? true {
         guard prepareAX(found.bar, until: ctx.deadline),
-              AXUIElementSetAttributeValue(found.bar, kAXValueAttribute as CFString, NSNumber(value: found.position)) == .success else {
+              scroll.write({ AXUIElementSetAttributeValue(found.bar, kAXValueAttribute as CFString, NSNumber(value: found.position)) == .success }) else {
             t.ioError = true
             return restore
         }
@@ -2602,28 +2625,30 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
     }
     if !target.rows(t.nodes).isEmpty || t.sidebarBounded, let refusal = leaveRefusal() { return refusal }
     var otherTitles = Set<String>()
-    var restoreScroll = revealSidebarRow(w, tree: &t, target: target, allowControlsComplete: allowControlsComplete,
-                                         otherTitles: &otherTitles, ctx: ctx)
-    // Runs before a failure is reported, so that a list left scrolled counts as a change.
-    func putBack() { restoreScroll?(); restoreScroll = nil }
-    defer { putBack() }
+    let scroll = SidebarScrollGuard(active: active)
+    let restoreScroll = revealSidebarRow(w, tree: &t, target: target, allowControlsComplete: allowControlsComplete,
+                                         otherTitles: &otherTitles, scroll: scroll, ctx: ctx)
+    // Restore before forming the receipt so failed restoration counts as a mutation.
+    func finish(_ result: @autoclosure () -> [String: Any]?) -> [String: Any]? {
+        restoreScroll?()
+        if scroll.interrupted { return ctx.failure("gemini-active-no-focus", "Gemini is active") }
+        return result()
+    }
+    guard scroll.permitsWrite() else { return finish(nil) }
     guard t.complete || (allowControlsComplete && t.controlsComplete) else {
-        putBack()
-        return ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+        return finish(ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true))
     }
     let rows = target.rows(t.nodes)
     guard !target.ambiguous(t.nodes, otherTitles: otherTitles) else {
-        putBack()
-        return ctx.failure("conversation-ambiguous", "Duplicate target rows")
+        return finish(ctx.failure("conversation-ambiguous", "Duplicate target rows"))
     }
     guard let i = rows.first, t.nodes[i].enabled else {
-        putBack()
-        return ctx.failure("conversation-not-visible", "No enabled visible target row", fallbackAllowed: true)
+        return finish(ctx.failure("conversation-not-visible", "No enabled visible target row", fallbackAllowed: true))
     }
-    if let refusal = leaveRefusal() { return refusal }
+    if let refusal = leaveRefusal() { return finish(refusal) }
     let row = t.elements[i]
-    guard prepareAX(row, until: ctx.deadline) else { return ctx.failure("selection-unconfirmed", "Row unavailable") }
-    if active() { putBack(); return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true) }
+    guard prepareAX(row, until: ctx.deadline) else { return finish(ctx.failure("navigation-row-unavailable", "Row unavailable")) }
+    guard scroll.permitsWrite() else { return finish(nil) }
     ctx.uiMutated = true
     ctx.navigationAttempted = true
     _ = press(row)
@@ -2631,8 +2656,8 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
         t = w.read(until: end, targetConvId: target.convId, allowControlsComplete: allowControlsComplete)
         return (t.complete || (allowControlsComplete && t.controlsComplete))
             && !target.ambiguous(t.nodes) && confirmFocusGate(t.nodes, selection: t.selection, target: target)
-    }) else { return ctx.failure("selection-unconfirmed", "Could not verify target after navigation") }
-    return nil
+    }) else { return finish(ctx.failure("selection-unconfirmed", "Could not verify target after navigation")) }
+    return finish(nil)
 }
 
 func inspect(_ a: [String: Any], ctx: OperationContext) throws -> [String: Any] {
@@ -3183,10 +3208,9 @@ extension OperationContext {
                 }
             }
         }
-        // An authorised folder that no longer opens is as good as none when the caller can do without.
-        if optional, case .disabled = match { match = .notFound }
         switch match {
-        case .notFound:
+        case .notFound,
+             .disabled where optional:
             guard closeMenu(w, known: menu) else {
                 throw DriverError.code("folder-menu-not-dismissed", "Cannot verify folder menu dismissal")
             }
@@ -3196,7 +3220,9 @@ extension OperationContext {
                 throw DriverError.code("folder-mismatch", "Folder state changed")
             }
             contextStable = true
-            throw DriverError.code("folder-not-authorized", "Folder missing from authorized folders")
+            let code = folderFallbackCode(match)
+            throw DriverError.code(code, code == "folder-unavailable"
+                ? "Authorized folder is disabled" : "Folder missing from authorized folders")
         case .disabled, .ambiguous:
             guard closeMenu(w, known: menu) else {
                 throw DriverError.code("folder-menu-not-dismissed", "Cannot verify folder menu dismissal")
@@ -5153,6 +5179,7 @@ func selfTest() -> [String: Any] {
     check(matchesExpectedStartUs(selfStartUs, selfStartUs), "proc-start-us-exact")
     let legacySecUs = ((selfStartUs ?? 0) / 1_000_000) * 1_000_000
     check(matchesExpectedStartUs(selfStartUs, legacySecUs), "proc-start-us-legacy-sec")
+    check(!matchesExpectedStartUs(2_000_001, 2_000_000, exact: true), "cancel-rejects-coarse-start")
     check(!matchesExpectedStartUs(1_700_000_123_456, 1_700_000_123_457), "proc-start-us-micro-strict")
     check(!matchesExpectedStartUs(selfStartUs, (selfStartUs ?? 0) + 5_000_000), "proc-start-us-mismatch")
     check(matchesExpectedStartUs(nil, nil), "proc-start-us-optional")
@@ -5871,6 +5898,31 @@ func selfTest() -> [String: Any] {
     ])
     let staleTree = runMockScan(staleWindow, maxElements: 200)
     check(caughtStale && !staleTree.ioError && staleTree.nodes.contains(where: { $0.label == "ok" }), "stale-attribute")
+
+    check(folderFallbackCode(.disabled(0)) == "folder-unavailable"
+          && folderFallbackCode(.notFound) == "folder-not-authorized", "disabled-folder-distinct")
+
+    let staleSidebar = runMockScan(MockElem(NodeInfo(role: "AXWindow"), [
+        MockElem(NodeInfo(role: "AXOutline"), [
+            MockElem(NodeInfo(role: "AXRow"), failStale: true),
+            MockElem(NodeInfo(role: "AXButton", label: "Other", ident: "sidebar.conversation.other"))
+        ])
+    ]))
+    check(staleSidebar.sidebarBounded && staleSidebar.nodes.contains(where: isConversationButton), "stale-sidebar-partial")
+
+    var foreground = false
+    let scrollGuard = SidebarScrollGuard { foreground }
+    var writes = 0
+    func writeScroll() -> Bool { scrollGuard.write { writes += 1; return true } }
+    let moved = writeScroll()
+    foreground = true
+    let continued = writeScroll()
+    foreground = false
+    let restored = writeScroll()
+    check(moved && !continued && !restored && writes == 1 && scrollGuard.interrupted, "sidebar-foreground-takeover")
+    let restoreGuard = SidebarScrollGuard { foreground }
+    foreground = true
+    check(!restoreGuard.write { writes += 1; return true } && writes == 1, "sidebar-foreground-restore")
 
     // 10. observer-unregister: removes all registered pairs and honors budget
     var removedNames: [String] = []

@@ -11,11 +11,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createGuardPolicy } from '../src/backends/claude/guard-policy.mjs';
 import { createClaudeBackend, createClaudeStreamParser } from '../src/backends/claude/index.mjs';
-import { CuaGeminiDriver } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { EventBus } from '../src/core/event-bus.mjs';
 import { Orchestrator } from '../src/core/orchestrator.mjs';
 import { DbClient } from '../src/db/client.mjs';
+import { kernelProcessInfo } from '../src/shared/peer-auth.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { SettingsStore } from '../src/shared/profiles.mjs';
 
@@ -279,7 +280,7 @@ test('Gemini PID probe validates the bundle path and exact main executable name'
     [106, 'crashpad_handler', '/bin/crashpad_handler --parent /Applications/Gemini.app/Contents/MacOS/Gemini'],
     [107, 'Gemini', '/Applications/Other.app/Contents/MacOS/Gemini']
   ];
-  const driver = new CuaGeminiDriver({
+  const driver = new DesktopRuntime({
     launcherAppPath: '/Users/test/Applications/Custom Launchers/Custom Gemini.app',
     async execPgrep(file, [flag, expression], { signal }) {
       assert.equal(file, '/usr/bin/pgrep');
@@ -300,7 +301,7 @@ test('Gemini PID probe validates the bundle path and exact main executable name'
   assert.deepEqual(await driver.listGeminiPids(), []);
   const reason = new Error('probe aborted');
   await assert.rejects(driver.listGeminiPids(AbortSignal.abort(reason)), reason);
-  const broken = new CuaGeminiDriver({ async execPgrep() { throw Object.assign(new Error('pgrep failed'), { code: 2 }); } });
+  const broken = new DesktopRuntime({ async execPgrep() { throw Object.assign(new Error('pgrep failed'), { code: 2 }); } });
   await assert.rejects(broken.listGeminiPids(), /pgrep failed/);
 });
 
@@ -544,13 +545,15 @@ for (const [name, rows, stopped] of [
   ['the sidebar response is invalid', null, false]
 ]) {
   test(`Gemini conversation-not-found cancellation when ${name}`, async t => {
+    const appIdentity = { pid: process.pid, startUs: kernelProcessInfo(process.pid)?.startUs ?? 1, windowId: 7 };
     const f = geminiFixture(t, { driver: {
+      async dispatchNewTask() { return { ok: true, submitted: true, convId: 'conversation', appIdentity }; },
       async stopConversation() {
         return { stopped: false, code: 'conversation-not-found', error: 'Conversation not found after the main window disappeared' };
       },
       async getSidebar() { return rows; },
       async getSidebarEvidence() {
-        return { rows, complete: Boolean(rows?.length), sidebarBounded: rows?.length >= 150 };
+        return { ...appIdentity, ok: true, rows, complete: Boolean(rows?.length), sidebarBounded: rows?.length >= 150 };
       },
       async listGeminiPids() { return []; }
     } });

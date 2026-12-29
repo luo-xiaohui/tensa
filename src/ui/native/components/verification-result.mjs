@@ -2,13 +2,14 @@ const labels = {
   planned: '等待验证', running: '正在验证改动', passed: '✓ 验证通过', failed: '验证未通过',
   timed_out: '验证超时', permission_denied: '当前权限不支持运行验证', skipped: '未执行', cancelled: '验证已取消'
 };
+const IN_PROGRESS_STATUSES = new Set(['planned', 'running']);
 const seconds = ms => (Math.max(0, Number(ms) || 0) / 1000).toFixed(1) + ' 秒';
 
 function evidenceNote(v) {
   if (v.snapshot?.changedDuringVerify || [v.freshnessReason, v.freshness].some(value => /changed[-_]during/.test(value))) return '验证期间文件发生变化';
   if (v.freshness === 'stale' || v.freshness === 'changed') return '验证后文件已改动';
   if (v.incomplete || ['incomplete', 'missing', 'corrupt', 'unavailable'].includes(v.evidenceState)) return '验证记录不完整';
-  if (v.freshness === 'unknown') return '无法确认验证记录';
+  if (v.freshness === 'unknown' && !IN_PROGRESS_STATUSES.has(v.status)) return '无法确认验证记录';
   return '';
 }
 
@@ -62,16 +63,22 @@ export function createVerificationResult({ UI, store }) {
       h('span', { className: 'asub-alert-body' }, message),
       h(UI.Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: retry }, '重试'));
     const summary = detail?.verification || v;
+    const status = summary.status || v.status;
+    const total = summary.total ?? v.total;
+    const passed = summary.passed ?? v.passed;
+    const durationMs = summary.durationMs ?? v.durationMs;
     const note = evidenceNote({ ...v, ...summary, snapshot: detail?.snapshot ?? v.snapshot });
     const incomplete = v.incomplete || summary.incomplete || detail?.commands?.some(cmd => cmd.incomplete);
     const mode = summary.executionMode || v.executionMode;
     const scope = summary.workspaceScope || v.workspaceScope || detail?.snapshot?.scope || v.snapshot?.scope;
-    const title = v.status === 'permission_denied' && run.agentStatus === 'completed'
-      ? '子智能体已完成任务，当前权限不支持运行验证' : labels[v.status] || '无法确认验证记录';
+    const title = status === 'permission_denied' && run.agentStatus === 'completed'
+      ? '子智能体已完成任务，当前权限不支持运行验证' : labels[status] || '无法确认验证记录';
+    const hasFinishedCommand = detail?.commands?.some(cmd => !IN_PROGRESS_STATUSES.has(cmd.status));
+    const canViewOutput = Boolean(detail?.configured && (!IN_PROGRESS_STATUSES.has(status) || hasFinishedCommand));
     return h('section', { className: 'asub-verify' },
       h('button', { type: 'button', className: 'asub-verify-head', 'aria-expanded': open, onClick: () => onToggle(runId, !open) },
         h(UI.Icon, { name: 'chevron_right', size: 14, className: 'asub-chev' }),
-        title, v.total > 0 && ' · ' + v.passed + '/' + v.total + ' · ' + seconds(v.durationMs)),
+        title, total > 0 && ' · ' + passed + '/' + total + ' · ' + seconds(durationMs)),
       mode === 'full-access' && h('span', { className: 'asub-verify-note' }, '全权限执行验证'),
       note && h('span', { className: 'asub-verify-note' }, note),
       incomplete && note !== '验证记录不完整' && h('span', { className: 'asub-verify-note' }, '验证记录不完整'),
@@ -86,7 +93,7 @@ export function createVerificationResult({ UI, store }) {
             h('small', null, labels[cmd.status] || '未执行', cmd.durationMs != null && ' · ' + seconds(cmd.durationMs)))),
         page && h('pre', { className: 'asub-pre' }, page.text || '没有输出'),
         error ? retryAlert('输出读取失败，请重试。', loadOutput) :
-        detail?.configured && (!page || page.nextOffset != null) &&
+        canViewOutput && (!page || page.nextOffset != null) &&
           h(UI.Button, { type: 'button', size: 'sm', variant: 'ghost', disabled: loading, onClick: loadOutput },
             loading ? '正在读取…' : page ? '加载更多' : '查看输出')
       )

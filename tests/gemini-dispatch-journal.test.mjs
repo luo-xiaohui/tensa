@@ -1,3 +1,4 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,readFileSync,mkdirSync} from 'node:fs';
@@ -75,19 +76,24 @@ test('failed attachment keeps only its category in the durable record',async t=>
 });
 
 test('failed paste records real elapsed time and keeps diagnostic text out of the journal', async t => {
-  const { CuaGeminiDriver } = await import('../src/backends/gemini-desktop/cua-driver.mjs');
+  const {createNativeDriver} = await import('../src/backends/gemini-desktop/native-driver.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'journal-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const j = dispatchJournal(dir, { sessionId: 's', runId: 'r' }, Date.now());
   let clock = Date.now();
   t.mock.method(Date, 'now', () => clock);
-  const driver = new CuaGeminiDriver({ pasteboard: {
+  const runtime = new DesktopRuntime({checkPreflight:async()=>({ok:true,checkedAt:clock}),pasteboard: {
     async withImageOnPasteboard() {
       clock += 8123;
       throw Object.assign(new Error('private-attachment'), { reason: 'no-effect' });
     }
   } });
-  await assert.rejects(j.run(() => driver._pasteImagesUnlocked({ images: [{}] })), /private-attachment/);
+  runtime.cachedWindow={pid:1,windowId:2};
+  const driver = createNativeDriver(runtime, {runHelper:async cmd => {
+    assert.equal(cmd,'prepare');
+    return {ok:true,baselineAttachments:0};
+  }});
+  await assert.rejects(j.run(() => driver.dispatchNewTask({text:'private prompt',images:[{}]})), /private-attachment/);
   j.mark('failed');
   const data = readFileSync(join(dir,'dispatch.json'),'utf8');
   assert.equal(JSON.parse(data).metrics.attachmentMs, 8123);

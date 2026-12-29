@@ -8,13 +8,12 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { createGeminiDesktopBackend, resolveGeminiImages } from '../src/backends/gemini-desktop/index.mjs';
-import { createHybridDriver, createNativeDriver, DEFAULT_NATIVE_HELPER as helper,
+import { DEFAULT_NATIVE_HELPER as helper,
   spawnObserver, verifyNativeHelper } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { snapshotImagesForUpload, verifyStagedImage } from '../src/backends/gemini-desktop/native-attach.mjs';
 import { Orchestrator } from '../src/core/orchestrator.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
-import { buildGeminiDiagnostics, GEMINI_DESKTOP_DRIVER_OPTIONS } from '../src/ui/native/components/settings-view.mjs';
-import { makeHarness, makeTop } from './gemini-paste-harness.mjs';
+import { buildGeminiDiagnostics } from '../src/ui/native/components/settings-view.mjs';
 
 const mac = { skip: process.platform !== 'darwin', timeout: 5000 };
 function temporary(t) {
@@ -106,76 +105,33 @@ test('Node keeps stdin open across states, forwards meta and reaps the helper on
   assert.ok(child.exitCode !== null || child.signalCode);
 });
 
-function fakeCua(calls) {
+function fakeDriver(calls) {
   const send = op => async () => {
-    calls.push('cua.' + op);
+    calls.push('native.' + op);
     return { ok: true, submitted: true, started: true, convId: 'chosen' };
   };
   return {
     cachedWindow: { pid: 51, windowId: 61 },
     withGuiLock: fn => fn(), async ensureIpPreflight() {},
     dispatchNewTask: send('dispatch'), replyToConversation: send('reply'),
-    async getSidebar() { calls.push('cua.sidebar'); return []; },
-    async inspectConversation() { calls.push('cua.inspect'); return { ok: true }; },
-    async stopConversation() { calls.push('cua.stop'); return { ok: true, stopped: true }; }
+    async getSidebar() { calls.push('native.sidebar'); return []; },
+    async inspectConversation() { calls.push('native.inspect'); return { ok: true }; },
+    async stopConversation() { calls.push('native.stop'); return { ok: true, stopped: true }; }
   };
 }
 const settings = desktopDriver => ({ platforms: { 'gemini-desktop': { desktopDriver } } });
 
-test('hybrid uses native reads, approvals, stop, and native-first text writes with safe CUA fallback', async () => {
-  const calls = [];
-  const cua = fakeCua(calls);
-  const md = '- [1] AXButton (Test, Ready) [id=sidebar.conversation.chosen selected]\n- [2] AXButton (Allow once)';
-  let failure;
-  const native = createNativeDriver(cua, {
-    runHelper: async cmd => {
-      calls.push(cmd);
-      if (failure === 'throw') throw Error('lost');
-      if (failure === 'safe') return { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true };
-      if (cmd === 'send') return { ok: true, submitted: true, sendState: 'confirmed', started: true };
-      return { ok: true, selectedConvId: 'chosen', draftLength: 0, md, stopped: true };
-    },
-    async *spawnObserver() {
-      yield { type: 'meta', observerMode: 'ax_observer' };
-      yield { type: 'state', selectedConvId: 'chosen', md };
-      yield { type: 'end' };
-    }
-  });
-  const hybrid = createHybridDriver(cua, native);
-  const args = { convId: 'chosen', text: 'test' };
-  assert.equal((await hybrid.getSidebar())[0].convId, args.convId);
-  assert.equal((await hybrid.inspectConversation(args)).backend, 'native');
-  assert.equal((await hybrid.stopConversation(args)).backend, 'native');
-  assert.deepEqual((await Array.fromAsync(hybrid.observeConversation(args))).map(e => e.type), ['state', 'approval', 'end']);
-  // B2c: both text and vision writes go native-first; zero-mutation pre-UI failure falls back to CUA.
-  assert.equal((await hybrid.dispatchNewTask(args)).backend, 'native');
-  assert.equal((await hybrid.replyToConversation(args)).backend, 'native');
-  failure = 'safe';
-  await hybrid.dispatchNewTask({ ...args, images: ['a.png'] });
-  assert.ok(calls.includes('cua.dispatch'));
-  failure = undefined;
-  calls.length = 0;
-  failure = 'throw';
-  await hybrid.getSidebar();
-  assert.equal((await hybrid.inspectConversation(args)).fallbackSafe, false);
-  assert.equal((await hybrid.stopConversation(args)).code, 'stop-unknown');
-  failure = 'safe';
-  await hybrid.inspectConversation(args);
-  await hybrid.stopConversation(args);
-  assert.deepEqual(calls, ['snapshot', 'cua.sidebar', 'inspect', 'stop', 'inspect', 'cua.inspect', 'stop', 'cua.stop']);
-});
-
 for (const [mode, trusted, resume] of [['auto', true, false], ['auto', true, true], ['auto', false, false],
   ['cua', true, true], ['native', true, false]]) {
-  test('backend routing after CUA send ' + JSON.stringify({ mode, trusted, resume }), { timeout: 5000 }, async t => {
+  test('backend routing with injected native driver ' + JSON.stringify({ mode, trusted, resume }), { timeout: 5000 }, async t => {
     const root = temporary(t);
     const calls = [];
-    const driver = fakeCua(calls);
+    const driver = fakeDriver(calls);
     const signal = new AbortController();
     let observing;
     const nativeDriver = {
       isNativeAvailable: () => true,
-      async dispatchNewTask(args) { calls.push('native.dispatch'); return driver.dispatchNewTask(args); },
+      ...driver,
       async *observeConversation(args) {
         observing = args.signal;
         calls.push('observe.' + args.convId);
@@ -187,8 +143,7 @@ for (const [mode, trusted, resume] of [['auto', true, false], ['auto', true, tru
       paths: getDataPaths(root), driver, nativeDriver, thinkingReader: null, notify() {},
       isScreenLocked: async () => false,
       probeServices: {
-        desktopVersion: async () => '1', cuaInstalled: () => true, verifyHelper: () => ({ ok: true }),
-        probeCuaDaemon: async () => ({ ok: true }),
+        desktopVersion: async () => '1', verifyHelper: () => ({ ok: true }),
         runProbe: async () => ({ ok: true, axTrusted: trusted }), guardOptions: fakeGuards(root)
       },
       adminClient: {
@@ -199,8 +154,8 @@ for (const [mode, trusted, resume] of [['auto', true, false], ['auto', true, tru
       watchOutbox() { return Object.assign(new EventEmitter(), { close() {} }); }
     });
     const probe = await backend.probe(settings(mode));
-    const allowNative = mode !== 'cua' && trusted;
-    assert.equal(probe.activeDriver, allowNative ? mode === 'auto' ? 'hybrid' : 'native' : 'cua');
+    assert.equal(probe.activeDriver,'native');
+    assert.equal(probe.available,trusted);
     const result = await backend.execute({
       sessionId: 'gd', runId: 'run', turn: resume ? 2 : 1, isResume: resume, backendSessionId: resume ? 'chosen' : '',
       prompt: 'offline', permission: 'read-only', model: 'neon', effectiveCwd: root, settings: settings(mode),
@@ -208,9 +163,8 @@ for (const [mode, trusted, resume] of [['auto', true, false], ['auto', true, tru
       onStatusLine(text) { if (text.includes('正在执行任务')) setImmediate(() => signal.abort()); }
     });
     assert.equal(result.status, 'interrupted');
-    assert.deepEqual(calls, [...((mode === 'native' || (allowNative && !resume)) ? ['native.dispatch'] : []), ...(resume ? ['cua.sidebar', 'cua.reply'] : ['cua.dispatch']),
-      ...(allowNative ? ['observe.chosen', 'native.stop'] : ['cua.stop'])]);
-    if (allowNative) assert.equal(observing.aborted, true);
+    assert.deepEqual(calls, [...(resume ? ['native.sidebar','native.reply'] : ['native.dispatch']), 'observe.chosen','native.stop']);
+    assert.equal(observing.aborted,true);
   });
 }
 
@@ -229,12 +183,11 @@ test('deep probe coalesces, caches for 15s, refreshes and reports independent la
   let probes = 0, admin = 0, tun = 0, binaryOk = true;
   guardOptions.exec = async () => { tun++; return 'inet 198.19.0.10 netmask'; };
   const backend = createGeminiDesktopBackend({
-    paths: getDataPaths(root), driver: fakeCua([]), nativeDriver: { isNativeAvailable: () => true },
+    paths: getDataPaths(root), driver: fakeDriver([]), nativeDriver: { isNativeAvailable: () => true },
     adminClient: { async health() { admin++; return { ok: true }; } },
     isScreenLocked: async () => false,
     probeServices: {
-      desktopVersion: async () => '1.23', cuaInstalled: () => true, guardOptions,
-      probeCuaDaemon: async () => ({ windows: [] }),
+      desktopVersion: async () => '1.23', guardOptions,
       verifyHelper: () => ({ ok: binaryOk, reason: binaryOk ? 'stamp-verified' : 'missing' }),
       runProbe: async (path, command, args, options) => {
         probes++;
@@ -244,19 +197,18 @@ test('deep probe coalesces, caches for 15s, refreshes and reports independent la
     }
   });
   const [result, other] = await Promise.all([backend.probe(), backend.probe(settings('auto'))]);
-  assert.equal(result.configuredDriver, 'auto');
-  assert.equal(result.activeDriver, 'hybrid');
-  assert.deepEqual(result.driverRouting, { read: 'native', stop: 'native', write: 'hybrid', writeText: 'native', writeMedia: 'native', fallback: 'cua' });
-  assert.equal(other.activeDriver, 'hybrid');
+  assert.equal(result.configuredDriver,'native');
+  assert.equal(result.activeDriver,'native');
+  assert.deepEqual(result.driverRouting, {read:'native',stop:'native',write:'native',writeText:'native',writeMedia:'native',fallback:null});
+  assert.equal(other.activeDriver,'native');
   assert.equal(result.available, true);
   assert.equal(result.version, 'built-in (Gemini 1.23)');
   assert.equal(result.macAgentAdmin, true);
-  assert.deepEqual(Object.keys(result.checks).sort(), ['accessibility', 'aiTz', 'clashTun', 'cuaDaemon', 'cuaOptional', 'launcher', 'nativeBinary']);
+  assert.deepEqual(Object.keys(result.checks).sort(), ['accessibility', 'aiTz', 'clashTun', 'launcher', 'nativeBinary']);
   assert.equal(result.checks.clashTun.code, 'clash-tun-down');
-  assert.ok(result.checks.launcher.ok && result.checks.aiTz.ok && result.checks.accessibility.ok && result.checks.cuaDaemon.ok);
+  assert.ok(result.checks.launcher.ok && result.checks.aiTz.ok && result.checks.accessibility.ok);
   assert.match(result.warnings.join(' '), /198\.18\./);
-  assert.equal(buildGeminiDiagnostics({ probe: result }).chips[1].label, '驱动 auto → 混合（Native 优先 + CUA 可选辅助）');
-  assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，可选屏幕辅助模式）');
+  assert.equal(buildGeminiDiagnostics({probe:result}).chips[1].label,'原生驱动');
   t.mock.timers.tick(14_999);
   assert.equal((await backend.probe()).probedAt, result.probedAt);
   assert.deepEqual([admin, probes, tun], [1, 1, 1]);
@@ -271,8 +223,9 @@ test('deep probe coalesces, caches for 15s, refreshes and reports independent la
   });
   const fresh = (await host.probeBackends({ force: true }))['gemini-desktop'];
   assert.deepEqual([admin, probes, tun], [3, 2, 3]);
-  assert.equal(fresh.available, true);
-  assert.equal(fresh.activeDriver, 'cua');
+  assert.equal(fresh.available,false);
+  assert.equal(fresh.activeDriver,'native');
+  assert.equal(fresh.checks.nativeBinary.reason,'missing');
   assert.equal(fresh.checks.aiTz.code, 'ai-tz-invalid');
   assert.equal(fresh.checks.launcher.code, 'launcher-not-found');
   assert.equal(fresh.checks.accessibility.skipped, true);
@@ -329,91 +282,25 @@ test('macOS /var/folders and /tmp work without following the untrusted suffix', 
   }
 });
 
-const noEffect = { route: 'cg_event', delivery: 'background', effect: 'no_effect' };
-test('a quiet drop escalates once and only this batch inherits foreground delivery', async () => {
-  const times = [];
-  const h = makeHarness({
-    images: [{ relPath: 'a.png' }, { relPath: 'b.png' }, { relPath: 'c.png' }],
-    hotkeyResult(s) {
-      times.push(s.now);
-      if (!s.hotkeys.at(-1).delivery_mode) return noEffect;
-      s.attached++;
-      return { effect: 'confirmed', delivery: 'foreground' };
-    }
-  });
-  const result = await h.run();
-  assert.equal(result.attachedImages, 3, JSON.stringify(result));
-  assert.ok(times[1] - times[0] >= 1200);
-  assert.deepEqual(h.s.hotkeys.map(k => k.delivery_mode || 'background'),
-    ['background', 'foreground', 'foreground', 'foreground']);
-  assert.equal(h.s.clicked, true);
-});
-
-for (const [kind, extra] of [['busy', '- [40] AXProgressIndicator (Uploading)'], ['change', '- [40] AXGroup (Preview)']]) {
-  test('no_effect with transient ' + kind + ' observes for 8s and never pastes twice', async () => {
-    let shown = false;
-    const h = makeHarness({
-      hotkeyResult: noEffect,
-      onFull({ elapsed }) {
-        if (elapsed < 0 || shown) return null;
-        shown = true;
-        return { tree_markdown: makeTop({ extra: [extra] }) };
-      }
-    });
-    const result = await h.run();
-    assert.equal(result.code, kind === 'busy' ? 'attachment-upload-stuck' : 'attachment-ambiguous-no-retry');
-    assert.ok(result.diag.elapsedMs >= 8000);
-    assert.equal(result.diag[kind === 'busy' ? 'sawBusy' : 'sawRowChange'], true);
-    assert.equal(h.s.hotkeys.length, 1);
-    assert.equal(h.s.clicked, false);
-  });
-}
-
-for (const kind of ['draft', 'selection', 'title', 'chip']) {
-  test('final check before foreground catches late ' + kind, async () => {
-    const h = makeHarness({
-      hotkeyResult: noEffect,
-      onShallow({ elapsed, s }) {
-        if (elapsed < 1200) return null;
-        if (kind === 'chip') { s.attached = 1; return null; }
-        return {
-          snapshot_id: 'new',
-          tree_markdown: makeTop({
-            title: kind === 'title' ? 'Unrelated' : 'New chat',
-            extra: kind === 'selection' ? ['- [40] AXButton (Other) [id=sidebar.conversation.x selected]'] : []
-          }),
-          elements: [{ element_index: 2, role: 'AXTextArea', value: kind === 'draft' ? 'user input' : '' }]
-        };
-      }
-    });
-    const result = await h.run();
-    assert.equal(h.s.hotkeys.length, 1);
-    assert.equal(h.s.clicked, kind === 'chip');
-    if (kind === 'chip') assert.equal(result.ok, true);
-    else assert.equal(result.code, kind === 'draft' ? 'paste-inserted-text' : 'selection-drifted');
-  });
-}
-
-test('an installed app with unreadable version and an AX timeout still allows CUA', async t => {
+test('an installed app with unreadable version and an AX timeout still allows Native', async t => {
   const root = temporary(t);
   const backend = createGeminiDesktopBackend({
-    paths: getDataPaths(root), driver: fakeCua([]), isScreenLocked: async () => false,
+    paths: getDataPaths(root), driver: fakeDriver([]), isScreenLocked: async () => false,
     adminClient: { async health() { return { ok: true }; } },
     probeServices: {
-      desktopVersion: async () => '', appInstalled: () => true, cuaInstalled: () => true,
-      probeCuaDaemon: async () => ({ windows: [] }),
+      desktopVersion: async () => '', appInstalled: () => true,
       guardOptions: fakeGuards(root), verifyHelper: () => ({ ok: true }),
-      async runProbe() { throw Error('timeout'); }
+      async runProbe() { throw Object.assign(Error('timeout'), {timedOut:true}); }
     }
   });
   const result = await backend.probe(settings('cua'));
   assert.equal(result.available, true);
   assert.equal(result.version, 'built-in');
   assert.equal(result.checks.accessibility.ok, false);
-  assert.match(result.warnings.join(' '), /timeout/);
+  assert.match(result.warnings.join(' '), /没来得及/);
   const autoResult = await backend.probe(settings('auto'));
-  assert.equal(autoResult.activeDriver, 'cua');
-  assert.deepEqual(autoResult.driverRouting, { read: 'cua', stop: 'cua', write: 'cua', writeText: 'cua', writeMedia: 'cua', fallback: null });
+  assert.equal(autoResult.activeDriver, 'native');
+  assert.equal(autoResult.driverRouting.fallback, null);
 });
 
 test('a check that runs out of time on a busy Mac does not take the native driver out of use', async t => {
@@ -421,9 +308,9 @@ test('a check that runs out of time on a busy Mac does not take the native drive
   const root = temporary(t);
   let answer = 'slow';
   const backend = createGeminiDesktopBackend({
-    paths: getDataPaths(root), driver: fakeCua([]), nativeDriver: { isNativeAvailable: () => true }, adminClient: { async health() { return { ok: true }; } },
+    paths: getDataPaths(root), driver: fakeDriver([]), nativeDriver: { isNativeAvailable: () => true }, adminClient: { async health() { return { ok: true }; } },
     probeServices: {
-      desktopVersion: async () => '1.23', cuaInstalled: () => true, guardOptions: fakeGuards(root), probeCuaDaemon: async () => ({ windows: [] }),
+      desktopVersion: async () => '1.23', guardOptions: fakeGuards(root),
       verifyHelper: () => ({ ok: true, reason: 'stamp-verified' }),
       runProbe: async () => {
         if (answer === 'slow') throw Object.assign(new Error('native helper probe failed: SIGKILL'), { timedOut: true });
@@ -435,15 +322,15 @@ test('a check that runs out of time on a busy Mac does not take the native drive
   const next = async value => { answer = value; t.mock.timers.tick(20_000); return backend.probe(); };
   const row = probe => geminiChecks(probe).items.find(item => item.key === 'accessibility');
   let probe = await next('slow');
-  assert.equal(probe.activeDriver, 'hybrid');
+  assert.equal(probe.activeDriver, 'native');
   assert.doesNotMatch(probe.warnings.join(), /SIGKILL/);
   assert.match(row(probe).detail, /电脑太忙/);
   assert.equal(row(probe).tone, 'warn');
   assert.equal((await next('fine')).checks.accessibility.ok, true);
   probe = await next('slow');
   assert.equal(probe.checks.accessibility.axTrusted, true, 'the last real answer still holds');
-  assert.equal(probe.activeDriver, 'hybrid');
-  assert.equal((await next('broken')).activeDriver, 'cua', 'a real failure still counts');
+  assert.equal(probe.activeDriver, 'native');
+  assert.equal((await next('broken')).available, false, 'a real failure still counts');
 });
 
 test('observe with invalid window exits cleanly with structured error (no SIGILL on suspended timer)', mac, async () => {
@@ -460,45 +347,7 @@ test('observe with invalid window exits cleanly with structured error (no SIGILL
   assert.ok(['gemini-window-not-found', 'ax-not-trusted'].includes(parsed.code), parsed.code);
 });
 
-test('baseline > 0 with hidden shallow markers escalates cleanly on backgroundUnavailable and no_effect', async () => {
-  for (const firstResp of [
-    { status: 'refused', refusal: { code: 'background_unavailable', message: 'Paste is disabled in background' } },
-    noEffect
-  ]) {
-    const h = makeHarness({
-      images: [{ relPath: 'a.png' }, { relPath: 'b.png' }],
-      onShallow({ s }) {
-        if (s.attached !== 1) return null;
-        return {
-          snapshot_id: 'snap-hidden',
-          tree_markdown: makeTop({ attached: 0 }),
-          elements: [{ element_index: 2, role: 'AXTextArea', value: '' }]
-        };
-      },
-      hotkeyResult(s) {
-        if (s.attached === 0) {
-          s.attached = 1;
-          return { effect: 'confirmed', delivery: 'background' };
-        }
-        if (!s.hotkeys.at(-1).delivery_mode) return firstResp;
-        s.attached += 1;
-        return { effect: 'confirmed', delivery: 'foreground' };
-      }
-    });
-    const result = await h.run();
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(result.attachedImages, 2);
-    assert.ok(h.s.hotkeys.some(k => k.delivery_mode === 'foreground'));
-  }
-});
-
-test('createHybridDriver exposes has trap and spawnObserver short-circuits aborted signal', async () => {
-  const cua = { dispatchNewTask() {}, cuaOnly: true };
-  const native = { observeConversation() {}, getSidebar() {} };
-  const hybrid = createHybridDriver(cua, native);
-  assert.equal('observeConversation' in hybrid, true);
-  assert.equal('cuaOnly' in hybrid, true);
-  assert.equal('nonexistent' in hybrid, false);
+test('spawnObserver short-circuits aborted signal', async () => {
   let spawned = false;
   const controller = new AbortController();
   controller.abort();

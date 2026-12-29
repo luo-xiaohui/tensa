@@ -1,3 +1,4 @@
+import { MEMORY_SOURCE, readIsolation, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { statusPhaseForRunStatus } from '../shared/status-phase.mjs';
 import { isCompactBoundary } from './event-bus.mjs';
 import { handoffLifecycle } from './handoff-lifecycle.mjs';
@@ -616,6 +617,7 @@ export class Orchestrator {
       if (this.stopping || saved?.runId !== run.runId || saved.sessionId !== session.sessionId ||
           saved.backend !== session.backend || saved.status !== 'queued' || saved.pid || saved.pgid) throw err;
       return { ...saved.wakeTransfer, response: {
+        ...readIsolation(saved),
         runId: saved.runId, sessionId: saved.sessionId, backend: saved.backend, turn: saved.turn,
         status: saved.status, effectivePermission: saved.permission,
         ...(session.worktreePath && { worktreePath: session.worktreePath }),
@@ -629,7 +631,7 @@ export class Orchestrator {
     const identity = params[REQUEST_IDENTITY_SYM] || null;
     const source = derivation && await derivation.load();
     if (source) {
-      params = { ...params, cwd: params.cwd || source.session.cwd };
+      params = { ...params, cwd: params.cwd || source.session.cwd, [MEMORY_SOURCE]: source.session };
       settings = this.settingsStore.get();
     }
     let existingSession = null;
@@ -638,7 +640,7 @@ export class Orchestrator {
     }
     const {
       backend, effectiveAllowWebSearch, bypass,
-      rawCwd, permRes, willUseWorktree, model, effort, overridden
+      autoPath, rawCwd, permRes, willUseWorktree, model, effort, overridden
     } = prepareRun(this, { params, settings, reviewModel, requestedSessionId, isResume, existingSession, sourceRun: source?.run });
 
     const sessionId = isResume ? existingSession.sessionId : derivation?.sessionId ?? makeId(backend === 'gemini-desktop' ? 'gd' : backend);
@@ -707,7 +709,7 @@ export class Orchestrator {
         const backendAdapter = this.backends[backend];
         const ephemeral = !isResume && (params.ephemeral === true || (backend === 'codex' && platformCfg.historyMode === 'ephemeral'));
         const startFingerprint = isResume
-          ? existingSession.startFingerprint
+          ? { ...existingSession.startFingerprint }
           : {
               ...(() => {
                 if (typeof backendAdapter.buildFingerprintExtras !== 'function') return {};
@@ -764,6 +766,10 @@ export class Orchestrator {
         const canonicalKey = writerMeta?.canonicalKey || '';
         const plan = verificationPlan('run', params);
         const launchEffectiveCwd = writerMeta?.effectiveCwd || effectiveCwd;
+        Object.assign(startFingerprint, resolveIsolation({
+          backend, session: existingSession, source: params[MEMORY_SOURCE], isolateMemory: params.isolateMemory, autoPath,
+          paths: [params.cwd, rawCwd, effectiveCwd, launchEffectiveCwd, record?.sourceCwd, record?.worktreePath]
+        }));
         const payload = {
           origin,
           lineage: params[HANDOFF_LINEAGE],
@@ -1013,6 +1019,7 @@ export class Orchestrator {
     const forkEffectiveCwd = forkWriterMeta?.effectiveCwd || parent.effectiveCwd;
     let accept;
     try {
+      Object.assign(forkFingerprint, resolveIsolation({ session: parent, source: params[MEMORY_SOURCE], fork: true, paths: [forkEffectiveCwd] }));
       accept = await this._acceptRun({
         session: {
           sessionId: newSessionId,

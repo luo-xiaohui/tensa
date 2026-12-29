@@ -248,7 +248,7 @@ function renderSettings(t, supported = true) {
   settings.platforms.codex.experimentalAppServer = true;
   settings.platforms.agy.transport = 'acp';
   store.state.status = { buildDrift: true, logPath: '/tmp/test.log', storage: { dbBytes: 100 } };
-  Object.assign(store.state.probes['gemini-desktop'], { activeDriver: 'hybrid', checks });
+  Object.assign(store.state.probes['gemini-desktop'], { activeDriver: 'native', checks });
   store.supportsMethod = method => supported || method !== 'storage.cleanupBackups';
   const inventory = {
     scannedAt: Date.now(), totals: { dbBytes: 100, reclaimableBackupsBytes: 1048576 },
@@ -289,7 +289,7 @@ test('shared SettingsView modes, diagnostics, effective live policy, automatic G
   }
   assert.match(transport('codex'), /App Server/);
   assert.match(transport('agy'), /ACP/);
-  assert.match(transport('gemini-desktop'), /混合（Native\+CUA）/);
+  assert.match(transport('gemini-desktop'), /原生驱动/);
   assert.equal(get('gemini-checks').props.open, false);
   checks.accessibility.axTrusted = false;
   assert.equal(get('gemini-checks').props.open, true);

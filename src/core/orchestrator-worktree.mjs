@@ -1,3 +1,4 @@
+import { readIsolation } from '../shared/memory-isolation.mjs';
 import { REQUEST_IDENTITY_SYM } from './request-identity.mjs';
 import { lookupRunAfterAcceptError } from '../db/client.mjs';
 import { sessionOwnerKey } from './orchestrator-helpers.mjs';
@@ -602,7 +603,7 @@ export async function reserveDerivation(orch, params, sessionId, ownerKey) {
           if (!saved || saved.sessionId !== sessionId || saved.backend !== backend || saved.status !== 'queued' ||
               saved.pid || saved.pgid || orch.stopping) deny('handoff-derive-failed');
           const target = await orch.db.call('getSession', { sessionId });
-          return { ...saved.wakeTransfer, response: { runId, sessionId, backend, turn: saved.turn,
+          return { ...saved.wakeTransfer, response: { ...readIsolation(saved), runId, sessionId, backend, turn: saved.turn,
             status: saved.status, effectivePermission: saved.permission, worktreePath: target.worktreePath,
             ...(saved.clampedFrom && { clampedFrom: saved.clampedFrom }),
             ...(saved.overridden && { overridden: saved.overridden }) } };

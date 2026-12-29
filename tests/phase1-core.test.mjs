@@ -1,3 +1,5 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import assert from 'node:assert/strict';
@@ -1687,7 +1689,7 @@ test('15. Phase 2 Round 1 Regressions: Apply conflict zero-pollution, CJK/rename
   }
 });
 
-test('16. Phase 2 Round 2 Regressions: strict cleanup/apply contracts, run-vs-cleanup race, whitespace preservation, MERGE_HEAD guard, initTree GC pin, deadlock detection safety, and Proxy/API strict validation', async () => {
+test('16. Phase 2 Round 2 Regressions: strict cleanup/apply contracts, run-vs-cleanup race, whitespace preservation, MERGE_HEAD guard, initTree GC pin, and Proxy/API strict validation', async () => {
   const tmp = makeTempDir('agy-r2reg-');
   const repoDir = join(tmp, 'repo');
   const dataDir = join(tmp, 'data');
@@ -1843,45 +1845,6 @@ test('16. Phase 2 Round 2 Regressions: strict cleanup/apply contracts, run-vs-cl
     assert.equal(initRefsAfter, '', 'cleanupWorktree must delete refs/tensa-init/ pin');
     execFileSync('git', ['checkout', '--', 'ws.txt'], { cwd: repoDir });
 
-    // E. detectSpellCheckerDeadlock precision + non-deadlock timeout NEVER kills Gemini
-    const { detectSpellCheckerDeadlock, CuaGeminiDriver } = await import('../src/backends/gemini-desktop/cua-driver.mjs');
-    const realAbBaSample = [
-      '    2500 Thread_100   DispatchQueue_1: com.apple.main-thread  (serial)',
-      '      2500 +[NSSpellChecker sharedSpellChecker] + 44',
-      '        2500 _dispatch_once_wait + 112',
-      '    2500 Thread_200   DispatchQueue_2: com.apple.root.user-initiated-qos.cooperative  (concurrent)',
-      '      2500 -[NSSpellChecker init] + 300',
-      '        2500 -[NSOperation waitUntilFinished] + 220'
-    ].join('\n');
-    assert.equal(detectSpellCheckerDeadlock(realAbBaSample), true);
-    const singleThreadFalsePositive = [
-      '    2500 Thread_100   DispatchQueue_1: com.apple.main-thread  (serial)',
-      '      2500 +[NSSpellChecker sharedSpellChecker] + 44',
-      '        2500 _dispatch_once_wait + 112',
-      '    2500 Thread_200   DispatchQueue_2: unrelated',
-      '      2500 -[NSOperation waitUntilFinished] + 220'
-    ].join('\n');
-    assert.equal(detectSpellCheckerDeadlock(singleThreadFalsePositive), false);
-
-    let recoverCalled = 0;
-    const mockDriver = new CuaGeminiDriver({
-      launcherAppPath: '/fake/Custom Gemini.app',
-      autoLaunch: true,
-      launchTimeoutMs: 50,
-      canRecoverDeadlock: () => true
-    });
-    mockDriver.ensureIpPreflight = () => ({ ok: true, launcherAppPath: '/fake/Custom Gemini.app', tz: 'America/Los_Angeles', checkedAt: Date.now() });
-    mockDriver.launchAppBundle = async () => {};
-    mockDriver.callCua = async tool => (tool === 'list_windows' ? { windows: [] } : { ok: true });
-    mockDriver._findGeminiAppPidsAsync = async () => [999999];
-    mockDriver._isGeminiProcessDeadlockedAsync = async () => false;
-    mockDriver._recoverDeadlockedGemini = async () => { recoverCalled += 1; return true; };
-    await assert.rejects(
-      () => mockDriver.findMainWindow({ launchIfMissing: true }),
-      err => err.code === 'gemini-launch-timeout'
-    );
-    assert.equal(recoverCalled, 0, 'Non-deadlock launch timeout MUST NEVER call _recoverDeadlockedGemini / SIGKILL');
-
     // F. Strict /api/sessions limit & cursor validation, Proxy invalid JSON -> 400 (not 503), and strict Host/Origin match
     const badLimit = await httpGet(info2.webPort, '/api/sessions?limit=12.5', hdr);
     assert.equal(badLimit.status, 400);
@@ -1921,7 +1884,7 @@ test('16. Phase 2 Round 2 Regressions: strict cleanup/apply contracts, run-vs-cl
   }
 });
 
-test('17. Phase 2 Round 3 Regressions: zero-edit snapshot cleanup, post-apply staged index protection, repo-level apply/run reservation, pre-existing Gemini non-kill + double-sample guard, noprefix/gitlink/rebase-merge/413', async () => {
+test('17. Phase 2 Round 3 Regressions: zero-edit snapshot cleanup, post-apply staged index protection, repo-level apply/run reservation, noprefix/gitlink/rebase-merge/413', async () => {
   const tmp = makeTempDir('agy-r3reg-');
   const repoDir = join(tmp, 'repo');
   const dataDir = join(tmp, 'data');
@@ -2079,34 +2042,6 @@ test('17. Phase 2 Round 3 Regressions: zero-edit snapshot cleanup, post-apply st
       dOwner.orchestrator.activeApplyRepoRoots.delete(repoDir);
     }
 
-    // E. Codex P1-4 + Claude P2-8: Pre-existing user Gemini.app is NEVER auto-killed; transient single sample does NOT trigger recovery
-    const { CuaGeminiDriver } = await import('../src/backends/gemini-desktop/cua-driver.mjs');
-    let killedCount = 0;
-    const preExistingDriver = new CuaGeminiDriver({
-      autoLaunch: true,
-      launchTimeoutMs: 50,
-      deadlockConfirmDelayMs: 0,
-      canRecoverDeadlock: () => true
-    });
-    preExistingDriver.ensureIpPreflight = () => ({ ok: true, launcherAppPath: '/fake/Custom Gemini.app', tz: 'America/Los_Angeles', checkedAt: Date.now() });
-    preExistingDriver.callCua = async tool => (tool === 'list_windows' ? { windows: [] } : { ok: true });
-    preExistingDriver._findGeminiAppPidsAsync = async () => [888888];
-    preExistingDriver._isGeminiProcessDeadlockedAsync = async () => true;
-    preExistingDriver._recoverDeadlockedGemini = async () => { killedCount += 1; return true; };
-    await assert.rejects(
-      () => preExistingDriver.findMainWindow({ launchIfMissing: true, autoLaunch: true }),
-      err => err.code === 'gemini-deadlock-detected'
-    );
-    assert.equal(killedCount, 0, 'Pre-existing user Gemini.app instance MUST NEVER be auto-SIGKILLed');
-
-    let sampleCalls = 0;
-    const transientDriver = new CuaGeminiDriver({ deadlockConfirmDelayMs: 0 });
-    transientDriver._isGeminiProcessDeadlockedAsync = async () => {
-      sampleCalls += 1;
-      return sampleCalls === 1; // 1st positive, 2nd negative -> transient!
-    };
-    assert.equal(await transientDriver._confirmPersistentDeadlockAsync(777777), false, 'Single transient sample must NOT confirm deadlock');
-
     // F. Codex P2-5: Oversized JSON body returns structured 413 Payload Too Large (instead of dropping socket)
     const hugeBody = JSON.stringify({ ticket: 'a'.repeat(8192) });
     const tooLargeRes = await new Promise((resolveReq, rejectReq) => {
@@ -2141,4 +2076,76 @@ test('17. Phase 2 Round 3 Regressions: zero-edit snapshot cleanup, post-apply st
     await dOwner.stop().catch(() => {});
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Gemini deadlock detection rejects false positives and leaves healthy processes alone', async () => {
+  const { detectSpellCheckerDeadlock } = await import('../src/backends/gemini-desktop/ax-parsers.mjs');
+  const realAbBaSample = [
+    '    2500 Thread_100   DispatchQueue_1: com.apple.main-thread  (serial)',
+    '      2500 +[NSSpellChecker sharedSpellChecker] + 44',
+    '        2500 _dispatch_once_wait + 112',
+    '    2500 Thread_200   DispatchQueue_2: com.apple.root.user-initiated-qos.cooperative  (concurrent)',
+    '      2500 -[NSSpellChecker init] + 300',
+    '        2500 -[NSOperation waitUntilFinished] + 220'
+  ].join('\n');
+  assert.equal(detectSpellCheckerDeadlock(realAbBaSample), true);
+  const singleThreadFalsePositive = [
+    '    2500 Thread_100   DispatchQueue_1: com.apple.main-thread  (serial)',
+    '      2500 +[NSSpellChecker sharedSpellChecker] + 44',
+    '        2500 _dispatch_once_wait + 112',
+    '    2500 Thread_200   DispatchQueue_2: unrelated',
+    '      2500 -[NSOperation waitUntilFinished] + 220'
+  ].join('\n');
+  assert.equal(detectSpellCheckerDeadlock(singleThreadFalsePositive), false);
+
+  let recoverCalled = 0;
+  const mockDriver = new DesktopRuntime({
+    launcherAppPath: '/fake/Custom Gemini.app',
+    autoLaunch: true,
+    launchTimeoutMs: 50,
+    canRecoverDeadlock: () => true
+  });
+  mockDriver.ensureIpPreflight = () => ({ ok: true, launcherAppPath: '/fake/Custom Gemini.app', tz: 'America/Los_Angeles', checkedAt: Date.now() });
+  mockDriver.launchAppBundle = async () => {};
+  mockDriver._findGeminiAppPidsAsync = async () => [999999];
+  mockDriver._isGeminiProcessDeadlockedAsync = async () => false;
+  mockDriver._recoverDeadlockedGemini = async () => { recoverCalled += 1; return true; };
+  await assert.rejects(
+    () => createNativeDriver(mockDriver, {
+      runHelper:async()=>({ok:true,candidates:[],discoveryComplete:true,windowCount:0}),
+      launchApp:mockDriver.launchAppBundle
+    }).dispatchNewTask({text:'x'}),
+    err => err.code === 'gemini-window-not-found'
+  );
+  assert.equal(recoverCalled, 0, 'Non-deadlock launch timeout MUST NEVER call _recoverDeadlockedGemini / SIGKILL');
+});
+
+test('Gemini pre-existing processes and transient deadlock samples never authorize recovery', async () => {
+  let killedCount = 0;
+  const preExistingDriver = new DesktopRuntime({
+    autoLaunch: true,
+    launchTimeoutMs: 50,
+    deadlockConfirmDelayMs: 0,
+    canRecoverDeadlock: () => true
+  });
+  preExistingDriver.ensureIpPreflight = () => ({ ok: true, launcherAppPath: '/fake/Custom Gemini.app', tz: 'America/Los_Angeles', checkedAt: Date.now() });
+  preExistingDriver._findGeminiAppPidsAsync = async () => [888888];
+  preExistingDriver._isGeminiProcessDeadlockedAsync = async () => true;
+  preExistingDriver._recoverDeadlockedGemini = async () => { killedCount += 1; return true; };
+  await assert.rejects(
+    () => createNativeDriver(preExistingDriver, {
+      runHelper:async()=>({ok:true,candidates:[],discoveryComplete:true,windowCount:0}),
+      launchApp:assert.fail
+    }).dispatchNewTask({text:'x'}),
+    err => err.code === 'gemini-deadlock-detected'
+  );
+  assert.equal(killedCount, 0, 'Pre-existing user Gemini.app instance MUST NEVER be auto-SIGKILLed');
+
+  let sampleCalls = 0;
+  const transientDriver = new DesktopRuntime({ deadlockConfirmDelayMs: 0 });
+  transientDriver._isGeminiProcessDeadlockedAsync = async () => {
+    sampleCalls += 1;
+    return sampleCalls === 1; // 1st positive, 2nd negative -> transient!
+  };
+  assert.equal(await transientDriver._confirmPersistentDeadlockAsync(777777), false, 'Single transient sample must NOT confirm deadlock');
 });

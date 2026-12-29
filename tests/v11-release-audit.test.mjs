@@ -6,8 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createCancellationReconciler } from '../src/backends/gemini-desktop/cancellation-reconciler.mjs';
-import { parseConversationState } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
-import { buildReplySendScript } from '../src/backends/gemini-desktop/cua-scripts.mjs';
+import { parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { dispatchJournal } from '../src/backends/gemini-desktop/dispatch-journal.mjs';
 import { createFolderAuthorization, dialogNames } from '../src/backends/gemini-desktop/folder-authorization.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
@@ -50,35 +49,6 @@ test('a request to confirm is a question, whatever word Gemini asks for', () => 
   assert.equal(lines(...used, '已达到步数上限').stepLimitPaused, true, 'a new limit counts again');
 });
 
-test('CUA sends a text without pictures only while the composer holds exactly that text', async () => {
-  const root = '/tmp/gemini/s1';
-  const send = async (typed, extra = []) => {
-    let value = '', clicked = 0;
-    const heading = `- [12] AXHeading ([GD:tag1] 读取 ${root}/turn-1-a1b2c3/TASK.md 并执行)`;
-    const app = {
-      async getState({ query } = {}) {
-        if (query === 'tag1') return { tree_markdown: heading };
-        const tree = ['- AXWindow "Gemini — 任务"', '- [2] AXButton (任务) [id=sidebar.conversation.c1 selected]',
-          `- [3] AXTextArea (输入回复) value=${JSON.stringify(value)}`, '- [5] AXButton (发送消息)', ...extra].join('\n');
-        return { tree_markdown: tree, elements: [{ element_index: 3, role: 'AXTextArea', value }] };
-      },
-      async setValue(_, text) { value = text + typed; return { ok: true }; },
-      async click(i) { if (i === 5) clicked++; return { ok: true }; }
-    };
-    const js = buildReplySendScript({ convId: 'c1', taskRoot: root, shortTag: 'tag1', expectedTitle: '任务', text: '[GD:tag1] 继续' });
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    let now = 1e6;
-    const res = await new AsyncFunction('app', 'cua', '__gdJustLaunched', 'Date', js)(app, { sleep: async ms => { now += ms; }, call: async () => ({ ok: true }) }, false, { now: () => now });
-    return [res.ok, res.code, clicked];
-  };
-  assert.deepEqual(await send(''), [true, undefined, 1]);
-  assert.deepEqual(await send(' 我自己的草稿'), [false, 'composer-text-changed', 0]);
-  const search = ['- [9] AXTextField (搜索) value=""'];
-  assert.deepEqual(await send('', search), [true, undefined, 1], 'another text field does not get in the way');
-  const [ok, , clicked] = await send(' 我自己的草稿', search);
-  assert.deepEqual([ok, clicked], [false, 0]);
-});
-
 test('stopping hands over the exact texts of that task, so nothing else is cleared from the composer', async () => {
   const stops = [];
   let refuse = false;
@@ -109,7 +79,7 @@ test('a task that connects a folder finds the window again after Gemini was reop
   const lost = { ok: false, code: 'window-identity-mismatch', phase: 'before-send', uiMutated: false, fallbackSafe: false };
   const run = async first => {
     const calls = [], rt = runtime();
-    const driver = createNativeDriver(rt, { fallbackPolicy: 'never', sleep: async () => {}, identityTimeoutMs: 5, identityIntervalMs: 1, runHelper: async (cmd, args) => {
+    const driver = createNativeDriver(rt, { sleep: async () => {}, identityTimeoutMs: 5, identityIntervalMs: 1, runHelper: async (cmd, args) => {
       calls.push(cmd === 'prepare' ? args.windowId : cmd);
       if (cmd === 'discover') return { ok: true, pid: 43, windowId: 9, candidates: [{ pid: 43, windowId: 9, title: 'Gemini', width: 900, height: 800, minimized: false, hasComposer: true, hasSidebar: true }] };
       if (cmd === 'prepare' && args.windowId === 7) return structuredClone(first);

@@ -1,3 +1,4 @@
+import { readIsolation } from '../shared/memory-isolation.mjs';
 import { handoffStorage } from './handoff.mjs';
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
 import { verificationStorage, publicOverrides } from './verification.mjs';
@@ -378,6 +379,16 @@ function normalizeUsageRow(row) {
   };
 }
 
+function rowIsolation(row) {
+  return readIsolation(JSON.parse(row.start_fingerprint_json ?? '{}'), row.backend || row.target_backend);
+}
+
+function storedIsolation(id) {
+  const row = stmt('SELECT backend, start_fingerprint_json FROM sessions WHERE session_id=?').get(id);
+  if (!row) throw Object.assign(new Error('Missing session for receipt.'), { code: 'session-not-found' });
+  return rowIsolation(row);
+}
+
 function findIdempotentRequest({ operation, key, requestDigest, legacyDigest }) {
   const row = stmt('SELECT * FROM idempotency_keys WHERE operation = ? AND key = ?').get(operation, key);
   const otherOperation = !row && stmt(
@@ -390,7 +401,7 @@ function findIdempotentRequest({ operation, key, requestDigest, legacyDigest }) 
       code: 'idempotency-conflict'
     });
   }
-  return row ? { response: JSON.parse(row.response_json) } : null;
+  return row ? { response: { ...JSON.parse(row.response_json), ...storedIsolation(row.session_id) } } : null;
 }
 
 function transaction(write) {
@@ -1177,7 +1188,7 @@ const handlers = {
           SELECT q.source_run_id, q.source_session_id, q.target_run_id, q.target_session_id, q.request_digest,
                  r.status AS target_status, r.backend AS target_backend, r.turn AS target_turn,
                  r.permission AS target_permission, r.clamped_from AS target_clamped_from,
-                 r.overridden_json AS target_overridden_json, s.worktree_path AS target_worktree_path
+                 r.overridden_json AS target_overridden_json, s.start_fingerprint_json, s.worktree_path AS target_worktree_path
           FROM quota_retry_receipts q
           LEFT JOIN runs r ON r.run_id = q.target_run_id
           LEFT JOIN sessions s ON s.session_id = q.target_session_id
@@ -1186,6 +1197,7 @@ const handlers = {
         if (existingReceipt) {
           const liveRowStatus = existingReceipt.target_status || 'unknown';
           if (existingReceipt.request_digest === (quotaRetry.requestDigest || '')) {
+            const isolation = rowIsolation(existingReceipt);
             db.exec('COMMIT');
             return {
               deduplicated: true,
@@ -1193,6 +1205,7 @@ const handlers = {
               sessionId: existingReceipt.target_session_id,
               status: liveRowStatus,
               response: {
+                ...isolation,
                 runId: existingReceipt.target_run_id,
                 sessionId: existingReceipt.target_session_id,
                 backend: existingReceipt.target_backend || session.backend,
@@ -1392,6 +1405,7 @@ const handlers = {
       });
 
       const acceptResponse = {
+        ...storedIsolation(session.sessionId),
         sessionId: session.sessionId,
         runId: run.runId,
         turn: assignedTurn,
@@ -1772,7 +1786,8 @@ const handlers = {
     if (!row) return null;
     const worktree = stmt('SELECT * FROM worktrees WHERE session_id = ?').get(sessionId) || null;
     const latestRun = stmt('SELECT * FROM runs WHERE session_id = ? ORDER BY turn DESC LIMIT 1').get(sessionId) || null;
-    const startFingerprint = JSON.parse(row.start_fingerprint_json || '{}');
+    const startFingerprint = JSON.parse(row.start_fingerprint_json ?? '{}');
+    const isolation = readIsolation(startFingerprint, row.backend);
     const forkedFromSessionId = typeof startFingerprint?.forkedFrom === 'string' ? startFingerprint.forkedFrom.trim() : '';
     const parentRow = forkedFromSessionId
       ? stmt('SELECT title, role FROM sessions WHERE session_id = ?').get(forkedFromSessionId) || null
@@ -1794,7 +1809,8 @@ const handlers = {
       effort: row.effort,
       permission: row.permission,
       backendSessionId: row.backend_session_id,
-      startFingerprint,
+      ...isolation,
+      startFingerprint: { ...startFingerprint, ...isolation },
       ...(forkedFromSessionId ? { forkedFromSessionId, forkedFromTitle } : {}),
       worktreePath: row.worktree_path,
       worktreeStatus: worktree?.status || '',
@@ -1845,7 +1861,7 @@ const handlers = {
              r.final_text, r.output_bytes, r.output_state, r.error_code, r.error_message, r.last_seq,
              r.created_at, r.started_at, r.ended_at,
              LENGTH(r.prompt_full) AS prompt_full_len, r.prompt_chars,
-             s.role AS session_role
+             s.role AS session_role, s.start_fingerprint_json
       FROM runs r
       LEFT JOIN sessions s ON s.session_id = r.session_id
       WHERE r.run_id = ?
@@ -1866,6 +1882,7 @@ const handlers = {
       sessionId: row.session_id,
       turn: row.turn,
       backend: row.backend,
+      ...rowIsolation(row),
       role: row.session_role || '',
       ...(wakeTransfer && { wakeTransfer }),
       ...(includeWakeHold && { wakeHeld: !!stmt('SELECT 1 FROM session_wake_holds WHERE from_run_id=?').get(runId) }),
@@ -1925,7 +1942,7 @@ const handlers = {
       SELECT q.source_run_id, q.source_session_id, q.target_run_id, q.target_session_id, q.request_digest, q.created_at,
              r.status AS target_status, r.backend AS target_backend, r.turn AS target_turn,
              r.permission AS target_permission, r.clamped_from AS target_clamped_from,
-             r.overridden_json AS target_overridden_json, s.worktree_path AS target_worktree_path
+             r.overridden_json AS target_overridden_json, s.start_fingerprint_json, s.worktree_path AS target_worktree_path
       FROM quota_retry_receipts q
       LEFT JOIN runs r ON r.run_id = q.target_run_id
       LEFT JOIN sessions s ON s.session_id = q.target_session_id
@@ -1935,6 +1952,7 @@ const handlers = {
     return {
       sourceRunId: row.source_run_id,
       sourceSessionId: row.source_session_id,
+      ...rowIsolation(row),
       targetRunId: row.target_run_id,
       targetSessionId: row.target_session_id,
       requestDigest: row.request_digest,
@@ -1954,7 +1972,8 @@ const handlers = {
     if (!startId) return [];
     const visited = new Set([startId]);
     const chain = [];
-    const runStmt = stmt('SELECT run_id, session_id, backend, turn, status, error_code, error_message, created_at FROM runs WHERE run_id = ?');
+    const runStmt = stmt(`SELECT r.run_id, r.session_id, r.backend, r.turn, r.status, r.error_code, r.error_message,
+      r.created_at, s.start_fingerprint_json FROM runs r JOIN sessions s ON s.session_id=r.session_id WHERE r.run_id=?`);
     const linkStmt = stmt(`
       SELECT to_run_id FROM run_links
       WHERE from_run_id = ? AND kind = 'quota_retry'
@@ -1966,6 +1985,7 @@ const handlers = {
       const r = runStmt.get(curId);
       if (!r) break;
       chain.push({
+        ...rowIsolation(r),
         runId: r.run_id,
         sessionId: r.session_id,
         backend: r.backend,
@@ -2208,7 +2228,7 @@ const handlers = {
         t.total_cache_read, t.total_cache_create, t.total_input, t.total_output,
         u.context_tokens AS latest_context_tokens, u.context_window AS latest_context_window, u.last_usage_json,
         u.compact_window AS latest_compact_window, u.compact_source AS latest_compact_source, speed.speed_tps AS latest_speed_tps,
-        json_extract(s.start_fingerprint_json, '$.forkedFrom') AS forked_from_session_id,
+        s.start_fingerprint_json, json_extract(s.start_fingerprint_json, '$.forkedFrom') AS forked_from_session_id,
         COALESCE(NULLIF(p.title, ''), NULLIF(p.role, ''), '') AS forked_from_title
       FROM page s
       LEFT JOIN sessions p ON p.session_id = json_extract(s.start_fingerprint_json, '$.forkedFrom')
@@ -2239,6 +2259,7 @@ const handlers = {
         return {
           sessionId: r.session_id,
           backend: r.backend,
+          ...rowIsolation(r),
           hostKind: r.owner_key || 'antigravity',
           role: r.role,
           title: r.title,

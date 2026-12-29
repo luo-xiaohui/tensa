@@ -36,8 +36,8 @@ test('native space writes lock synchronously, status remains available', async (
   assert.equal((await backend.recallSpace()).busy,false);
 });
 
-test('space methods never use CUA', async () => {
-  const backend=createGeminiDesktopBackend({driver:{spaceStatus:assert.fail,isolateSpace:assert.fail,recallSpace:assert.fail}});
+test('an injected driver without space methods reports not-supported', async () => {
+  const backend=createGeminiDesktopBackend({driver:{}});
   for (const op of ['spaceStatus','isolateSpace','recallSpace']) assert.equal((await backend[op]()).code,'not-supported');
 });
 
@@ -68,7 +68,7 @@ function fixture(t, { send, nativeDriver, isolate = false, driver = {}, budgetCl
   const backend = createGeminiDesktopBackend({
     paths, budgetClock, thinkingReader:null, isScreenLocked:async()=>false, notify(){},
     submissionVerify:{liveVerifyMs:20,totalVerifyMs:60,axProbeTimeoutMs:25},
-    nativeDriver, driver:{ dispatchNewTask:driverSend, replyToConversation:driverSend, ...driver },
+    driver:{ dispatchNewTask:driverSend, replyToConversation:driverSend, ...driver, ...nativeDriver },
     adminClient:{
       paths:{eventsJsonl:join(root,'events')},
       async issueRun(){return {run_token:'test-run-token',run_secret:'test-run-secret'};},
@@ -182,8 +182,8 @@ test('slot acquisition queues behind a space operation and blocks concurrent wri
 test('folder authorization and unavailable helper both exclude native writes',async()=>{
   const waiting=Promise.withResolvers();
   let calls=0;
-  const backend=createGeminiDesktopBackend({driver:{checkFolder:()=>waiting.promise},
-    nativeDriver:{isNativeAvailable:()=>false,isolateSpace(){calls++;}}});
+  const backend=createGeminiDesktopBackend({driver:{checkFolder:()=>waiting.promise,
+    isNativeAvailable:()=>false,isolateSpace(){calls++;}}});
   const auth=backend.authorizeFolder(process.env.HOME);
   assert.equal((await backend.isolateSpace()).code,'gemini-busy');
   waiting.resolve({ok:true,authorized:true});
@@ -283,7 +283,7 @@ for (const method of ['getSubmissionSnapshot', 'getSidebar']) {
         cachedWindow:{pid:7,windowId:11,expectedStartUs:1234567},
         ensureIpPreflight:async()=>{}, withGuiLock:fn=>fn()
       }, {
-        fallbackPolicy:'never',
+
         runHelper:async cmd=>{ log.push(cmd); return {ok:false,code}; }
       });
       let before;
@@ -359,4 +359,19 @@ test('step limit image refusal terminates the first automatic reply', { timeout:
   assert.equal(result.errorCode,'image-temp-tampered');
   assert.equal(result.status,'failed');
   assert.equal(attempts,1);
+});
+
+test('an injected driver without a runtime receives per-turn launch guards before dispatch', async t => {
+  const guards = { launcherAppPath: '/Applications/Custom Gemini.app', requireTunPrefix: '198.18.', timezoneFile: '/tmp/ai-tz' };
+  const events = [];
+  const { run } = fixture(t, {
+    driver: { updateLaunchGuards(value) { events.push(value); } },
+    send({ deliver }) {
+      events.push('dispatch');
+      deliver({ status: 'completed', result_markdown: 'done' });
+    }
+  });
+  const result = await run({ images: [], settings: { platforms: { 'gemini-desktop': { launchGuards: guards } } } });
+  assert.equal(result.finalText, 'done');
+  assert.deepEqual(events, [{ ...guards, customLauncher: true }, 'dispatch']);
 });

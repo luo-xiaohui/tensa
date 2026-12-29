@@ -403,8 +403,6 @@ export function ensureBuilt({ pluginRoot = root, platform = process.platform, ve
     pluginRoot,
     platform,
     verifyHelper,
-    cuaBin: requirements?.cuaBin || '',
-    desktopDriver: requirements?.desktopDriver || 'auto',
     required: isLegacyCall ? true : Boolean(requirements?.l3),
     legacyStrict: isLegacyCall
   });
@@ -709,7 +707,7 @@ async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
 export async function manage(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
   pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,
   drainTimeout=5000,readyTimeout=12000,bootstrapRetryDelayMs=400,getuid=process.getuid,
-  probeAbi=probeHostsysAbi,cuaBin='',systemApplications='/Applications',detectBin=detectToolBin,pidInfo=kernelProcessInfo,fetchImpl,
+  probeAbi=probeHostsysAbi,systemApplications='/Applications',detectBin=detectToolBin,pidInfo=kernelProcessInfo,fetchImpl,
   legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined}={}) {
   const [action,...flags]=args;
   const control=createServiceControl({platform,inspect:pidInfo});
@@ -932,8 +930,13 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     report.paths[name]=[systemApplications,join(home,'Applications')].map(p=>join(p,name+'.app')).find(existsSync)||null;
   }
   let mode=hostMode(savedSettings);
-  let resident=geminiHost||mode==='builtin';
-  let buildReqs=resolveBuildRequirements({geminiHost,settings:savedSettings,platform,home,cuaBin});
+  // `install --gemini-host` is remembered in the LaunchAgent only. Keep it across incremental installs and upgrades.
+  let keepResident=!noGeminiHost&&!!old&&mode==='auto'&&plistPolicy(read(agent)||'').keepAlive;
+  let resident=!noGeminiHost&&(geminiHost||mode==='builtin'||keepResident);
+  const residentBuildRequirements=()=>resolveBuildRequirements({
+    geminiHost:resident,settings:noGeminiHost?null:savedSettings,platform
+  });
+  let buildReqs=residentBuildRequirements();
   const resolvedGuards=resolveGeminiLaunchGuards(savedSettings,{home});
   if(resolvedGuards.customLauncher&&existsSync(resolvedGuards.launcherAppPath)){
     report.paths.geminiLauncher=resolvedGuards.launcherAppPath;
@@ -1017,8 +1020,6 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       pluginRoot,
       platform,
       verifyHelper,
-      cuaBin:buildReqs.cuaBin,
-      desktopDriver:buildReqs.desktopDriver,
       required:buildReqs.l3,
       legacyStrict:false
     });
@@ -1248,9 +1249,13 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       refreshClients();
       report.installed=!!old;
       mode=hostMode(savedSettings);
-      resident=geminiHost||mode==='builtin'||wasLegacyResident;
-      buildReqs=resolveBuildRequirements({geminiHost,settings:savedSettings,platform,home,cuaBin});
-
+      keepResident=!noGeminiHost&&!!old&&mode==='auto'&&plistPolicy(read(agent)||'').keepAlive;
+      resident=!noGeminiHost&&(geminiHost||mode==='builtin'||wasLegacyResident||keepResident);
+      const previousL3=buildReqs.l3;
+      buildReqs=residentBuildRequirements();
+      if(!previousL3&&buildReqs.l3){
+        ensureBuilt({pluginRoot,platform,verifyHelper,requireHost:true,requirements:buildReqs,skipAbiProbe:dryRun,probeAbi});
+      }
     }
     const files={}, batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
     let pluginChange;
@@ -1284,9 +1289,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       (owner.standalone&&existsSync(join(endpointDir,'endpoint.json')));
     const runningPid=report.serviceLoaded?parseLaunchPid(launchState):0;
     const wasRunning=runningPid>0;
-    // `install --gemini-host` is remembered in the LaunchAgent only. Keep it across incremental installs and upgrades.
-    const staysResident=!noGeminiHost&&!!old&&mode==='auto'&&plistPolicy(existingPlist).keepAlive;
-    resident=!noGeminiHost&&(resident||staysResident);
+    keepResident=!noGeminiHost&&!!old&&mode==='auto'&&plistPolicy(existingPlist).keepAlive;
+    resident=!noGeminiHost&&(resident||keepResident);
     const hotUpgrade=action==='--upgrade' && wasResident && !!old;
     const verifyActiveUpgrade=transactional || (action==='--upgrade' && !!old && (wasResident || wasRunning));
     const deploy=(!remove&&resident)||hotUpgrade||!!prior.files[bridgePath];

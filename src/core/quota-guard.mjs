@@ -13,7 +13,7 @@ const DEFAULT_FALLBACK_COOLDOWN_MS = 15 * 60_000;
 const MAX_EXPLICIT_RESET_MS = 14 * 24 * 60 * 60_000;
 // Match HTTP/API status code 529 or explicit overload identifiers, never arbitrary numbers (e.g. "retry in 529 seconds").
 const OVERLOAD_EXCLUSION_RE = /\boverloaded(?:_error)?\b|\b(?:http(?:\/\d(?:\.\d)?)?\s*|status(?:[_ ]code)?\s*[:=]?\s*|api\s+error\s*[:=]?\s*|error(?:[_ ]code)?\s*[:=]?\s*)529\b|^\s*529\s*$/i;
-// Shared bilingual quota exhaustion & reset vocabulary (reused by cua-ax-parsers.mjs).
+// Shared bilingual quota exhaustion & reset vocabulary (reused by ax-parsers.mjs).
 export const SHARED_QUOTA_STRONG_RE = /\b(?:quota[ _-]?(?:exhausted|exceeded)|insufficient[ _-]?quota|exceeded your current quota|reached (?:your|the) (?:usage |daily |hourly |message )?limit|out of (?:usage|quota|messages)|you['’]ve hit your [^\n]{0,40}limit|5[- ]hour limit|limit resets|resource_exhausted|model_capacity_exhausted|credit balance is too low|insufficient (?:AI )?credits|AI credits balance is too low|spend(?:ing)? limit)\b|额度已用完|配额已用完|(?:已达到|已达|达到|超出)(?:您的|你的|当前|本月|今日|每日|每小时|对话)?(?:使用|用量|额度|配额|消息|请求|调用|速率|频率|次数)上限|额度重置|配额重置|限制将于|额度将于|配额将于/i;
 export const SHARED_QUOTA_WEAK_RE = /\b(?:usage[ _-]?limit|daily[ _-]?limit|rate[ _-]?limit(?:ed|s)?(?:_error|_exceeded)?)\b|用量上限|使用上限|额度上限|配额上限/i;
 export const SHARED_QUOTA_RESET_HINT_RE = /\b(?:limit resets|resets?\s+(?:at|on|in)|try again\s+(?:at|on|in)|retry\s+in)\b|额度重置|配额重置|限制将于|额度将于|配额将于|\d{1,3}\s*(?:天|日|个小时|小时|分钟|分|秒钟|秒)\s*后(?:重试|再试|重置|恢复|解锁)|(?:今天|明天|后天|\d{1,2}月\d{1,2}[日号]).{0,16}(?:重置|恢复|重试|再试|解锁)/i;

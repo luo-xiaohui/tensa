@@ -8,7 +8,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getDataPaths } from '../shared/constants.mjs';
 import {
-  authorizeHostTool, buildProtectedPathRules, HOST_META_AUDIT_KEY, validateAllowedToolsList
+  authorizeHostTool, buildProtectedPathRules, toolsForProfile, HOST_META_AUDIT_KEY, validateAllowedToolsList
 } from '../shared/host-contract.mjs';
 import { observeSession, pinSpawnStart } from './process-group.mjs';
 import { loadHostsys } from './hostsys.mjs';
@@ -515,7 +515,12 @@ export class RunRegistry {
     const { ttlSec, cwd, outboxDir, allowedTools, readOnly = false, delivery, depth = 1 } = options;
     if (typeof runId !== 'string' || !runIdPattern.test(runId)) throw Error('Invalid run_id.');
     if (!Number.isInteger(depth) || depth < 1 || depth > 16 || typeof readOnly !== 'boolean') throw Error('Invalid run options.');
-    const allowed = allowedTools == null ? null : Object.freeze(validateAllowedToolsList(allowedTools));
+    const isolated = options.memoryIsolated === true;
+    const safe = isolated && toolsForProfile(readOnly ? 'read-only' : 'workspace-write',
+      { structuredDelivery: Boolean(delivery) });
+    if (isolated && (!cwd || !outboxDir)) throw Error('Isolated runs require a workspace and outbox.');
+    const requested = allowedTools == null ? safe || null : validateAllowedToolsList(allowedTools);
+    const allowed = requested && Object.freeze(isolated ? requested.filter(tool => safe.includes(tool)) : requested);
     for (const toolName of allowed ?? []) {
       const auth = authorizeHostTool({ toolName, readOnly });
       if (!auth.allowed) throw Error(auth.reason);
@@ -527,6 +532,7 @@ export class RunRegistry {
     const createdAt = this.now(), expiresAt = createdAt + ttlMs(ttlSec);
     const runToken = token();
     const row = Object.assign(newRow(runId), { tokenHash: hash(runToken), runSecret: token(), status: 'active',
+      ...(isolated && { memoryIsolated: true }),
       createdAt, expiresAt, depth, readOnly, allowedTools: allowed,
       cwd: cwd ? canonical(resolve(cwd)) : null, outboxDir: outboxDir ? canonical(resolve(outboxDir)) : null });
     if (previous) row.nonces = new Set(previous.nonces);
@@ -615,7 +621,7 @@ export class RunRegistry {
     }
     if (toolName) {
       const auth = authorizeHostTool({ toolName, allowedTools: row.allowedTools, readOnly: row.readOnly });
-      if (!auth.allowed) throw Error(auth.reason);
+      if (!auth.allowed) throw Error(row.memoryIsolated ? 'Session policy_violation. ' + auth.reason : auth.reason);
     }
   }
 
@@ -624,12 +630,13 @@ export class RunRegistry {
       toolName: tool, allowedTools: row.allowedTools, readOnly: row.readOnly
     }).allowed;
     const ctx = Object.freeze({ runId: row.runId, callId, tool, generation: row.generation, epoch: row.epoch,
+      ...(row.memoryIsolated && { memoryIsolated: true }),
       cwd: row.cwd, outboxDir: row.outboxDir, depth: row.depth, readOnly: row.readOnly,
       deliveryRevision: row.deliveryRevision, signal: row.revokedController.signal, telemetryOnly, policy_violation: policyViolation });
     if (policyViolation) {
       this.emitRunEvent(ctx, { call_id: callId, tool, phase: 'warning', auth_source: 'telemetry',
         delivery_revision: ctx.deliveryRevision, status: 'policy_violation', policy_violation: true });
-      if (this.hostStrictSession) throw Error('Session policy_violation.');
+      if (row.memoryIsolated || this.hostStrictSession) throw Error('Session policy_violation.');
     }
     if (telemetryOnly) row.telemetryInFlight++;
     else { this.#actors.add(ctx); row.inFlight++; }
@@ -731,6 +738,18 @@ export class RunRegistry {
 
   /** `bound`: the live run whose task this session opened, when the path itself says nothing about a run. */
   #enforceConditionalAttribution(name, args, ctx, bound = null) {
+    // Before opening TASK.md the client has no token. Unattributed calls
+    // otherwise bypass the run-scoped PathGuard entirely.
+    // Publication is complete only after the receipt and directory sync succeed.
+    const isolatedActive = row => row.memoryIsolated && !row.deliverySlot?.emitted && this.isTelemetryActive(row.runId);
+    if (name !== 'host_info' && (!ctx || ctx.memoryIsolated) &&
+        (ctx ? isolatedActive(this.runs.get(ctx.runId)) : [...this.runs.values()].some(isolatedActive))) {
+      const task = ctx?.outboxDir && join(dirname(ctx.outboxDir), 'TASK.md');
+      if (name !== 'fs_read' || !task || typeof args.path !== 'string' ||
+          canonical(resolve(args.path)) !== task || canonical(task) !== task) {
+        throw Error('Memory isolation requires _run_token for this operation.');
+      }
+    }
     if (MANDATORY_ATTRIBUTION_EXEC_TOOLS.has(name) && this.#hasActiveOrUnconfirmedRun()) {
       throw Error(
         `Managed subagent run is active or unconfirmed; ${name} requires _run_token. Re-read TASK.md and pass _run_token on every tool call.`

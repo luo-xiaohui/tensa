@@ -221,7 +221,7 @@ test('H4: sidecar.json and mcp_config.json launch through scripts/run-node.sh, n
   const sidecar = JSON.parse(readFileSync(resolve(ROOT, 'sidecars/core/sidecar.json'), 'utf8'));
   assert.equal(sidecar.command, '/bin/sh');
   assert.deepEqual(sidecar.args, ['../../scripts/run-node.sh', 'main.mjs']);
-  assert.doesNotMatch(readFileSync(resolve(ROOT, 'sidecars/core/sidecar.json'), 'utf8'), /\/Users\/micro\//);
+  assert.doesNotMatch(readFileSync(resolve(ROOT, 'sidecars/core/sidecar.json'), 'utf8'), /\/Users\/[^/\s"']+\//);
   assert.equal(sidecar.env.TENSA_VERSION, JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).version);
   // Batch I (P0-9): the MCP manifest is checkout-relative. /bin/sh runs run-node.sh, which `exec`s the
   // real node, so peer-auth still sees a `node` binary; ${PLUGIN_ROOT} is expanded by Antigravity.

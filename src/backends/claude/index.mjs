@@ -1165,7 +1165,8 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         BASH_DEFAULT_TIMEOUT_MS: String(LIMITS.BASH_TIMEOUT_MS),
         BASH_MAX_TIMEOUT_MS: String(LIMITS.BASH_TIMEOUT_MS),
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow),
-        ...buildSubagentRecursionEnv(runId, 1)
+        ...buildSubagentRecursionEnv(runId, 1),
+        ...(fp.memoryIsolated === true && { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' })
       }, process.env, resolveBackendEnvPolicy(settings, 'claude'));
       if (cacheTtl === '5m') {
         env.CLAUDE_CODE_PROMPT_CACHE_TTL = '5m';

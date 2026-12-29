@@ -47,6 +47,10 @@ function normalizeDeprecatedSettings(settings) {
       target[key] = false;
     }
   }
+  const gemini = settings?.platforms?.['gemini-desktop'];
+  if (gemini && typeof gemini === 'object' && (gemini.desktopDriver === 'auto' || gemini.desktopDriver === 'cua')) {
+    gemini.desktopDriver = 'native';
+  }
   return settings;
 }
 
@@ -184,7 +188,7 @@ export function createDefaultSettings() {
         quotaTier: '',
         maxConcurrent: 2,
         autoLaunch: true,
-        desktopDriver: 'auto',
+        desktopDriver: 'native',
         hostMode: 'auto',
         hostPort: 0,
         hostConnectorId: DEFAULT_HOST_CONNECTOR_ID,
@@ -420,8 +424,12 @@ export function validateSettings(candidate) {
         if (!Number.isInteger(p.maxConcurrent) || p.maxConcurrent < 1 || p.maxConcurrent > 8) {
           errors.push('platforms.gemini-desktop.maxConcurrent must be an integer between 1 and 8.');
         }
-        if (p.desktopDriver !== undefined && !['auto','native','cua'].includes(p.desktopDriver))
-          errors.push('Gemini Desktop driver must be auto, native or cua.');
+        if (p.desktopDriver !== undefined) {
+          const canonicalDriver = (p.desktopDriver === 'auto' || p.desktopDriver === 'cua') ? 'native' : p.desktopDriver;
+          if (canonicalDriver !== 'native') {
+            errors.push('Gemini Desktop driver must be native.');
+          }
+        }
         if (p.hostMode !== undefined && !['auto', 'builtin', 'external'].includes(p.hostMode)) {
           errors.push('platforms.gemini-desktop.hostMode must be auto, builtin or external.');
         }

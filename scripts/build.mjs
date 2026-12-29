@@ -117,7 +117,7 @@ function runSwiftTarget(driver, { required = false } = {}) {
   try {
     const outcome = buildAxReader(driver, { required });
     if (required && !outcome?.ok) {
-      console.error(`ERROR: Required Gemini native driver build failed (${outcome?.reason || 'unknown'}).`);
+      console.error(`ERROR: Required ${label} build failed (${outcome?.reason || 'unknown'}).`);
       process.exit(1);
     }
   } catch (err) {
@@ -177,16 +177,16 @@ function buildAxReader(driver = false, { required = false } = {}) {
     const src = driver ? 'gemini-native-driver.swift' : 'ax-thinking-reader.swift';
     if (!existsSync(binary)) {
       console.warn(driver
-        ? 'swiftc unavailable. Skipping the optional Gemini native driver build (runtime uses cua-driver).'
+        ? 'swiftc unavailable. Skipping dist/gemini-native-driver build; install Xcode Command Line Tools and rerun npm run build, or use a precompiled release package.'
         : 'swiftc unavailable. Skipping the Gemini AX reader build.');
       return { ok: false, reason: 'swiftc-unavailable-missing-binary' };
     } else if (!previous) {
       console.warn(`swiftc unavailable. Keeping the existing ${rel} (no stamp; provenance unverified).`
-        + (driver ? ' The runtime refuses it and falls back to cua-driver.' : ''));
+        + (driver ? ' The runtime refuses it; install Xcode Command Line Tools and rerun npm run build, or use a precompiled release package.' : ''));
       return { ok: false, reason: 'swiftc-unavailable-no-stamp' };
     } else if (previous.sourceSha256 !== sourceSha256) {
       console.warn(`WARNING: swiftc unavailable and ${src} changed since ${rel} was built (stamp sourceSha256 mismatch). Keeping the STALE binary; rebuild with swiftc.`
-        + (driver ? ' The runtime refuses it and falls back to cua-driver.' : ''));
+        + (driver ? ' The runtime refuses it; install Xcode Command Line Tools and rerun npm run build, or use a precompiled release package.' : ''));
       return { ok: false, reason: 'swiftc-unavailable-stale-source' };
     } else if (driver && !sameFlags(previous.flags, flags)) {
       console.warn(`WARNING: swiftc unavailable and ${rel} was built with ${JSON.stringify(previous.flags)} instead of ${JSON.stringify(flags)}. Rebuild with swiftc.`);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createNativeDriver, createHybridDriver, isFallbackSafe } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createNativeDriver, isZeroMutationFailure } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { dispatchContext } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
@@ -32,7 +32,7 @@ function fixture(helper, session = ready) {
       return helper(cmd, args, options);
     }
   });
-  return { driver: createHybridDriver(runtime, native), runtime, log };
+  return { driver: native, runtime, log };
 }
 
 test('space-status runs once without lock, preflight, gate, discovery or startup', async () => {
@@ -84,11 +84,11 @@ for (const [method, op] of [['isolateSpace', 'isolate-space'], ['recallSpace', '
   });
 }
 
-test('verifyBeforeSend is synchronous after final gate, refuses before native send or CUA', async () => {
+test('verifyBeforeSend is synchronous after final gate, refuses before native send or another driver', async () => {
   const { driver, runtime, log } = fixture(() => snap);
   runtime.cachedWindow = target;
   const refusal = { ...lost, code: 'image-temp-tampered' };
-  assert.equal(isFallbackSafe(refusal), false);
+  assert.equal(isZeroMutationFailure(refusal), false);
   const result = await dispatchContext.run({ verifyBeforeSend() {
     log.push('verify');
     throw Object.assign(new Error('changed'), refusal);
@@ -100,7 +100,7 @@ test('verifyBeforeSend is synchronous after final gate, refuses before native se
 });
 
 test('unreachable refuses discovery, cached read/write, media and interface without retries', async () => {
-  assert.equal(isFallbackSafe(lost), false);
+  assert.equal(isZeroMutationFailure(lost), false);
   for (const [method, args, cmd] of [
     ['dispatchNewTask', { text: 'x' }, 'discover'],
     ['dispatchNewTask', { text: 'x' }, 'snapshot'],
@@ -144,14 +144,14 @@ test('reply verifies immediately after followup and preserves structured refusal
   assert.deepEqual(log.slice(-3), ['gate', 'followup', 'verify']);
 });
 
-test('hybrid refuses mislabelled thrown and returned space failures before CUA availability checks', async () => {
+test('native clears the cache on thrown and returned space failures', async () => {
   for (const op of ['dispatchNewTask', 'getSidebar']) {
     for (const throws of [false, true]) {
-      const native = { cachedWindow: target, [op]() {
+      const {driver, runtime: native} = fixture(async () => {
         if (throws) throw Object.assign(new Error('lost'), lost);
         return lost;
-      } };
-      const driver = createHybridDriver({}, native, { isCuaAvailable: assert.fail });
+      });
+      native.cachedWindow = target;
       const res = await driver[op]({}).catch(err => err);
       assert.equal(res.code, lost.code);
       assert.equal(res.fallbackSafe, false);
@@ -198,7 +198,7 @@ for (const scenario of ['ready','existing','lost','timeout','wrong-start','read-
       }
     };
     const driver = createNativeDriver(runtime, {
-      fallbackPolicy:'never', now:()=>clock, launchTimeoutMs:300, launchPollIntervalMs:100,
+      now:()=>clock, launchTimeoutMs:300, launchPollIntervalMs:100,
       sleep:async ms=>{clock+=ms;},launchApp:async()=>{ launches++; },
       runHelper:async cmd=>{
         if (cmd === 'send') return {ok:true,submitted:true};
@@ -318,7 +318,7 @@ test('post-send identity snapshot refusal propagates identityRefusalCode and pre
       let discovers = 0;
       let sends = 0;
       let snapshots = 0;
-      let cuaCalls = 0;
+      let delegateCalls = 0;
       let pasteCount = 0;
       const runtime = {
         cachedWindow: { pid: process.pid, windowId: 7, startUs: 12345 },
@@ -331,12 +331,12 @@ test('post-send identity snapshot refusal propagates identityRefusalCode and pre
             return await fn({ ok: true });
           }
         },
-        async dispatchNewTask() { cuaCalls += 1; return { ok: true, submitted: true }; },
-        async replyToConversation() { cuaCalls += 1; return { ok: true, submitted: true }; }
+        async dispatchNewTask() { delegateCalls += 1; return { ok: true, submitted: true }; },
+        async replyToConversation() { delegateCalls += 1; return { ok: true, submitted: true }; }
       };
       const nativeDriver = createNativeDriver(runtime, {
         isAvailable: () => true,
-        fallbackPolicy: 'auto',
+
         checkSessionState: async () => ({ ok: true, locked: false, displayAsleep: false, onConsole: true, ready: true }),
         execHelper: async (_path, cmd) => {
           if (cmd === 'discover') { discovers += 1; return { ok: true, candidates: [{ pid: process.pid, windowId: 7, startUs: 12345, width: 920, height: 680, hasComposer: true, minimized: false }] }; }
@@ -400,7 +400,7 @@ test('post-send identity snapshot refusal propagates identityRefusalCode and pre
       assert.match(out.finalText, /first eight ok/);
       assert.equal(discovers, 0, `${code} withMedia=${withMedia}: must not trigger discover after post-send refusal`);
       assert.equal(sends, 1, `${code} withMedia=${withMedia}: must not resend`);
-      assert.equal(cuaCalls, 0, `${code} withMedia=${withMedia}: must not fall back to CUA`);
+      assert.equal(delegateCalls, 0, `${code} withMedia=${withMedia}: must not fall back to another driver`);
       assert.equal(runtime.cachedWindow, null, `${code} withMedia=${withMedia}: cache must remain cleared`);
     }
   }

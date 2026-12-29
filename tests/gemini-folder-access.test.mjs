@@ -9,8 +9,7 @@ import { getDataPaths } from '../src/shared/constants.mjs';
 import { createDefaultSettings, validateSettings } from '../src/shared/profiles.mjs';
 import { buildTaskBrief, createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { canViewInPlace, planFolderAccess } from '../src/backends/gemini-desktop/folder-access.mjs';
-import { CuaGeminiDriver } from '../src/backends/gemini-desktop/cua-driver.mjs';
-import { createHybridDriver, createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { diffWorkspace, snapshotWorkspace } from '../src/backends/gemini-desktop/workspace-changes.mjs';
 
 // A workspace below /tmp is opened differently, so these must not depend on where TMPDIR points.
@@ -97,7 +96,7 @@ function nativeDriver(helper, opts = {}) {
     pasteboard: { async withImageOnPasteboard(img, fn) { return fn({ changeCount: 1, pasteboardName: 'general' }); } }
   };
   const driver = createNativeDriver(rt, {
-    fallbackPolicy: 'never', identityTimeoutMs: 5, identityIntervalMs: 1, ...opts,
+    identityTimeoutMs: 5, identityIntervalMs: 1, ...opts,
     runHelper: async (cmd, args, extra) => {
       calls.push([cmd, args]);
       if (cmd === 'snapshot') return { ok: true, complete: true, md: '', draftLength: 0 };
@@ -255,7 +254,7 @@ test('plain tasks may leave a finished conversation that still has a folder, but
     let sends = 0;
     const rt = { cachedWindow: { pid: 1, windowId: 2, expectedStartUs: 1 }, isGuiLocked: () => true,
       async ensureIpPreflight() { return { ok: true }; }, async withGuiLock(fn) { return fn(); } };
-    const driver = createNativeDriver(rt, { fallbackPolicy: 'never', identityTimeoutMs: 5, identityIntervalMs: 1,
+    const driver = createNativeDriver(rt, { identityTimeoutMs: 5, identityIntervalMs: 1,
       runHelper: async cmd => {
         if (cmd === 'send') { sends++; return sent; }
         return { ok: true, complete: true, md: '', draftLength: 0, attachments: 0, folders: 1, ...snap };
@@ -263,28 +262,6 @@ test('plain tasks may leave a finished conversation that still has a folder, but
     const run = driver.dispatchNewTask({ text: 'plain' });
     if (ok) await run; else await assert.rejects(run, { code: 'folder-present' });
     assert.equal(sends, ok ? 1 : 0);
-  }
-});
-
-test('CUA receives a host-only task and never a follow-up that needs the folder', async () => {
-  const failure = { ok: false, phase: 'before-send', code: 'tree-incomplete', uiMutated: false, fallbackSafe: true };
-  const native = { async dispatchNewTask() { throw Object.assign(new Error('x'), failure); }, async replyToConversation() { return failure; } };
-  for (const wrap of [cua => cua, cua => createHybridDriver(cua, native)]) {
-    const got = [];
-    const cua = new CuaGeminiDriver({ checkPreflight: async () => ({ ok: true }) });
-    cua._dispatchNewTaskWithImages = async args => { got.push(args); return { ok: true }; };
-    cua._replyWithImages = async args => { got.push(args); return { ok: true }; };
-    const driver = wrap(cua);
-    const resolveDelivery = async (folder, reason) => {
-      assert.equal(folder, '');
-      assert.equal(reason, 'cua-driver');
-      return { text: 'host text', images: ['img'] };
-    };
-    await driver.dispatchNewTask({ text: 'native text', images: [], connectFolders: ['/w'], resolveDelivery });
-    await driver.replyToConversation({ convId: 'c', text: 'native text', priorFolder: '/w', connectFolders: ['/w'], resolveDelivery });
-    assert.deepEqual(got.map(a => [a.text, a.images]), [['host text', ['img']], ['host text', ['img']]]);
-    await assert.rejects(driver.replyToConversation({ convId: 'c', text: 't', keepFolder: '/w', connectFolders: ['/w'] }), { code: 'native-unavailable' });
-    assert.equal(got.length, 2);
   }
 });
 
@@ -351,7 +328,7 @@ test('the brief only describes native file tools when Gemini really has them', (
 
 // --- Whole turn -----------------------------------------------------------------------------
 
-async function turn(t, { unconfirmed, extra, failSend, permission = 'workspace-exec', settings = {}, images = [], connect, during, turnNo = 1, prior, supplement }) {
+async function turn(t, { memoryIsolated, unconfirmed, extra, failSend, permission = 'workspace-exec', settings = {}, images = [], connect, during, turnNo = 1, prior, supplement }) {
   const root = tempDir(t), cwd = join(root, 'ws');
   mkdirSync(join(cwd, 'shots'), { recursive: true });
   const png = Buffer.from('89504e470d0a1a0a00000000', 'hex');
@@ -359,7 +336,7 @@ async function turn(t, { unconfirmed, extra, failSend, permission = 'workspace-e
   execFileSync('git', ['init', '-q'], { cwd });
   const paths = getDataPaths(join(root, 'data'));
   const events = [], calls = [];
-  let out;
+  let out, lease;
   const readBrief = () => readFileSync(join(out, '..', 'TASK.md'), 'utf8');
   const done = data => {
     const nonce = readBrief().match(/Handoff Nonce\*\*: `([^`]+)`/)[1];
@@ -385,23 +362,26 @@ async function turn(t, { unconfirmed, extra, failSend, permission = 'workspace-e
     submissionVerify: { liveVerifyMs: 25, totalVerifyMs: 80, axProbeTimeoutMs: 30 },
     driver: { dispatchNewTask: submit('new'), replyToConversation: submit('reply'),
       async getSidebar() { return [{ convId: 'conv', title: calls[0]?.text.match(/\[GD:[^\]]+\]/)?.[0] ?? '', status: 'Ready' }]; } },
-    adminClient: { paths: { eventsJsonl: join(root, 'log') }, async issueRun() { return { run_token: 'abc', run_secret: 'def' }; },
+    adminClient: { paths: { eventsJsonl: join(root, 'log') }, async issueRun(spec) { lease = spec; return { run_token: 'abc', run_secret: 'def' }; },
       async renewRun() {}, async revokeRun() { return { state: 'drained', still_alive: [], in_flight_calls: 0 }; } },
     watchOutbox() { return Object.assign(new EventEmitter(), { close() {} }); }
   });
   const run = n => backend.execute({
-    sessionId: 'gd', runId: 'run' + n, turn: n, prompt: '看图', permission, model: 'neon', effectiveCwd: cwd, images,
+    startFingerprint: { memoryIsolated }, sessionId: 'gd', runId: 'run' + n, turn: n, prompt: '看图', permission, model: 'neon', effectiveCwd: cwd, images,
     ...(n > 1 && { isResume: true, backendSessionId: 'conv' }),
     settings: { platforms: { 'gemini-desktop': { autoImages: true, folderAccess: 'workspace', ...settings, ...extra?.(cwd) } } },
     registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {}, onEvent: e => events.push(e), onStatusLine() {}
   });
-  return { result: await run(turnNo).catch(error => { if (!failSend) throw error; return error; }), calls, events, cwd, paths, run: n => { turnNo = n; return run(n); } };
+  return { result: await run(turnNo).catch(error => { if (!failSend) throw error; return error; }), lease, calls, events, cwd, paths, run: n => { turnNo = n; return run(n); } };
 }
 const dispatched = events => events.map(e => e.payload?.folderAccess ?? e.folderAccess ?? e.result?.folderAccess).find(Boolean)
   ?? JSON.parse(JSON.stringify(events).match(/"folderAccess":(\{[^}]*\})/)?.[1] ?? 'null');
 
 test('a connected workspace opens every image in place, in one message', async t => {
-  const { result, calls, events, cwd } = await turn(t, { images: ['shots/'], connect: list => list[1] });
+  const { result, calls, events, cwd, lease } = await turn(t, { memoryIsolated: false, images: ['shots/'], connect: list => list[1] });
+  assert.equal(lease.memoryIsolated, undefined);
+  assert.equal(calls[0].args.memoryIsolated, undefined);
+  assert.doesNotMatch(calls[0].brief, /无记忆盲审/);
   assert.equal(result.finalText, 'verified');
   assert.equal(calls.length, 1, 'ten images need no second batch');
   assert.deepEqual(calls[0].images, []);
@@ -539,4 +519,297 @@ test('unconnected workspace and resumed turn each get a fresh temp view without 
     return call.brief.match(/tensa-view-[a-f0-9]{32}/)[0];
   });
   assert.equal(new Set(roots).size, 2);
+});
+
+async function runHomeFolderCase(t, {
+  folderAccess = 'home',
+  turnNo = 1,
+  isScreenLocked = async () => false,
+  signal,
+  driver
+}) {
+  const root = tempDir(t);
+  const fakeHome = join(root, 'home');
+  const cwd = join(fakeHome, 'Dev', 'app');
+  mkdirSync(cwd, { recursive: true });
+  const prevHome = process.env.HOME;
+  process.env.HOME = fakeHome;
+
+  const paths = getDataPaths(join(root, 'data'));
+  const events = [];
+  const backend = createGeminiDesktopBackend({
+    paths,
+    thinkingReader: null,
+    isScreenLocked,
+    notify() {},
+    submissionVerify: { liveVerifyMs: 25, totalVerifyMs: 80, axProbeTimeoutMs: 30 },
+    driver: {
+      async getSidebar() { return [{ convId: 'conv', title: '[GD:gd]', status: 'Ready' }]; },
+      ...driver
+    },
+    adminClient: {
+      paths: { eventsJsonl: join(root, 'log') },
+      async issueRun() { return { run_token: 'abc', run_secret: 'def' }; },
+      async renewRun() {},
+      async revokeRun() { return { state: 'drained', still_alive: [], in_flight_calls: 0 }; }
+    },
+    watchOutbox() { return Object.assign(new EventEmitter(), { close() {} }); }
+  });
+
+  let result;
+  let error = null;
+  try {
+    result = await backend.execute({
+      sessionId: 'gd',
+      runId: 'run' + turnNo,
+      turn: turnNo,
+      prompt: '检查代码',
+      permission: 'workspace-exec',
+      model: 'neon',
+      effectiveCwd: cwd,
+      images: [],
+      ...(turnNo > 1 && { isResume: true, backendSessionId: 'conv' }),
+      ...(signal && { signal }),
+      settings: { platforms: { 'gemini-desktop': { autoImages: true, folderAccess } } },
+      registerAbortHandler() {},
+      async onBackendSessionId() {},
+      async onUsage() {},
+      onEvent: e => events.push(e),
+      onStatusLine() {}
+    });
+  } catch (err) {
+    error = err;
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  }
+  const dispatchFile = execFileSync('find', [paths.geminiDir, '-name', 'dispatch.json'], { encoding: 'utf8' }).trim();
+  const metrics = dispatchFile ? JSON.parse(readFileSync(dispatchFile, 'utf8')).metrics : null;
+  return { result, error, events, metrics, fakeHome, cwd };
+}
+
+test('an early prepare failure such as selection-unconfirmed does not report not-authorized or suggest authorization', async t => {
+  // Resume with folderAccess: 'home' fails at step 1 before folder check (no onFolder / resolveDelivery).
+  const resumed = await runHomeFolderCase(t, {
+    folderAccess: 'home',
+    turnNo: 2,
+    driver: {
+      async replyToConversation() {
+        return { ok: false, submitted: false, code: 'selection-unconfirmed', error: 'Selected conversation identity could not be confirmed' };
+      }
+    }
+  });
+  assert.equal(resumed.error?.code, 'selection-unconfirmed');
+  assert.deepEqual(dispatched(resumed.events), { mode: 'host', reason: 'unchecked' });
+  assert.equal('suggest' in dispatched(resumed.events), false);
+  assert.deepEqual(resumed.metrics?.folderAccess, { mode: 'host', reason: 'unchecked' });
+
+  // New task with folderAccess: 'workspace' failing early in prepare also stays unchecked without suggest.
+  const fresh = await runHomeFolderCase(t, {
+    folderAccess: 'workspace',
+    turnNo: 1,
+    driver: {
+      async dispatchNewTask() {
+        throw Object.assign(new Error('Selected conversation identity could not be confirmed'), { code: 'selection-unconfirmed' });
+      }
+    }
+  });
+  assert.equal(fresh.error?.code, 'selection-unconfirmed');
+  assert.deepEqual(dispatched(fresh.events), { mode: 'host', reason: 'unchecked' });
+  assert.equal('suggest' in dispatched(fresh.events), false);
+  assert.deepEqual(fresh.metrics?.folderAccess, { mode: 'host', reason: 'unchecked' });
+});
+
+test('screen lock or abort before prepare finishes reports unchecked without suggest', async t => {
+  const locked = await runHomeFolderCase(t, {
+    folderAccess: 'home',
+    turnNo: 2,
+    isScreenLocked: async () => true,
+    driver: {
+      async replyToConversation() { assert.fail('must not call replyToConversation while screen is locked'); }
+    }
+  });
+  assert.equal(locked.error, null);
+  assert.equal(locked.result?.errorCode, 'screen-locked');
+  assert.deepEqual(dispatched(locked.events), { mode: 'host', reason: 'unchecked' });
+  assert.equal('suggest' in dispatched(locked.events), false);
+
+  const ac = new AbortController();
+  const aborted = await runHomeFolderCase(t, {
+    folderAccess: 'home',
+    turnNo: 1,
+    signal: ac.signal,
+    driver: {
+      async dispatchNewTask() {
+        ac.abort();
+        throw Object.assign(new Error('Cancelled before Gemini native prepare'), { code: 'ABORT_ERR' });
+      }
+    }
+  });
+  assert.equal(aborted.error?.code, 'ABORT_ERR');
+  assert.deepEqual(dispatched(aborted.events), { mode: 'host', reason: 'unchecked' });
+  assert.equal('suggest' in dispatched(aborted.events), false);
+});
+
+test('abort after the folder menu check preserves authorization evidence before resolveDelivery', async t => {
+  const ac = new AbortController();
+  const aborted = await runHomeFolderCase(t, {
+    signal: ac.signal,
+    driver: {
+      async dispatchNewTask(args) {
+        args.onFolder('', { menuRows: 3 });
+        ac.abort();
+        throw Object.assign(new Error('Cancelled after Gemini native prepare'), { code: 'ABORT_ERR' });
+      }
+    }
+  });
+  const expected = { mode: 'host', reason: 'not-authorized', menuRows: 3, suggest: [aborted.fakeHome] };
+  assert.equal(aborted.error?.code, 'ABORT_ERR');
+  assert.deepEqual(dispatched(aborted.events), expected);
+  assert.deepEqual(aborted.metrics?.folderAccess, expected);
+});
+
+test('resume abort preserves a hard folder-not-authorized receipt', async t => {
+  const ac = new AbortController();
+  const aborted = await runHomeFolderCase(t, {
+    turnNo: 2, signal: ac.signal,
+    driver: {
+      async replyToConversation() {
+        ac.abort();
+        return { ok: false, submitted: false, code: 'folder-not-authorized' };
+      }
+    }
+  });
+  assert.equal(aborted.error?.code, 'ABORT_ERR');
+  assert.deepEqual(dispatched(aborted.events), {
+    mode: 'host', reason: 'not-authorized', suggest: [aborted.fakeHome]
+  });
+});
+
+test('a hard folder-not-authorized refusal from prepare still reports not-authorized with suggest', async t => {
+  const refused = await runHomeFolderCase(t, {
+    folderAccess: 'home',
+    turnNo: 1,
+    driver: {
+      async dispatchNewTask() {
+        throw Object.assign(new Error('Folder missing from authorized folders'), { code: 'folder-not-authorized' });
+      }
+    }
+  });
+  assert.equal(refused.error?.code, 'folder-not-authorized');
+  assert.deepEqual(dispatched(refused.events), {
+    mode: 'host',
+    reason: 'not-authorized',
+    suggest: [refused.fakeHome]
+  });
+  assert.deepEqual(refused.metrics?.folderAccess, {
+    mode: 'host',
+    reason: 'not-authorized',
+    suggest: [refused.fakeHome]
+  });
+});
+
+test('a genuine unauthorized fallback via resolveDelivery still reports not-authorized with suggest', async t => {
+  const okRun = await runHomeFolderCase(t, {
+    folderAccess: 'home',
+    turnNo: 1,
+    driver: {
+      async dispatchNewTask(args) {
+        args.onFolder?.('', { menuRows: 2 });
+        const delivery = await args.resolveDelivery('');
+        const taskMd = delivery.text.match(/\S+TASK\.md/)[0];
+        const out = join(taskMd, '..', 'outbox');
+        const nonce = readFileSync(taskMd, 'utf8').match(/Handoff Nonce\*\*: `([^`]+)`/)[1];
+        writeFileSync(join(out, 'RESULT.md'), 'verified');
+        writeFileSync(join(out, 'DONE.json'), JSON.stringify({ task_id: 'gd', turn: 1, handoff_nonce: nonce, status: 'completed' }));
+        return { ok: true, submitted: true, convId: 'conv', started: true, visionConnected: false, connectedFolder: '' };
+      }
+    }
+  });
+  assert.equal(okRun.error, null);
+  assert.equal(okRun.result?.status, 'completed');
+  assert.deepEqual(dispatched(okRun.events), {
+    mode: 'host',
+    reason: 'not-authorized',
+    menuRows: 2,
+    suggest: [okRun.fakeHome]
+  });
+
+  const failedSend = await runHomeFolderCase(t, {
+    folderAccess: 'home',
+    turnNo: 1,
+    driver: {
+      async dispatchNewTask(args) {
+        args.onFolder?.('', { menuRows: 2 });
+        await args.resolveDelivery('');
+        throw Object.assign(new Error('paste failed'), { code: 'composer-cleanup-required', causeCode: 'paste-unconfirmed', pastedCount: 1 });
+      }
+    }
+  });
+  assert.equal(failedSend.error?.code, 'composer-cleanup-required');
+  assert.deepEqual(dispatched(failedSend.events), {
+    mode: 'host',
+    reason: 'not-authorized',
+    menuRows: 2,
+    suggest: [failedSend.fakeHome]
+  });
+});
+
+for (const turnNo of [1, 2]) {
+  test('disabled authorized folder uses host without a new authorization suggestion, turn ' + turnNo, async t => {
+    const { driver, names } = nativeDriver(cmd => cmd === 'prepare'
+      ? { ...absent, ok: false, code: 'folder-unavailable', folderMenuRows: 1 }
+      : { ok: false, code: 'draft-present', phase: 'before-send', submitted: false });
+    const run = await runHomeFolderCase(t, { turnNo, driver: {
+      dispatchNewTask: driver.dispatchNewTask, replyToConversation: driver.replyToConversation
+    } });
+    assert.deepEqual(names(), ['prepare', 'send']);
+    assert.equal(run.error?.code, 'draft-present');
+    const expected = { mode: 'host', reason: 'folder-unavailable', menuRows: 1 };
+    assert.deepEqual(dispatched(run.events), expected);
+    assert.deepEqual(run.metrics.folderAccess, expected);
+  });
+}
+
+test('disabled folder with incomplete cleanup proof cannot downgrade or suggest reauthorization', async t => {
+  const { driver, names } = nativeDriver(() => ({
+    ...absent, ok: false, code: 'folder-unavailable', menuClosed: false
+  }));
+  const run = await runHomeFolderCase(t, { driver: { dispatchNewTask: driver.dispatchNewTask } });
+  assert.equal(run.error?.code, 'folder-unavailable');
+  assert.deepEqual(names(), ['prepare']);
+  assert.deepEqual(dispatched(run.events), { mode: 'host', reason: 'folder-unavailable' });
+});
+
+test('isolated desktop overrides folder settings and restricts the issued lease and brief', async t => {
+  const { calls, lease } = await turn(t, { memoryIsolated: true, permission: 'full-access',
+    settings: { folderAccess: 'home', folderAccessReadOnly: true, visionAutoConnect: true, relayFolders: [tempDir(t)] } });
+  assert.equal(lease.memoryIsolated, true);
+  assert.ok(lease.allowedTools.includes('fs_read'));
+  for (const name of ['mac_open', 'run_shell', 'job_start']) assert.ok(!lease.allowedTools.includes(name));
+  assert.equal(calls[0].args.memoryIsolated, true);
+  assert.equal(calls[0].args.connectFolders, undefined);
+  assert.ok(!calls[0].args.visionFolder);
+  assert.match(calls[0].brief, /^# 无记忆盲审/);
+});
+
+test('isolated text-only new and resumed turns require absence proof under the native lock', async () => {
+  for (const method of ['dispatchNewTask', 'replyToConversation']) {
+    const { driver, calls, names } = nativeDriver(cmd => cmd === 'prepare'
+      ? { ok: true, ...absent, baselineAttachments: 0, baselineAttachmentKeys: [] } : sent);
+    await driver[method]({ convId: 'c', text: 'review', memoryIsolated: true });
+    assert.deepEqual(names(), ['prepare', 'send']);
+    assert.equal(calls.find(([cmd]) => cmd === 'send')[1].expectFolder, '');
+  }
+});
+
+test('isolated prepare refusal preserves before-send evidence when folder remains connected', async () => {
+  const { driver, names } = nativeDriver(() => ({
+    ok: true, folderConnected: true, connectedFolder: '/tmp/demo-ws', folderClean: false, menuClosed: true
+  }));
+  await assert.rejects(
+    () => driver.dispatchNewTask({ text: 'review', memoryIsolated: true }),
+    err => err?.ok === false && err?.code === 'folder-mismatch' && err?.phase === 'before-send' && err?.submitted === false && err?.uiMutated === false
+  );
+  assert.deepEqual(names(), ['prepare']);
 });

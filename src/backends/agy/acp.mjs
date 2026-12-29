@@ -113,7 +113,8 @@ export async function executeAcp(ctx, replayFactory, policy) {
       }
     }
   }
-  const env = buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(ctx.settings, 'agy'));
+  const env = buildSanitizedChildEnv(ctx.startFingerprint?.memoryIsolated === true ? { AGY_DISABLE_MEMORY: '1' } : {},
+    process.env, resolveBackendEnvPolicy(ctx.settings, 'agy'));
   const proc = replayFactory({ policy, cwd: ctx.effectiveCwd, env });
   const procClosed = proc.pid ? new Promise(resolve => proc.once('close', () => resolve(true))) : null;
   const watchdog = startBackendWatchdog(resolveBackendTimeouts(ctx.settings, 'agy'), kind => {

@@ -33,6 +33,21 @@ export function stopped(proof) {
   return true;
 }
 
+// Absence requires a complete identity. Submission verification can also compare a partial hint.
+const identityFields = ['pid', 'startUs', 'windowId'];
+export function completeAppIdentity(identity) {
+  return identityFields.every(field => Number.isSafeInteger(identity?.[field]) && identity[field] > 0);
+}
+
+export function matchesAppIdentity(actual, expected, { partial = false } = {}) {
+  if (!partial && !completeAppIdentity(expected)) return false;
+  return identityFields.every(field => {
+    const value = expected?.[field];
+    if (partial && value == null) return true;
+    return actual?.[field] === value;
+  });
+}
+
 export function processFields(info) {
   if (!Number.isSafeInteger(info?.pid) || info.pid <= 0) return null;
   const start = info.startUs ?? info.expectedStartUs;

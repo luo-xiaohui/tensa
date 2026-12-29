@@ -4,7 +4,6 @@ import test from 'node:test';
 
 import { createUiKit } from '../src/ui/native/bindings.mjs';
 import {
-  GEMINI_DESKTOP_DRIVER_OPTIONS,
   buildGeminiDiagnostics,
   createSettingsView,
   normalizeGeminiDesktopDriver
@@ -176,7 +175,7 @@ function createStore({ geminiOverrides = {}, probeOverrides = {}, probing = fals
         claude: { available: true, version: '2.1.0' },
         codex: { available: true, version: '0.40.0' },
         agy: { available: true, version: '1.0.0' },
-        'gemini-desktop': { available: true, version: '1.3.0', ...probeOverrides }
+        'gemini-desktop': { available: true, version: '1.3.0', checks: {nativeBinary: {ok:true}, accessibility: {ok:true, axTrusted:true}}, ...probeOverrides }
       },
       probing,
       probeError,
@@ -200,29 +199,18 @@ function createStore({ geminiOverrides = {}, probeOverrides = {}, probing = fals
   return { store, saves };
 }
 
-test('normalizeGeminiDesktopDriver and GEMINI_DESKTOP_DRIVER_OPTIONS enforce auto/cua/native contract', () => {
-  assert.deepEqual(
-    GEMINI_DESKTOP_DRIVER_OPTIONS.map(o => o.value),
-    ['auto', 'cua', 'native']
-  );
-  assert.equal(GEMINI_DESKTOP_DRIVER_OPTIONS[0].label, '自动（原生优先，可选屏幕辅助模式）');
-  assert.doesNotMatch(GEMINI_DESKTOP_DRIVER_OPTIONS[2].label, /实验/);
-  assert.match(GEMINI_DESKTOP_DRIVER_OPTIONS[2].label, /原生驱动/);
-
-  assert.equal(normalizeGeminiDesktopDriver('auto'), 'auto');
-  assert.equal(normalizeGeminiDesktopDriver('  NATIVE '), 'native');
-  assert.equal(normalizeGeminiDesktopDriver('CUA'), 'cua');
-  assert.equal(normalizeGeminiDesktopDriver('unknown'), 'auto');
-  assert.equal(normalizeGeminiDesktopDriver(''), 'auto');
-  assert.equal(normalizeGeminiDesktopDriver(null), 'auto');
+test('legacy and missing Gemini preferences normalize to native in the UI', () => {
+  for (const value of ['auto','cua','CUA','  NATIVE ','unknown','',null,undefined]) {
+    assert.equal(normalizeGeminiDesktopDriver(value),'native');
+  }
 });
 
 test('buildGeminiDiagnostics reflects driver, toggles, probe health, and error detail', () => {
   const ready = buildGeminiDiagnostics({
     policy: {},
-    probe: { available: true, version: '1.4.2' }
+    probe: { available: true, version: '1.4.2', checks: {nativeBinary: {ok:true}} }
   });
-  assert.equal(ready.driver, 'auto');
+  assert.equal(ready.driver, 'native');
   assert.equal(ready.autoImages, true);
   assert.equal(ready.structuredDelivery, true);
   assert.equal(ready.detail, '');
@@ -233,34 +221,34 @@ test('buildGeminiDiagnostics reflects driver, toggles, probe health, and error d
     ready.chips.map(c => [c.key, c.label, c.tone]),
     [
       ['status', '就绪 v1.4.2', 'ok'],
-      ['driver', '驱动 auto（原生优先）', 'ok']
+      ['driver', '原生驱动', 'ok']
     ]
   );
 
   const experimental = buildGeminiDiagnostics({
     policy: { desktopDriver: 'native', autoImages: false, structuredDelivery: false },
-    probe: { available: false, error: '未检测到辅助功能权限' }
+    probe: { available: false, error: '未检测到辅助功能权限', checks: {accessibility: {ok:true, axTrusted:false}} }
   });
   assert.equal(experimental.detail, '未检测到辅助功能权限');
   assert.deepEqual(
     experimental.chips.map(c => [c.key, c.label, c.tone]),
     [
       ['status', '未就绪', 'warn'],
-      ['driver', '驱动 Native', 'ok']
+      ['driver', '原生驱动未就绪（请在系统设置中授予辅助功能权限）', 'warn']
     ]
   );
 
   const autoWithNativeProbe = buildGeminiDiagnostics({
     policy: { desktopDriver: 'auto' },
-    probe: { available: true, version: '1.4.2', activeDriver: 'native' }
+    probe: { available: true, version: '1.4.2', activeDriver: 'native', checks: {nativeBinary: {ok:true}} }
   });
-  assert.equal(autoWithNativeProbe.chips[1].label, '驱动 auto → 原生驱动');
+  assert.equal(autoWithNativeProbe.chips[1].label, '原生驱动');
   assert.equal(autoWithNativeProbe.chips[1].tone, 'ok');
 
   const probingState = buildGeminiDiagnostics({ policy: { desktopDriver: 'cua' }, probing: true });
   assert.equal(probingState.chips[0].label, '探测中');
   assert.equal(probingState.chips[0].tone, 'muted');
-  assert.equal(probingState.chips[1].label, '驱动 CUA');
+  assert.equal(probingState.chips[1].label,'原生驱动（待探测）');
 });
 
 test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/structuredDelivery defaults, concise note, and saves updates', async () => {
@@ -269,7 +257,7 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
   try {
     const { R, expand } = createMiniReact();
     const UI = createUiKit({ React: R });
-    const { store, saves } = createStore();
+    const { store, saves } = createStore({geminiOverrides:{desktopDriver:'cua'}});
     settingsPage.open('backends');
     const { SettingsView } = createSettingsView({ UI, store });
     const render = () => expand(R.createElement(SettingsView, {}));
@@ -283,15 +271,9 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     assert.ok(diagStrip);
     assert.ok(diagStrip.props.className.includes('asub-daemon-strip'));
     assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-status')), '就绪 v1.3.0');
-    assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-driver')), '驱动 auto（原生优先）');
+    assert.equal(textOf(findByTestId(diagStrip, 'agysub-gemini-diag-driver')), '原生驱动');
 
-    // desktopDriver select defaults to auto, lists auto/cua/native
-    const driverSelect = findByTestId(geminiCard, 'agysub-gemini-desktop-driver');
-    assert.ok(driverSelect);
-    assert.equal(driverSelect.props.className, 'asub-field');
-    assert.equal(driverSelect.props.value, 'auto');
-    const optionValues = findAll(driverSelect, n => n.type === 'option').map(n => n.props.value);
-    assert.deepEqual(optionValues, ['auto', 'cua', 'native']);
+    assert.equal(findByTestId(geminiCard, 'agysub-gemini-desktop-driver'), null);
 
     // autoImages & structuredDelivery default to true
     const autoImagesSwitch = findByTestId(geminiCard, 'agysub-gemini-auto-images');
@@ -301,7 +283,7 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
 
     // Everyday settings stay in view; the ones that rarely matter wait under 高级, in one place
     const advanced = findByTestId(geminiCard, 'agysub-gemini-compat-disclosure');
-    for (const id of ['auto-images', 'structured-delivery', 'desktop-driver', 'diagnostics'])
+    for (const id of ['auto-images', 'structured-delivery', 'diagnostics'])
       assert.ok(findByTestId(advanced, 'agysub-gemini-' + id), id);
     assert.equal(findByTestId(geminiCard, 'agysub-gemini-mode-off').props.checked, true);
     assert.equal(findByTestId(geminiCard, 'agysub-gemini-folder-access'), null);
@@ -312,11 +294,8 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
       assert.ok(!findByTestId(findByTestId(connected, 'agysub-gemini-compat-disclosure'), 'agysub-gemini-' + id), id);
     }
 
-    // Switch driver to native, toggle both switches off, and save
-    driverSelect.props.onChange({ target: { value: 'native' } });
     tree = render();
-    assert.equal(findByTestId(tree, 'agysub-gemini-desktop-driver').props.value, 'native');
-    assert.equal(textOf(findByTestId(tree, 'agysub-gemini-diag-driver')), '驱动 Native');
+    assert.equal(textOf(findByTestId(tree, 'agysub-gemini-diag-driver')), '原生驱动');
     assert.equal(findByTestId(tree, 'agysub-gemini-diag-driver').props['data-tone'], 'ok');
 
     findByTestId(tree, 'agysub-gemini-auto-images').props.onClick();
@@ -332,15 +311,15 @@ test('Gemini settings UI renders compact diagnostics, desktopDriver/autoImages/s
     assert.equal(saves[0].platforms['gemini-desktop'].autoImages, false);
     assert.equal(saves[0].platforms['gemini-desktop'].structuredDelivery, false);
 
-    // Switch driver to cua and save again
-    findByTestId(tree, 'agysub-gemini-desktop-driver').props.onChange({ target: { value: 'cua' } });
+    findByTestId(tree, 'agysub-gemini-auto-images').props.onClick();
     tree = render();
-    assert.equal(textOf(findByTestId(tree, 'agysub-gemini-diag-driver')), '驱动 CUA');
+    assert.equal(textOf(findByTestId(tree, 'agysub-gemini-diag-driver')), '原生驱动');
     assert.equal(findByTestId(tree, 'agysub-gemini-diag-driver').props['data-tone'], 'ok');
     findByTestId(tree, 'agysub-settings-save').props.onClick();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(saves.length, 2);
-    assert.equal(saves[1].platforms['gemini-desktop'].desktopDriver, 'cua');
+    assert.equal(saves[1].platforms['gemini-desktop'].desktopDriver, 'native');
+    assert.equal(saves[1].platforms['gemini-desktop'].autoImages, true);
   } finally {
     globalThis.document = prevDoc;
   }
@@ -385,7 +364,7 @@ test('Gemini settings UI adapts to web mode and narrow-screen layout constraints
     assert.match(textOf(detail), /Custom Gemini\.app/);
 
     const driverSelect = findByTestId(expanded, 'agysub-gemini-desktop-driver');
-    assert.ok(driverSelect);
+    assert.equal(driverSelect,null);
   } finally {
     globalThis.document = prevDoc;
   }

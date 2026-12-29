@@ -1,3 +1,4 @@
+import { MEMORY_SOURCE, hasBlindPath, readIsolation, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { normalizeVerifyCommands } from '../shared/verification-contract.mjs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -49,6 +50,7 @@ function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sour
     operation: operation === 'fork' ? 'fork' : 'run',
     sourceRunId,
     sourceSessionId,
+    ...(params.handoffSourceRunId && { handoffSourceRunId: params.handoffSourceRunId }),
     backend: String(params?.backend || sourceSession?.backend || ''),
     ...(params?.sessionId && params.model === '' && { clearModel: true }),
     ...(params?.sessionId && params.effort === '' && { clearEffort: true }),
@@ -58,6 +60,8 @@ function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sour
     cwd: normalizedCwd,
     prompt: String(params?.prompt || '').trim(),
     retryMode: retryMode || 'retry',
+    ...(params.isolateMemory !== undefined && { isolateMemory: params.isolateMemory }),
+    ...(hasBlindPath(sourceSession, cwdRaw, normalizedCwd) && { autoPath: true }),
     ...(params?.verifyCommands !== undefined && { verifyCommands: normalizeVerifyCommands(params.verifyCommands).digestPayload }),
     ...(params.worktreeFromSessionId && { worktreeFromSessionId: params.worktreeFromSessionId,
       worktreeFromRunId: params.worktreeFromRunId, expectedSnapshotHash: params.expectedSnapshotHash }),
@@ -201,6 +205,15 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
       params.handoffSourceRunId !== sourceRun.runId))
     throw Object.assign(new Error('交接来源不匹配。'), { code: 'host-scope-denied' });
   const inheritedParams = inheritOwnerParams(params, sourceSession);
+  if (params[MEMORY_SOURCE] && params[MEMORY_SOURCE].sessionId !== sourceSession.sessionId) {
+    throw Object.assign(new Error('Handoff and retry sources do not match.'), { code: 'invalid-retry-source' });
+  }
+  inheritedParams[MEMORY_SOURCE] = sourceSession;
+  const isolation = resolveIsolation({
+    backend: params.backend || sourceSession.backend, source: sourceSession,
+    session: params.sessionId === sourceSession.sessionId ? sourceSession : null,
+    fork: operation === 'fork', isolateMemory: params.isolateMemory, paths: [params.cwd]
+  });
   if (retryMode === 'handoff' && quotaOriginRunId && sourceRun && sourceSession) {
     inheritedParams.retryOfRunId = sourceRun.runId;
     inheritedParams.retryOfSessionId = sourceSession.sessionId;
@@ -248,7 +261,7 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
 
   const existing = await orch.db.call('getQuotaRetryReceipt', { sourceRunId: lockSourceRunId });
   if (existing) {
-    if (existing.requestDigest === requestDigest) {
+    if (existing.requestDigest === requestDigest && (!isolation.memoryIsolated || existing.memoryIsolated)) {
       return {
         isQuotaRetry: true,
         deduplicated: true,
@@ -256,6 +269,7 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
         sessionId: existing.targetSessionId,
         status: existing.status,
         response: {
+          ...readIsolation(existing, existing.backend),
           runId: existing.targetRunId,
           sessionId: existing.targetSessionId,
           backend: existing.backend || inheritedParams.backend || sourceSession.backend,

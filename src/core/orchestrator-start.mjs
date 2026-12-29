@@ -1,3 +1,4 @@
+import { MEMORY_SOURCE, hasBlindPath, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { QUOTA_SOURCE_BACKEND } from './quota-retry.mjs';
 import { inferModelFamily, validateHandoffOperation } from '../shared/handoff-contract.mjs';
 import { normalizeVerifyCommands, validateVerificationOperation } from '../shared/verification-contract.mjs';
@@ -16,6 +17,8 @@ import {
 import { assertWorktreeCwdBoundary } from './worktree-manager.mjs';
 
 export function assertLiveLaunchPolicy(ctx, settings) {
+  // A queued launch may observe a retargeted workspace symlink.
+  resolveIsolation({ session: ctx });
   if (!settings?.platforms || typeof settings.platforms !== 'object') return;
   if (settings.platforms?.[ctx.backend]?.enabled === false) {
     throw Object.assign(new Error(`Backend "${ctx.backend}" is disabled in settings.`), {
@@ -180,6 +183,8 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
     throw err;
   }
 
+  const autoPath = hasBlindPath(existingSession || params[MEMORY_SOURCE], params.cwd, String(params.cwd ?? '').trim());
+  resolveIsolation({ backend, session: existingSession, source: params[MEMORY_SOURCE], isolateMemory: params.isolateMemory, autoPath });
   let rawCwd;
   if (isResume) {
     rawCwd = existingSession.cwd;
@@ -283,7 +288,7 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
 
   return {
     backend, effectiveAllowWebSearch, bypass, ...(backendFallback && { backendFallback }),
-    rawCwd, permRes, willUseWorktree, model, effort, overridden
+    autoPath, rawCwd, permRes, willUseWorktree, model, effort, overridden
   };
 }
 
@@ -293,6 +298,7 @@ export function prepareFork(orch, params, parentSessionId, parent) {
     err.code = 'session-not-found';
     throw err;
   }
+  resolveIsolation({ session: parent, fork: true, paths: [params.cwd] });
   if (parent.status === 'archived') {
     const err = new Error(`Parent session "${parentSessionId}" is archived and cannot be forked.`);
     err.code = 'session-archived';

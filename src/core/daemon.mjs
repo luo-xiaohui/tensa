@@ -46,6 +46,7 @@ import { createDesktopNotifier } from './notifications.mjs';
 import { cancelOwnFollowUp, dispatchFollowUp, resumeOwnFollowUp } from './orchestrator-steer.mjs';
 import { dispatchWorktreeOperation } from './orchestrator-worktree.mjs';
 import { Orchestrator } from './orchestrator.mjs';
+import { assertMemoryIsolationCapability } from '../shared/memory-isolation.mjs';
 import { toPublicHandoffPackage, requiresHandoffV1, validateHandoffOperation } from '../shared/handoff-contract.mjs';
 import { requiresVerificationV1, normalizeVerifyCommands, validateVerificationOperation } from '../shared/verification-contract.mjs';
 import { serviceLabel } from '../shared/service-client.mjs';
@@ -1568,6 +1569,8 @@ export class SubagentsDaemon {
             const msg = JSON.parse(line);
             if (msg.type === 'hello_ack') {
               if (!msg.ok) return done(new Error(msg.error || 'Peer auth failed'));
+              try { assertMemoryIsolationCapability(msg.capabilities, method, params); }
+              catch (err) { return done(err); }
               if (msg.capabilities?.handoffV1 !== true && requiresHandoffV1(method, params)) {
                 return done(Object.assign(new Error('当前服务版本不支持交接，请更新并重启服务。'),
                   { code: 'handoff-backend-incompatible' }));
@@ -2044,7 +2047,7 @@ export class SubagentsDaemon {
         return;
       }
       ctx.setAuthenticated(verify);
-      ctx.sendLine({ type: 'hello_ack', ok: true, role: verify.role, capabilities: { verificationV1: true, handoffV1: true, watchV1: true, claudeNotificationsV1: true }, ownerEpoch: this.ownerEpoch, buildId: BUILD_ID, version: PLUGIN_VERSION });
+      ctx.sendLine({ type: 'hello_ack', ok: true, role: verify.role, capabilities: { memoryIsolationV1: true, verificationV1: true, handoffV1: true, watchV1: true, claudeNotificationsV1: true }, ownerEpoch: this.ownerEpoch, buildId: BUILD_ID, version: PLUGIN_VERSION });
       return;
     }
 

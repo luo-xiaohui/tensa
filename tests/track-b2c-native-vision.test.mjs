@@ -8,14 +8,13 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
 import { DesktopRuntime, dispatchContext } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
-import { CuaGeminiDriver, countAttachmentMarkers } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { countAttachmentMarkers } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { PasteboardGuard } from '../src/backends/gemini-desktop/memory-pasteboard.mjs';
 import { canFallbackRelay } from '../src/backends/gemini-desktop/relay-session.mjs';
-import { folderControls, folderMatches, findVisionItem, visionConfig } from '../src/backends/gemini-desktop/vision-ui.mjs';
+import { folderControls } from '../src/backends/gemini-desktop/vision-ui.mjs';
 import {
   createNativeDriver,
-  createHybridDriver,
-  isFallbackSafe
+  isZeroMutationFailure
 } from '../src/backends/gemini-desktop/native-driver.mjs';
 import {
   createGeminiDesktopBackend,
@@ -24,7 +23,6 @@ import {
 import { geminiChecks, healthLabels } from '../src/ui/shared/diagnostics-model.mjs';
 import {
   buildGeminiDiagnostics,
-  GEMINI_DESKTOP_DRIVER_OPTIONS
 } from '../src/ui/native/components/settings-view.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -94,39 +92,37 @@ const SIDEBAR_BEFORE = '- [1] AXButton (Conv A, Ready) [id=sidebar.conversation.
 const SIDEBAR_AFTER = '- [1] AXButton (Conv A, Ready) [id=sidebar.conversation.convA]\n- [2] AXButton ([GD:tag1] New Vision Task, In progress) [id=sidebar.conversation.convNew]';
 
 // ---------------------------------------------------------------------------
-// 1. DesktopRuntime zero-CUA & shared lock with CuaGeminiDriver
-// ---------------------------------------------------------------------------
-test('B2c: DesktopRuntime operates with zero CUA and shares GUI lock + cachedWindow with CuaGeminiDriver', async () => {
+test('B2c: Native shares the DesktopRuntime GUI lock and window cache', async () => {
   const rt = new DesktopRuntime({ autoLaunch: false });
   assert.equal(rt.isGuiLocked(), false);
   assert.equal(typeof rt.pasteboard.withImageOnPasteboard, 'function');
 
-  const cua = new CuaGeminiDriver({ runtime: rt, autoLaunch: false });
-  assert.strictEqual(cua.runtime, rt);
-  assert.strictEqual(cua.pasteboard, rt.pasteboard);
+  const native = createNativeDriver(rt);
+  assert.strictEqual(native.runtime, rt);
+  assert.strictEqual(native.pasteboard, rt.pasteboard);
 
   // Shared cachedWindow
   rt.setCachedWindow({ pid: 9001, windowId: 42, expectedStartUs: 777 });
-  assert.deepEqual(cua.cachedWindow, { pid: 9001, windowId: 42, expectedStartUs: 777 });
-  cua.clearCachedWindow();
+  assert.deepEqual(native.cachedWindow, { pid: 9001, windowId: 42, expectedStartUs: 777 });
+  native.clearCachedWindow();
   assert.equal(rt.cachedWindow, null);
 
-  // Shared GUI lock serializes native + cua strictly
+  // Shared GUI lock serializes runtime + native strictly
   const timeline = [];
   const p1 = rt.withGuiLock(async () => {
     timeline.push('rt-enter');
     assert.equal(rt.isGuiLocked(), true);
-    assert.equal(cua.isGuiLocked(), true);
+    assert.equal(native.isGuiLocked(), true);
     await new Promise(r => setTimeout(r, 20));
     timeline.push('rt-exit');
   });
-  const p2 = cua.withGuiLock(async () => {
-    timeline.push('cua-enter');
+  const p2 = native.withGuiLock(async () => {
+    timeline.push('native-enter');
     assert.equal(rt.isGuiLocked(), true);
-    timeline.push('cua-exit');
+    timeline.push('native-exit');
   });
   await Promise.all([p1, p2]);
-  assert.deepEqual(timeline, ['rt-enter', 'rt-exit', 'cua-enter', 'cua-exit']);
+  assert.deepEqual(timeline, ['rt-enter', 'rt-exit', 'native-enter', 'native-exit']);
   assert.equal(rt.isGuiLocked(), false);
 
   // dispatchContext is re-exported from desktop-runtime.mjs
@@ -196,7 +192,7 @@ test('B2c: multi-image dispatchNewTask runs single GUI lock: prepare(30s) -> 2x 
   const rt = makeFakeRuntime();
   const calls = [];
   const driver = createNativeDriver(rt, {
-    fallbackPolicy: 'never',
+
     identityTimeoutMs: 500,
     identityIntervalMs: 10,
     sleep: async () => {},
@@ -282,14 +278,13 @@ test('B2c: multi-image dispatchNewTask runs single GUI lock: prepare(30s) -> 2x 
 });
 
 // ---------------------------------------------------------------------------
-// 4. 2nd-image failure & mid-flight abort invariants (monotonic uiMutated, 0 CUA)
+// 4. 2nd-image failure & mid-flight abort invariants (monotonic uiMutated)
 // ---------------------------------------------------------------------------
-test('B2c: 2nd-image paste failure keeps monotonic uiMutated=true, skips send, and never falls back to CUA', async () => {
+test('B2c: 2nd-image paste failure keeps monotonic uiMutated=true, skips send, and never falls back to another driver', async () => {
   const rt = makeFakeRuntime();
   let sendCalls = 0;
-  let cuaCalls = 0;
   const native = createNativeDriver(rt, {
-    fallbackPolicy: 'never',
+
     runHelper: async (cmd, args) => {
       if (cmd === 'prepare') {
         return {
@@ -318,13 +313,9 @@ test('B2c: 2nd-image paste failure keeps monotonic uiMutated=true, skips send, a
       throw new Error(`Unexpected: ${cmd}`);
     }
   });
-  const cua = {
-    async dispatchNewTask() { cuaCalls++; return { ok: true, backend: 'cua' }; }
-  };
-  const hybrid = createHybridDriver(cua, native, { isCuaAvailable: () => true });
 
   await assert.rejects(
-    hybrid.dispatchNewTask({
+    native.dispatchNewTask({
       text: 'two images',
       images: [{ absPath: '/tmp/1.png' }, { absPath: '/tmp/2.png' }]
     }),
@@ -339,16 +330,14 @@ test('B2c: 2nd-image paste failure keeps monotonic uiMutated=true, skips send, a
     }
   );
   assert.equal(sendCalls, 0);
-  assert.equal(cuaCalls, 0);
 });
 
-test('B2c: mid-flight abort after 1st image paste stops before 2nd paste and send with uiMutated=true and 0 CUA', async () => {
+test('B2c: mid-flight abort after 1st image paste stops before 2nd paste and send with uiMutated=true', async () => {
   const rt = makeFakeRuntime();
   const ac = new AbortController();
   const cmds = [];
-  let cuaCalls = 0;
   const native = createNativeDriver(rt, {
-    fallbackPolicy: 'never',
+
     runHelper: async cmd => {
       cmds.push(cmd);
       if (cmd === 'prepare') {
@@ -368,11 +357,9 @@ test('B2c: mid-flight abort after 1st image paste stops before 2nd paste and sen
       throw new Error(`Should not reach ${cmd}`);
     }
   });
-  const cua = { async dispatchNewTask() { cuaCalls++; return { ok: true }; } };
-  const hybrid = createHybridDriver(cua, native, { isCuaAvailable: () => true });
 
   await assert.rejects(
-    hybrid.dispatchNewTask({
+    native.dispatchNewTask({
       text: 'abort mid paste',
       signal: ac.signal,
       images: [{ absPath: '/tmp/1.png' }, { absPath: '/tmp/2.png' }]
@@ -380,7 +367,6 @@ test('B2c: mid-flight abort after 1st image paste stops before 2nd paste and sen
     err => (err.name === 'AbortError' || err.code === 'ABORT_ERR') && err.uiMutated === true && err.pastedCount === 1 && err.pasteAttempted === true
   );
   assert.deepEqual(cmds, ['prepare', 'paste-image']);
-  assert.equal(cuaCalls, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -392,7 +378,7 @@ test('B2c: folder connect + detachVisionFolder work natively and Branch A/B/C ga
     const rt = makeFakeRuntime();
     const cmds = [];
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async (cmd, args, opts) => {
         cmds.push({ cmd, args, timeoutMs: opts?.timeoutMs });
         if (cmd === 'prepare') {
@@ -437,7 +423,7 @@ test('B2c: folder connect + detachVisionFolder work natively and Branch A/B/C ga
     const rt = makeFakeRuntime();
     const cmds = [];
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async cmd => {
         cmds.push(cmd);
         if (cmd === 'prepare') {
@@ -476,7 +462,7 @@ test('B2c: folder connect + detachVisionFolder work natively and Branch A/B/C ga
     const rt = makeFakeRuntime();
     const cmds = [];
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async cmd => {
         cmds.push(cmd);
         return {
@@ -500,7 +486,7 @@ test('B2c: folder connect + detachVisionFolder work natively and Branch A/B/C ga
   {
     const rt = makeFakeRuntime();
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async () => ({
         ok: false, code: 'folder-not-authorized', phase: 'before-send', uiMutated: false, fallbackSafe: false,
         folderState: 'absent', menuClosed: true, contextStable: true, folderSelectionAttempted: false
@@ -530,40 +516,34 @@ test('B2c: folder connect + detachVisionFolder work natively and Branch A/B/C ga
     assert.equal(canFallbackRelay({ ...caught, submitted: true }), false);
   }
 
-  // 5d. Branch C: zero-mutation conversation-not-visible falls back to CUA when healthy
   {
     const rt = makeFakeRuntime();
-    let cuaCalls = 0;
     const native = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async () => ({
         ok: false, code: 'conversation-not-visible', phase: 'before-send',
         uiMutated: false, fallbackSafe: true, folderState: 'absent', menuClosed: true, contextStable: true
       })
     });
-    const cua = {
-      async replyToConversation() { cuaCalls++; return { ok: true, submitted: true, backend: 'cua' }; }
-    };
-    const hybrid = createHybridDriver(cua, native, { isCuaAvailable: () => true });
-    const res = await hybrid.replyToConversation({
+    const res = await native.replyToConversation({
       convId: 'convOffscreen',
       text: 'offscreen vision',
       images: [{ absPath: '/tmp/x.png' }]
     });
-    assert.equal(res.backend, 'cua');
-    assert.equal(cuaCalls, 1);
+    assert.equal(res.backend,'native');
+    assert.equal(res.code,'conversation-not-visible');
 
-    // isFallbackSafe rejects pasteAttempted / folderSelectionAttempted / menuClosed: false
-    assert.equal(isFallbackSafe({ ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, pasteAttempted: true }), false);
-    assert.equal(isFallbackSafe({ ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, folderSelectionAttempted: true }), false);
-    assert.equal(isFallbackSafe({ ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, menuClosed: false }), false);
+    // isZeroMutationFailure rejects pasteAttempted / folderSelectionAttempted / menuClosed: false
+    assert.equal(isZeroMutationFailure({ ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, pasteAttempted: true }), false);
+    assert.equal(isZeroMutationFailure({ ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, folderSelectionAttempted: true }), false);
+    assert.equal(isZeroMutationFailure({ ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, menuClosed: false }), false);
   }
 });
 
 // ---------------------------------------------------------------------------
 // 6. AX parser & Vision-UI hardening (disabled Remove, 4-level AXMenu, line-start attachments)
 // ---------------------------------------------------------------------------
-test('B2c: disabled Remove blocks folderMatches & guardComposer; 4-level findVisionItem; line-start countAttachmentMarkers', async () => {
+test('B2c: disabled Remove blocks guardComposer; line-start countAttachmentMarkers', async () => {
   // 6a. Disabled Remove button
   const disabledMd = [
     '- [10] AXGroup (relay-slot)',
@@ -574,13 +554,12 @@ test('B2c: disabled Remove blocks folderMatches & guardComposer; 4-level findVis
   assert.equal(fc.hasDisabledRemove, true);
   assert.equal(fc.count, 1);
   assert.equal(fc.remove, undefined);
-  assert.equal(folderMatches(disabledMd, 'relay-slot'), false);
 
   // guardComposer refuses disabled Remove with folder-present (0 send)
   const rt = makeFakeRuntime();
   let sendCalls = 0;
   const driver = createNativeDriver(rt, {
-    fallbackPolicy: 'never',
+
     runHelper: async cmd => {
       if (cmd === 'snapshot') return { ok: true, draftLength: 0, folders: 0, attachments: 0, md: disabledMd };
       if (cmd === 'send') { sendCalls++; return { ok: true, submitted: true }; }
@@ -589,19 +568,6 @@ test('B2c: disabled Remove blocks folderMatches & guardComposer; 4-level findVis
   });
   await assert.rejects(driver.dispatchNewTask({ text: 'plain' }), { code: 'folder-present' });
   assert.equal(sendCalls, 0);
-
-  // 6b. 4-level parent_index chain up to AXMenu, excluding Add new folder… & performAction
-  const elements = [
-    { element_index: 1, role: 'AXMenu', title: '' },
-    { element_index: 2, role: 'AXGroup', parent_index: 1 },
-    { element_index: 3, role: 'AXScrollArea', parent_index: 2 },
-    { element_index: 4, role: 'AXGroup', parent_index: 3 },
-    { element_index: 5, role: 'AXMenuItem', title: 'Add new folder…', value: '/tmp/my-vision', actions: ['AXPress'], element_token: 'snap1:5', parent_index: 4 },
-    { element_index: 6, role: 'AXMenuItem', title: 'my-vision', identifier: 'performAction:add', value: '/tmp/my-vision', actions: ['AXPress'], element_token: 'snap1:6', parent_index: 4 },
-    { element_index: 7, role: 'AXMenuItem', title: 'my-vision', value: '/tmp/my-vision', actions: ['AXPress'], element_token: 'snap1:7', parent_index: 4 }
-  ];
-  const foundToken = findVisionItem({ snapshot_id: 'snap1', elements }, visionConfig({ visionFolder: '/tmp/my-vision' }));
-  assert.equal(foundToken, 'snap1:7');
 
   // 6c. Line-start anchored countAttachmentMarkers ignores AXStaticText body mentions
   const bodyFalsePositive = [
@@ -619,51 +585,10 @@ test('B2c: disabled Remove blocks folderMatches & guardComposer; 4-level findVis
 });
 
 // ---------------------------------------------------------------------------
-// 7. resolveDesktopCapabilities matrix + zero-CUA backend probe + UI zero-warning / redlines
-// ---------------------------------------------------------------------------
-test('B2c: resolveDesktopCapabilities full matrix, zero-CUA backend probe, and UI zero-warning / no-纯文本 / redlines', async () => {
-  // 7a. Pure matrix checks
-  const autoNoCua = resolveDesktopCapabilities({ configuredDriver: 'auto', nativeHealthy: true, hasCua: false });
-  assert.equal(autoNoCua.activeDriver, 'native');
-  assert.equal(autoNoCua.coverage, 'full');
-  assert.deepEqual(autoNoCua.missingCapabilities, []);
-  assert.equal(autoNoCua.needCuaProbe, false);
-  assert.deepEqual(autoNoCua.driverRouting, {
-    read: 'native', stop: 'native', write: 'native', writeText: 'native', writeMedia: 'native', fallback: null
-  });
-  assert.deepEqual(autoNoCua.cuaOptional, { installed: false, active: false, optionalFor: ['navigateOffscreen'] });
-
-  const autoCuaOffline = resolveDesktopCapabilities({
-    configuredDriver: 'auto', nativeHealthy: true, hasCua: true,
-    cuaCompat: { ok: false, daemon: 'offline', errors: ['daemon offline'] }
-  });
-  assert.equal(autoCuaOffline.activeDriver, 'native');
-  assert.equal(autoCuaOffline.coverage, 'full');
-  assert.equal(autoCuaOffline.cuaRequired, false);
-  assert.deepEqual(autoCuaOffline.cuaOptional, {
-    installed: true, active: false, reason: 'daemon offline', optionalFor: ['navigateOffscreen']
-  });
-
-  const autoCuaHealthy = resolveDesktopCapabilities({
-    configuredDriver: 'auto', nativeHealthy: true, hasCua: true,
-    cuaCompat: { ok: true, version: '0.80.0', errors: [], warnings: [] }
-  });
-  assert.equal(autoCuaHealthy.activeDriver, 'hybrid');
-  assert.equal(autoCuaHealthy.coverage, 'full');
-  assert.deepEqual(autoCuaHealthy.driverRouting, {
-    read: 'native', stop: 'native', write: 'hybrid', writeText: 'native', writeMedia: 'native', fallback: 'cua'
-  });
-
-  const explicitNative = resolveDesktopCapabilities({ configuredDriver: 'native', nativeHealthy: true, hasCua: false });
-  assert.equal(explicitNative.activeDriver, 'native');
-  assert.equal(explicitNative.coverage, 'full');
-  assert.equal(explicitNative.needCuaProbe, false);
-
-  const explicitCua = resolveDesktopCapabilities({ configuredDriver: 'cua', nativeHealthy: true, hasCua: false });
-  assert.equal(explicitCua.activeDriver, 'cua');
-  assert.equal(explicitCua.cuaRequired, true);
-
-  // 7b. Backend probe: auto + Native healthy + CUA installed but offline -> available=true, 0 warnings, activeDriver=native
+test('B2c: native capabilities, diagnostics and DOM constraints', async () => {
+  const caps = resolveDesktopCapabilities();
+  assert.equal(caps.activeDriver, 'native');
+  assert.equal(caps.capabilityDetails.navigateOffscreen, true);
   const { paths, cleanup } = makeTempPaths();
   try {
     const backend = createGeminiDesktopBackend({
@@ -673,10 +598,8 @@ test('B2c: resolveDesktopCapabilities full matrix, zero-CUA backend probe, and U
       probeServices: {
         desktopVersion: async () => '1.200.0',
         appInstalled: () => true,
-        cuaInstalled: () => true,
         verifyHelper: () => ({ ok: true }),
         runProbe: async () => ({ ok: true, axTrusted: true, appRunning: false }),
-        probeCuaCompat: async () => ({ ok: false, daemon: 'offline', errors: ['daemon offline'], warnings: ['ignored'] }),
         guardOptions: { launcherAppPath: '/System/Applications/Calculator.app', requireTunPrefix: '', timezoneFile: '' }
       }
     });
@@ -686,17 +609,10 @@ test('B2c: resolveDesktopCapabilities full matrix, zero-CUA backend probe, and U
     assert.equal(probe.coverage, 'full');
     assert.deepEqual(probe.missingCapabilities, []);
     assert.deepEqual(probe.warnings, []);
-    assert.equal(probe.checks.cuaOptional.installed, true);
-    assert.equal(probe.checks.cuaOptional.active, false);
-
-    // UI checks: 0 warnings, drawer closed, neutral ok: true cuaOptional, zero 纯文本
     const checkView = geminiChecks(probe);
     assert.equal(checkView.open, false);
     assert.equal(checkView.passed, checkView.items.length);
-    const optItem = checkView.items.find(i => i.key === 'cuaOptional');
-    assert.equal(optItem.ok, true);
-    assert.match(optItem.detail, /原生驱动已完整就绪/);
-    assert.doesNotMatch(optItem.detail, /纯文本/);
+    assert.equal(checkView.items.some(i => i.key.startsWith('cua')), false);
 
     const diag = buildGeminiDiagnostics({ policy: { desktopDriver: 'auto' }, probe });
     assert.doesNotMatch(diag.detail, /纯文本/);
@@ -704,7 +620,6 @@ test('B2c: resolveDesktopCapabilities full matrix, zero-CUA backend probe, and U
 
     const labels = healthLabels('gemini-desktop', {}, probe, [{ value: 'workspace-exec', title: '工作区执行' }]);
     assert.ok(labels.every(l => !l.includes('纯文本')));
-    assert.ok(GEMINI_DESKTOP_DRIVER_OPTIONS.every(o => !o.label.includes('纯文本')));
 
     // Static UI redlines & zero 纯文本 in UI files
     for (const rel of ['src/ui/shared/diagnostics-model.mjs', 'src/ui/native/components/settings-view.mjs']) {
@@ -729,7 +644,7 @@ test('B2c blind-review P0/P1 regressions: relay markAttached on lost prepare, pa
     const rt = makeFakeRuntime();
     let markedAttached = 0;
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async cmd => {
         if (cmd === 'prepare') throw Object.assign(new Error('helper timed out'), { code: 'native-helper-failed' });
         throw new Error(`Unexpected ${cmd}`);
@@ -754,7 +669,7 @@ test('B2c blind-review P0/P1 regressions: relay markAttached on lost prepare, pa
       }
     };
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async cmd => {
         if (cmd === 'prepare') {
           return {
@@ -792,7 +707,7 @@ test('B2c blind-review P0/P1 regressions: relay markAttached on lost prepare, pa
     const sentTexts = [];
     const rt = makeFakeRuntime();
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async (cmd, args) => {
         if (cmd === 'prepare') {
           if (args.connectFolder === '/tmp/connected') {
@@ -826,12 +741,11 @@ test('B2c blind-review P0/P1 regressions: relay markAttached on lost prepare, pa
     assert.equal(sentTexts[1], '查看本轮图片');
   }
 
-  // 8d. window-identity-mismatch clears cachedWindow and blocks CUA fallback
+  // 8d. window-identity-mismatch clears cachedWindow and refuses a replay
   {
     const rt = makeFakeRuntime();
-    let cuaCalls = 0;
     const driver = createNativeDriver(rt, {
-      fallbackPolicy: 'never',
+
       runHelper: async cmd => {
         if (cmd === 'prepare') {
           return { ok: false, code: 'window-identity-mismatch', phase: 'before-send', uiMutated: false, fallbackSafe: false };
@@ -839,14 +753,12 @@ test('B2c blind-review P0/P1 regressions: relay markAttached on lost prepare, pa
         throw new Error(`Unexpected ${cmd}`);
       }
     });
-    const hybrid = createHybridDriver({ async dispatchNewTask() { cuaCalls++; return { ok: true }; } }, driver, { isCuaAvailable: () => true });
     assert.ok(rt.cachedWindow);
     await assert.rejects(
-      hybrid.dispatchNewTask({ text: 'check', visionFolder: '/tmp/v' }),
+      driver.dispatchNewTask({ text: 'check', visionFolder: '/tmp/v' }),
       { code: 'window-identity-mismatch' }
     );
     assert.equal(rt.cachedWindow, null);
-    assert.equal(cuaCalls, 0);
   }
 
   // 8e. canFallbackRelay requires explicit boolean false (missing fields rejected)

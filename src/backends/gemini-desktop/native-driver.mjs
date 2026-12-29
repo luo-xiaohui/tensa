@@ -1,23 +1,11 @@
-// Native Swift AX driver adapter for Gemini Desktop (prototype).
-//
-// createNativeDriver(fallback, opts) returns an object that is call-compatible with CuaGeminiDriver:
-// every property/method not implemented here is forwarded to `fallback` (a CuaGeminiDriver), so the
-// GUI lock (withGuiLock), IP/Clash/TZ preflight (ensureIpPreflight), window discovery/launch
-// (findMainWindow, cachedWindow), image/folder attachment flows and deadlock recovery are reused.
-//
-// Native paths: text-only dispatchNewTask / replyToConversation, inspectConversation,
-// stopConversation, getSidebar, plus the new observeConversation (event stream).
-//
-// Fallback policy: we fall back to cua ONLY when the helper reports phase "before-send" with
-// fallbackSafe=true (helper missing, AX not trusted, conversation not selected, model mismatch...).
-// Draft/attachment protection refusals are returned as errors, never "fixed" by the fallback.
-// Once Send may have been pressed (sendState "unknown", thrown helper/timeout after send began) the
-// error carries submissionUnconfirmed=true and is never retried, natively or via cua.
+// Gemini Desktop Swift AX adapter. DesktopRuntime owns the GUI lock, preflight,
+// window cache, pasteboard and process recovery. A possible Send is never replayed.
 
+import { completeAppIdentity, matchesAppIdentity } from './cancellation-proof.mjs';
 import { dispatchContext } from './desktop-runtime.mjs';
 import { isSessionReady, makeSessionRefusal, sessionRefusalCode } from './session-guard.mjs';
 import { isNonInteractiveWindow, thumbnailError } from './window-state.mjs';
-import { sleepAbortable } from './cua-async.mjs';
+import { sleepAbortable } from './desktop-async.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { buildTrustedDesktopLaunchEnv } from '../../shared/env.mjs';
 import { kernelProcessInfo } from '../../shared/peer-auth.mjs';
@@ -25,16 +13,13 @@ import {
   requiredVisionError,
   parseSidebar,
   parseConversationState,
-  pickNewConversation,
-  countAttachmentMarkers
-} from './cua-driver.mjs';
-import {
+  countAttachmentMarkers,
+  parseFolderDialog,
   NON_MAIN_TITLES,
   notOnChatPageError,
   resolveNewConversation,
   stripGeminiWindowPrefix
-} from './cua-ax-parsers.mjs';
-import { parseFolderDialog } from './cua-ax-parsers.mjs';
+} from './ax-parsers.mjs';
 import { folderControls } from './vision-ui.mjs';
 import { verifyFolderBinding } from './vision-ui.mjs';
 import {
@@ -126,7 +111,7 @@ export function spawnObserver(helperPath, args, { signal, spawnImpl = spawn } = 
 
 /**
  * Pure window selection over raw AX facts returned by Swift `discover`.
- * Mirrors cua-recovery.mjs rules: excludes NON_MAIN_TITLES, non-interactive windows, auth/connector pages,
+ * Excludes NON_MAIN_TITLES, non-interactive windows, auth/connector pages,
  * prioritizes expectedPid/expectedWindowId, then hasComposer && !minimized, then larger area.
  */
 export function selectNativeMainWindow(candidates, { expectedPid = null, expectedWindowId = null } = {}) {
@@ -204,7 +189,7 @@ function ignoreSoftFailure(err) {
   if (inventoryRefusal(err)) throw err;
   return null;
 }
-const FALLBACK_HARD_REFUSAL_CODES = new Set([
+const ZERO_MUTATION_REFUSAL_CODES = new Set([
   SPACE_LOST, 'window-inventory-incomplete', 'image-temp-tampered',
   'window-thumbnail',
   'send-unknown',
@@ -249,6 +234,7 @@ const FALLBACK_HARD_REFUSAL_CODES = new Set([
   'clipboard-restore-failed',
   'clipboard-changed',
   'folder-not-authorized',
+  'folder-unavailable',
   'attachments-changed',
   'attachment-uploading',
   'attachment-error',
@@ -336,11 +322,8 @@ function validStartUs(value) {
   return Number.isInteger(value) && value > 0 ? value : null;
 }
 
-/**
- * Fail-closed fallback gate: only a self-consistent "nothing touched" receipt with explicit
- * `uiMutated === false` may be handed to cua. Missing or true `uiMutated` is always unsafe.
- */
-export function isFallbackSafe(res) {
+// Only an explicit, self-consistent Swift receipt can prove that nothing was touched.
+export function isZeroMutationFailure(res) {
   return !!res && res.ok === false && res.phase === 'before-send' && res.fallbackSafe === true
     && res.uiMutated === false
     && res.navigationAttempted !== true
@@ -351,14 +334,14 @@ export function isFallbackSafe(res) {
     && res.folderMutationAttempted !== true
     && res.menuClosed !== false
     && res.contextStable !== false
-    && !FALLBACK_HARD_REFUSAL_CODES.has(res.code)
+    && !ZERO_MUTATION_REFUSAL_CODES.has(res.code)
     && res.submitted !== true && res.textWritten !== true && res.submissionUnconfirmed !== true
     && res.clickedStop !== true && res.pressReported == null
     && (res.pasteState == null || res.pasteState === 'not-pasted')
     && (res.sendState == null || res.sendState === 'not-sent');
 }
 
-function formatNativeNeverError(res) {
+function formatNativeError(res) {
   switch (res?.code) {
     case 'composer-ambiguous': return '检测到多个输入框，已停止发送。';
     case 'composer-draft-or-unknown': return '输入框有草稿或无法识别，已保留原内容。';
@@ -367,9 +350,9 @@ function formatNativeNeverError(res) {
     case 'tree-incomplete':
       return `Gemini.app 辅助功能树读取${res.reason === 'timed-out' ? '超时' : res.reason === 'truncated' ? '被截断' : '不完整'}，无法核对输入框，本轮未发送。`;
     case 'conversation-not-selected':
-      return '目标会话当前未在 Gemini.app 中选中，无法通过 Native 驱动直接操作（已禁用 CUA 回退）。';
+      return '未能确认目标会话，请在 Gemini 中选择该会话后重试。';
     case 'conversation-not-visible':
-      return '目标会话当前不在 Gemini.app 可见侧栏中，无法通过 Native 驱动直接导航（需 CUA 滚屏）。';
+      return '在侧栏查找范围内未能定位目标会话，请手动打开该会话后重试。';
     case 'gemini-active-no-focus':
       return 'Gemini.app 当前位于前台，为避免打断用户操作未切换会话。';
     case 'selection-unconfirmed':
@@ -407,7 +390,7 @@ function formatNativeNeverError(res) {
     case 'gemini-deadlock-detected':
       return res?.error || '检测到 Gemini.app 处于死锁状态，已拒绝强杀非插件启动的实例。';
     default:
-      return res?.error || 'Native 驱动操作失败（已禁用 CUA 回退）。';
+      return res?.error || 'Gemini 原生桌面驱动操作失败。';
   }
 }
 
@@ -418,17 +401,16 @@ function mayHaveSent(res) {
     || res.phase !== 'before-send';
 }
 
-export function createNativeDriver(fallback, opts = {}) {
-  if (!fallback || typeof fallback.withGuiLock !== 'function' || typeof fallback.ensureIpPreflight !== 'function') {
-    throw new TypeError('createNativeDriver(fallback) requires a CuaGeminiDriver-compatible fallback');
+export function createNativeDriver(runtime, opts = {}) {
+  if (!runtime || typeof runtime.withGuiLock !== 'function' || typeof runtime.ensureIpPreflight !== 'function') {
+    throw new TypeError('createNativeDriver requires a DesktopRuntime-compatible runtime');
   }
   const helperPath = opts.helperPath || DEFAULT_NATIVE_HELPER;
-  const fallbackPolicy = opts.fallbackPolicy === 'never' ? 'never' : 'auto';
   const invoke = opts.runHelper
     || (opts.execHelper ? ((cmd, args, o) => opts.execHelper(helperPath, cmd, args, o)) : ((cmd, args, o) => execHelper(helperPath, cmd, args, o)));
   const invalidateInventory = () => {
-    if (typeof fallback.clearCachedWindow === 'function') fallback.clearCachedWindow();
-    else fallback.cachedWindow = null;
+    if (typeof runtime.clearCachedWindow === 'function') runtime.clearCachedWindow();
+    else runtime.cachedWindow = null;
   };
   const run = async (cmd, args, options) => {
     let receipt;
@@ -449,15 +431,14 @@ export function createNativeDriver(fallback, opts = {}) {
     return receipt?.ok === false ? { ...receipt, stage: cmd } : receipt;
   };
   const observe = opts.spawnObserver || ((args, o) => spawnObserver(helperPath, args, o));
-  // Injected runners (tests) skip the file checks; a real binary must exist AND match its build stamp,
-  // otherwise every call takes the cua-driver path (stale or unverifiable builds are never executed).
+  // Injected runners bypass verification. Production requires a verified helper.
   const available = typeof opts.isAvailable === 'function'
     ? opts.isAvailable
     : ((opts.runHelper || opts.execHelper) ? () => true : () => verifyNativeHelper(helperPath).ok);
   const checkSessionState = typeof opts.checkSessionState === 'function' ? opts.checkSessionState : null;
   const identityTimeoutMs = opts.identityTimeoutMs ?? 7000;
   const identityIntervalMs = opts.identityIntervalMs ?? 400;
-  const launchTimeoutMs = opts.launchTimeoutMs ?? fallback.launchTimeoutMs ?? 35_000;
+  const launchTimeoutMs = opts.launchTimeoutMs ?? runtime.launchTimeoutMs ?? 35_000;
   const launchPollIntervalMs = opts.launchPollIntervalMs ?? 500;
   const sleep = opts.sleep || (ms => new Promise(r => setTimeout(r, ms)));
   const launchApp = opts.launchApp || ((launcherPath, signal) => new Promise((resolveLaunch, rejectLaunch) => {
@@ -466,14 +447,19 @@ export function createNativeDriver(fallback, opts = {}) {
       else resolveLaunch();
     });
   }));
-  const stats = { native: 0, fallback: 0 };
+  const stats = { native: 0 };
 
+  const windowIdentity = win => ({
+    pid: win.pid, windowId: win.windowId,
+    startUs: validStartUs(win.expectedStartUs ?? win.startUs ?? kernelProcessInfo(win.pid)?.startUs) ?? null
+  });
   const windowTargetPayload = win => {
     const startUs = validStartUs(win?.expectedStartUs ?? win?.startUs);
     return {
       pid: win.pid,
       windowId: win.windowId,
-      ...(startUs ? { expectedStartUs: startUs } : {})
+      ...(startUs ? { expectedStartUs: startUs } : {}),
+      ...(win.exactStartUs && { exactStartUs: true })
     };
   };
 
@@ -494,15 +480,15 @@ export function createNativeDriver(fallback, opts = {}) {
 
   const clearCachedWindowIfLost = (res, failedWin = null) => {
     if (!isWindowLostCode(res?.code)) return false;
-    if (failedWin && fallback.cachedWindow && !sameWindowIdentity(fallback.cachedWindow, failedWin)) {
+    if (failedWin && runtime.cachedWindow && !sameWindowIdentity(runtime.cachedWindow, failedWin)) {
       return false;
     }
     invalidateInventory();
     return true;
   };
 
-  const findMainWindow = async ({ launchIfMissing = false, autoLaunch = fallback.autoLaunch, signal = null, onStatus = null, expectedPid = null, expectedWindowId = null } = {}) => {
-    const cached = fallback.cachedWindow;
+  const findMainWindow = async ({ launchIfMissing = false, autoLaunch = runtime.autoLaunch, signal = null, onStatus = null, expectedPid = null, expectedWindowId = null } = {}) => {
+    const cached = runtime.cachedWindow;
     if (cached?.pid && cached.windowId != null) {
       if (launchIfMissing && (cached.minimized || cached.is_minimized || cached.bounds || cached.width != null || cached.height != null)
           && isNonInteractiveWindow(cached)) throw thumbnailError();
@@ -511,7 +497,7 @@ export function createNativeDriver(fallback, opts = {}) {
     }
     const now = typeof opts.now === 'function'
       ? opts.now
-      : (typeof fallback.now === 'function' ? () => fallback.now() : () => Date.now());
+      : (typeof runtime.now === 'function' ? () => runtime.now() : () => Date.now());
     const deadlockThresholdMs = Number.isFinite(opts.deadlockThresholdMs) ? opts.deadlockThresholdMs : 7000;
     const isConfirmedZeroWindow = disc => (
       disc?.ok === true
@@ -523,8 +509,8 @@ export function createNativeDriver(fallback, opts = {}) {
       if (Array.isArray(disc?.apps) && disc.apps.length === 1 && Number.isFinite(disc.apps[0]?.pid)) {
         return disc.apps[0].pid;
       }
-      if (typeof fallback._findGeminiAppPidsAsync === 'function') {
-        const pids = await fallback._findGeminiAppPidsAsync(signal).catch(err => {
+      if (typeof runtime._findGeminiAppPidsAsync === 'function') {
+        const pids = await runtime._findGeminiAppPidsAsync(signal).catch(err => {
           if (signal?.aborted || err?.code === 'ABORT_ERR') throw err;
           return null;
         });
@@ -539,12 +525,12 @@ export function createNativeDriver(fallback, opts = {}) {
       if (duringLaunch && disc?.code === 'window-inventory-incomplete' && disc.initializing === true &&
           launch?.tracked && !launch.ambiguous && !launch.beforeSet.has(disc.pid)) {
         // The process can appear between the PID poll and discovery. Recheck its kernel identity.
-        if (!launch.tracked.has(disc.pid) && fallback._trackLaunchPids && fallback._findGeminiAppPidsAsync) {
-          const pids = await fallback._findGeminiAppPidsAsync(signal).catch(() => []);
-          await fallback._trackLaunchPids(launch, pids, signal).catch(() => {});
+        if (!launch.tracked.has(disc.pid) && runtime._trackLaunchPids && runtime._findGeminiAppPidsAsync) {
+          const pids = await runtime._findGeminiAppPidsAsync(signal).catch(() => []);
+          await runtime._trackLaunchPids(launch, pids, signal).catch(() => {});
         }
         if (!launch.ambiguous && launch.tracked.has(disc.pid) && launch.record?.causalConfirmed &&
-            fallback.pluginLaunchedPids?.get(disc.pid) === launch.record &&
+            runtime.pluginLaunchedPids?.get(disc.pid) === launch.record &&
             validStartUs(disc.startUs) && disc.startUs === launch.record.startUs) {
           return { win: null, disc };
         }
@@ -553,13 +539,13 @@ export function createNativeDriver(fallback, opts = {}) {
       if (disc?.ok && Array.isArray(disc.candidates)) {
         const picked = selectNativeMainWindow(disc.candidates, { expectedPid, expectedWindowId });
         if (picked.win) {
-          const startUs = validStartUs(picked.win.startUs ?? fallback.cachedWindow?.expectedStartUs);
+          const startUs = validStartUs(picked.win.startUs ?? runtime.cachedWindow?.expectedStartUs);
           const nextWin = {
             pid: picked.win.pid,
             windowId: picked.win.windowId,
             ...(startUs ? { expectedStartUs: startUs } : {})
           };
-          fallback.cachedWindow = nextWin;
+          runtime.cachedWindow = nextWin;
           return { win: nextWin, disc };
         }
         if (picked.authSeen) {
@@ -583,13 +569,13 @@ export function createNativeDriver(fallback, opts = {}) {
         }
         return { win: null, disc };
       }
-      if (disc?.ok === false && disc.code && disc.code !== 'gemini-not-running' && fallbackPolicy === 'never') {
-        throw Object.assign(new Error(formatNativeNeverError(disc)), {
+      if (disc?.ok === false && disc.code && disc.code !== 'gemini-not-running') {
+        throw Object.assign(new Error(formatNativeError(disc)), {
           ok: false,
           code: disc.code,
           phase: 'before-send',
           uiMutated: false,
-          fallbackSafe: disc.code === 'ax-not-trusted' || isFallbackSafe(disc)
+          fallbackSafe: disc.code === 'ax-not-trusted' || isZeroMutationFailure(disc)
         });
       }
       return { win: null, disc };
@@ -604,14 +590,14 @@ export function createNativeDriver(fallback, opts = {}) {
         const MAX_DEADLOCK_RECOVERIES = 2;
         let launch = null;
         let preLaunchRecovered = false;
-        if (isConfirmedZeroWindow(first.disc) && typeof fallback._confirmPersistentDeadlockAsync === 'function') {
+        if (isConfirmedZeroWindow(first.disc) && typeof runtime._confirmPersistentDeadlockAsync === 'function') {
           const deadPid = await getSingleCandidatePid(first.disc);
-          if (deadPid > 0 && await fallback._confirmPersistentDeadlockAsync(deadPid, signal)) {
-            const isPluginPid = fallback.pluginLaunchedPids?.has?.(deadPid) === true;
-            const canRecover = typeof fallback.canRecoverDeadlock === 'function' && fallback.canRecoverDeadlock();
-            if (isPluginPid && canRecover && typeof fallback._recoverDeadlockedGemini === 'function') {
+          if (deadPid > 0 && await runtime._confirmPersistentDeadlockAsync(deadPid, signal)) {
+            const isPluginPid = runtime.pluginLaunchedPids?.has?.(deadPid) === true;
+            const canRecover = typeof runtime.canRecoverDeadlock === 'function' && runtime.canRecoverDeadlock();
+            if (isPluginPid && canRecover && typeof runtime._recoverDeadlockedGemini === 'function') {
               recoveredAttempts += 1;
-              launch = await fallback._recoverDeadlockedGemini({
+              launch = await runtime._recoverDeadlockedGemini({
                 targetPid: deadPid,
                 autoLaunch,
                 onStatus,
@@ -628,12 +614,12 @@ export function createNativeDriver(fallback, opts = {}) {
           }
         }
         if (!preLaunchRecovered) {
-          const preflight = await fallback.ensureIpPreflight({ force: true });
+          const preflight = await runtime.ensureIpPreflight({ force: true });
           const refusal = await checkSessionGate(signal);
           if (refusal) throw Object.assign(new Error(refusal.error), refusal);
           if (signal?.aborted) throw abortError('Cancelled before Gemini native launch');
           const launcherPath = (typeof preflight?.launcherAppPath === 'string' && preflight.launcherAppPath.trim())
-            || (typeof fallback.launcherAppPath === 'string' && fallback.launcherAppPath.trim())
+            || (typeof runtime.launcherAppPath === 'string' && runtime.launcherAppPath.trim())
             || '';
           if (!launcherPath) {
             throw Object.assign(new Error('未配置可用的 Gemini 启动器路径，已拒绝直接裸启动 Gemini.app。'), {
@@ -645,8 +631,8 @@ export function createNativeDriver(fallback, opts = {}) {
             });
           }
           onStatus?.('正在后台启动 Gemini 桌面端…');
-          const beforePids = typeof fallback._findGeminiAppPidsAsync === 'function'
-            ? await fallback._findGeminiAppPidsAsync(signal).catch(() => null)
+          const beforePids = typeof runtime._findGeminiAppPidsAsync === 'function'
+            ? await runtime._findGeminiAppPidsAsync(signal).catch(() => null)
             : null;
           await launchApp(launcherPath, signal);
           if (signal?.aborted) throw abortError('Cancelled waiting for Gemini');
@@ -658,9 +644,9 @@ export function createNativeDriver(fallback, opts = {}) {
           let initializing = false;
           while (now() < deadline) {
             if (signal?.aborted) throw abortError('Cancelled waiting for Gemini');
-            if (launch && typeof fallback._findGeminiAppPidsAsync === 'function' && typeof fallback._trackLaunchPids === 'function') {
-              const pids = await fallback._findGeminiAppPidsAsync(signal).catch(() => []);
-              await fallback._trackLaunchPids(launch, pids, signal).catch(() => {});
+            if (launch && typeof runtime._findGeminiAppPidsAsync === 'function' && typeof runtime._trackLaunchPids === 'function') {
+              const pids = await runtime._findGeminiAppPidsAsync(signal).catch(() => []);
+              await runtime._trackLaunchPids(launch, pids, signal).catch(() => {});
             }
             const polled = await discoverOnce({ duringLaunch: true, launch });
             initializing ||= polled.disc?.initializing === true;
@@ -669,17 +655,17 @@ export function createNativeDriver(fallback, opts = {}) {
               recoveredAttempts < MAX_DEADLOCK_RECOVERIES
               && (now() - startedAt) > deadlockThresholdMs
               && isConfirmedZeroWindow(polled.disc)
-              && typeof fallback.canRecoverDeadlock === 'function'
-              && fallback.canRecoverDeadlock()
-              && typeof fallback._confirmPersistentDeadlockAsync === 'function'
-              && typeof fallback._recoverDeadlockedGemini === 'function'
+              && typeof runtime.canRecoverDeadlock === 'function'
+              && runtime.canRecoverDeadlock()
+              && typeof runtime._confirmPersistentDeadlockAsync === 'function'
+              && typeof runtime._recoverDeadlockedGemini === 'function'
             ) {
               const candidatePid = await getSingleCandidatePid(polled.disc);
               if (
                 candidatePid > 0
                 && (!launch?.tracked || launch.tracked.has(candidatePid))
-                && fallback.pluginLaunchedPids?.has?.(candidatePid) === true
-                && await fallback._confirmPersistentDeadlockAsync(candidatePid, signal)
+                && runtime.pluginLaunchedPids?.has?.(candidatePid) === true
+                && await runtime._confirmPersistentDeadlockAsync(candidatePid, signal)
               ) {
                 return { win: null, deadlockedPid: candidatePid };
               }
@@ -696,12 +682,12 @@ export function createNativeDriver(fallback, opts = {}) {
           !waitOutcome.win
           && waitOutcome.deadlockedPid > 0
           && recoveredAttempts < MAX_DEADLOCK_RECOVERIES
-          && typeof fallback.canRecoverDeadlock === 'function'
-          && fallback.canRecoverDeadlock()
-          && typeof fallback._recoverDeadlockedGemini === 'function'
+          && typeof runtime.canRecoverDeadlock === 'function'
+          && runtime.canRecoverDeadlock()
+          && typeof runtime._recoverDeadlockedGemini === 'function'
         ) {
           recoveredAttempts += 1;
-          launch = await fallback._recoverDeadlockedGemini({
+          launch = await runtime._recoverDeadlockedGemini({
             targetPid: waitOutcome.deadlockedPid,
             autoLaunch,
             onStatus,
@@ -714,21 +700,10 @@ export function createNativeDriver(fallback, opts = {}) {
         if (waitOutcome.win) return waitOutcome.win;
       }
     }
-    if (fallbackPolicy === 'never') {
-      throw Object.assign(new Error('未找到可用的 Gemini.app 主窗口（已禁用 CUA 回退）。'), {
-        ok: false,
-        code: 'gemini-window-not-found',
-        phase: 'before-send',
-        uiMutated: false,
-        fallbackSafe: true
-      });
-    }
-    if (launchIfMissing && autoLaunch && typeof fallback.findMainWindow === 'function') {
-      const win = await fallback.findMainWindow({ launchIfMissing, autoLaunch, signal, onStatus });
-      const startUs = validStartUs(win?.expectedStartUs ?? win?.startUs);
-      return win?.pid ? { pid: win.pid, windowId: win.windowId, ...(startUs ? { expectedStartUs: startUs } : {}) } : null;
-    }
-    return null;
+    throw Object.assign(new Error('未找到可操作的 Gemini.app 主窗口。'), {
+      ok: false, code: 'gemini-window-not-found', phase: 'before-send',
+      uiMutated: false, submitted: false, fallbackSafe: true, backend: 'native'
+    });
   };
   /** Looking for the window touches nothing, so a refusal here states that it came before Send. */
   const resolveWindow = args => findMainWindow(args).catch(err => {
@@ -744,27 +719,35 @@ export function createNativeDriver(fallback, opts = {}) {
     return allowReadOnlyImplicitZeroMutation && errRes.uiMutated == null;
   };
 
-  const withFreshWindowRetry = async (resolveArgs, fn, { allowReadOnlyImplicitZeroMutation = false, catchResolveError = false } = {}) => {
-    const usedCache = Boolean(fallback.cachedWindow?.pid && fallback.cachedWindow.windowId != null);
-    const resolveWin = async () => (
-      catchResolveError
-        ? resolveWindow(resolveArgs).catch(ignoreSoftFailure)
-        : resolveWindow(resolveArgs)
-    );
-    const win = await resolveWin();
-    if (!win) return { fallback: true, res: null };
+  const withFreshWindowRetry = async (resolveArgs, fn, { allowReadOnlyImplicitZeroMutation = false } = {}) => {
+    const usedCache = Boolean(runtime.cachedWindow?.pid && runtime.cachedWindow.windowId != null);
+    // resolveWindow throws gemini-window-not-found before invoking any operation.
+    const win = await resolveWindow(resolveArgs);
     const first = await fn(win);
     const errRes = first?.errRes ?? first?.res ?? null;
     if (usedCache && canFreshWindowRetry(errRes, allowReadOnlyImplicitZeroMutation)) {
       clearCachedWindowIfLost(errRes, win);
-      const freshWin = await resolveWin().catch(ignoreSoftFailure);
+      const freshWin = await resolveWindow(resolveArgs).catch(ignoreSoftFailure);
       if (!freshWin) return first;
       return fn(freshWin);
     }
     return first;
   };
 
-  const snapshotUnlocked = async (win, signal, { retry = true, forWrite = false } = {}) => {
+  // A cancellation must never rediscover and follow a different window on an identity failure.
+  const withBoundWindow = async (args, fn, options) => {
+    if (!Object.hasOwn(args, 'appIdentity')) return withFreshWindowRetry({ signal: args.signal }, fn, options);
+    const mismatch = { res: { ok: false, code: 'window-identity-mismatch' } };
+    const expected = args.appIdentity;
+    if (!completeAppIdentity(expected)) return mismatch;
+    const actual = windowIdentity(await resolveWindow({
+      signal: args.signal, expectedPid: expected.pid, expectedWindowId: expected.windowId
+    }));
+    if (!matchesAppIdentity(actual, expected)) return mismatch;
+    return fn({ ...actual, exactStartUs: true });
+  };
+
+  const snapshotUnlocked = async (win, signal, { retry = true, forWrite = false, sidebarEvidence = false } = {}) => {
     const delays = [250, 600];
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw abortError('Cancelled before Gemini snapshot');
@@ -787,32 +770,22 @@ export function createNativeDriver(fallback, opts = {}) {
         fallbackSafe: snap.fallbackSafe ?? true,
         reason: snap.timedOut ? 'timed-out' : snap.truncated ? 'truncated' : 'incomplete'
       };
-      if (!retry || !isFallbackSafe(incomplete) || attempt >= delays.length) return incomplete;
+      if (!retry || !isZeroMutationFailure(incomplete) || attempt >= delays.length) {
+        // Preserve partial reads for sidebar evidence only. Helper failures still propagate.
+        return sidebarEvidence && snap.ok === true && snap.code !== 'tree-incomplete' ? snap : incomplete;
+      }
       await (opts.sleep || sleepAbortable)(delays[attempt], signal);
     }
   };
 
-  const useFallback = (name, args, detail = null) => {
-    if (args?.signal?.aborted || args?.queueSignal?.aborted) throw abortError(`Cancelled before Gemini ${name} fallback`);
-    if (inventoryRefusal(detail) || detail?.code === 'image-temp-tampered') {
-      throw Object.assign(new Error(detail.message || detail.code), detail, { fallbackSafe: false });
+  const requireAvailable = args => {
+    if (args?.signal?.aborted || args?.queueSignal?.aborted) throw abortError('Cancelled before Gemini operation');
+    if (!available()) {
+      throw Object.assign(new Error('原生桌面辅助组件不可用，请重新构建或修复安装。'), {
+        ok: false, code: 'native-unavailable', phase: 'before-send', backend: 'native',
+        submitted: false, uiMutated: false, fallbackSafe: false
+      });
     }
-    if (fallbackPolicy === 'never' || typeof fallback?.[name] !== 'function') {
-      const safe = detail ? isFallbackSafe(detail) : true;
-      throw Object.assign(
-        new Error(detail?.error || `Native 驱动已禁用 CUA 回退（${name}${detail?.code ? `: ${detail.code}` : ''}）。`),
-        {
-          ok: false,
-          code: detail?.code || 'native-fallback-disabled',
-          phase: detail?.phase ?? 'before-send',
-          uiMutated: detail?.uiMutated === true,
-          fallbackSafe: safe,
-          fallbackDisabled: true,
-          ...(detail ? pickNativeMeta(detail) : {})
-        }
-      );
-    }
-    stats.fallback++; return fallback[name](args);
   };
 
   const sendUnknown = (cause, evidence) => Object.assign(new Error('Gemini native send outcome unknown; not retried'),
@@ -840,7 +813,7 @@ export function createNativeDriver(fallback, opts = {}) {
   const locked = async (signal, fn) => {
     const st = { sendStarted: false, confirmed: null };
     try {
-      return await fallback.withGuiLock(async () => {
+      return await runtime.withGuiLock(async () => {
         if (!st.sendStarted) {
           const refusal = await checkSessionGate(signal);
           if (refusal) return { res: refusal, errRes: refusal };
@@ -851,6 +824,14 @@ export function createNativeDriver(fallback, opts = {}) {
       if (err?.submissionUnconfirmed) throw err;
       if (st.confirmed) return { res: st.confirmed };
       if (st.sendStarted) throw sendUnknown(err, st.evidence);
+      if (err && typeof err === 'object' && err.code !== 'send-unknown' && err.code !== 'submission-unknown'
+          && err.submitted !== true && err.pressReported == null && (err.sendState == null || err.sendState === 'not-sent')
+          && (err.phase == null || err.phase === 'before-send')) {
+        try {
+          err.phase ??= 'before-send';
+          err.submitted ??= false;
+        } catch { /* Preserve a frozen exception. */ }
+      }
       throw err;
     }
   };
@@ -896,7 +877,10 @@ export function createNativeDriver(fallback, opts = {}) {
     st.sendStarted = false;
     const idx = sentTexts.lastIndexOf(sentEntry);
     if (idx >= 0) sentTexts.splice(idx, 1);
-    return isFallbackSafe(res) ? res : { ...res, fallbackSafe: false };
+    if (!isZeroMutationFailure(res)) return { ...res, fallbackSafe: false };
+    // Only an explicit untouched refusal lets a concurrent cancellation take precedence.
+    if (signal?.aborted) throw abortError('Cancelled before Gemini native Send');
+    return res;
   };
 
   /** Pre-send guard on a fresh snapshot (helper repeats it atomically right before writing). */
@@ -967,7 +951,7 @@ export function createNativeDriver(fallback, opts = {}) {
       const expired = () => Date.now() + 10_000 > deadlineMs || signal?.aborted;
       const timeout = () => result({ code: 'gemini-space-transition-timeout' });
       if (expired()) return timeout();
-      return await fallback.withGuiLock(async () => {
+      return await runtime.withGuiLock(async () => {
         if (expired()) return timeout();
         const denied = await checkSessionGate(signal);
         if (expired()) return timeout();
@@ -997,90 +981,56 @@ export function createNativeDriver(fallback, opts = {}) {
     }
   };
   const native = {
+    runtime,
+    get cachedWindow() { return runtime.cachedWindow; },
+    set cachedWindow(win) { runtime.cachedWindow = win; },
+    get cachedWindowVersion() { return runtime.cachedWindowVersion; },
+    get pasteboard() { return runtime.pasteboard; },
+    get launchGuards() { return runtime.launchGuards; },
+    withGuiLock: (...args) => runtime.withGuiLock(...args),
+    ...(typeof runtime.tryWithGuiLock === 'function' ? { tryWithGuiLock: (...args) => runtime.tryWithGuiLock(...args) } : {}),
+    ...(typeof runtime.isGuiLocked === 'function' ? { isGuiLocked: (...args) => runtime.isGuiLocked(...args) } : {}),
+    ensureIpPreflight: (...args) => runtime.ensureIpPreflight(...args),
+    ...(typeof runtime.listGeminiPids === 'function' ? { listGeminiPids: (...args) => runtime.listGeminiPids(...args) } : {}),
+    ...(typeof runtime.updateLaunchGuards === 'function' ? { updateLaunchGuards: (...args) => runtime.updateLaunchGuards(...args) } : {}),
+    ...(typeof runtime.setCachedWindow === 'function' ? { setCachedWindow: (...args) => runtime.setCachedWindow(...args) } : {}),
+    ...(typeof runtime.clearCachedWindow === 'function' ? { clearCachedWindow: (...args) => runtime.clearCachedWindow(...args) } : {}),
+
     spaceStatus: args => spaceOperation('space-status', args),
     isolateSpace: args => spaceOperation('isolate-space', args),
     recallSpace: args => spaceOperation('recall-space', args),
     nativeStats: stats,
     isNativeAvailable: available,
-    fallbackPolicy,
 
     async dispatchNewTask(args) {
-      const { text, shortTag = '', modelLabel = '', autoLaunch = fallback.autoLaunch, signal = null, onStatus = null } = args;
-      // Same contract as cua: a required-but-missing vision folder is never sent, natively or via cua.
+      const { text, shortTag = '', modelLabel = '', autoLaunch = runtime.autoLaunch, signal = null, onStatus = null } = args;
       const visionErr = requiredVisionError(args);
       if (visionErr) {
-        throw Object.assign(new Error(visionErr), { code: 'vision-unconfirmed' });
+        throw Object.assign(new Error(visionErr), { code: 'vision-unconfirmed', phase: 'before-send', submitted: false });
       }
-      if (!available()) return useFallback('dispatchNewTask', args);
-      // Even a text-only successor must let prepare verify and remove our own unexpired leftover.
-      const hasFreshLeftover = Boolean(
-        fallback.leftoverFolders
-        && Array.isArray(fallback.leftoverFolders.folders)
-        && fallback.leftoverFolders.folders.length > 0
-        && Date.now() - fallback.leftoverFolders.at < 30 * 60_000
-      );
-      if (hasVisionPayload(args) || hasFreshLeftover) {
-        const outcome = await runNativeMediaTransaction({
-          mode: 'new',
-          args,
-          runtime: fallback,
-          run,
-          locked,
-          checkSessionGate,
-          resolveWindow,
-          windowTargetPayload,
-          clearCachedWindowIfLost,
-          snapshotUnlocked,
-          nativeSend,
-          isFallbackSafe,
-          formatNativeNeverError,
-          fallbackPolicy,
-          stats,
-          identityTimeoutMs,
-          identityIntervalMs,
-          sleep
-        });
-        if (outcome.fallback) return useFallback('dispatchNewTask', args, outcome.res || null);
-        const res = outcome.res;
-        if (res?.ok && res.convId && res.connectedFolder) rememberConnectedFolder(res.convId, res.connectedFolder);
-        else if (res?.ok && res.convId && !res.visionConnected) connectedFolders.delete(res.convId);
-        if (!res?.ok) {
-          const msg = fallbackPolicy === 'never'
-            ? (res?.error || 'Gemini Desktop dispatch failed')
-            : `Gemini Desktop dispatch failed: ${res?.error || 'unknown'}`;
-          throw Object.assign(new Error(msg), {
-            ok: false,
-            code: res?.code || 'dispatch-failed',
-            ...(res?.name === 'AbortError' && { name: 'AbortError' }),
-            ...pickNativeMeta(res)
-          });
-        }
-        return res;
-      }
-      const outcome = await locked(signal, async st => {
-        await fallback.ensureIpPreflight();
+      requireAvailable(args);
+      const sendTextOnly = async st => {
+        await runtime.ensureIpPreflight();
         const refusal = await checkSessionGate(signal);
         if (refusal) return { res: refusal, errRes: refusal };
         if (signal?.aborted) throw abortError('Cancelled before Gemini native dispatch');
         return withFreshWindowRetry({ launchIfMissing: true, autoLaunch, signal, onStatus }, async win => {
-          const windowVersion = fallback.cachedWindowVersion;
+          const windowVersion = runtime.cachedWindowVersion;
           const before = await snapshotUnlocked(win, signal, { forWrite: true });
           if (!before?.ok) {
-            if (fallbackPolicy === 'never') return { res: { ...before, error: formatNativeNeverError(before) }, errRes: before };
-            return isFallbackSafe(before) ? { fallback: true, res: before, errRes: before } : { res: before, errRes: before };
+            return { res: { ...before, error: formatNativeError(before) }, errRes: before };
           }
           const blocked = guardComposer(before);
           if (blocked) return { res: { ...blocked, stage: 'snapshot' } };
           const initialBeforeIds = parseSidebar(before.md).map(r => r.convId);
-          const freshReq = getFreshConversationReq(fallback, win);
+          const freshReq = getFreshConversationReq(runtime, win);
           const needFresh = Boolean(freshReq);
           const sent = await nativeSend(win, {
             mode: 'new', text, modelLabel, switchModel: true, expectAttachments: 0,
             ...(needFresh ? { forceNewChat: true, ...(freshReq.rolledBackConvId ? { detourConvId: freshReq.rolledBackConvId } : {}) } : {})
           }, st, signal, initialBeforeIds);
           if (!sent.ok) {
-            if (fallbackPolicy === 'never') return { res: { ...sent, error: formatNativeNeverError(sent) }, errRes: sent };
-            return isFallbackSafe(sent) ? { fallback: true, res: sent, errRes: sent } : { res: sent, errRes: sent };
+            return { res: { ...sent, error: formatNativeError(sent) }, errRes: sent };
           }
           const beforeIds = [...new Set([
             ...initialBeforeIds,
@@ -1088,7 +1038,7 @@ export function createNativeDriver(fallback, opts = {}) {
             ...(Array.isArray(sent.sidebarBefore) ? sent.sidebarBefore.filter(id => typeof id === 'string' && id) : [])
           ])];
           stats.native++;
-          fallback.notifySubmitted?.(args.onSubmitted, win);
+          runtime.notifySubmitted?.(args.onSubmitted, win);
           // Identity: the Send is confirmed; failures below never resend, they only leave identityPending.
           // Keep rolledBackConvId in beforeIds (blocking untagged fallback) without unconditionally blacklisting it
           // in foreignIds: Gemini 1.159.5 can cleanly reuse a 0-heading empty slot even after forced New chat,
@@ -1149,22 +1099,44 @@ export function createNativeDriver(fallback, opts = {}) {
           if (picked?.convId) {
             connectedFolders.delete(picked.convId);
             if (needFresh) {
-              clearFreshConversationReq(fallback, win);
+              clearFreshConversationReq(runtime, win);
             }
           }
-          if (windowVersion != null && fallback.cachedWindowVersion === windowVersion && !fallback.cachedWindow) {
-            fallback.cachedWindow = { ...win };
+          if (windowVersion != null && runtime.cachedWindowVersion === windowVersion && !runtime.cachedWindow) {
+            runtime.cachedWindow = { ...win };
           }
           return { res: result() };
         });
+      };
+      const outcome = await runNativeMediaTransaction({
+        mode: 'new',
+        sendTextOnly: hasVisionPayload(args) ? null : sendTextOnly,
+        args,
+        runtime,
+        run,
+        locked,
+        checkSessionGate,
+        resolveWindow,
+        windowTargetPayload,
+        clearCachedWindowIfLost,
+        snapshotUnlocked,
+        nativeSend,
+        isZeroMutationFailure,
+        formatNativeError,
+        stats,
+        identityTimeoutMs,
+        identityIntervalMs,
+        sleep
       });
-      if (outcome.fallback) return useFallback('dispatchNewTask', args, outcome.res);
       const res = outcome.res;
+      if (res?.ok && res.convId && res.connectedFolder) rememberConnectedFolder(res.convId, res.connectedFolder);
+      else if (res?.ok && res.convId && !res.visionConnected) connectedFolders.delete(res.convId);
       if (!res?.ok) {
-        const msg = fallbackPolicy === 'never' ? (res?.error || 'Gemini Desktop dispatch failed') : `Gemini Desktop dispatch failed: ${res?.error || 'unknown'}`;
+        const msg = res?.error || 'Gemini Desktop dispatch failed';
         throw Object.assign(new Error(msg), {
           ok: false,
           code: res?.code || 'dispatch-failed',
+          ...(res?.name === 'AbortError' && { name: 'AbortError' }),
           ...pickNativeMeta(res)
         });
       }
@@ -1175,23 +1147,24 @@ export function createNativeDriver(fallback, opts = {}) {
       const {
         convId, text,
         expectedTitle = '', shortTag = '', taskRoot = '',
-        autoLaunch = fallback.autoLaunch, signal = null, onStatus = null
+        autoLaunch = runtime.autoLaunch, signal = null, onStatus = null
       } = args;
       const visionErr = requiredVisionError(args);
-      if (visionErr) return { ok: false, code: 'vision-unconfirmed', error: visionErr };
-      if (!available()) return useFallback('replyToConversation', args);
+      if (visionErr) return { ok: false, code: 'vision-unconfirmed', phase: 'before-send', submitted: false, error: visionErr };
+      requireAvailable(args);
       if (!convId) return { ok: false, code: 'conversation-not-found', error: 'Missing confirmed convId' };
       if (hasVisionPayload(args)) {
         const previous = args.priorFolder || args.keepFolder;
         if (previous && !verifyFolderBinding({ ...args, priorFolder: previous, folder: previous }, connectedFolders.get(convId))) {
-          return { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '目录与会话绑定路径不符。' };
+          return { ok: false, code: 'folder-mismatch', phase: 'before-send', submitted: false,
+            fallbackSafe: false, error: '目录与会话绑定路径不符。' };
         }
         const outcome = await runNativeMediaTransaction({
           mode: 'reply',
           args,
           // The page already shows this folder, whether or not the message gets sent.
           onFolder: folder => folder ? rememberConnectedFolder(convId, folder) : connectedFolders.delete(convId),
-          runtime: fallback,
+          runtime,
           run,
           locked,
           checkSessionGate,
@@ -1200,9 +1173,8 @@ export function createNativeDriver(fallback, opts = {}) {
           clearCachedWindowIfLost,
           snapshotUnlocked,
           nativeSend,
-          isFallbackSafe,
-          formatNativeNeverError,
-          fallbackPolicy,
+          isZeroMutationFailure,
+          formatNativeError,
           stats,
           identityTimeoutMs,
           identityIntervalMs,
@@ -1212,11 +1184,11 @@ export function createNativeDriver(fallback, opts = {}) {
           if (outcome.res.connectedFolder) rememberConnectedFolder(convId, outcome.res.connectedFolder);
           else connectedFolders.delete(convId);
         }
-        return outcome.fallback ? useFallback('replyToConversation', args, outcome.res || null) : outcome.res;
+        return outcome.res;
       }
       const outcome = await locked(args.queueSignal ?? signal, async st => {
         args.checkBeforeFollowup?.();
-        await fallback.ensureIpPreflight();
+        await runtime.ensureIpPreflight();
         const refusal = await checkSessionGate(signal);
         if (refusal) return { res: refusal, errRes: refusal };
         if (signal?.aborted) throw abortError('Cancelled before Gemini native reply');
@@ -1234,13 +1206,10 @@ export function createNativeDriver(fallback, opts = {}) {
             expectAttachments: 0
           }, st, signal, [], args.checkBeforeFollowup);
           if (!sent.ok) {
-            if (fallbackPolicy === 'never') {
-              return { res: { ...sent, ok: false, error: formatNativeNeverError(sent), backend: 'native' }, errRes: sent };
-            }
-            return isFallbackSafe(sent) ? { fallback: true, res: sent, errRes: sent } : { res: { ...sent, ok: false, backend: 'native' }, errRes: sent };
+            return { res: { ...sent, ok: false, error: formatNativeError(sent), backend: 'native' }, errRes: sent };
           }
           stats.native++;
-          fallback.notifySubmitted?.(args.onSubmitted, win);
+          runtime.notifySubmitted?.(args.onSubmitted, win);
           st.confirmed = {
             ...sent,
             actualModelLabel: resolveActualModelLabel(sent, ''),
@@ -1249,13 +1218,13 @@ export function createNativeDriver(fallback, opts = {}) {
           return { res: st.confirmed };
         });
       });
-      return outcome.fallback ? useFallback('replyToConversation', args, outcome.res) : outcome.res;
+      return outcome.res;
     },
 
     async inspectConversation(args) {
       const { convId, signal = null } = args;
-      if (!available()) return useFallback('inspectConversation', args);
-      const outcome = await fallback.withGuiLock(async () => {
+      requireAvailable(args);
+      const outcome = await runtime.withGuiLock(async () => {
         return withFreshWindowRetry({ signal }, async win => {
           let res;
           try {
@@ -1315,57 +1284,28 @@ export function createNativeDriver(fallback, opts = {}) {
               }
             : (res && typeof res === 'object' ? res : { ok: false, code: 'inspect-failed', phase: 'before-send', uiMutated: false, fallbackSafe: false });
           clearCachedWindowIfLost(normalized, win);
-          if (normalized.uiMutated === true) {
-            return {
-              res: {
-                ...normalized,
-                ok: false,
-                fallbackSafe: false,
-                error: fallbackPolicy === 'never'
-                  ? formatNativeNeverError(normalized)
-                  : (normalized.error || formatNativeNeverError(normalized)),
-                backend: 'native'
-              },
-              errRes: normalized
-            };
-          }
-          if (fallbackPolicy === 'never') {
-            return {
-              res: {
-                ...normalized,
-                ok: false,
-                code: normalized.code || 'inspect-failed',
-                ...pickNativeMeta(normalized),
-                error: formatNativeNeverError(normalized),
-                backend: 'native'
-              },
-              errRes: normalized
-            };
-          }
-          return isFallbackSafe(normalized)
-            ? { fallback: true, res: normalized, errRes: normalized }
-            : {
-                res: {
-                  ...normalized,
-                  ok: false,
-                  code: normalized.code || 'inspect-failed',
-                  ...pickNativeMeta(normalized),
-                  error: normalized.error || formatNativeNeverError(normalized),
-                  backend: 'native'
-                },
-                errRes: normalized
-              };
-        }, { allowReadOnlyImplicitZeroMutation: true, catchResolveError: fallbackPolicy !== 'never' });
+          return {
+            res: {
+              ...normalized,
+              ok: false,
+              code: normalized.code || 'inspect-failed',
+              ...(normalized.uiMutated === true && { fallbackSafe: false }),
+              error: formatNativeError(normalized),
+              backend: 'native'
+            },
+            errRes: normalized
+          };
+        }, { allowReadOnlyImplicitZeroMutation: true });
       }, args.queueSignal ?? signal ?? undefined);
-      return outcome.fallback ? useFallback('inspectConversation', args, outcome.res) : outcome.res;
+      return outcome.res;
     },
 
     async stopConversation(args) {
       const { convId, signal = null } = args;
       if (!convId) return { ok: false, error: 'Missing confirmed convId' };
-      if (!available()) return useFallback('stopConversation', args);
-      const outcome = await fallback.withGuiLock(async () => {
-        return withFreshWindowRetry({ signal }, async win => {
+      requireAvailable(args);
+      const outcome = await runtime.withGuiLock(async () => {
+        return withBoundWindow(args, async win => {
           // Window lookup may have awaited: re-check cancellation before the helper can click Stop.
           if (signal?.aborted) return { res: { ok: false, code: 'ABORT_ERR', error: 'Cancelled before Gemini native stop' } };
           const matchTag = args.runTag || args.shortTag || '';
@@ -1392,36 +1332,37 @@ export function createNativeDriver(fallback, opts = {}) {
               allowFocus: true
             }, { timeoutMs: 15_000, signal: null });
           } catch (err) {
-            if (isFallbackSafe(err)) return { fallback: true, res: err, errRes: err };
-            return { res: { ok: false, code: 'stop-unknown', error: err?.message || String(err) }, errRes: err };
+            const safe = isZeroMutationFailure(err);
+            const failure = {
+              ...pickNativeMeta(err), ok: false, backend: 'native',
+              code: safe && err.code ? err.code : 'stop-unknown',
+              error: err?.message || err?.error || String(err),
+              fallbackSafe: safe
+            };
+            return { res: failure, errRes: failure };
           }
           if (!res?.ok) clearCachedWindowIfLost(res, win);
           if (res?.ok && res.rolledBackToNewChat === true && res.freshChatPressed !== true) {
-            recordFreshConversationReq(fallback, win, convId);
+            recordFreshConversationReq(runtime, win, convId);
           }
-          if (fallbackPolicy === 'never') {
-            return {
-              res: {
-                ...res,
-                ...(res?.ok ? {} : { error: formatNativeNeverError(res) }),
-                backend: 'native'
-              },
-              errRes: res?.ok ? null : res
-            };
-          }
-          return !res?.uiMutated && isFallbackSafe(res)
-            ? { fallback: true, res, errRes: res }
-            : { res: { ...res, backend: 'native' }, errRes: res?.ok ? null : res };
-        }, { catchResolveError: fallbackPolicy !== 'never' });
+          return {
+            res: {
+              ...res,
+              ...(res?.ok ? {} : { error: formatNativeError(res) }),
+              backend: 'native'
+            },
+            errRes: res?.ok ? null : res
+          };
+        });
       }, signal || undefined);
-      return outcome.fallback ? useFallback('stopConversation', args, outcome.res) : outcome.res;
+      return outcome.res;
     },
 
     /** Whether the user has already authorised this exact folder. Leaves a blank new-chat page behind. */
-    async checkFolder({ path, dropFolder = false, autoLaunch = fallback.autoLaunch, signal = null }) {
+    async checkFolder({ path, dropFolder = false, autoLaunch = runtime.autoLaunch, signal = null }) {
       if (!available()) return { ok: false, code: 'native-unavailable', error: '原生桌面驱动不可用。' };
       const outcome = await locked(signal, async () => {
-        await fallback.ensureIpPreflight();
+        await runtime.ensureIpPreflight();
         const refusal = await checkSessionGate(signal);
         if (refusal) return { res: refusal, errRes: refusal };
         return withFreshWindowRetry({ launchIfMissing: true, autoLaunch, signal }, async win => {
@@ -1449,7 +1390,7 @@ export function createNativeDriver(fallback, opts = {}) {
     },
 
     /** Opens Gemini's own window for choosing a folder. The user chooses and confirms there. */
-    async openFolderPanel({ path, autoLaunch = fallback.autoLaunch, signal = null }) {
+    async openFolderPanel({ path, autoLaunch = runtime.autoLaunch, signal = null }) {
       if (!available()) return { ok: false, code: 'native-unavailable', error: '原生桌面驱动不可用。' };
       const outcome = await locked(signal, () => withFreshWindowRetry({ launchIfMissing: true, autoLaunch, signal }, async win => {
         const res = await run('choose-folder', { ...windowTargetPayload(win), mode: 'new', model: '', path }, { timeoutMs: PREPARE_TIMEOUT_MS, signal: null });
@@ -1468,24 +1409,28 @@ export function createNativeDriver(fallback, opts = {}) {
     },
 
     async getSidebar(args = {}) {
-      if (!available()) return useFallback('getSidebar', args);
-      const outcome = await fallback.withGuiLock(async () => {
+      requireAvailable(args);
+      const outcome = await runtime.withGuiLock(async () => {
         return withFreshWindowRetry({ signal: args.signal }, async win => {
           const snap = await snapshotUnlocked(win, args.signal).catch(err => ({
             ok: false, code: err?.code || 'snapshot-failed', error: err?.message,
             phase: 'before-send', uiMutated: false, fallbackSafe: true
           }));
           return { res: snap, errRes: snap?.ok ? null : snap };
-        }, { allowReadOnlyImplicitZeroMutation: true, catchResolveError: fallbackPolicy !== 'never' });
+        }, { allowReadOnlyImplicitZeroMutation: true });
       }, args.queueSignal ?? args.signal ?? undefined);
-      const snapshot = outcome?.fallback ? null : outcome?.res;
-      return snapshot?.ok ? parseSidebar(snapshot.md) : useFallback('getSidebar', args, snapshot);
+      const snapshot = outcome.res;
+      if (snapshot?.ok) return parseSidebar(snapshot.md);
+      throw Object.assign(new Error(snapshot?.error || formatNativeError(snapshot)), {
+        ...pickNativeMeta(snapshot), ok: false, code: snapshot?.code || 'snapshot-failed',
+        backend: 'native', fallbackSafe: isZeroMutationFailure(snapshot)
+      });
     },
 
-    /** Read-only view for the check after an update. Never launches, focuses or falls back to another driver. */
+    /** Read-only view for the check after an update. Never launches or focuses. */
     async checkInterface({ signal = null } = {}) {
       if (!available()) return { ok: false, code: 'native-unavailable' };
-      return fallback.withGuiLock(async () => {
+      return runtime.withGuiLock(async () => {
         // Always finds the window anew: an update restarts Gemini, and the remembered window belongs to the old one.
         const disc = await run('discover', {}, { timeoutMs: 5000, signal });
         if (inventoryRefusal(disc)) return disc;
@@ -1500,15 +1445,12 @@ export function createNativeDriver(fallback, opts = {}) {
 
     async getSubmissionSnapshot({ signal = null, queueSignal = null, expectedAppIdentity = null } = {}) {
       if (!available()) return { ok: false, code: 'native-unavailable' };
-      return fallback.withGuiLock(async () => {
+      return runtime.withGuiLock(async () => {
         const win = await findMainWindow({ signal, launchIfMissing: false });
         if (!win) return { ok: false, code: 'gemini-window-not-found' };
-        const startUs = validStartUs(win.expectedStartUs ?? win.startUs ?? kernelProcessInfo(win.pid)?.startUs) ?? null;
-        if (expectedAppIdentity && (
-          (expectedAppIdentity.pid != null && win.pid !== expectedAppIdentity.pid) ||
-          (expectedAppIdentity.windowId != null && win.windowId !== expectedAppIdentity.windowId) ||
-          (expectedAppIdentity.startUs != null && startUs !== expectedAppIdentity.startUs)
-        )) {
+        const actual = windowIdentity(win);
+        const { startUs } = actual;
+        if (expectedAppIdentity && !matchesAppIdentity(actual, expectedAppIdentity, { partial: true })) {
           return { ok: false, code: 'window-identity-mismatch' };
         }
         const snap = await run('snapshot', { ...windowTargetPayload(win), ...(startUs ? { expectedStartUs: startUs } : {}), maxElements: 2400, forWrite: false },
@@ -1526,13 +1468,10 @@ export function createNativeDriver(fallback, opts = {}) {
     },
 
     async getSidebarEvidence(args = {}) {
-      if (!available()) {
-        if (typeof fallback.getSidebarEvidence === 'function') return useFallback('getSidebarEvidence', args);
-        throw Object.assign(new Error('Native helper unavailable'), { code: 'native-unavailable' });
-      }
-      const outcome = await fallback.withGuiLock(async () => {
-        return withFreshWindowRetry({ signal: args.signal }, async win => {
-          const snap = await snapshotUnlocked(win, args.signal).catch(err => ({
+      requireAvailable(args);
+      const outcome = await runtime.withGuiLock(async () => {
+        return withBoundWindow(args, async win => {
+          const snap = await snapshotUnlocked(win, args.signal, { sidebarEvidence: true }).catch(err => ({
             ok: false, code: err?.code || 'snapshot-failed', error: err?.message,
             phase: 'before-send', uiMutated: false, fallbackSafe: true
           }));
@@ -1541,30 +1480,20 @@ export function createNativeDriver(fallback, opts = {}) {
             res: {
               ok: true,
               rows: parseSidebar(snap.md),
-              complete: snap.complete !== false,
+              complete: snap.complete === true,
               truncated: Boolean(snap.truncated),
-              sidebarBounded: snap.sidebarBounded === true,
+              sidebarBounded: snap.sidebarBounded,
               timedOut: Boolean(snap.timedOut),
+              ioError: Boolean(snap.ioError),
               pid: win.pid,
               startUs: validStartUs(win.expectedStartUs ?? win.startUs) ?? null,
               windowId: win.windowId
             }
           };
-        }, { allowReadOnlyImplicitZeroMutation: true, catchResolveError: fallbackPolicy !== 'never' });
+        }, { allowReadOnlyImplicitZeroMutation: true });
       }, args.queueSignal ?? args.signal ?? undefined);
-      if (outcome?.fallback) {
-        if (typeof fallback.getSidebarEvidence === 'function') return useFallback('getSidebarEvidence', args, outcome.res);
-        throw Object.assign(new Error(outcome.res?.error || 'Gemini.app main window not found'), {
-          ok: false,
-          code: outcome.res?.code || 'gemini-window-not-found',
-          phase: 'before-send',
-          uiMutated: false,
-          fallbackSafe: true
-        });
-      }
       if (outcome?.res?.ok) return outcome.res;
-      if (typeof fallback.getSidebarEvidence === 'function') return useFallback('getSidebarEvidence', args, outcome?.res);
-      throw Object.assign(new Error(outcome?.res?.error || formatNativeNeverError(outcome?.res)), {
+      throw Object.assign(new Error(outcome?.res?.error || formatNativeError(outcome?.res)), {
         ok: false,
         code: outcome?.res?.code || 'snapshot-failed',
         ...pickNativeMeta(outcome?.res)
@@ -1586,8 +1515,8 @@ export function createNativeDriver(fallback, opts = {}) {
         return { ok: false, detached: false, code: 'folder-mismatch', fallbackSafe: false,
           error: '缺少一致的会话目录绑定，已保留当前目录。' };
       }
-      if (!available()) return useFallback('detachVisionFolder', args);
-      const outcome = await fallback.withGuiLock(async () => {
+      requireAvailable(args);
+      const outcome = await runtime.withGuiLock(async () => {
         return withFreshWindowRetry({ signal }, async win => {
           if (signal?.aborted) {
             return { res: { ok: false, detached: false, code: 'ABORT_ERR', error: 'Cancelled before Gemini native detach-folder' } };
@@ -1625,24 +1554,19 @@ export function createNativeDriver(fallback, opts = {}) {
             stats.native++;
             return { res: { ...res, ok: true, detached: true, backend: 'native' } };
           }
-          if (fallbackPolicy === 'never') {
-            return {
-              res: {
-                ...res,
-                ok: false,
-                detached: false,
-                error: res?.error || res?.message || formatNativeNeverError(res),
-                backend: 'native'
-              },
-              errRes: res
-            };
-          }
-          return !res?.uiMutated && isFallbackSafe(res)
-            ? { fallback: true, res, errRes: res }
-            : { res: { ...res, ok: false, detached: false, backend: 'native' }, errRes: res };
-        }, { catchResolveError: fallbackPolicy !== 'never' });
+          return {
+            res: {
+              ...res,
+              ok: false,
+              detached: false,
+              error: res?.error || res?.message || formatNativeError(res),
+              backend: 'native'
+            },
+            errRes: res
+          };
+        });
       }, queueSignal ?? signal ?? undefined);
-      return outcome.fallback ? useFallback('detachVisionFolder', args, outcome.res || null) : outcome.res;
+      return outcome.res;
     },
 
     /**
@@ -1717,259 +1641,16 @@ export function createNativeDriver(fallback, opts = {}) {
     }
   };
 
-  return new Proxy(native, {
-    get(target, prop) {
-      if (Object.hasOwn(target, prop)) return target[prop];
-      if (fallbackPolicy === 'never' && !NEVER_ALLOWED_FALLBACK_PROPS.has(prop)) return undefined;
-      const v = fallback[prop];
-      return typeof v === 'function' ? v.bind(fallback) : v;
-    },
-    set(target, prop, value) {
-      if (Object.hasOwn(target, prop)) target[prop] = value;
-      else if (fallbackPolicy !== 'never' || prop === 'cachedWindow') fallback[prop] = value;
-      else return false;
-      return true;
-    },
-    has(target, prop) {
-      if (prop in target) return true;
-      if (fallbackPolicy === 'never') return NEVER_ALLOWED_FALLBACK_PROPS.has(prop) && prop in fallback;
-      return prop in fallback;
-    }
-  });
+  return native;
 }
 
 function hasVisionPayload(args) {
   if (!args || typeof args !== 'object') return false;
   return Boolean(
-    (Array.isArray(args.images) && args.images.length > 0)
+    args.memoryIsolated === true || (Array.isArray(args.images) && args.images.length > 0)
     || args.visionFolder
     || (Array.isArray(args.connectFolders) && args.connectFolders.length > 0)
     || args.priorFolder
     || args.keepFolder
   );
-}
-
-function mapHybridUnavailableError(failure) {
-  const code = failure?.code;
-  const meta = pickNativeMeta(failure);
-  if (failure?.uiMutated === true || failure?.submissionUnconfirmed === true || failure?.clickedStop === true) {
-    if (failure instanceof Error) return failure;
-    return Object.assign(
-      new Error(failure?.error || formatNativeNeverError(failure)),
-      { ...meta, code: code || 'native-operation-failed', cause: failure }
-    );
-  }
-  if (code === 'model-mismatch' || code === 'model-selector-missing') {
-    const modelNote = failure?.currentModel ? `（当前模型：${failure.currentModel}）` : '';
-    return Object.assign(
-      new Error(`目标模型与当前会话模型不匹配${modelNote}，且当前未启用 CUA 无法自动切换模型。`),
-      { ...meta, code: 'model-switch-unavailable', cause: failure }
-    );
-  }
-  if (code === 'conversation-not-selected') {
-    return Object.assign(
-      new Error(failure?.error || failure?.message || '目标会话当前未在 Gemini.app 中选中，且当前未启用 CUA 无法切换会话。'),
-      { ...meta, code: 'conversation-not-selected', cause: failure }
-    );
-  }
-  if (code === 'conversation-not-visible') {
-    return Object.assign(
-      new Error(failure?.error || failure?.message || '目标会话当前不在 Gemini.app 可见侧栏中，且当前未启用 CUA 无法自动滚屏查找。'),
-      { ...meta, code: 'conversation-not-visible', cause: failure }
-    );
-  }
-  if (code === 'gemini-active-no-focus') {
-    return Object.assign(
-      new Error(failure?.error || failure?.message || 'Gemini.app 当前位于前台，为避免打断用户操作未切换会话，且当前未启用 CUA。'),
-      { ...meta, code: 'gemini-active-no-focus', cause: failure }
-    );
-  }
-  if (failure instanceof Error) return failure;
-  return Object.assign(
-    new Error(failure?.error || formatNativeNeverError(failure)),
-    { ...meta, code: code || 'native-fallback-disabled', cause: failure }
-  );
-}
-
-function isHardNoFallback(failure) {
-  return Boolean(
-    failure?.uiMutated === true
-    || failure?.submissionUnconfirmed === true
-    || failure?.clickedStop === true
-    || failure?.navigationAttempted === true
-    || failure?.modelSwitchAttempted === true
-    || failure?.popoverDismissed === false
-    || failure?.pasteAttempted === true
-    || failure?.folderSelectionAttempted === true
-    || failure?.folderMutationAttempted === true
-    || failure?.menuClosed === false
-    || failure?.contextStable === false
-    || (failure?.pasteState != null && failure.pasteState !== 'not-pasted')
-    || (failure?.pastedCount ?? 0) > 0
-    || failure?.submitted === true
-    || failure?.attachedInUi === true
-    || failure?.visionConnected === true
-    || FALLBACK_HARD_REFUSAL_CODES.has(failure?.code)
-  );
-}
-
-const NEVER_ALLOWED_FALLBACK_PROPS = new Set([
-  'cachedWindow',
-  'cachedWindowVersion',
-  'withGuiLock',
-  'tryWithGuiLock',
-  'isGuiLocked',
-  'ensureIpPreflight',
-  'listGeminiPids',
-  'pasteboard',
-  'launchGuards',
-  'updateLaunchGuards',
-  'setCachedWindow',
-  'clearCachedWindow'
-]);
-
-/**
- * Capability-routed hybrid driver:
- * - getSidebar / inspectConversation / observeConversation / stopConversation / detachVisionFolder:
- *   native-first (CUA only when isCuaAvailable() && zero-mutation fallback-safe)
- * - dispatchNewTask / replyToConversation (text + images + folders):
- *   native-first; only falls back to CUA when uiMutated === false && isFallbackSafe(res) && isCuaAvailable().
- *   If uiMutated === true, pasteAttempted === true, folderSelectionAttempted === true,
- *   or submissionUnconfirmed === true, NEVER falls back to CUA.
- */
-export function createHybridDriver(cua, native, { isCuaAvailable = () => true, ensureCuaAvailable = null, getCua = null } = {}) {
-  const resolveCua = () => (typeof getCua === 'function' ? getCua() : cua);
-  const available = () => typeof isCuaAvailable === 'function' ? isCuaAvailable() : isCuaAvailable;
-  const fallbackDriver = async args => {
-    let ready = available();
-    if (!ready && typeof ensureCuaAvailable === 'function') {
-      await ensureCuaAvailable();
-      ready = available();
-    }
-    if (args?.signal?.aborted || args?.queueSignal?.aborted) throw abortError('Cancelled before CUA fallback');
-    return ready && resolveCua();
-  };
-
-  const refuseInventory = (failure, caught) => {
-    // Alternate native adapters may throw or return an unnormalized helper receipt.
-    const runtime = native && 'cachedWindow' in native ? native : cua;
-    if (runtime?.cachedWindow) {
-      if (typeof runtime.clearCachedWindow === 'function') runtime.clearCachedWindow();
-      else runtime.cachedWindow = null;
-    }
-    const refusal = { ...failure, code: failure.code, ok: false, fallbackSafe: false };
-    if (caught) throw Object.assign(new Error(caught.message || failure.code), refusal);
-    return refusal;
-  };
-  const routeWrite = async (op, args) => {
-    if (typeof native?.[op] !== 'function') {
-      const driver = await fallbackDriver(args);
-      if (driver) return driver[op](args);
-      throw Object.assign(new Error(`Native driver does not implement ${op}`), { code: 'native-unavailable' });
-    }
-    let res;
-    let caught = null;
-    try {
-      res = await native[op](args);
-    } catch (err) {
-      caught = err;
-    }
-    if (!caught && res?.ok === true) return res;
-    const failure = caught || res;
-    if (inventoryRefusal(failure)) return refuseInventory(failure, caught);
-    if (isHardNoFallback(failure)) {
-      if (caught) throw caught;
-      return res;
-    }
-    if (isFallbackSafe(failure)) {
-      const driver = await fallbackDriver(args);
-      if (driver) return driver[op](args);
-      throw mapHybridUnavailableError(failure);
-    }
-    if (caught) throw caught;
-    return res;
-  };
-
-  const routeReadOrStop = async (op, args) => {
-    if (typeof native?.[op] !== 'function') {
-      const driver = await fallbackDriver(args);
-      if (driver) return driver[op](args);
-      throw Object.assign(new Error(`Native driver does not implement ${op}`), { code: 'native-unavailable' });
-    }
-    let res;
-    let caught = null;
-    try {
-      res = await native[op](args);
-    } catch (err) {
-      caught = err;
-    }
-    if (!caught && res?.ok !== false) return res;
-    const failure = caught || res;
-    if (inventoryRefusal(failure)) return refuseInventory(failure, caught);
-    if (isHardNoFallback(failure)) {
-      if (caught) throw caught;
-      return res;
-    }
-    // CUA knows neither the folder dialog nor conversations without a task directory.
-    if (args?.tagOnly) {
-      if (caught) throw caught;
-      return res;
-    }
-    // Preserve foreground/no-focus guards: CUA inspectConversation always clicks the sidebar.
-    if (op === 'inspectConversation'
-      && (failure?.code === 'gemini-active-no-focus' || args?.allowFocus === false)) {
-      if (caught) throw caught;
-      return res;
-    }
-    if (isFallbackSafe(failure) || (caught && caught.code === 'native-unavailable')) {
-      const driver = await fallbackDriver(args);
-      if (driver) {
-        const cuaRes = await driver[op](args);
-        if (op === 'stopConversation' && failure?.code === 'conversation-not-visible'
-          && cuaRes?.ok === false && cuaRes?.code === 'conversation-not-found') {
-          return { ...cuaRes, code: 'conversation-not-visible', stopped: false };
-        }
-        return cuaRes;
-      }
-      if (caught) throw caught;
-      return res;
-    }
-    if (caught) throw caught;
-    return res;
-  };
-
-  const routed = {
-    ...Object.fromEntries(['spaceStatus', 'isolateSpace', 'recallSpace']
-      .filter(name => typeof native?.[name] === 'function').map(name => [name, args => native[name](args)])),
-    dispatchNewTask: args => routeWrite('dispatchNewTask', args),
-    replyToConversation: args => routeWrite('replyToConversation', args),
-    getSidebar: args => routeReadOrStop('getSidebar', args),
-    ...(typeof native?.getSubmissionSnapshot === 'function' && { getSubmissionSnapshot: args => native.getSubmissionSnapshot(args) }),
-    getSidebarEvidence: args => routeReadOrStop('getSidebarEvidence', args),
-    inspectConversation: args => routeReadOrStop('inspectConversation', args),
-    stopConversation: args => routeReadOrStop('stopConversation', args),
-    detachVisionFolder: args => routeReadOrStop('detachVisionFolder', args),
-    observeConversation: args => native.observeConversation(args),
-    ...(typeof native?.checkFolder === 'function' && { checkFolder: args => native.checkFolder(args) }),
-    ...(typeof native?.openFolderPanel === 'function' && {
-      openFolderPanel: args => native.openFolderPanel(args), folderPanelOpen: args => native.folderPanelOpen(args)
-    }),
-    ...(typeof native?.checkInterface === 'function' && { checkInterface: args => native.checkInterface(args) })
-  };
-
-  const runtimeOnNative = key => native && NEVER_ALLOWED_FALLBACK_PROPS.has(key) && key in native;
-  const proxyTarget = cua || native;
-  return new Proxy(proxyTarget, {
-    get(target, key) {
-      if (Object.hasOwn(routed, key)) return routed[key];
-      const base = runtimeOnNative(key) ? native : resolveCua() || native || target;
-      const value = base?.[key];
-      return typeof value === 'function' ? value.bind(base) : value;
-    },
-    has(target, key) {
-      if (Object.hasOwn(routed, key)) return true;
-      const base = runtimeOnNative(key) ? native : resolveCua() || native || target;
-      return Boolean(base && key in base);
-    }
-  });
 }

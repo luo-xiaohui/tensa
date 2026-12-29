@@ -174,7 +174,7 @@ function makeStore(overrides = {}) {
         permissionCeiling: 'full-access',
         maxConcurrent: 2,
         autoLaunch: true,
-        desktopDriver: 'auto',
+        desktopDriver: 'native',
         hostMode: 'builtin',
         hostConnectorId: 'mac-agent-host',
         autoImages: true,

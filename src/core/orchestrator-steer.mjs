@@ -1,3 +1,4 @@
+import { MEMORY_SOURCE, hasBlindPath, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { verificationPlan, validateRoute } from './orchestrator-start.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -21,8 +22,11 @@ function digestFields(operation, params, legacy = false) {
     conversationId: params.conversationId || '',
     permission: params.permission || '',
     notifyOnComplete: params.notifyOnComplete !== false,
+    ...(params.handoffSourceRunId && { handoffSourceRunId: params.handoffSourceRunId }),
     ...(params.retryOfRunId ? { retryOfRunId: params.retryOfRunId } : {}),
     ...(params.retryOfSessionId ? { retryOfSessionId: params.retryOfSessionId } : {}),
+    ...(operation === 'run' && params.isolateMemory !== undefined && { isolateMemory: params.isolateMemory }),
+    ...(params.autoPath && { autoPath: true }),
     allowWebSearch: params.allowWebSearch === true
   };
   const runOnly = operation === 'run' ? {
@@ -99,11 +103,13 @@ export async function _reserve(orch, operation, params) {
 export async function replayAcceptedRequest(orch, operation, params, acceptedResponse, identity = null) {
   const runId = String(acceptedResponse?.runId || '').trim();
   const latestRun = runId ? await orch.db.call('getRun', { runId }) : null;
-  if (latestRun && identity?.ownerKey) {
-    const sess = await orch.db.call('getSession', { sessionId: latestRun.sessionId, includeOwnerKey: true });
-    if (sess && sessionOwnerKey(sess) !== identity.ownerKey) {
+  const sessionId = latestRun?.sessionId || acceptedResponse?.sessionId;
+  if (sessionId) {
+    const sess = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
+    if (identity?.ownerKey && sess && sessionOwnerKey(sess) !== identity.ownerKey) {
       throw Object.assign(new Error('Session or run is unavailable to this host.'), { code: 'host-scope-denied' });
     }
+    if (sess) resolveIsolation({ session: sess });
   }
   const response = {
     ...acceptedResponse,
@@ -193,16 +199,30 @@ export async function _idempotent(orch, operation, params, execute) {
     }
   };
   const key = identity.idempotencyKey;
-  if (!key) return launch(null, null);
+  if (!key) {
+    if (identity.sourceSession) resolveIsolation({ session: identity.sourceSession, fork: operation === 'fork',
+      isolateMemory: resolvedParams.isolateMemory, paths: [resolvedParams.cwd] });
+    return launch(null, null);
+  }
   for (const pending of orch.pendingDerivations?.values() ?? []) {
     if (pending.idempotencyKey === key) await orch._waitForDerivation(pending);
   }
   const sessionId = String(resolvedParams.sessionId || '').trim();
-  let digestParams = resolvedParams;
-  if (sessionId && typeof resolvedParams.allowWebSearch !== 'boolean') {
-    const session = identity.sourceSession || await orch.db.call('getSession', { sessionId });
-    digestParams = { ...resolvedParams, allowWebSearch: Boolean(session?.startFingerprint?.allowWebSearch) };
-  }
+  const session = identity.sourceSession || (sessionId && await orch.db.call('getSession', { sessionId }));
+  const source = resolvedParams[MEMORY_SOURCE] || (resolvedParams.worktreeFromSessionId &&
+    await orch.db.call('getSession', { sessionId: resolvedParams.worktreeFromSessionId }));
+  const cwd = String(resolvedParams.cwd ?? '').trim();
+  const autoPath = hasBlindPath(session || source, resolvedParams.cwd, cwd, cwd && resolve(cwd));
+  const expected = resolveIsolation({ session, source, autoPath, fork: operation === 'fork',
+    isolateMemory: resolvedParams.isolateMemory });
+  const digestParams = { ...resolvedParams, autoPath,
+    allowWebSearch: resolvedParams.allowWebSearch ?? Boolean(session?.startFingerprint?.allowWebSearch) };
+  const replay = response => {
+    // A generated worktree may have forced isolation only after the digest was taken.
+    if (expected.memoryIsolated !== Boolean(response?.memoryIsolated) &&
+        !(response?.memoryIsolated && response.isolationReason === 'auto-path' && !session)) throw idempotencyConflict();
+    return replayAcceptedRequest(orch, operation, resolvedParams, response, identity);
+  };
   const digest = requestDigest(operation, digestParams);
   const legacyDigest = legacyRequestDigest(operation, digestParams);
   const active = orch.idempotentRequests.get(key);
@@ -216,7 +236,7 @@ export async function _idempotent(orch, operation, params, execute) {
       accepted = await lookup();
       acceptedResponse = accepted?.response || inFlightAccepted;
     }
-    return replayAcceptedRequest(orch, operation, resolvedParams, acceptedResponse, identity);
+    return replay(acceptedResponse);
   }
   let resolveAccepted;
   let rejectAccepted;
@@ -240,7 +260,7 @@ export async function _idempotent(orch, operation, params, execute) {
     const existing = await lookup();
     if (existing) {
       resolveAccepted(existing.response);
-      return replayAcceptedRequest(orch, operation, resolvedParams, existing.response, identity);
+      return replay(existing.response);
     }
     const res = await launch(key, digest, acceptedResp => resolveAccepted(acceptedResp));
     resolveAccepted(res);
@@ -266,7 +286,7 @@ function checkExpectedRun(orch, sessionId, expectedRunId) {
 // Only accept follow-up fields from the already host-scoped subagent_run request.
 // Never forward UI queue promotion, wake overrides or caller-supplied command IDs.
 export async function dispatchFollowUp(orch, {
-  operation, verifyCommands, sessionId, prompt, model, effort, permission, expectedRunId, idempotencyKey, notifyOnComplete, fallback = 'queue'
+  operation, verifyCommands, sessionId, isolateMemory, cwd, prompt, model, effort, permission, expectedRunId, idempotencyKey, notifyOnComplete, fallback = 'queue'
 }) {
   verificationPlan(operation, { verifyCommands });
   if (!['enqueue', 'steer'].includes(operation) || typeof sessionId !== 'string' || !sessionId.trim() ||
@@ -276,7 +296,8 @@ export async function dispatchFollowUp(orch, {
     throw Object.assign(new Error('A valid operation, sessionId and prompt are required for follow-ups.'), { code: 'invalid-follow-up' });
   }
   sessionId = sessionId.trim();
-  const request = { sessionId, prompt, permission, commandId: idempotencyKey, notifyParent: notifyOnComplete !== false };
+  const request = { sessionId, prompt, permission, ...(isolateMemory !== undefined && { isolateMemory }),
+    ...(cwd && { cwd }), commandId: idempotencyKey, notifyParent: notifyOnComplete !== false };
   if (operation === 'enqueue') {
     return orch.enqueue({ ...request, expectedRunId, model, effort });
   }
@@ -310,17 +331,18 @@ export async function cancelOwnFollowUp(orch, { sessionId, queueItemId, expected
 }
 
 /** Lets a queue continue that a stop has paused. One resume releases every item the same stop held back. */
-export async function resumeOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision, verifyCommands }) {
+export async function resumeOwnFollowUp(orch, { sessionId, queueItemId, expectedRevision, verifyCommands, isolateMemory, cwd }) {
   verificationPlan('enqueue_resume', { verifyCommands });
   if (typeof sessionId !== 'string' || !sessionId.trim() || typeof queueItemId !== 'string' || !queueItemId.trim()) {
     throw Object.assign(new Error('A sessionId and queueItemId are required to resume a queued follow-up.'), { code: 'invalid-follow-up' });
   }
-  await orch.retryQueuedFollowUp({ sessionId: sessionId.trim(), itemId: queueItemId.trim(), expectedRevision });
+  await orch.retryQueuedFollowUp({ sessionId: sessionId.trim(), itemId: queueItemId.trim(), expectedRevision,
+    ...(isolateMemory !== undefined && { isolateMemory }), ...(cwd && { cwd }) });
   return { ok: true, sessionId: sessionId.trim(), resumed: true };
 }
 
 export async function enqueue(orch, {
-  sessionId,
+  sessionId, isolateMemory, cwd,
   prompt, model, effort,
   commandId = '',
   permission = '',
@@ -337,6 +359,8 @@ export async function enqueue(orch, {
   }
   validateRoute({ model, effort });
   const route = model !== undefined || effort !== undefined ? { model, effort } : null;
+  const session = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
+  resolveIsolation({ session, isolateMemory, paths: [cwd] });
   // Replayed commands must not consume admission slots or trip duplicate-dispatch.
   if (commandId) {
     const existing = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId, route });
@@ -345,7 +369,6 @@ export async function enqueue(orch, {
     if (existing) return { sessionId, queued: existing };
     checkExpectedRun(orch, sessionId, expectedRunId);
   }
-  const session = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
   const release = await orch._reserve('enqueue', { sessionId, prompt: text, ownerKey: sessionOwnerKey(session || {}) });
   let queued, unlock;
   try {
@@ -456,7 +479,7 @@ export async function _nativeSteer(orch, target, input, session) {
 }
 
 export async function _steer(orch, {
-  sessionId,
+  sessionId, isolateMemory, cwd,
   prompt = '',
   permission = '',
   expectedRevision,
@@ -478,6 +501,8 @@ export async function _steer(orch, {
   if (typeof commandId !== 'string' || (commandId && !/^[a-zA-Z0-9._:-]{1,160}$/.test(commandId))) {
     throw Object.assign(new Error('Invalid steer command ID'), { code: 'invalid-follow-up' });
   }
+  const session = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
+  resolveIsolation({ session, isolateMemory, paths: [cwd] });
   const digest = createHash('sha256').update(JSON.stringify([text, itemId, expectedRevision, permission, notifyParent, expectedRunId ?? null, fallback ?? null])).digest('hex');
   if (commandId) {
     const previous = await orch.db.call('getSteerDelivery', { sessionId, commandId, digest });
@@ -488,7 +513,6 @@ export async function _steer(orch, {
         ...(queued.runId && { runId: queued.runId }) };
     }
   }
-  const session = await orch.db.call('getSession', { sessionId, includeOwnerKey: true });
   if (!session || session.status === 'archived') {
     throw Object.assign(new Error(session ? 'The session is archived and cannot be steered.' : `Session "${sessionId}" not found.`), {
       code: session ? 'session-archived' : 'session-not-found'
@@ -651,7 +675,8 @@ export async function updateQueuedFollowUp(orch, { sessionId, itemId, prompt, ex
   return { ok: true, sessionId, queued };
 }
 
-export async function retryQueuedFollowUp(orch, { sessionId, itemId, expectedRevision }) {
+export async function retryQueuedFollowUp(orch, { sessionId, itemId, expectedRevision, isolateMemory, cwd }) {
+  resolveIsolation({ session: await orch.db.call('getSession', { sessionId }), isolateMemory, paths: [cwd] });
   if (orch.stopping) throw Object.assign(new Error('Daemon is shutting down.'), { code: 'daemon-stopping' });
   // Continued while the stopped run is still ending: that end must not pause it again. Said before the
   // write, because the end may be written in between.

@@ -247,7 +247,7 @@ export async function executeAppServer(ctx, options) {
   if ((isFork || isResume) && !source) throw rpcError('missing-thread-id', 'Missing Codex thread ID');
   assertRunNotAborted(signal);
   const { command, prefixArgs } = asExecutableCommand(codexBin);
-  const proc = spawn(command, [...prefixArgs, 'app-server', '--stdio', ...args, ...isolationArgs(ctx.ephemeral), '-c', 'agents.enabled=false',
+  const proc = spawn(command, [...prefixArgs, 'app-server', '--stdio', ...args, ...isolationArgs(ctx.ephemeral, ctx.startFingerprint?.memoryIsolated), '-c', 'agents.enabled=false',
     '-c', 'sandbox_mode="' + sandbox + '"'], { cwd, env, detached: true, stdio: 'pipe' });
   const exit = new Promise(resolve => proc.once('close', () => resolve(true)));
   const stderrTail = Buffer.alloc(8192);

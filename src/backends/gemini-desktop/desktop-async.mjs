@@ -57,10 +57,3 @@ export async function waitUntil(predicate, { intervalMs = 250, timeoutMs, now, s
   } while (now() <= deadline);
   return null;
 }
-
-export function isAxTargetError(error) {
-  return /\b(?:AXError\w*|kAXError\w*|accessibility)\b|\bax[_ -]|\b(?:window|process|pid|app|element|target)[_ -](?:(?:has[_ -])?(?:closed|exited|terminated)|not[_ -](?:found|running|available)|unavailable|invalid|gone|stale|timed?[_ -]?out)|\b(?:no[_ -]such|missing|invalid|stale|unknown|closed)[_ -](?:window|process|pid|app|element|target)/i
-    .test(typeof error === 'string' ? error : JSON.stringify(error || ''));
-}
-
-export const isAbortError = (err, signal) => Boolean(signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError');

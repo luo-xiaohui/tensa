@@ -1,5 +1,4 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { readRunningGeminiVersion, readTimezoneFileSync } from './cua-preflight.mjs';
 import { kernelProcessInfo } from '../../shared/peer-auth.mjs';
 import { createConversationIdentity } from './conversation-identity.mjs';
 import { watchProcessIdentity } from './process-liveness.mjs';
@@ -14,11 +13,8 @@ import {
   recordForeignSidebarRows,
   verifySubmissionAttempt
 } from './submission-verifier.mjs';
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { verifyCuaWriteWindow } from './cua-recovery.mjs';
-import { compatReport, probeCuaContract, probeCuaRuntime } from './cua-compat.mjs';
 import { sendMacNotification } from '../../core/notifications.mjs';
-import { createHybridDriver, createNativeDriver, DEFAULT_NATIVE_HELPER, execHelper, spaceDeadline, verifyNativeHelper } from './native-driver.mjs';
+import { createNativeDriver, DEFAULT_NATIVE_HELPER, execHelper, spaceDeadline, verifyNativeHelper } from './native-driver.mjs';
 import {
   createDisplayWakeKeeper,
   createMonotonicBudget,
@@ -36,7 +32,7 @@ import { failureFields, messageState, stoppedBeforeSend } from './failure-eviden
 import { dispatchJournal, unresolved, uncertainSubmission as uncertainReceipt } from './dispatch-journal.mjs';
 import { createTempImageView, gcExpiredTempImageViews } from './temp-image-view.mjs';
 import { relaySession } from './relay-session.mjs';
-import { canViewInPlace, planFolderAccess } from './folder-access.mjs';
+import { assertIsolatedWorkspace, desktopRunSettings, canViewInPlace, planFolderAccess } from './folder-access.mjs';
 import { checkAuthorizableFolder, createFolderAuthorization } from './folder-authorization.mjs';
 import { createGeminiAccountReader } from './account.mjs';
 import { chooseVisionRoute } from './vision-folder.mjs';
@@ -77,18 +73,16 @@ import { normalizeModelId } from '../../shared/model-catalog.mjs';
 import { extractBlockerFromRun, normalizeBlocker } from '../../shared/blocker.mjs';
 import { redactText } from '../../shared/redact.mjs';
 import { inspectAllowedHostMedia } from '../../shared/host-media.mjs';
-import { DesktopRuntime } from './desktop-runtime.mjs';
+import { DesktopRuntime, dispatchContext } from './desktop-runtime.mjs';
 import {
-  CuaGeminiDriver,
-  dispatchContext,
-  DEFAULT_CUA_BIN,
   GEMINI_INFO_PLIST,
-  pickNewConversation,
   probeLauncherGuards,
   readGeminiAppVersionAsync,
+  readRunningGeminiVersion,
+  readTimezoneFileSync,
   resolveModelUiLabel
-} from './cua-driver.mjs';
-import { verifyPaneSubmission } from './cua-ax-parsers.mjs';
+} from './desktop-preflight.mjs';
+import { pickNewConversation, verifyPaneSubmission } from './ax-parsers.mjs';
 import {
   JsonlEventDecoder,
   MacAgentAdminClient,
@@ -309,6 +303,19 @@ export const APPROVAL_AX_RECHECK_MS = 4_000;
 // While waiting, a sticky "Needs attention" row is re-inspected at this cadence so a granted
 // approval (target conversation running, no live approval control) is recovered promptly.
 export const APPROVAL_INSPECT_MS = 8_000;
+const OFFSCREEN_INSPECT_MS = 60_000;
+const APPROVAL_OFFSCREEN_INSPECT_MS = 15_000;
+const OFFSCREEN_DEFERRALS = new Set([
+  'gemini-active-no-focus', 'draft-present', 'composer-draft-present', 'attachment-present',
+  'composer-has-attachments', 'folder-present', 'selection-unconfirmed', 'composer-unverified', 'input-busy',
+  'approval-pending', 'attachment-uploading', 'attachment-error', 'folder-remove-disabled'
+]);
+
+function isCompleteSidebarSnapshot(ev) {
+  return ev?.ok === true && ev?.complete === true && ev.sidebarBounded === false &&
+    !ev.truncated && !ev.timedOut && !ev.ioError && Array.isArray(ev.rows) && ev.rows.length > 0;
+}
+
 export function axRecheckIntervalMs(waitingApproval) {
   return waitingApproval ? APPROVAL_AX_RECHECK_MS : AX_RECHECK_MS;
 }
@@ -624,6 +631,7 @@ function nativeFileRules({ fileAccess, connectedFolder, cwd, permission, connect
 }
 
 export function buildTaskBrief({
+  memoryIsolated = false,
   taskId, runId, turn, cwd, permission, nonce, promptNonce, runToken,
   systemPrompt, prompt, outboxDir, resultPath, donePath, progressPath, eventsPath, images, visionFolder, relayFiles, structuredDelivery = false,
   fileAccess = 'host', connectedFolder = '', viewInPlace = false, tempPaths,
@@ -710,6 +718,12 @@ export function buildTaskBrief({
   }
 
   const lines = [
+    ...(memoryIsolated === true ? [
+      '# 无记忆盲审',
+      '禁止读写任何客户端记忆、跨会话历史或其他会话产物。禁止调用 memory_*、conversations:* 和任何记忆检索工具。',
+      '仅依据当前授权工作目录与本任务书作答。禁止连接文件夹，文件访问仅通过 ' + connectorRef + '。',
+      ''
+    ] : []),
     `# Subagent Task Brief (${taskId} / Run ${runId} / Turn ${turn})`,
     '',
     '## Metadata',
@@ -1004,219 +1018,28 @@ function toolUpdateStatus(status, exitCode) {
   return 'error';
 }
 
-/**
- * Pure capability & routing matrix shared by probe() and driverRoute().
- * Native is full-featured (text + images + folders + visible conversations + model switching);
- * CUA is strictly optional for offscreen sidebar navigation and zero-mutation fallback.
- */
-export function resolveDesktopCapabilities({
-  configuredDriver = 'auto',
-  nativeHealthy,
-  nativeBinary = null,
-  accessibility = null,
-  hasCua,
-  cuaInstalled,
-  cuaCompat = null,
-  cuaDaemon = null
-} = {}) {
-  const mode = ['native', 'cua'].includes(configuredDriver) ? configuredDriver : 'auto';
-  const cuaPresent = hasCua !== undefined ? Boolean(hasCua) : Boolean(cuaInstalled);
-  const isNativeHealthy = typeof nativeHealthy === 'boolean'
-    ? nativeHealthy
-    : Boolean(nativeBinary?.ok === true && accessibility?.ok === true && accessibility?.axTrusted === true);
-  const cuaHealthy = cuaCompat
-    ? cuaCompat.ok === true
-    : cuaDaemon
-      ? cuaDaemon.ok === true
-      : false;
-  const cuaReason = !cuaPresent || cuaHealthy
-    ? ''
-    : (Array.isArray(cuaCompat?.errors) && cuaCompat.errors.find(e => typeof e === 'string' && e.trim()))
-      || (typeof cuaDaemon?.error === 'string' && cuaDaemon.error.trim())
-      || (cuaCompat?.state === 'incompatible' ? 'cua-incompatible'
-        : cuaCompat?.daemon === 'offline' ? 'cua-daemon-offline'
-          : 'cua-unavailable');
-
-  const capabilityDetails = {
-    navigateOffscreen: mode !== 'native' && cuaPresent && cuaHealthy,
-    longConversationSnapshot: { maxElements: 2400, mayTruncate: true },
-    observer: mode !== 'cua' && isNativeHealthy
-  };
-  if (mode === 'native') {
-    return {
-      configuredDriver: 'native',
-      activeDriver: 'native',
-      coverage: 'full',
-      missingCapabilities: [],
-      capabilityDetails,
-      driverRouting: {
-        read: 'native',
-        stop: 'native',
-        write: 'native',
-        writeText: 'native',
-        writeMedia: 'native',
-        fallback: null
-      },
-      needCuaProbe: false,
-      cuaRequired: false,
-      cuaOptional: null
-    };
-  }
-
-  if (mode === 'cua') {
-    return {
-      configuredDriver: 'cua',
-      activeDriver: 'cua',
-      coverage: 'full',
-      missingCapabilities: [],
-      capabilityDetails,
-      driverRouting: {
-        read: 'cua',
-        stop: 'cua',
-        write: 'cua',
-        writeText: 'cua',
-        writeMedia: 'cua',
-        fallback: null
-      },
-      needCuaProbe: true,
-      cuaRequired: true,
-      cuaOptional: null
-    };
-  }
-
-  if (isNativeHealthy) {
-    if (!cuaPresent) {
-      return {
-        configuredDriver: 'auto',
-        activeDriver: 'native',
-        coverage: 'full',
-        missingCapabilities: [],
-        capabilityDetails,
-        driverRouting: {
-          read: 'native',
-          stop: 'native',
-          write: 'native',
-          writeText: 'native',
-          writeMedia: 'native',
-          fallback: null
-        },
-        needCuaProbe: false,
-        cuaRequired: false,
-        cuaOptional: { installed: false, active: false, optionalFor: ['navigateOffscreen'] }
-      };
-    }
-    if (cuaHealthy) {
-      return {
-        configuredDriver: 'auto',
-        activeDriver: 'hybrid',
-        coverage: 'full',
-        missingCapabilities: [],
-        capabilityDetails,
-        driverRouting: {
-          read: 'native',
-          stop: 'native',
-          write: 'hybrid',
-          writeText: 'native',
-          writeMedia: 'native',
-          fallback: 'cua'
-        },
-        needCuaProbe: true,
-        cuaRequired: false,
-        cuaOptional: { installed: true, active: true, optionalFor: ['navigateOffscreen'] }
-      };
-    }
-    return {
-      configuredDriver: 'auto',
-      activeDriver: 'native',
-      coverage: 'full',
-      missingCapabilities: [],
-      capabilityDetails,
-      driverRouting: {
-        read: 'native',
-        stop: 'native',
-        write: 'native',
-        writeText: 'native',
-        writeMedia: 'native',
-        fallback: null
-      },
-      needCuaProbe: true,
-      cuaRequired: false,
-      cuaOptional: {
-        installed: true,
-        active: false,
-        ...(cuaReason ? { reason: cuaReason } : {}),
-        optionalFor: ['navigateOffscreen']
-      }
-    };
-  }
-
-  return {
-    configuredDriver: 'auto',
-    activeDriver: 'cua',
-    coverage: 'full',
-    missingCapabilities: [],
-    capabilityDetails,
-    driverRouting: {
-      read: 'cua',
-      stop: 'cua',
-      write: 'cua',
-      writeText: 'cua',
-      writeMedia: 'cua',
-      fallback: null
-    },
-    needCuaProbe: true,
-    cuaRequired: true,
-    cuaOptional: null
-  };
+// Legacy driver preferences may still arrive directly from older clients.
+function configuredDesktopDriver() {
+  return 'native';
 }
 
-// CUA may refresh a cached target inside its retry loop. Check the exact target
-// selected for each run_script, including pinned image preparation and paste.
-const cuaWrite = new AsyncLocalStorage();
-export class GuardedCuaDriver extends CuaGeminiDriver {
-  constructor(options = {}) {
-    super(options);
-    this.checkSessionState = options.checkSessionState;
-  }
-
-  _execScriptUnlocked(body, options = {}) {
-    if (!options.submitsPrompt && !dispatchContext.getStore() && !options.relayPreparation
-        && !options.launchIfMissing && !options.pinnedWindow) return super._execScriptUnlocked(body, options);
-    const state = {
-      signal: options.signal,
-      submitsPrompt: options.submitsPrompt,
-      checkBeforeFollowup: options.submitsPrompt ? options.checkBeforeFollowup : null
-    };
-    return cuaWrite.run(state, () => super._execScriptUnlocked(body, {
-      ...options,
-      onWindowUsed(target) {
-        state.target = target;
-        options.onWindowUsed?.(target);
-      }
-    }));
-  }
-
-  async callCua(tool, args, options) {
-    const state = cuaWrite.getStore();
-    if (tool === 'run_script' && state) {
-      try {
-        await verifyCuaWriteWindow(this, state.target, state.signal);
-        if (this.checkSessionState) {
-          const snap = await this.checkSessionState({ signal: state.signal });
-          if (!isSessionReady(snap)) {
-            const refusal = makeSessionRefusal(sessionRefusalCode(snap));
-            throw Object.assign(new Error(refusal.error), refusal);
-          }
-        }
-        // DONE may have arrived during either probe. Keep this synchronous with script launch.
-        state.checkBeforeFollowup?.();
-        if (state.submitsPrompt) dispatchContext.getStore()?.verifyBeforeSend?.();
-      } catch (err) {
-        throw Object.assign(err, { beforeScript: true });
-      }
+export function resolveDesktopCapabilities({ nativeBinary, accessibility } = {}) {
+  return {
+    configuredDriver: configuredDesktopDriver(),
+    activeDriver: 'native',
+    coverage: 'full',
+    missingCapabilities: [],
+    driverRouting: {
+      read: 'native', stop: 'native', write: 'native',
+      writeText: 'native', writeMedia: 'native', fallback: null
+    },
+    capabilityDetails: {
+      // Swift bounds the sidebar search by both the deadline and the number of scrolls.
+      navigateOffscreen: true,
+      longConversationSnapshot: { maxElements: 2400, mayTruncate: true },
+      observer: Boolean(nativeBinary?.ok && accessibility?.ok && accessibility.axTrusted && accessibility.observerCapable)
     }
-    return super.callCua(tool, args, options);
-  }
+  };
 }
 
 const uncertainSubmission = receipt => receipt?.code === 'send-unknown' || uncertainReceipt(receipt);
@@ -1255,24 +1078,11 @@ export function createGeminiDesktopBackend({
   const folderLeases = new Map();
   const manifests = new Map();
   let lastMetrics = null;
-  const runtime = suppliedDriver?.runtime || new DesktopRuntime({
-    pasteboardRoot: join(paths.geminiDir, '.pasteboard'),
+  const injectedDriver = suppliedNative ?? suppliedDriver;
+  const runtime = injectedDriver?.runtime ?? new DesktopRuntime({
     canRecoverDeadlock: () => activeSlots <= 1 && isolatedRuns.size === 0
   });
-  let lazyCuaDriver = suppliedDriver ?? null;
-  const getCuaDriver = () => {
-    if (!lazyCuaDriver) {
-      lazyCuaDriver = new GuardedCuaDriver({
-        runtime,
-        checkSessionState: opts => readSessionState(liveSettings, opts),
-        onCuaInvalidated: () => { cachedProbe = null; },
-        pasteboardRoot: join(paths.geminiDir, '.pasteboard'),
-        canRecoverDeadlock: () => activeSlots <= 1 && isolatedRuns.size === 0
-      });
-    }
-    return lazyCuaDriver;
-  };
-  const ownsWindowCache = d => Boolean(suppliedDriver) && d === suppliedDriver && !suppliedDriver.runtime;
+  const ownsWindowCache = Boolean(injectedDriver && !injectedDriver.runtime);
   const readSessionState = (cfg, opts = {}) => {
     if (sessionStateReader) return sessionStateReader.read(opts);
     if (isScreenLocked !== isScreenLockedMacAsync) {
@@ -1282,51 +1092,32 @@ export function createGeminiDesktopBackend({
     }
     return defaultSessionStateReader.read(opts);
   };
-  const wakeKeeper = displayWakeKeeper ?? (!suppliedDriver ? createDisplayWakeKeeper() : null);
-  const strictNativeDriver = suppliedNative ?? (suppliedDriver ? null : createNativeDriver(runtime, {
-    fallbackPolicy: 'never',
+  const wakeKeeper = displayWakeKeeper ?? (injectedDriver ? null : createDisplayWakeKeeper());
+  const driver = injectedDriver ?? createNativeDriver(runtime, {
     checkSessionState: ({ signal }) => readSessionState(liveSettings, { signal })
-  }));
-  const nativeDriver = strictNativeDriver;
-  const isCuaAvailable = () => cachedProbe?.checks?.cuaCompat?.ok === true || (cachedProbe?.checks?.cuaDaemon?.ok === true);
-  const hybridDriver = strictNativeDriver && createHybridDriver(null, strictNativeDriver, {
-    getCua: getCuaDriver,
-    isCuaAvailable,
-    // Before the first probe (or after the CUA cache was invalidated) the cache is empty; probe once
-    // instead of reporting CUA as unavailable (P0-2).
-    ensureCuaAvailable: async () => {
-      if (cachedProbe) return isCuaAvailable();
-      try { await machineProbe(false, liveSettings); } catch {}
-      return isCuaAvailable();
-    }
   });
+  // Driver-only fixtures must not read the installed or running Gemini version on this Mac.
+  const isolatedDriver = suppliedDriver && !suppliedNative;
+  const emptyVersion = async () => '';
   const {
-    desktopVersion = readGeminiAppVersionAsync,
-    // A suite that supplies the installed version must not see the Gemini of this Mac.
-    runningVersion = probeServices.desktopVersion ? async () => '' : readRunningGeminiVersion,
-    cuaInstalled = () => existsSync(lazyCuaDriver?.cuaBin || DEFAULT_CUA_BIN),
-    probeCuaDaemon, probeCuaCompat,
+    desktopVersion = isolatedDriver ? emptyVersion : readGeminiAppVersionAsync,
+    runningVersion = isolatedDriver || probeServices.desktopVersion ? emptyVersion : readRunningGeminiVersion,
     appInstalled = () => existsSync(GEMINI_INFO_PLIST),
     verifyHelper = verifyNativeHelper,
     runProbe = execHelper,
     guardOptions
   } = probeServices;
-  const versionCheck = nativeDriver?.checkInterface && createVersionCheck({
+  const versionCheck = driver.checkInterface && (!injectedDriver || probeServices.runningVersion) && createVersionCheck({
     file: join(paths.stateDir ?? paths.geminiDir, GEMINI_VERSION_FILE),
     readVersion: runningVersion,
     // Leaves the queue for the window rather than hold up a task.
-    look: () => nativeDriver.checkInterface({ signal: AbortSignal.timeout(6000) }),
+    look: () => driver.checkInterface({ signal: AbortSignal.timeout(6000) }),
     onProblem: state => notify('Tensa · Gemini Desktop', versionCheckText(state))
   });
   const probeTtlMs = 15_000;
   let cachedProbe;
   let pendingProbe;
   let liveSettings;
-
-  function configuredDesktopDriver(settings) {
-    const requested = settings?.platforms?.['gemini-desktop']?.desktopDriver ?? settings?.desktopDriver;
-    return ['native', 'cua'].includes(requested) ? requested : 'auto';
-  }
 
   function inferTccResponsibleTarget() {
     if (process.argv.includes('--standalone')) {
@@ -1338,72 +1129,14 @@ export function createGeminiDesktopBackend({
     return appMatch ? appMatch[0] : 'Antigravity.app';
   }
 
-  function driverRoute(settings, checks, { hasCua } = {}) {
-    const configuredDriver = configuredDesktopDriver(settings);
-    if (configuredDriver === 'native' || configuredDriver === 'cua') {
-      const caps = resolveDesktopCapabilities({ configuredDriver });
-      return {
-        configuredDriver: caps.configuredDriver,
-        activeDriver: caps.activeDriver,
-        coverage: caps.coverage,
-        missingCapabilities: caps.missingCapabilities,
-        capabilityDetails: caps.capabilityDetails,
-        driverRouting: caps.driverRouting
-      };
-    }
-    const nativeEnabled = checks?.nativeBinary?.ok !== false && nativeDriver?.isNativeAvailable?.();
-    const ax = checks?.accessibility;
-    const axFailed = (ax?.ok === false && !ax.timedOut) || ax?.axTrusted === false;
-    const nativeHealthy = Boolean(nativeEnabled && !axFailed);
-    let effectiveHasCua;
-    if (hasCua !== undefined) {
-      effectiveHasCua = Boolean(hasCua);
-    } else if (checks?.cuaOptional) {
-      effectiveHasCua = Boolean(checks.cuaOptional.installed);
-    } else if (checks?.cuaCompat || checks?.cuaDaemon) {
-      effectiveHasCua = true;
-    } else if (checks) {
-      effectiveHasCua = false;
-    } else {
-      effectiveHasCua = Boolean(suppliedDriver || cuaInstalled());
-    }
-    // Before any probe has run, if CUA is installed (or supplied), assume hybrid so
-    // native runs first and CUA is lazily available if zero-mutation fallback is needed.
-    const cuaCompat = checks?.cuaCompat ?? (!checks && effectiveHasCua ? { ok: true } : null);
-    const cuaDaemon = checks?.cuaDaemon ?? null;
-    const caps = resolveDesktopCapabilities({
-      configuredDriver,
-      nativeHealthy,
-      hasCua: effectiveHasCua,
-      cuaCompat,
-      cuaDaemon
-    });
-    return {
-      configuredDriver: caps.configuredDriver,
-      activeDriver: caps.activeDriver,
-      coverage: caps.coverage,
-      missingCapabilities: caps.missingCapabilities,
-      capabilityDetails: caps.capabilityDetails,
-      driverRouting: caps.driverRouting
-    };
-  }
-
-  function driverFor(settings) {
-    const checks = cachedProbe && Date.now() - cachedProbe.probedAt < probeTtlMs ? cachedProbe.checks : null;
-    const { activeDriver } = driverRoute(settings, checks);
-    if (activeDriver === 'native') return strictNativeDriver ?? getCuaDriver();
-    if (activeDriver === 'hybrid') return hybridDriver ?? getCuaDriver();
-    return getCuaDriver();
-  }
-
   let lastAccessibility = null;
-  async function probeNative() {
+  async function probeNative(isCurrent) {
     const nativeBinary = verifyHelper(DEFAULT_NATIVE_HELPER);
     let accessibility;
     if (nativeBinary.ok) {
       try {
         accessibility = await runProbe(DEFAULT_NATIVE_HELPER, 'probe', {}, { timeoutMs: NATIVE_PROBE_TIMEOUT_MS });
-        lastAccessibility = accessibility;
+        if (isCurrent()) lastAccessibility = accessibility;
       } catch (error) {
         // Too slow is not a refusal: on a busy Mac the last real answer still holds.
         accessibility = !error.timedOut ? { ok: false, error: error.message }
@@ -1413,55 +1146,6 @@ export function createGeminiDesktopBackend({
       accessibility = { ok: false, skipped: true, reason: nativeBinary.reason };
     }
     return { nativeBinary, accessibility };
-  }
-
-  let lastIdentity;
-  async function checkCuaCompat(isCurrent) {
-    try {
-      if (probeCuaCompat) return await probeCuaCompat({ timeoutMs: 1500 });
-      const cua = getCuaDriver();
-      const bin = cua.cuaBin || DEFAULT_CUA_BIN;
-      const contract = await probeCuaContract(bin, { exec: probeServices.cuaExec });
-      const result = await probeCuaRuntime(bin, cua.callCua.bind(cua), contract, {
-        exec: probeServices.cuaExec,
-        onIdentity(daemonKey) {
-          if (!isCurrent()) return;
-          const identity = daemonKey && contract.binaryKey + daemonKey;
-          if (!identity || (lastIdentity && lastIdentity !== identity)) cua.invalidateCua?.();
-          lastIdentity = identity;
-        }
-      });
-      if (isCurrent()) {
-        if (result.state === 'incompatible') cua.invalidateCua?.();
-        else if (result.ok) cua.cuaContract = contract;
-      }
-      return result;
-    } catch {
-      return compatReport(null, { errors: ['CUA probe unavailable'] });
-    }
-  }
-
-  // Older embedders inject this hook and expect only the legacy check.
-  async function checkCuaDaemon() {
-    const timeoutMs = 1500;
-    let timer;
-    try {
-      const result = await Promise.race([
-        probeCuaDaemon({ timeoutMs }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('cua-driver daemon probe timed out')), timeoutMs);
-        })
-      ]);
-      if (result?.error || result?.ok === false ||
-          !(result?.ok === true || Array.isArray(result?.windows))) {
-        throw new Error(result?.error?.message || result?.error || 'Invalid cua-driver daemon response');
-      }
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: redactText(err?.message || String(err)).slice(0, 300) };
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   function guardOptionsFor(settings) {
@@ -1499,10 +1183,10 @@ export function createGeminiDesktopBackend({
       const h = await host.health();
       return { ok: Boolean(h?.ok), error: h?.error, hostStatus: null };
     };
-    const [installedVersion, running, hasCua, adminHealth, guards, native] = await Promise.all([
-      desktopVersion(), runningVersion().catch(() => ''), cuaInstalled(),
+    const [installedVersion, running, adminHealth, guards, native] = await Promise.all([
+      desktopVersion(), runningVersion().catch(() => ''),
       Promise.resolve().then(probeHost).catch(err => ({ ok: false, error: err.message, hostStatus: null })),
-      probeLauncherGuards(guardOptionsFor(settings)), probeNative()
+      probeLauncherGuards(guardOptionsFor(settings)), probeNative(isCurrent)
     ]);
     // Gemini replaces itself on disk while the old version keeps running, and tasks meet the running one.
     const appVersion = running || installedVersion;
@@ -1516,69 +1200,24 @@ export function createGeminiDesktopBackend({
     }
     const checks = { ...guards, ...native, ...(adminHealth.hostStatus ? { macAgentHost: adminHealth.hostStatus } : {}) };
     const warnings = Object.values(guards).filter(g => !g.ok).map(g => g.error);
-    const configuredDriver = configuredDesktopDriver(settings);
     const { nativeBinary, accessibility: ax } = native;
-    // Without an answer the native driver stays the first choice. It reports for itself what does not work.
-    const nativeHealthy = nativeBinary.ok === true && (ax.timedOut === true || (ax.ok === true && ax.axTrusted === true));
-    const initialCaps = resolveDesktopCapabilities({
-      configuredDriver,
-      nativeHealthy,
-      hasCua
-    });
-    if (initialCaps.needCuaProbe) {
-      if (!hasCua) {
-        if (initialCaps.cuaRequired) missing.push(`cua-driver missing at ${DEFAULT_CUA_BIN}`);
-      }
-      if (hasCua && probeCuaDaemon && !probeCuaCompat) {
-        checks.cuaDaemon = await checkCuaDaemon();
-      } else if (hasCua || initialCaps.cuaRequired) {
-        const compat = hasCua ? await checkCuaCompat(isCurrent) : compatReport(null, { errors: ['cua-driver missing'] });
-        checks.cuaCompat = compat;
-        const error = compat.errors.join(', ');
-        checks.cuaDaemon = { ok: compat.ok, ...(error ? { error } : {}) };
-        if (initialCaps.cuaRequired || compat.ok) {
-          warnings.push(...compat.warnings);
-        }
-      }
-      if (initialCaps.cuaRequired && hasCua && !checks.cuaDaemon?.ok) {
-        const code = checks.cuaCompat?.state === 'incompatible' ? 'cua-incompatible' : 'cua-daemon-unavailable';
-        missing.push(`${code} (${checks.cuaDaemon?.error || 'probe failed'})`);
-      }
-    }
-    const finalCaps = resolveDesktopCapabilities({
-      configuredDriver,
-      nativeHealthy,
-      hasCua,
-      cuaCompat: checks.cuaCompat || null,
-      cuaDaemon: checks.cuaDaemon || null
-    });
-    if (finalCaps.cuaOptional) {
-      checks.cuaOptional = finalCaps.cuaOptional;
-    }
     if (installed && !appVersion) warnings.push('Gemini.app 已安装，版本读取失败');
-    if (finalCaps.activeDriver === 'cua' && checks.cuaDaemon?.ok) {
-      // A known lock is temporary. An unavailable session probe prevents
-      // even a healthy CUA daemon from accepting writes.
-      const snap = await readSessionState(settings).catch(() => null);
-      checks.sessionState = { ok: snap?.ok === true };
-      if (!checks.sessionState.ok) missing.push('session-state-unknown');
-    }
     if (!nativeBinary.ok) {
       const reason = `Native helper: ${nativeBinary.reason}`;
       warnings.push(reason);
-      if (configuredDriver === 'native') missing.push(reason);
+      missing.push(reason);
     } else if (ax.timedOut) {
       warnings.push('电脑太忙，这次没来得及检测辅助功能权限');
     } else if (!ax.ok) {
       const reason = `Native AX probe: ${ax.error || 'failed'}`;
       warnings.push(reason);
-      if (configuredDriver === 'native') missing.push(reason);
+      missing.push(reason);
     } else if (!ax.axTrusted) {
       const tccMsg = `Native AX 未获辅助功能权限（推断负责进程：${inferTccResponsibleTarget()}；若系统设置开关已开仍无效，请先点 − 删除再点 + 重新添加）`;
       warnings.push(tccMsg);
-      if (configuredDriver === 'native' || !hasCua) missing.push(tccMsg);
+      missing.push(tccMsg);
     } else if (ax.appRunning && ax.windowTimedOut) {
-      warnings.push('Native AX 窗口探测超时（已保留安全回退）');
+      warnings.push('Native AX 窗口探测超时');
     } else if (ax.appRunning && !ax.windowReachable) {
       warnings.push('Native AX 无法读取 Gemini 窗口');
     } else if (ax.appRunning && !ax.observerCapable) {
@@ -1589,19 +1228,16 @@ export function createGeminiDesktopBackend({
       version: appVersion ? `built-in (Gemini ${appVersion})` : 'built-in',
       ...(running && installedVersion && running !== installedVersion && { pendingVersion: installedVersion }),
       macAgentAdmin: adminHealth.ok,
-      coverage: finalCaps.coverage,
-      missingCapabilities: finalCaps.missingCapabilities,
-      capabilityDetails: finalCaps.capabilityDetails,
+      ...resolveDesktopCapabilities(native),
       ...(missing.length > 0 ? { error: missing.join('; ') } : {}),
       checks, warnings, probedAt: Date.now()
     };
   }
 
-  // Only explicit native writes may skip daemon health. A superseded probe
-  // must never overwrite the new result or clear its in-flight promise.
+  // A superseded probe must never overwrite the new result or clear its in-flight promise.
   let probeCacheKey;
   function machineProbe(forceRefresh, settings) {
-    const cacheKey = `${configuredDesktopDriver(settings)}|${resolveHostMode(settings)}|${resolveConnectorId(settings)}|${JSON.stringify(resolveGeminiLaunchGuards(settings))}`;
+    const cacheKey = `${resolveHostMode(settings)}|${resolveConnectorId(settings)}|${JSON.stringify(resolveGeminiLaunchGuards(settings))}`;
     if (!forceRefresh && cacheKey === probeCacheKey) {
       if (pendingProbe) return pendingProbe;
       const ttl = cachedProbe?.available === false ? 10_000 : probeTtlMs;
@@ -1639,10 +1275,10 @@ export function createGeminiDesktopBackend({
     const timer = write ? setTimeout(() => controller.abort(), deadlineMs - now) : null;
     let result = unavailable;
     try {
-      if (typeof strictNativeDriver?.[method] === 'function' && strictNativeDriver.isNativeAvailable?.() !== false) {
+      if (typeof driver?.[method] === 'function' && driver.isNativeAvailable?.() !== false) {
         const response = write
-          ? await strictNativeDriver[method]({ signal: controller.signal, deadlineMs })
-          : await strictNativeDriver[method]();
+          ? await driver[method]({ signal: controller.signal, deadlineMs })
+          : await driver[method]();
         if (response && typeof response.ok === 'boolean' && response.code !== 'native-unavailable') {
           result = { ok: response.ok === true, autoSwoosh: response.autoSwoosh ?? null,
             state: spaceStates.has(response.state) ? response.state : 'unknown',
@@ -1653,7 +1289,7 @@ export function createGeminiDesktopBackend({
           }
         }
       }
-    } catch { /* Native-only operation. Never start a fallback driver. */ }
+    } catch { /* Return the unavailable result and release the space operation below. */ }
     finally {
       if (write) {
         clearTimeout(timer);
@@ -1730,7 +1366,7 @@ export function createGeminiDesktopBackend({
 
   const activeTags = new Set();
   const folderAuthorization = createFolderAuthorization({
-    getDriver: () => driverFor(liveSettings),
+    getDriver: () => driver,
     account: () => createGeminiAccountReader().read()?.fp || '',
     autoLaunch: () => liveSettings?.platforms?.['gemini-desktop']?.autoLaunch !== false,
     isBusy: guiBusy,
@@ -1739,7 +1375,7 @@ export function createGeminiDesktopBackend({
     })
   });
   const cancellations = createCancellationReconciler({
-    root: paths.geminiDir, host, driver: () => driverFor(liveSettings),
+    root: paths.geminiDir, host, driver: () => driver,
     write: (file, text) => atomicWrite(file, text, true)
   });
 
@@ -1801,9 +1437,12 @@ export function createGeminiDesktopBackend({
       const hostChanged = hostSettingsKey !== lastHostSettingsKey;
       lastHostSettingsKey = hostSettingsKey;
       hostController?.onSettingsUpdated?.(settings);
-      const changed = runtime.updateLaunchGuards(guards)
-        || Boolean(suppliedDriver && suppliedDriver.runtime !== runtime && suppliedDriver.updateLaunchGuards?.(guards));
-      if (changed || hostChanged) cachedProbe = null;
+      const changed = runtime.updateLaunchGuards?.(guards);
+      const injectedChanged = ownsWindowCache && driver.updateLaunchGuards?.(guards);
+      if (changed || injectedChanged || hostChanged) {
+        cachedProbe = null;
+        pendingProbe = null;
+      }
       drainGeminiSlotWaiters(currentMaxConcurrent);
     },
     holdRecoveredRun(runId, settings, onReclaimed, sessionId) {
@@ -1843,7 +1482,7 @@ export function createGeminiDesktopBackend({
       const looking = versionCheck?.run({ force: forceRefresh });
       if (forceRefresh && looking) await Promise.race([looking, delay(12_000, null, { ref: false })]);
       const checked = versionCheck?.status(await versionCheck.running());
-      return { ...result, ...driverRoute(settings, result.checks), ...(lastMetrics ? { lastMetrics } : {}), ...(checked && { versionCheck: checked }) };
+      return { ...result, ...(lastMetrics ? { lastMetrics } : {}), ...(checked && { versionCheck: checked }) };
     },
 
     authorizeFolder(path, options) {
@@ -1860,6 +1499,10 @@ export function createGeminiDesktopBackend({
     recallSpace: options => spaceRequest('recallSpace', options),
 
     async execute(ctx) {
+      if (ctx.startFingerprint?.memoryIsolated === true) {
+        if (ctx.cwd) assertIsolatedWorkspace(ctx.cwd);
+        assertIsolatedWorkspace(ctx.effectiveCwd);
+      }
       // What happened to the message, kept outside the turn so that every way of failing is covered.
       const trail = { confirmed: false, followup: false, attempt: '', last: null, mayHaveRun: () => false };
       let result, error;
@@ -1877,7 +1520,7 @@ export function createGeminiDesktopBackend({
       if (!error && result?.status === 'completed' && versionCheck) void versionCheck.record(startedOn || await versionCheck.running(), [ctx.turn > 1 ? 'reply' : 'new', ...(trail.pasted ? ['image'] : [])]);
       const code = error?.code || result?.errorCode;
       if ((error || (code && !['completed', 'interrupted'].includes(result.status))) && !(error && ctx.signal?.aborted)) {
-        const geminiVersion = await readRunningGeminiVersion().catch(() => '');
+        const geminiVersion = await runningVersion().catch(() => '');
         const fields = { ...failureFields(trail.last), ...failureFields(error) };
         if (fields.folderForegroundMs == null && Number.isInteger(trail.folderForegroundMs) && trail.folderForegroundMs >= 0) {
           fields.folderForegroundMs = trail.folderForegroundMs;
@@ -1901,6 +1544,11 @@ export function createGeminiDesktopBackend({
         registerAbortHandler, onIsolatedSlotReclaimed, onBackendSessionId,
         onEvent, onStatusLine, onUsage
       } = ctx;
+
+      const isolated = ctx.startFingerprint?.memoryIsolated === true;
+      // Shell and desktop tools bypass PathGuard. Restrict the lease and brief together.
+      const hostPermission = isolated && permission !== 'read-only' ? 'workspace-write' : permission;
+      const sendArgs = args => isolated ? { ...args, memoryIsolated: true } : args;
 
       // Fail fast (0ms) when effectiveCwd falls inside @mac-agent-host's protected credential roots
       // so we never waste a Gemini Desktop turn only for every fs_read to be refused.
@@ -1927,9 +1575,9 @@ export function createGeminiDesktopBackend({
       const album = autoImages && !hasHostMediaInput && Array.isArray(images) && images.some(p=>typeof p==='string' && p.endsWith('/'));
       const manifest = album ? createVisionManifest({cwd:effectiveCwd,images:images.map(p=>
         isAbsolute(p) && !p.endsWith('/') ? relative(effectiveCwd,p) : p)}) : null;
-      let imageAttachments = resolveGeminiImages(manifest ? manifest.batches[0] : images, effectiveCwd);
+      let imageAttachments = resolveGeminiImages(manifest ? manifest.batches[0] : images, effectiveCwd, { allowHostMedia: !isolated });
 
-      const gdCfg = settings?.platforms?.['gemini-desktop'] || {};
+      const gdCfg = desktopRunSettings(settings?.platforms?.['gemini-desktop'] || {}, isolated);
       const maxConcurrent = Math.max(1, Number(gdCfg.maxConcurrent) || LIMITS.GEMINI_DEFAULT_CONCURRENCY);
       const runAutoLaunch = gdCfg.autoLaunch !== false;
 
@@ -1955,10 +1603,11 @@ export function createGeminiDesktopBackend({
         onStatusLine(spaceOperation ? '正在等待 Gemini 空间操作完成…' : `等待 Gemini Desktop 并发槽位 (${active}/${max})…`, 'queued');
       });
       const effectiveSettings = settings ?? liveSettings;
-      if (!suppliedDriver && effectiveSettings) {
-        runtime.updateLaunchGuards(resolveGeminiLaunchGuards(effectiveSettings));
+      if (!ownsWindowCache && effectiveSettings) {
+        runtime.updateLaunchGuards?.(resolveGeminiLaunchGuards(effectiveSettings));
+      } else if (effectiveSettings) {
+        driver.updateLaunchGuards?.(resolveGeminiLaunchGuards(effectiveSettings));
       }
-      const driver = driverFor(effectiveSettings);
 
       // Queue time is outside the execution budget. A deadline must also stop
       // the desktop turn and revoke its credentials, even during dispatch.
@@ -2136,7 +1785,7 @@ export function createGeminiDesktopBackend({
         const route = access.mode === 'off'
           ? chooseVisionRoute({cwd: effectiveCwd, settings: imageFolders, images, prompt, permission}) : {};
         let fileAccess = 'host', workspaceFolder = '', viewInPlace = false;
-        let hostReason = access.mode === 'connect' ? 'not-authorized' : access.reason;
+        let hostReason = access.mode === 'connect' ? 'unchecked' : access.reason;
         // Gemini's own tools can write, so a read-only turn is checked afterwards.
         if (permission === 'read-only' && access.mode !== 'off') workspaceBefore = snapshotWorkspace(effectiveCwd);
         if (route.snapshots) imageAttachments = resolveGeminiImages(route.snapshots, effectiveCwd);
@@ -2233,11 +1882,12 @@ export function createGeminiDesktopBackend({
         const hostConnectorId = resolveConnectorId(settings);
 
         const delivery = () => ({ task_id: sessionId, turn, handoff_nonce: activeNonce });
-        const allowedTools = permission === 'full-access'
+        const allowedTools = hostPermission === 'full-access'
           ? null
-          : [...toolsForProfile(permission, { structuredDelivery })];
+          : [...toolsForProfile(hostPermission, { structuredDelivery })];
         try {
           const issued = await host.issueRun({
+            ...(isolated && { memoryIsolated: true }),
             runId,
             ttlSec: RUN_LEASE_SECONDS,
             cwd: effectiveCwd,
@@ -2430,11 +2080,12 @@ export function createGeminiDesktopBackend({
         const allImages = album ? manifest.batches.flat().map(relPath => ({ relPath })) : imageAttachments;
         const writeBrief = (remaining = viewInPlace ? [] : pending) => {
           const taskMd = buildTaskBrief({
+            memoryIsolated: isolated,
             taskId: sessionId,
             runId,
             turn,
             cwd: effectiveCwd,
-            permission,
+            permission: hostPermission,
             nonce: activeNonce,
             promptNonce,
             runToken,
@@ -2453,7 +2104,7 @@ export function createGeminiDesktopBackend({
           if (structuredDelivery && effectiveHostMode !== 'builtin') atomicWrite(join(turnDir,'delivery.json'),JSON.stringify({
             task_id:sessionId,run_id:runId,turn,handoff_nonce:activeNonce
           }));
-          const shotNote = book && fileAccess === 'host' && ['workspace-exec','full-access'].includes(permission)
+          const shotNote = book && fileAccess === 'host' && ['workspace-exec','full-access'].includes(hostPermission)
             ? '\n若本任务需要生成并查看截图，用带本轮凭据的 run_shell 在一次命令中将新截图保存到环境变量 "$SUBAGENT_SHOTS" 指定目录。只允许本任务新生成的截图，禁止复制已有文件。用返回的 screenshots 中相对路径请求补图。' : '';
           atomicWrite(taskMdPath, taskMd + batchNote + shotNote);
         };
@@ -2481,6 +2132,7 @@ export function createGeminiDesktopBackend({
         const resolveDelivery = (folder, reason) => {
           workspaceFolder = folder;
           if (reason) hostReason = reason;
+          else if (access.mode === 'connect' && !folder) hostReason = 'not-authorized';
           fileAccess = access.mode === 'scratch' ? 'scratch' : folder ? 'connected' : 'host';
           nativeAccess = fileAccess !== 'host';
           noteFolderAccess(); // a failure before Send must still show what was decided
@@ -2500,6 +2152,9 @@ export function createGeminiDesktopBackend({
           // The page already shows this folder, whether or not the message gets sent.
           onFolder: (folder, seen) => {
             menuRows = seen?.menuRows ?? -1;
+            // A cancellation can arrive between this menu receipt and resolveDelivery.
+            if (!folder && seen?.reason === 'folder-unavailable') hostReason = seen.reason;
+            else if (!folder && Number.isInteger(menuRows) && menuRows >= 0) hostReason = 'not-authorized';
             if (Number.isInteger(seen?.foregroundMs) && seen.foregroundMs >= 0) {
               folderForegroundMs = seen.foregroundMs;
               trail.folderForegroundMs = seen.foregroundMs;
@@ -2672,7 +2327,7 @@ export function createGeminiDesktopBackend({
           context.verifyBeforeSend = () => currentBatch?.verify();
           return dispatchContext.run(context, fn);
         };
-        const automaticReply = args => withImageVerification(() => driver.replyToConversation(args));
+        const automaticReply = args => withImageVerification(() => driver.replyToConversation(sendArgs(args)));
         const imageRefusal = () => ({ status: 'failed', errorCode: 'image-temp-tampered',
           errorMessage: '临时图片校验失败，已停止自动发送。', finalText: partial });
         const submit = async (start, tag = turnTag) => {
@@ -2796,7 +2451,7 @@ export function createGeminiDesktopBackend({
                 trail.confirmed = true;
                 trail.last = null;
                 connected = res.visionConnected === true;
-                const target = context.window ?? runtime.cachedWindow ?? (ownsWindowCache(driver) ? driver.cachedWindow : null);
+                const target = context.window ?? runtime.cachedWindow ?? (ownsWindowCache ? driver.cachedWindow : null);
                 if (outboxClosed || exit.signal.aborted) return res;
                 if (res.appIdentity || (!appIdentity && (target?.expectedStartUs || target?.startUs))) onSubmitted(res.appIdentity || target);
                 dispatchedPid = appIdentity?.pid || target?.pid || 0;
@@ -2872,7 +2527,7 @@ export function createGeminiDesktopBackend({
               // Once Gemini was seen open, a missing window means that the user closed it.
               // Kept in one object: a fallback from the relay folder to attachments is written into it and must last.
               if (sawGemini) replyArgs.autoLaunch = false;
-              return submit(() => relay.send(a=>driver.replyToConversation(a),replyArgs,stagedImages,writeBrief));
+              return submit(() => relay.send(a=>driver.replyToConversation(sendArgs(a)),replyArgs,stagedImages,writeBrief));
             } });
             if (signal?.aborted && !rep?.submitted) throw Object.assign(new Error('Gemini Desktop resume aborted'), { code: 'ABORT_ERR' });
             if (!rep?.ok || !rep?.submitted) {
@@ -2880,7 +2535,7 @@ export function createGeminiDesktopBackend({
             }
           } else {
             const disp = await submit(async () => {
-              const res = await relay.send(a=>driver.dispatchNewTask(a),{
+              const res = await relay.send(a=>driver.dispatchNewTask(sendArgs(a)),{
                 text: initial.text, ...relay.options(initial.images,visionFolder,priorFolder), ...workspaceArgs,
                 ...sendIdentity(),
                 modelLabel: resolveModelUiLabel(model),
@@ -2933,6 +2588,11 @@ export function createGeminiDesktopBackend({
             failure.folderForegroundMs = folderForegroundMs;
           }
           journal.metrics.failure = failure;
+          if (access.mode === 'connect' && fileAccess === 'host') {
+            const folderCode = [err?.code, failure.code, trail.last?.code].find(code =>
+              code === 'folder-not-authorized' || code === 'folder-unavailable');
+            if (folderCode) hostReason = folderCode === 'folder-unavailable' ? folderCode : 'not-authorized';
+          }
           const folderAccess = noteFolderAccess();
           settleDispatch('error', {
             target: convId || '(failed)', failure, folderAccess,
@@ -3106,6 +2766,7 @@ export function createGeminiDesktopBackend({
         let inspectAlert = false;
         let lastAxAt = 0;
         let lastInspectAt = 0;
+        let lastOffscreenInspectAt = -Infinity;
         let deadAppProbes = 0;
         let nextDeadAppProbeAt = 0;
         let axFailures = 0;
@@ -3464,7 +3125,7 @@ export function createGeminiDesktopBackend({
                 // The number has changed, so a conversation that became free at the last moment still gets its try.
                 const receipt = await sendWhenFree({ ...pause, deadline: Math.max(pause.deadline, Date.now() + 10_000), send: async () => {
                   try {
-                    return await submit(()=>relay.send(a=>driver.replyToConversation(a),args,extra,()=>writeBrief(pending.slice(1))), turnTag + ':I' + round);
+                    return await submit(()=>relay.send(a=>driver.replyToConversation(sendArgs(a)),args,extra,()=>writeBrief(pending.slice(1))), turnTag + ':I' + round);
                   } catch (error) {
                     if (error === deliveryReady) return { deliveryReady: true };
                     // These errors precede Send. An ambiguous Send still goes through reconciliation.
@@ -3586,18 +3247,32 @@ export function createGeminiDesktopBackend({
             now - lastAxAt >= axRecheckIntervalMs(waitingApproval);
           if (!locked && !identityPending && convId && !budget.inWakeGrace() && !foreignIds.has(convId) && (inspectAlert || inspectionDue)) {
             lastAxAt = now;
+            let offscreen = false;
             try {
               const revision = progressRevision;
               const alert = inspectAlert;
               inspectAlert = false;
               let row;
               if (!alert) {
-                const sidebarRes = await runQueued(queueSignal => driver.getSidebar({ signal, queueSignal }));
-                if (sidebarRes.skip || signal?.aborted || abortPromise || hasPendingDelivery()) continue;
+                const hasEvidence = typeof driver.getSidebarEvidence === 'function';
+                const sidebarRes = await runQueued(queueSignal => hasEvidence
+                  ? driver.getSidebarEvidence({ signal, queueSignal })
+                  : driver.getSidebar({ signal, queueSignal }));
+                if (sidebarRes.skip || signal?.aborted || abortPromise || revision !== progressRevision || hasPendingDelivery()) continue;
                 deadAppProbes = 0;
-                row = sidebarRes.value.find(r => r.convId === convId && !foreignIds.has(r.convId));
-                if (!row) throw new Error('目标会话未出现在侧边栏');
+                const ev = sidebarRes.value;
+                const usable = ev?.ok === true && !ev.ioError && !ev.timedOut;
+                const rows = !hasEvidence ? ev : usable ? ev.rows : null;
+                if (Array.isArray(rows)) row = rows.find(r => r?.convId === convId && !foreignIds.has(r.convId));
+                if (!row) {
+                  if (!hasEvidence || isCompleteSidebarSnapshot(sidebarRes.value)) throw new Error('目标会话未出现在侧边栏');
+                  // A partial sidebar cannot establish absence. Only a background inspect may scroll.
+                  offscreen = true;
+                }
               }
+              const shouldInspect = alert || waitingApproval || row?.status === 'Needs attention' || now - lastRealProgressAt >= 45_000;
+              const inspectAt = Date.now();
+              const cooldown = waitingApproval ? APPROVAL_OFFSCREEN_INSPECT_MS : OFFSCREEN_INSPECT_MS;
               if (row?.status === 'In progress' && !waitingApproval) {
                 axFailures = 0;
                 resetIdleTracking();
@@ -3605,13 +3280,17 @@ export function createGeminiDesktopBackend({
               } else if (waitingApproval && row?.status === 'Needs attention' && now - lastInspectAt < APPROVAL_INSPECT_MS) {
                 axFailures = 0;
                 resetIdleTracking();
-              } else if (alert || waitingApproval || row.status === 'Needs attention' || now - lastRealProgressAt >= 45_000) {
+              } else if (!shouldInspect) {
+                if (!offscreen) axFailures = 0;
+              } else if (!offscreen || inspectAt - lastOffscreenInspectAt >= cooldown) {
+                if (offscreen) lastOffscreenInspectAt = inspectAt;
                 // Ready and unlabeled rows can follow an approval directly. Recheck the bound
                 // conversation without the expensive retry-button scan while the card is pending.
                 const pendingCheck = waitingApproval && !alert;
                 lastInspectAt = now;
                 const inspRes = await runQueued(queueSignal => driver.inspectConversation({
-                  convId, shortTag, taskRoot, wantTailTree: !pendingCheck, signal, queueSignal
+                  convId, shortTag, taskRoot, wantTailTree: !pendingCheck, signal, queueSignal,
+                  ...(offscreen && { allowFocus: true, onlyWhenBackground: true })
                 }));
                 if (inspRes.skip) continue;
                 const insp = inspRes.value;
@@ -3619,7 +3298,9 @@ export function createGeminiDesktopBackend({
                 if (signal?.aborted || abortPromise || revision !== progressRevision || hasPendingDelivery()) continue;
                 const st = insp?.ok && insp.parsed;
                 if (!st || (pendingCheck && !(st.popupCount > 0) && !approvalClearedByInspect(insp))) {
-                  throw Object.assign(new Error(insp?.error || '无法读取目标会话状态'), { code: insp?.code });
+                  throw Object.assign(new Error(insp?.error || '无法读取目标会话状态'), {
+                    code: insp?.code, uiMutated: insp?.uiMutated, navigationAttempted: insp?.navigationAttempted
+                  });
                 }
                 axFailures = 0;
                 if (st.popupCount > 0) {
@@ -3638,7 +3319,7 @@ export function createGeminiDesktopBackend({
                   if (pendingCheck) {
                     markProgress();
                     resetIdleTracking();
-                    clearApprovalWait({ statusText: row.status === 'In progress'
+                    clearApprovalWait({ statusText: row?.status === 'In progress'
                       ? 'Gemini Desktop 审批弹窗已关闭，继续执行…' : 'Gemini Desktop 审批弹窗已关闭，继续监听…' });
                   }
                   const text = String(st.errorText || '').trim();
@@ -3781,11 +3462,15 @@ export function createGeminiDesktopBackend({
                     resetIdleTracking();
                   }
                 }
-              } else {
-                axFailures = 0;
               }
             } catch (err) {
-              axError = err;
+              const failedNavigation = err?.code === 'selection-unconfirmed'
+                && (err.uiMutated === true || err.navigationAttempted === true);
+              if (offscreen && OFFSCREEN_DEFERRALS.has(err?.code) && !failedNavigation) {
+                resetIdleTracking();
+              } else {
+                axError = err;
+              }
             }
           }
 
@@ -3815,7 +3500,7 @@ export function createGeminiDesktopBackend({
               axFailures = 0;
               if (observedPid && !pids.includes(observedPid)) {
                 if (runtime.cachedWindow?.pid === observedPid) runtime.clearCachedWindow();
-                if (ownsWindowCache(driver) && driver.cachedWindow?.pid === observedPid) driver.cachedWindow = null;
+                if (ownsWindowCache && driver.cachedWindow?.pid === observedPid) driver.cachedWindow = null;
                 observedPid = pids[0];
                 onStatusLine('Gemini.app 已重启，正在重新定位会话…', 'running');
               } else {
@@ -3879,9 +3564,6 @@ export function createGeminiDesktopBackend({
               finalText:partial+'\n没能确认这条消息是否已发到 Gemini 桌面端，已停止自动重发。请先打开 Gemini 桌面端，查看左侧最新对话与实际执行记录（输入框残留文字不能单独证明未发出）：若已在运行或已回复，本次派发已结束，结果不会自动回传给主代理，请在那边查看（需要时手动带回结论），不要重复发送；若已明确确认确实未发出（对话里没有该消息且未触发执行），清空残留草稿后再新开任务重发。'};
             executionError = null;
           }
-        } else if (err?.code === 'cua-daemon-unavailable' && !err.submissionUnconfirmed) {
-          result = {status:'failed', errorCode:err.code, errorMessage:err.message, finalText:partial};
-          executionError = null;
         } else if ((err?.code === 'model-quota-exceeded' || err?.code === 'quota-exceeded') && !err.submissionUnconfirmed) {
           const detail = String(err?.quotaDetail || err?.message || '').trim();
           const parsed = parseQuotaError('gemini-desktop', [detail, err?.message].filter(Boolean), {

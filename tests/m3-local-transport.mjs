@@ -28,7 +28,7 @@ export function localTransport(t) {
         t.mock.method(daemon,'_processUdsMessage',async (msg,ctx) => {
           if (msg.type !== 'hello') return processMessage(msg,ctx);
           ctx.setAuthenticated({role:'sidecar-proxy',hostKind:'antigravity',ownerKey:''});
-          ctx.sendLine({type:'hello_ack',ok:true,capabilities:{handoffV1:true,verificationV1:true}});
+          ctx.sendLine({type:'hello_ack',ok:true,capabilities:{memoryIsolationV1:true,handoffV1:true,verificationV1:true}});
         });
         const connect = net.createConnection;
         t.mock.method(net,'createConnection',(...args) => {

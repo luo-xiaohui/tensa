@@ -12,7 +12,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -37,7 +37,7 @@ function makeTmp(t, prefix = 'agy-s2-') {
   return dir;
 }
 
-function makeFixture(t, { includeDriver = false, includeCua = false, buildId = 'b1234567' } = {}) {
+function makeFixture(t, { includeDriver = false, buildId = 'b1234567' } = {}) {
   const home = makeTmp(t);
   const paths = getDataPaths(join(home, 'data'));
   const pluginRoot = join(home, 'plugin');
@@ -70,13 +70,6 @@ function makeFixture(t, { includeDriver = false, includeCua = false, buildId = '
     chmodSync(drv, 0o755);
   }
 
-  const cuaBin = join(home, '.local/bin/cua-driver');
-  if (includeCua) {
-    mkdirSync(join(home, '.local/bin'), { recursive: true });
-    writeFileSync(cuaBin, '#!/bin/sh\nexit 0\n');
-    chmodSync(cuaBin, 0o755);
-  }
-
   let loaded = false;
   const calls = [];
   const opt = {
@@ -84,7 +77,6 @@ function makeFixture(t, { includeDriver = false, includeCua = false, buildId = '
     paths,
     pluginRoot,
     platform: 'darwin',
-    cuaBin,
     probeAbi: () => 1,
     verifyHelper: () => (includeDriver ? { ok: true, reason: 'stamp-verified' } : { ok: false, reason: 'missing' }),
     readyTimeout: 350,
@@ -98,15 +90,15 @@ function makeFixture(t, { includeDriver = false, includeCua = false, buildId = '
     }
   };
 
-  return { home, paths, pluginRoot, cuaBin, calls, opt, run: (...args) => manage(args, opt) };
+  return { home, paths, pluginRoot, calls, opt, run: (...args) => manage(args, opt) };
 }
 
 // ============================================================================
 // 1. S4 P1-03 — Three-layer install policy & build flags
 // ============================================================================
 
-test('S4 P1-03: client-only install succeeds with L1+L2 even when Swift driver and CUA are missing, recording warnings', async t => {
-  const { run } = makeFixture(t, { includeDriver: false, includeCua: false });
+test('S4 P1-03: client-only install succeeds with L1+L2 even when Swift driver is missing, recording warnings', async t => {
+  const { run } = makeFixture(t, { includeDriver: false });
   const res = await run('--install', '--claude', '--codex');
   assert.equal(res.installed, true);
   assert.deepEqual(res.clients, ['claude', 'codex']);
@@ -114,34 +106,21 @@ test('S4 P1-03: client-only install succeeds with L1+L2 even when Swift driver a
   assert.ok(res.warnings.some(w => w.includes('gemini-native-driver')));
 });
 
-test('S4 P1-03: --gemini-host and persistent builtin/native policies enforce desktopDriver matrix', async t => {
-  // auto: both native & CUA missing -> fails
-  const f1 = makeFixture(t, { includeDriver: false, includeCua: false });
-  await assert.rejects(f1.run('--install', '--gemini-host'), /Gemini desktop driver unavailable/);
-
-  // auto: CUA available, native missing -> succeeds with warning
-  const f2 = makeFixture(t, { includeDriver: false, includeCua: true });
-  const r2 = await f2.run('--install', '--gemini-host');
-  assert.equal(r2.installed, true);
-  assert.ok(r2.warnings.some(w => w.includes('cua-driver')));
-
-  // native: CUA available, native missing -> fails even without --gemini-host when persisted
-  const f3 = makeFixture(t, { includeDriver: false, includeCua: true });
-  mkdirSync(f3.paths.stateDir, { recursive: true });
-  save(f3.paths.settingsJson, { platforms: { 'gemini-desktop': { desktopDriver: 'native' } } });
-  await assert.rejects(f3.run('--install', '--claude'), /gemini-native-driver/);
-
-  // cua: native available, CUA missing -> fails when --gemini-host is passed
-  const f4 = makeFixture(t, { includeDriver: true, includeCua: false });
-  mkdirSync(f4.paths.stateDir, { recursive: true });
-  save(f4.paths.settingsJson, { platforms: { 'gemini-desktop': { desktopDriver: 'cua' } } });
-  await assert.rejects(f4.run('--install', '--gemini-host'), /cua-driver/);
-
-  // builtin hostMode persisted without --gemini-host -> requires driver under auto
-  const f5 = makeFixture(t, { includeDriver: false, includeCua: false });
-  mkdirSync(f5.paths.stateDir, { recursive: true });
-  save(f5.paths.settingsJson, { platforms: { 'gemini-desktop': { hostMode: 'builtin', desktopDriver: 'auto' } } });
-  await assert.rejects(f5.run('--install', '--codex'), /Gemini desktop driver unavailable/);
+test('S4 P1-03: only explicit Gemini host or persistent builtin host requires native helper', async t => {
+  for (const desktopDriver of [undefined,'auto','native','cua']) {
+    const make = (includeDriver, hostMode = 'auto') => {
+      const f = makeFixture(t, { includeDriver });
+      mkdirSync(f.paths.stateDir, { recursive:true });
+      save(f.paths.settingsJson, {platforms:{'gemini-desktop':{desktopDriver,hostMode}}});
+      return f;
+    };
+    await assert.rejects(make(false).run('--install','--gemini-host'), /gemini-native-driver/);
+    await assert.rejects(make(false,'builtin').run('--install','--codex'), /gemini-native-driver/);
+    const client = await make(false).run('--install','--claude');
+    assert.equal(client.installed,true);
+    assert.ok(client.warnings.some(w => w.includes('gemini-native-driver')));
+    assert.equal((await make(true).run('--install','--gemini-host')).installed,true);
+  }
 });
 
 test('S4 P1-03: build.mjs supports --js-only, --require-gemini-native failure exit 1, and package.json exposes build:js', t => {
@@ -158,7 +137,7 @@ test('S4 P1-03: build.mjs supports --js-only, --require-gemini-native failure ex
   assert.equal(badCombo.status, 1);
 
   // ensureBuilt without requirements preserves legacy check
-  const f = makeFixture(t, { includeDriver: false, includeCua: true });
+  const f = makeFixture(t, { includeDriver: false });
   assert.throws(() => ensureBuilt({ pluginRoot: f.pluginRoot, platform: 'darwin', probeAbi: () => 1 }), /gemini-native-driver/);
 });
 
@@ -424,10 +403,4 @@ test('S4 P2-08: probeOwnerHealth distinguishes all 9 service states and --doctor
   assert.equal(badAbiDoc.serviceState.status, 'sleeping');
   assert.ok(badAbiDoc.checks.some(c => c.required && c.status === 'fail'));
   assert.equal(badAbiDoc.exitCode, 1);
-});
-
-test('S4 P2-08: verify-cua-compat.mjs uses Node 24.0 compatible entrypoint check instead of import.meta.main', () => {
-  const src = readFileSync(resolve(ROOT, 'scripts/verify-cua-compat.mjs'), 'utf8');
-  assert.equal(src.includes('import.meta.main'), false, 'must not rely on import.meta.main');
-  assert.match(src, /resolve\(process\.argv\[1\]\)\s*===\s*fileURLToPath\(import\.meta\.url\)/);
 });

@@ -1,3 +1,5 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -29,12 +31,11 @@ import {
   resetCodexRolloutPathCache
 } from '../src/backends/codex/index.mjs';
 import {
-  CuaGeminiDriver,
   GEMINI_INFO_PLIST,
   checkLauncherPreflight,
   checkLauncherPreflightAsync,
   readGeminiAppVersionAsync
-} from '../src/backends/gemini-desktop/cua-driver.mjs';
+} from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import {
   RUN_TOKEN_REDACTION,
   buildTaskBrief,
@@ -312,8 +313,7 @@ test('G-B3: checkLauncherPreflightAsync keeps launcher / Clash TUN / ai-tz guard
 test('G-B3: ensureIpPreflight is async, coalesces concurrent checks, honours TTL and force', async () => {
   let calls = 0;
   let release;
-  const driver = new CuaGeminiDriver({
-    readSelectedConversation: async () => ({}),
+  const driver = new DesktopRuntime({
     checkPreflight: async () => {
       calls += 1;
       await new Promise(r => { release = r; });
@@ -339,8 +339,7 @@ test('G-B3: ensureIpPreflight is async, coalesces concurrent checks, honours TTL
   await forced;
   assert.equal(calls, 2, 'force always re-runs');
 
-  const failing = new CuaGeminiDriver({
-    readSelectedConversation: async () => ({}),
+  const failing = new DesktopRuntime({
     checkPreflight: async () => { throw Object.assign(new Error('down'), { code: 'clash-tun-down' }); }
   });
   await assert.rejects(failing.ensureIpPreflight(), { code: 'clash-tun-down' });
@@ -349,13 +348,10 @@ test('G-B3: ensureIpPreflight is async, coalesces concurrent checks, honours TTL
 });
 
 test('G-B3: dispatch path awaits the async preflight and aborts before touching the GUI when it fails', async () => {
-  const driver = new CuaGeminiDriver({
-    readSelectedConversation: async () => ({}),
-    checkPreflight: async () => { throw Object.assign(new Error('tz'), { code: 'ai-tz-invalid' }); }
-  });
   let guiTouched = false;
-  driver._execScriptUnlocked = async () => { guiTouched = true; return { ok: true }; };
-  driver._ensureWindowUnlocked = async () => { guiTouched = true; return { pid: 1, windowId: 1 }; };
+  const driver = createNativeDriver(new DesktopRuntime({
+    checkPreflight: async () => { throw Object.assign(new Error('tz'), { code: 'ai-tz-invalid' }); }
+  }), {runHelper:async () => { guiTouched = true; assert.fail(); }});
   await assert.rejects(driver.dispatchNewTask({ text: 'x', autoLaunch: false }), { code: 'ai-tz-invalid' });
   await assert.rejects(driver.replyToConversation({ convId: 'c1', text: 'x', autoLaunch: false }), { code: 'ai-tz-invalid' });
   assert.equal(guiTouched, false);
@@ -426,7 +422,6 @@ test('G-B4: scrubTaskRunToken redacts plaintext + _run_token values atomically a
   assert.equal(scrubTaskRunToken(task, ''), false);
   assert.equal(scrubTaskRunToken(dir, token), false);
 });
-
 
 function makeTurn(root, sessionId, turnName, ageMs) {
   const turnDir = join(root, sessionId, turnName);

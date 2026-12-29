@@ -10,6 +10,8 @@ import {
   validateSettings
 } from '../src/shared/profiles.mjs';
 import { DEFAULT_HOST_CONNECTOR_ID, toolsForProfile } from '../src/shared/host-contract.mjs';
+import { MacAgentHostController } from '../src/backends/gemini-desktop/mac-agent-controller.mjs';
+import { MacAgentAdminClient } from '../src/backends/gemini-desktop/mac-agent-client.mjs';
 import { createWriteProof } from '../src/backends/gemini-desktop/write-proof.mjs';
 import {
   buildTaskBrief,
@@ -33,7 +35,6 @@ function sha256(buf) {
 function makeProbeServices() {
   return {
     desktopVersion: async () => '1.2.3',
-    cuaInstalled: () => false,
     appInstalled: () => true,
     verifyHelper: () => ({ ok: true }),
     runProbe: async () => ({ ok: true, axTrusted: true, appRunning: false }),
@@ -721,4 +722,15 @@ test('GeminiDesktopBackend read-only mode issues contract-compliant allowedTools
   assert.equal(issuedSpec.readOnly, true);
   assert.equal(issuedSpec.allowedTools.includes('fs_write'), false);
   assert.equal(issuedSpec.allowedTools.includes('subagent_complete'), true);
+});
+
+test('external controller and external admin client reject isolated runs before issue', async t => {
+  const { root, cwd } = makeTempEnv(t);
+  const controller = new MacAgentHostController({ homeDir: root, env: {},
+    settings: { platforms: { 'gemini-desktop': { hostMode: 'external' } } } });
+  t.after(() => controller.close());
+  const spec = { runId: 'isolated', memoryIsolated: true, cwd, outboxDir: join(root, 'outbox') };
+  await assert.rejects(controller.issueRun(spec), /requires the built-in PathGuard host/);
+  assert.equal(controller.resolvedMode, 'external');
+  assert.throws(() => new MacAgentAdminClient().issueRun(spec), /requires the built-in PathGuard host/);
 });

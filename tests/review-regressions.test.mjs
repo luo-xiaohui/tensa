@@ -17,7 +17,9 @@ import { CdpHostBridge, CdpTargetSession, SNAPSHOT_THROTTLE_MS } from '../src/co
 import { SubagentsDaemon } from '../src/core/daemon.mjs';
 import { adjustClaudeCost, createClaudeBackend, createClaudeStreamParser } from '../src/backends/claude/index.mjs';
 import { createCodexBackend, sumToolTimeMs } from '../src/backends/codex/index.mjs';
-import { CuaGeminiDriver, parseConversationState } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { buildIdleDeliveryNudgeText, createGeminiDesktopBackend, evaluateIdleDeliveryNudge, OutboxEventsReader } from '../src/backends/gemini-desktop/index.mjs';
 import { canonicalPayloadForHmac, MacAgentEventsTailer } from '../src/backends/gemini-desktop/mac-agent-client.mjs';
 import { EventBus } from '../src/core/event-bus.mjs';
@@ -1891,7 +1893,7 @@ test('R10. Connection generations, durable cleanup and bounded live state', asyn
 
   await t.test('Gemini deadlock recovery rechecks PID identity immediately before signalling', async subtest => {
     const pid = 888888;
-    const driver = new CuaGeminiDriver({ autoLaunch: true, canRecoverDeadlock: () => true });
+    const driver = new DesktopRuntime({ autoLaunch: true, canRecoverDeadlock: () => true });
     driver.pluginLaunchedPids.set(pid, 'plugin-start');
     const checks = ['plugin-start', 'different-start'];
     driver._readProcessStartTimeAsync = async () => checks.shift();
@@ -3326,7 +3328,7 @@ test('R17. Gemini Desktop launch, AX dispatch, delivery and drain proofs', async
 
   await t.test('cold start polls for a new PID and readiness backfills a late arrival', async st => {
     let time = 0;
-    const driver = new CuaGeminiDriver({
+    const driver = new DesktopRuntime({
       launcherAppPath,
       now: () => time,
       sleep: async ms => { time += ms; },
@@ -3351,7 +3353,7 @@ test('R17. Gemini Desktop launch, AX dispatch, delivery and drain proofs', async
     await assert.rejects(driver._launchAndTrackPluginPid('/Applications/Gemini.app', []), /requires configured launcher Custom Gemini\.app/);
 
     time = 0;
-    const late = new CuaGeminiDriver({
+    const late = new DesktopRuntime({
       launcherAppPath,
       now: () => time, sleep: async ms => { time += ms; }, pidPollTimeoutMs: 300
     });
@@ -3360,302 +3362,35 @@ test('R17. Gemini Desktop launch, AX dispatch, delivery and drain proofs', async
     late._confirmPersistentDeadlockAsync = async () => false;
     late._readProcessStartTimeAsync = driver._readProcessStartTimeAsync;
     late.launchAppBundle = driver.launchAppBundle;
-    late.callCua = async tool => {
-      if (tool === 'list_windows') {
-        return { windows: time > 300 ? [{ pid: newPid, window_id: 3, layer: 0, app_name: 'Gemini', bounds: { width: 100, height: 100 } }] : [] };
+    const native = createNativeDriver(late, {
+      launchApp: late.launchAppBundle, sleep: late.sleep, now: late.now,
+      runHelper: async cmd => {
+        if (cmd === 'discover') return {ok:true,candidates:time>300 ?
+          [{pid:newPid,windowId:3,width:800,height:600,hasComposer:true}] : []};
+        assert.equal(cmd,'send');
+        return {ok:true,submitted:true,sendState:'confirmed'};
       }
-      assert.equal(tool, 'get_window_state');
-      return { tree_markdown: 'AXWindow "Gemini — New chat"\nAXTextArea (Assign a task)' };
-    };
-    assert.equal((await late.findMainWindow({ launchIfMissing: true })).pid, newPid);
+    });
+    assert.ok((await native.replyToConversation({convId:'mine',text:'test'})).submitted);
+    assert.equal(native.cachedWindow.pid, newPid);
     assert.equal(late.pluginLaunchedPids.size, 1);
     assert.equal(late.pluginLaunchedPids.get(newPid)?.startTime, 'start-' + newPid);
     assert.equal(late.pluginLaunchedPids.get(newPid)?.causalConfirmed, true);
   });
 
-  await t.test('AX failures invalidate cached windows and refresh once without replaying Send', async () => {
-    const driver = new CuaGeminiDriver();
-    driver.cursorDisabled = true;
-    let refreshes = 0;
-    driver.findMainWindow = async () => {
-      assert.equal(driver.cachedWindow, null);
-      refreshes++;
-      return (driver.cachedWindow = { pid: newPid, windowId: 20 });
-    };
-    for (const failure of [
-      async () => { throw new Error('transport reset'); },
-      async () => ({ error: { code: 'process_not_running' } }),
-      async () => ({ error: { code: 'AXErrorCannotComplete' } })
-    ]) {
-      let calls = 0;
-      driver.cachedWindow = { pid: oldPid, windowId: 10 };
-      driver.callCua = async (tool, args) => {
-        assert.equal(tool, 'run_script');
-        if (++calls === 1) {
-          assert.match(args.script, /windowId: 10/);
-          return failure();
-        }
-        assert.match(args.script, /windowId: 20/);
-        return { value: 'fresh' };
-      };
-      assert.equal(await driver.runLockedScript('return "fresh";'), 'fresh');
-      assert.equal(calls, 2);
-    }
-    assert.equal(refreshes, 3);
-    driver.callCua = async () => ({ error: { code: 'invalid_window' } });
-    await assert.rejects(driver.runLockedScript('return 1;'), { code: 'cua-script-failed' });
-    assert.equal(refreshes, 4);
-    assert.equal(driver.cachedWindow, null);
-    driver.cachedWindow = { pid: oldPid, windowId: 10 };
-    let sent = 0;
-    driver.callCua = async () => { sent++; throw new Error('lost Send response'); };
-    await assert.rejects(driver.runLockedScript('return 1;', { submitsPrompt: true }), { submissionUnconfirmed: true });
-    assert.equal(sent, 1);
-    assert.equal(refreshes, 5);
+  await t.test('cache eviction never replays a lost Send', async () => {
+    const runtime = new DesktopRuntime({checkPreflight: async()=>({ok:true,checkedAt:Date.now()})});
+    runtime.cachedWindow = {pid:101,windowId:7};
+    const calls=[];
+    const driver = createNativeDriver(runtime,{runHelper:async cmd=>{
+      calls.push(cmd);
+      if(cmd==='snapshot')return {ok:true,md:'',draftLength:0,complete:true};
+      runtime.clearCachedWindow();
+      throw Error('lost Send response');
+    }});
+    await assert.rejects(driver.dispatchNewTask({text:'x'}),{code:'send-unknown',submissionUnconfirmed:true});
+    assert.deepEqual(calls,['snapshot','send']);
   });
-
-  function createScriptDriver(app, clock) {
-    const driver = new CuaGeminiDriver();
-    driver.cachedWindow = { pid: newPid, windowId: 20 };
-    driver.cursorDisabled = true;
-    driver.ensureIpPreflight = () => ({ ok: true, launcherAppPath });
-    driver.callCua = async (tool, { script }) => {
-      assert.equal(tool, 'run_script');
-      const value = await vm.runInNewContext('(async () => {\n' + script + '\n})()', {
-        Date: { now: () => clock.time },
-        cua: {
-          getApp: async () => app,
-          sleep: async ms => { clock.time += ms; }
-        }
-      });
-      return { value };
-    };
-    return driver;
-  }
-
-  await t.test('hot dispatch polls, scans 160 elements and binds only proven new conversations', async st => {
-    async function dispatch({ tagged = false, multiple = false, running = true } = {}) {
-      const clock = { time: 0 };
-      const sidebarProbes = [];
-      const actions = [];
-      let newAt = Infinity;
-      let inputAt = Infinity;
-      let sendAt = Infinity;
-      let sentAt = null;
-      const app = {
-        async getState(options) {
-          clock.time += 35;
-          if (options.query === 'AXButton') {
-            assert.equal(options.max_elements, 160);
-            const rows = ['- [6] AXButton (Old, Ready) [id=sidebar.conversation.old]'];
-            if (sentAt !== null) {
-              sidebarProbes.push(clock.time - sentAt);
-              const title = tagged && clock.time - sentAt < 1400 ? '[GD:tag] Prompt' : 'Automatic summary';
-              rows.push('- [7] AXButton (' + title + ', In progress) [id=sidebar.conversation.new]');
-              if (multiple) rows.push('- [8] AXButton (Other, In progress) [id=sidebar.conversation.other]');
-            }
-            return { tree_markdown: rows.join('\n') };
-          }
-          const title = sentAt !== null ? 'Automatic summary' : clock.time >= newAt ? 'New chat' : 'Old';
-          const rows = ['- [1] AXWindow "Gemini — ' + title + '"', '- [2] AXButton (New chat)'];
-          if (clock.time >= newAt) rows.push('- [3] AXButton (Task) [id=chat-input-mode-assign]');
-          if (clock.time >= inputAt) rows.push('- [4] AXTextArea (Assign a task)');
-          if (clock.time >= sendAt && sentAt === null) rows.push('- [5] AXButton (Send) [id=send_button]');
-          if (running && sentAt !== null && clock.time - sentAt >= 1000) rows.push('- [5] AXButton (Stop response) [id=stop_button]');
-          return { tree_markdown: rows.join('\n') };
-        },
-        async click(index) {
-          actions.push(index);
-          if (index === 2) newAt = clock.time + 250;
-          else if (index === 3) inputAt = clock.time + 250;
-          else if (index === 5) sentAt = clock.time;
-          else assert.fail('unexpected click ' + index);
-        },
-        async setValue(index, text) {
-          assert.equal(index, 4);
-          assert.equal(text, 'brief');
-          sendAt = clock.time + 180;
-        }
-      };
-      const res = await createScriptDriver(app, clock).dispatchNewTask({ text: 'brief', shortTag: 'tag' });
-      assert.deepEqual(actions, [2, 3, 5]);
-      assert.equal(res.submitted, true);
-      assert.ok(sidebarProbes[0] <= 1320, 'probe before the title is summarized');
-      return { res, elapsed: clock.time };
-    }
-
-    const summarized = await dispatch();
-    assert.equal(summarized.res.convId, 'new');
-    assert.equal(summarized.res.started, true);
-    const priorElapsed = 1800 + 1000 + 800 + 3000 + 7 * 35;
-    assert.ok(summarized.elapsed * 3 <= priorElapsed, `mock hot path took ${summarized.elapsed}ms versus ${priorElapsed}ms`);
-    st.diagnostic(`Simulated hot dispatch: ${summarized.elapsed}ms, previous fixed waits and equivalent AX calls: ${priorElapsed}ms`);
-    assert.equal((await dispatch({ tagged: true, multiple: true })).res.convId, 'new');
-    assert.equal((await dispatch({ multiple: true })).res.identityPending, true);
-    assert.equal((await dispatch({ running: false })).res.identityPending, true);
-  });
-
-  await t.test('inspect skips sidebar clicks and reply and stop check actual AX controls', async () => {
-    const clock = { time: 0 };
-    const actions = [];
-    let running = false;
-    let draft = false;
-    let stopWorks = false;
-    let sidebarScans = 0;
-    const tree = () => [
-      '- [1] AXWindow "Gemini — Already selected"',
-      '- [2] AXTextArea (What’s next?)',
-      ...(running ? ['- [3] AXButton (Stop response) [id=stop_button]'] : []),
-      ...(draft ? ['- [4] AXButton (Send) [id=send_button]'] : [])
-    ].join('\n');
-    const app = {
-      async getState({ query, max_elements }) {
-        if (query === 'AXButton') {
-          sidebarScans++;
-          assert.equal(max_elements, 160);
-          return { tree_markdown: '- [9] AXButton (Already selected, Ready) [id=sidebar.conversation.target]' };
-        }
-        return { tree_markdown: query === 'Try again' ? '' : tree() };
-      },
-      async click(index) {
-        actions.push(index);
-        if (index === 4) {
-          running = true;
-          draft = false;
-        }
-        if (index === 3 && stopWorks) running = false;
-      },
-      async setValue(index, text) {
-        assert.equal(index, 2);
-        assert.equal(text, 'reply');
-        draft = true;
-      }
-    };
-    const driver = createScriptDriver(app, clock);
-    assert.equal((await driver.inspectConversation({ convId: 'target' })).ok, true);
-    assert.equal(sidebarScans, 1);
-    assert.deepEqual(actions, []);
-    assert.equal(clock.time, 0, 'inspection uses no fixed post-click wait');
-    assert.equal((await driver.replyToConversation({ convId: 'target', text: 'reply' })).submitted, true);
-    assert.deepEqual(actions, [4]);
-    assert.equal((await driver.replyToConversation({ convId: 'target', text: 'reply' })).code, 'conversation-busy');
-    assert.equal((await driver.stopConversation({ convId: 'target' })).ok, false);
-    stopWorks = true;
-    assert.equal((await driver.stopConversation({ convId: 'target' })).stopped, true);
-  });
-
-  await t.test('duplicate titles without AXSelected confirm via readSelectedConversation across reply, inspect and stop', async () => {
-    const dupTitle = '任务书执行与交付';
-    function setupDupScenario({ initialSelected, switchToOnClick = 'c_target' }) {
-      const clock = { time: 0 };
-      const actions = [];
-      let selectedConv = initialSelected;
-      let running = false;
-      let draft = false;
-      let sidebarScans = 0;
-      let setValues = 0;
-      const app = {
-        async getState({ query }) {
-          if (query === 'AXButton') {
-            sidebarScans++;
-            // Duplicate titles and NO `selected` / `AXSelected` attribute, matching real Gemini.app cua-driver output.
-            return {
-              tree_markdown: [
-                `- [25] AXButton (${dupTitle}, Ready) [id=sidebar.conversation.c_other actions=[press]]`,
-                `- [26] AXButton (${dupTitle}, Ready) [id=sidebar.conversation.c_target actions=[press]]`
-              ].join('\n')
-            };
-          }
-          if (query === 'Try again') return { tree_markdown: '' };
-          return {
-            tree_markdown: [
-              `- [1] AXWindow "Gemini — ${dupTitle}"`,
-              '- [2] AXTextArea (What’s next?)',
-              ...(running ? ['- [3] AXButton (Stop response) [id=stop_button]'] : []),
-              ...(draft ? ['- [4] AXButton (Send) [id=send_button]'] : [])
-            ].join('\n')
-          };
-        },
-        async click(index) {
-          actions.push(index);
-          if (index === 26) selectedConv = switchToOnClick;
-          else if (index === 4) { running = true; draft = false; }
-          else if (index === 3) { running = false; }
-        },
-        async setValue(index, text) {
-          setValues++;
-          assert.equal(index, 2);
-          assert.equal(text, 'follow-up');
-          draft = true;
-        }
-      };
-      const driver = createScriptDriver(app, clock);
-      driver.now = () => clock.time;
-      driver.sleep = async ms => { clock.time += ms; };
-      driver.readSelectedConversation = async () => ({
-        ok: true,
-        convId: selectedConv,
-        title: dupTitle,
-        windowTitle: `Gemini — ${dupTitle}`,
-        tagMatched: false,
-        timedOut: false
-      });
-      return { driver, actions, getSidebarScans: () => sidebarScans, getSetValues: () => setValues, setRunning: v => { running = v; } };
-    }
-
-    // 1. Fast path: already selected target conversation -> 0 sidebar scans/clicks.
-    {
-      const s = setupDupScenario({ initialSelected: 'c_target' });
-      assert.equal((await s.driver.inspectConversation({ convId: 'c_target', shortTag: 'tag1' })).ok, true);
-      assert.equal(s.getSidebarScans(), 0);
-      assert.deepEqual(s.actions, []);
-
-      const rep = await s.driver.replyToConversation({ convId: 'c_target', text: 'follow-up', shortTag: 'tag1' });
-      assert.equal(rep.ok, true);
-      assert.equal(rep.submitted, true);
-      assert.equal(s.getSidebarScans(), 0);
-      assert.deepEqual(s.actions, [4]);
-
-      const stopped = await s.driver.stopConversation({ convId: 'c_target', shortTag: 'tag1' });
-      assert.equal(stopped.ok, true);
-      assert.equal(stopped.stopped, true);
-    }
-
-    // 2. Cross-conversation switch: starts on c_other, clicks c_target, confirms via readSelectedConversation, then acts.
-    {
-      const s = setupDupScenario({ initialSelected: 'c_other', switchToOnClick: 'c_target' });
-      const rep = await s.driver.replyToConversation({ convId: 'c_target', text: 'follow-up', shortTag: 'tag1' });
-      assert.equal(rep.ok, true);
-      assert.equal(rep.submitted, true);
-      assert.deepEqual(s.actions, [26, 4]);
-      assert.equal(s.getSetValues(), 1);
-    }
-    {
-      const s = setupDupScenario({ initialSelected: 'c_other', switchToOnClick: 'c_target' });
-      const insp = await s.driver.inspectConversation({ convId: 'c_target', shortTag: 'tag1' });
-      assert.equal(insp.ok, true);
-      assert.deepEqual(s.actions, [26]);
-    }
-    {
-      const s = setupDupScenario({ initialSelected: 'c_other', switchToOnClick: 'c_target' });
-      s.setRunning(true);
-      const stopped = await s.driver.stopConversation({ convId: 'c_target', shortTag: 'tag1' });
-      assert.equal(stopped.ok, true);
-      assert.equal(stopped.stopped, true);
-      assert.deepEqual(s.actions, [26, 3]);
-    }
-
-    // 3. Anti-cross-talk baseline: if readSelectedConversation reports a DIFFERENT convId, refuse to send!
-    {
-      const s = setupDupScenario({ initialSelected: 'c_other', switchToOnClick: 'c_other' });
-      const rep = await s.driver.replyToConversation({ convId: 'c_target', text: 'follow-up', shortTag: 'tag1' });
-      assert.equal(rep.ok, false);
-      assert.equal(rep.code, 'conversation-not-found');
-      assert.equal(s.getSetValues(), 0);
-      assert.deepEqual(s.actions, [26]);
-    }
-  });
-
   await t.test('streaming suppresses questions and approval matches AX controls in both languages', () => {
     const question = '- [5] AXStaticText (请先确认你的选择)';
     assert.equal(parseConversationState(question).asksQuestion, true);

@@ -595,10 +595,11 @@ test('repair uses 0600 and detects raw byte, inode and symlink changes after bac
 });
 
 test('auto and incremental installs inherit resident host until explicit opt-out', async t => {
-  const { home, cli, options } = fixture(t);
+  const { home, cli, pluginRoot } = fixture(t);
   clients(home);
-  options.cuaBin = join(home, '.local/bin/cua-driver');
-  put(options.cuaBin, '#!/bin/sh\n');
+  const helper = join(pluginRoot, 'dist/gemini-native-driver');
+  put(helper, '#!/bin/sh\nexit 0\n');
+  fs.chmodSync(helper, 0o755);
   const plist = join(home, 'Library/LaunchAgents/io.tensa.daemon.plist');
   for (const flag of ['--gemini-host', '--auto', '--claude', '--no-gemini-host']) {
     const result = await cli('install', flag);

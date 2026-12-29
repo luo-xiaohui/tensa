@@ -725,7 +725,10 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
       const executable = Object.hasOwn(startFingerprint || {}, 'agyBin')
         ? findBin(settings, startFingerprint.agyBin ?? '') : findBin(settings);
       if (!executable) throw agyError('agy-not-found', 'Antigravity CLI binary not found.');
-      const env = buildSanitizedChildEnv(buildSubagentRecursionEnv(runId, 1),
+      const env = buildSanitizedChildEnv({
+        ...buildSubagentRecursionEnv(runId, 1),
+        ...(startFingerprint?.memoryIsolated === true && { AGY_DISABLE_MEMORY: '1' })
+      },
         process.env, resolveBackendEnvPolicy(settings, 'agy'));
       const resume = ctx.isResume || ctx.turn > 1;
       mkdirSync(paths.runsRuntimeDir, { recursive: true, mode: 0o700 });

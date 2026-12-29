@@ -182,6 +182,14 @@ export class PathGuard {
   }
 
   isProtectedPath(originalPath, realPath, { isWrite = false, runCtx = null } = {}) {
+    if (runCtx?.memoryIsolated === true) {
+      for (const name of ['.gemini/memory', '.gemini/config', '.gemini/antigravity', '.claude', '.codex']) {
+        const path = join(this.home, name);
+        if (isWithin(originalPath, path) || isWithin(realPath, path) || isWithin(realPath, resolveReal(path))) {
+          return { path, scope: 'memory' };
+        }
+      }
+    }
     for (const rule of this.absoluteRules) {
       const denyMode = runCtx ? rule.runDeny : rule.deny;
       const blocked = isWrite

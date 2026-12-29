@@ -7,13 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkAuthorizableFolder, createFolderAuthorization, suggestFolders } from '../src/backends/gemini-desktop/folder-authorization.mjs';
 import { planFolderAccess } from '../src/backends/gemini-desktop/folder-access.mjs';
-import { createHybridDriver, createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
 import { createSettingsView } from '../src/ui/native/components/settings-view.mjs';
 import { createMiniReact, createStore, findAll, findByTestId, textOf } from './gemini-settings-harness.mjs';
-import { parseFolderDialog } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
+import { parseFolderDialog } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { busy } from '../src/core/service-life.mjs';
 import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter, isMutation } from '../src/core/ui-router.mjs';
 import { folderAuthorizationText, isAuthorizing } from '../src/ui/native/components/folder-authorize.mjs';
@@ -187,12 +187,16 @@ test('failing to bring Gemini forward does not lose the request', async () => {
   assert.ok(calls.includes('stop'));
 });
 
-test('authorization never falls back to CUA, which cannot tell the dialog apart', async () => {
-  const failure = { ok: false, phase: 'before-send', code: 'tree-incomplete', uiMutated: false, fallbackSafe: true };
-  const cua = { inspectConversation: () => assert.fail('CUA used'), stopConversation: () => assert.fail('CUA used') };
-  const hybrid = createHybridDriver(cua, { async inspectConversation() { return failure; }, async stopConversation() { throw Object.assign(new Error('x'), failure); } });
-  assert.equal((await hybrid.inspectConversation({ convId: 'c', shortTag: 'a-b', tagOnly: true })).code, 'tree-incomplete');
-  await assert.rejects(hybrid.stopConversation({ convId: 'c', shortTag: 'a-b', tagOnly: true }), { code: 'tree-incomplete' });
+test('tag-only authorization retains the tag on inspect and stop refusals', async () => {
+  const calls = [];
+  const driver = createNativeDriver({cachedWindow:{pid:1,windowId:2},withGuiLock:fn=>fn(),ensureIpPreflight:assert.fail},
+    {runHelper:async (cmd,args) => {
+      calls.push([cmd,args.shortTag,args.tagOnly]);
+      return {ok:false,code:'tree-incomplete',uiMutated:false,phase:'before-send',fallbackSafe:true};
+    }});
+  for (const op of ['inspectConversation','stopConversation'])
+    assert.equal((await driver[op]({convId:'c',shortTag:'a-b',tagOnly:true})).code,'tree-incomplete');
+  assert.deepEqual(calls,[['inspect','a-b',true],['stop','a-b',true]]);
 });
 
 test('only the folder dialog is recognised, with or without readable text', () => {
@@ -248,7 +252,10 @@ test('requests run alone: not beside tasks, not twice, and tasks wait for them',
 
 test('a driver without native folder support is refused before anything is sent', async () => {
   const { calls, run } = flow({ driver: { checkFolder: undefined } });
-  assert.equal((await run()).state.code, 'native-unavailable');
+  const { state } = await run();
+  assert.equal(state.code, 'native-unavailable');
+  assert.match(state.message, /原生桌面驱动不可用.*修复/);
+  assert.doesNotMatch(state.message, /自动|改为/);
   assert.deepEqual([...calls], []);
 });
 
@@ -267,17 +274,16 @@ test('the driver looks a folder up and takes its own selection off again', async
     const calls = [];
     const rt = { cachedWindow: { pid: 1, windowId: 2, expectedStartUs: 1 }, isGuiLocked: () => true,
       async ensureIpPreflight() {}, async withGuiLock(fn) { return fn(); } };
-    const native = createNativeDriver(rt, { fallbackPolicy: 'never', runHelper: async (cmd, args) => {
+    const native = createNativeDriver(rt, { runHelper: async (cmd, args) => {
       if (cmd === 'snapshot') return { ok: true, complete: true, md: '' };
       calls.push(cmd);
       if (cmd === 'prepare') { assert.deepEqual(args.connectFolders, ['/w']); return prep; }
       assert.deepEqual(args.folders, [prep.selectedFolder]);
       return { ok: !prep.stuck, detached: !prep.stuck };
     } });
-    assert.deepEqual(await createHybridDriver({}, native).checkFolder({ path: '/w' }), expected);
+    assert.deepEqual(await native.checkFolder({ path: '/w' }), expected);
     assert.deepEqual(calls, commands);
   }
-  assert.equal(createHybridDriver({}, {}).checkFolder, undefined);
 });
 
 test('the workbench starts and follows a request, other hosts get a plain refusal', async () => {

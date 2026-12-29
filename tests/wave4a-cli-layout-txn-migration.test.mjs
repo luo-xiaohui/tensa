@@ -407,6 +407,54 @@ function legacyInstall(t) {
   return { ...context, agent, source, journal, manifest, events };
 }
 
+test('legacy KeepAlive requires L3 on migration unless --no-gemini-host overrides it', async t => {
+  const { opts, agent, events, paths } = legacyInstall(t);
+  put(agent, '<key>KeepAlive</key><true/>');
+  const install = (...flags) => manage(['--install', '--service-only', ...flags], opts);
+  await assert.rejects(install(), { code: 'build-missing', message: /gemini-native-driver/ });
+  assert.deepEqual(events, ['old bootout', 'old bootstrap']);
+  assert.ok((await install('--no-gemini-host')).migration.migrated);
+  assert.notEqual(JSON.parse(read(join(paths.stateDir, 'service.json'))).keepAlive, true);
+});
+
+test('--no-gemini-host also overrides migrated builtin settings for L3', async t => {
+  const { opts, paths } = legacyInstall(t);
+  put(join(paths.legacyDataDir, 'state/settings.json'), JSON.stringify({
+    platforms: { 'gemini-desktop': { hostMode: 'builtin' } }
+  }));
+  const result = await manage(['--install', '--service-only', '--no-gemini-host'], opts);
+  assert.ok(result.migration.migrated);
+  assert.notEqual(JSON.parse(read(join(paths.stateDir, 'service.json'))).keepAlive, true);
+});
+
+test('migrating a builtin Gemini host rechecks L3 and restores the legacy service on failure', async t => {
+  const { opts, paths, agent, source, journal, events } = legacyInstall(t);
+  const settings = join(paths.legacyDataDir, 'state/settings.json');
+  const original = JSON.stringify({ platforms: { 'gemini-desktop': { hostMode: 'builtin' } } });
+  put(settings, original);
+  const install = () => manage(['--install', '--service-only'], opts);
+  await assert.rejects(install(), { code: 'build-missing', message: /gemini-native-driver/ });
+  assert.deepEqual(events, ['old bootout', 'old bootstrap']);
+  assert.equal(read(agent), 'legacy');
+  assert.equal(read(settings), original);
+  assert.equal(sql(source, '', 'SELECT session_id FROM sessions').session_id, 'first');
+  assert.equal(existsSync(paths.migrationSentinel), false);
+  assert.ok(existsSync(journal));
+
+  const helper = join(opts.pluginRoot, 'dist/gemini-native-driver');
+  put(helper, '#!/bin/sh\nexit 0\n');
+  chmodSync(helper, 0o755);
+  // The restored builtin policy requests a resident service. Simulate launchd scheduling it.
+  const ctl = opts.ctl;
+  opts.ctl = (action, ...args) => action === 'print' && events.at(-1) === 'new bootstrap'
+    ? 'scheduled' : ctl(action, ...args);
+  sql(source, "INSERT INTO sessions VALUES('after restart')");
+  assert.ok((await install()).migration.migrated);
+  assert.equal(sql(paths.stateDb, '', 'SELECT count(*) AS n FROM sessions').n, 2);
+  assert.equal(JSON.parse(read(paths.settingsJson)).platforms['gemini-desktop'].hostMode, 'builtin');
+  assert.ok(existsSync(paths.migrationSentinel) && !existsSync(journal));
+});
+
 test('schema 8 empty WAL is replaceable, nonempty sessions preserve the legacy plist', async t => {
   for (const occupied of [false, true]) {
     const { home, paths, opts, agent, events } = legacyInstall(t);

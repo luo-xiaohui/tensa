@@ -5,20 +5,19 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getDataPaths } from '../src/shared/constants.mjs';
-import { createGeminiDesktopBackend, GuardedCuaDriver } from '../src/backends/gemini-desktop/index.mjs';
-import { verifyCuaWriteWindow } from '../src/backends/gemini-desktop/cua-recovery.mjs';
-import { composerValue, parseConversationState } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
-import { createHybridDriver, createNativeDriver, selectNativeMainWindow } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
+import { parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
+import { isZeroMutationFailure, createNativeDriver, selectNativeMainWindow } from '../src/backends/gemini-desktop/native-driver.mjs';
 
 const target = { pid: 42, windowId: 7 };
 const thumbnail = { code: 'window-thumbnail', uiMutated: false, submitted: false };
 const fallback = () => ({
   cachedWindow: target, withGuiLock: fn => fn(), async ensureIpPreflight() {},
-  dispatchNewTask() { assert.fail('unexpected CUA dispatch'); },
-  replyToConversation() { assert.fail('unexpected CUA reply'); }
+  dispatchNewTask() { assert.fail('unexpected runtime dispatch'); },
+  replyToConversation() { assert.fail('unexpected runtime reply'); }
 });
 
-test('rollback receipt survives native dispatch error without a Hybrid retry', async () => {
+test('rollback receipt survives native dispatch error without a replay', async () => {
   for (const [rollbackAttempted, rollbackVerified] of [[true, true], [true, false], [false, false]]) {
     const fb = fallback();
     let sends = 0;
@@ -29,13 +28,13 @@ test('rollback receipt survives native dispatch error without a Hybrid retry', a
       return { ok: false, phase: 'before-send', code: 'send-not-ready', uiMutated: true,
         submitted: false, textWritten: true, rollbackAttempted, rollbackVerified };
     } });
-    await assert.rejects(createHybridDriver(fb, driver).dispatchNewTask({ text: '[GD:abc] test' }),
+    await assert.rejects(driver.dispatchNewTask({ text: '[GD:abc] test' }),
       { code: 'send-not-ready', rollbackAttempted, rollbackVerified, submitted: false });
     assert.equal(sends, 1);
   }
 });
 
-test('either small edge or minimization blocks native discovery, cached snapshot and Hybrid fallback', async () => {
+test('either small edge or minimization blocks native discovery, cached snapshot and retries', async () => {
   for (const size of [{ width: 240, height: 701 }, { width: 800, height: 240 },
     { width: 900, height: 600, minimized: true }, { width: 93, height: 120 }]) {
     const candidate = { ...target, ...size, hasComposer: true, title: 'Gemini — Task' };
@@ -50,77 +49,11 @@ test('either small edge or minimization blocks native discovery, cached snapshot
         assert.equal(args.forWrite, true);
         return { ok: true, ...size };
       } });
-      await assert.rejects(createHybridDriver(fb, d).dispatchNewTask({ text: 'x' }), thumbnail);
+      await assert.rejects(d.dispatchNewTask({ text: 'x' }), thumbnail);
     }
   }
   const refusal = { ok: false, phase: 'before-send', fallbackSafe: true, ...thumbnail };
-  const hybrid = createHybridDriver(fallback(), { async replyToConversation() { return refusal; } });
-  assert.deepEqual(await hybrid.replyToConversation({}), refusal);
-});
-
-test('CUA checks the target again for cached and pinned writes before run_script', async () => {
-  const d = new GuardedCuaDriver();
-  d.cachedWindow = target;
-  d.disableAgentCursor = async () => {};
-  const call = d.callCua.bind(d);
-  let lists = 0;
-  d.callCua = async (tool, args, opts) => {
-    if (tool === 'list_windows') {
-      lists++;
-      return { windows: [{ pid: target.pid, window_id: target.windowId, bounds: { width: 900, height: 240 } }] };
-    }
-    assert.equal(tool, 'run_script');
-    return call(tool, args, opts);
-  };
-  for (const options of [{ submitsPrompt: true }, { pinnedWindow: target }]) {
-    await assert.rejects(d._execScriptUnlocked('return true', options), thumbnail);
-  }
-  assert.equal(lists, 2);
-});
-
-test('CUA allows verified Stage Manager background thumbnail while blocking unverified or minimized ones', async () => {
-  const strictMd = [
-    '- [0] AXWindow "Gemini — Task"',
-    '- [1] AXButton (Toggle Sidebar) [id=sidebar_toggle]',
-    '- [2] AXButton (New chat)',
-    '- [3] AXTextArea (Assign a task)'
-  ].join('\n');
-  for (const [win, md, expectPass] of [
-    [{ pid: target.pid, window_id: target.windowId, title: '', bounds: { width: 95, height: 134 } }, strictMd, true],
-    [{ pid: target.pid, window_id: target.windowId, title: '', is_minimized: true, bounds: { width: 95, height: 134 } }, strictMd, false],
-    [{ pid: target.pid, window_id: target.windowId, title: '', bounds: { width: 95, height: 134 } }, '- [0] AXWindow "Gemini"', false]
-  ]) {
-    const d = new GuardedCuaDriver();
-    d.callCua = async tool => {
-      if (tool === 'list_windows') return { windows: [win] };
-      if (tool === 'get_window_state') return { tree_markdown: md };
-      throw new Error(`unexpected ${tool}`);
-    };
-    if (expectPass) {
-      await verifyCuaWriteWindow(d, target, null);
-      assert.equal(d._stageThumbnailWindows.has(`${target.pid}:${target.windowId}`), true);
-    } else {
-      await assert.rejects(verifyCuaWriteWindow(d, target, null), thumbnail);
-    }
-  }
-});
-
-test('structured composer requires an explicit string, even with markdown fallback', () => {
-  for (const value of [undefined, null, false, '', 'draft']) {
-    const elements = [{ role: 'AXTextArea', index: 1, value }];
-    assert.equal(composerValue({ structuredContent: { elements }, tree_markdown: '- [1] AXTextArea (value="")' }, 1),
-      typeof value === 'string' ? value : null);
-  }
-  // Real cua-driver 0.77+ empty AXTextArea omits `value` while supplying element_token & frame.
-  assert.equal(composerValue({
-    elements: [{ element_index: 8, element_token: 's00000025:8', role: 'AXTextArea', label: 'Assign a task', frame: { x: 0, y: 0, w: 720, h: 31 } }],
-    tree_markdown: '- [8] AXTextArea (Assign a task)'
-  }, 8), '');
-  // Omitted `value` without live cua metadata still fails closed.
-  assert.equal(composerValue({
-    elements: [{ element_index: 8, role: 'AXTextArea', label: 'Assign a task' }],
-    tree_markdown: '- [8] AXTextArea (Assign a task)'
-  }, 8), null);
+  assert.equal(isZeroMutationFailure(refusal), false);
 });
 
 const noise = '[315] AXCell\n- [3] AXRow\nAXColumn\n- [4] AXButton (More actions)';

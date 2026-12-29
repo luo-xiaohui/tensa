@@ -166,54 +166,27 @@ export function formatMacAgentHostDetails(hostInfo) {
   };
 }
 
-export function describeGeminiDriver(policyDriver, probe) {
-  const policy = String(policyDriver || 'auto').trim().toLowerCase() || 'auto';
-  const rawActive = String(probe?.activeDriver || probe?.driver || probe?.effectiveDriver || '').trim().toLowerCase();
-  const cuaActive = probe?.checks?.cuaOptional?.active === true;
-  const cuaFailed = probe?.checks?.cuaCompat?.ok === false || probe?.checks?.cuaDaemon?.ok === false;
-  if (policy === 'native') {
-    return { short: '原生驱动', long: '驱动 Native', tone: 'ok' };
+export function describeGeminiDriver(_policyDriver, probe) {
+  const checks = probe?.checks;
+  if (!checks?.nativeBinary && !checks?.accessibility) {
+    if (probe?.available === true) return { short: '原生驱动', long: '原生驱动', tone: 'ok' };
+    return { short: '原生驱动', long: '原生驱动（待探测）', tone: 'neutral' };
   }
-  if (policy === 'cua') {
-    return {
-      short: 'CUA',
-      long: cuaFailed ? '驱动 CUA（当前探测异常）' : '驱动 CUA',
-      tone: cuaFailed ? 'warn' : 'ok'
-    };
+  const axDenied = checks.accessibility?.axTrusted === false;
+  const axFailed = checks.accessibility?.ok === false || axDenied;
+  const binFailed = checks.nativeBinary?.ok === false;
+  if (!binFailed && !axDenied && (checks.accessibility?.timedOut || checks.accessibility?.windowTimedOut)) {
+    return { short: '原生驱动（待确认）', long: '辅助功能探测超时，原生驱动状态待确认', tone: 'neutral' };
   }
-  if (rawActive === 'hybrid' || cuaActive) {
-    return {
-      short: '混合（Native+CUA）',
-      long: '驱动 auto → 混合（Native 优先 + CUA 可选辅助）',
-      tone: 'ok'
-    };
+  if (binFailed || axFailed) {
+    const hint = axDenied
+      ? '请在系统设置中授予辅助功能权限'
+      : binFailed
+        ? '请修复原生桌面辅助组件后重试'
+        : '请检查原生组件与辅助功能权限';
+    return { short: '原生驱动（未就绪）', long: `原生驱动未就绪（${hint}）`, tone: 'warn' };
   }
-  if (rawActive === 'cua') {
-    return {
-      short: 'CUA',
-      long: '驱动 auto → CUA（已回退）',
-      tone: 'warn'
-    };
-  }
-  if (rawActive === 'native' || (probe && typeof probe === 'object' && probe.checks)) {
-    return {
-      short: '原生驱动',
-      long: '驱动 auto → 原生驱动',
-      tone: 'ok'
-    };
-  }
-  if (probe && typeof probe === 'object' && probe.available === true) {
-    return {
-      short: '自动（原生优先）',
-      long: '驱动 auto（原生优先）',
-      tone: 'ok'
-    };
-  }
-  return {
-    short: '自动（未探测）',
-    long: '驱动 auto（原生优先）',
-    tone: 'neutral'
-  };
+  return { short: '原生驱动', long: '原生驱动', tone: 'ok' };
 }
 
 export function describeRecoverableError({ kind = '', status = 0, code = '', message = '' } = {}) {
@@ -383,24 +356,6 @@ export function healthLabels(backend, settings, probe, permissions) {
   return ['上限 ' + title(ceiling) + ' · 默认 ' + title(effective), rank(limit) < rank(platform) && '受全局上限限制', protocol, hostChip].filter(Boolean);
 }
 
-function formatCuaVersion(ver) {
-  if (!ver) return '';
-  const s = String(ver).trim();
-  return s ? (/^v/i.test(s) ? s : `v${s}`) : '';
-}
-
-function formatCuaFailureDetail(cuaCompat) {
-  const firstErr = Array.isArray(cuaCompat?.errors) && cuaCompat.errors.find(e => typeof e === 'string' && e.trim());
-  if (firstErr) return firstErr.trim();
-  if (cuaCompat?.daemon === 'offline') return '守护进程未运行';
-  if (cuaCompat?.daemon === 'unhealthy') return '守护进程异常';
-  if (cuaCompat?.accessibility === 'fail' || cuaCompat?.axCapability === 'fail') return '缺少辅助功能权限';
-  if (cuaCompat?.windowServer === 'fail') return '窗口服务不可用';
-  if (cuaCompat?.state === 'incompatible') return '接口契约不兼容';
-  if (cuaCompat?.state === 'unavailable') return '不可用';
-  return '异常';
-}
-
 export function appBaseName(rawPath, fallback = 'Gemini.app') {
   const cleaned = String(rawPath || '').trim().replace(/[\\/]+$/, '');
   if (!cleaned) return fallback;
@@ -427,7 +382,7 @@ function translateCheckDetail(key, c, ok, extra = {}) {
   }
   if (key === 'accessibility') {
     if (ok) return '已授权';
-    if (c?.timedOut) return '电脑太忙，这次没来得及检测';
+    if (c?.timedOut || c?.windowTimedOut) return '电脑太忙，这次没来得及检测';
     if (c?.axTrusted === false) return '未授予系统辅助功能权限';
     return raw || (c ? '窗口监听异常' : '待检测');
   }
@@ -445,7 +400,7 @@ function checkActionHint(key, c, ok) {
   if (key === 'launcher') return '请确认目标应用已安装并可正常启动';
   if (key === 'nativeBinary') return '请重新安装或修复原生桌面辅助组件';
   if (key === 'accessibility') {
-    if (c.timedOut) return '不影响派任务，过一会儿重新探测即可';
+    if (c.timedOut || c.windowTimedOut) return '不影响派任务，过一会儿重新探测即可';
     return c.axTrusted === false
       ? '请在「系统设置 → 隐私与安全性 → 辅助功能」中打开 node（Tensa 的后台进程）的开关'
       : '请确认目标应用窗口已打开并重新探测';
@@ -474,7 +429,7 @@ export function geminiChecks(probe) {
     const c = checks[key];
     const ok = !!c?.ok && !(key === 'accessibility' && (c.axTrusted === false || c.windowTimedOut ||
       (c.appRunning !== false && (c.windowReachable === false || c.observerCapable === false))));
-    const tone = ok ? 'ok' : c?.timedOut ? 'warn' : (c ? 'danger' : 'muted');
+    const tone = ok ? 'ok' : (c?.timedOut || (key === 'accessibility' && c?.windowTimedOut)) ? 'warn' : (c ? 'danger' : 'muted');
     return {
       key,
       label,
@@ -485,59 +440,6 @@ export function geminiChecks(probe) {
       hint: checkActionHint(key, c, ok)
     };
   });
-  const cuaCompat = probe.checks?.cuaCompat;
-  const cuaDaemon = probe.checks?.cuaDaemon;
-  const cuaOptional = probe.checks?.cuaOptional;
-  if (cuaOptional && cuaOptional.active !== true) {
-    const detail = cuaOptional.installed === false
-      ? '未安装 · 原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）'
-      : `已安装未启用${cuaOptional.reason ? `（${cuaOptional.reason}）` : ''} · 原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）`;
-    items.push({
-      key: 'cuaOptional',
-      label: 'CUA 驱动（可选）',
-      ok: true,
-      tone: 'muted',
-      detail,
-      meta: '',
-      hint: ''
-    });
-  } else if (cuaCompat) {
-    const ok = cuaCompat.ok === true;
-    let detail;
-    if (ok) {
-      const parts = [formatCuaVersion(cuaCompat.version) || '通过'];
-      if (cuaCompat.versionMismatch) {
-        const daemonVer = formatCuaVersion(cuaCompat.daemonVersion);
-        parts.push(daemonVer ? `守护进程 ${daemonVer} 不一致` : '守护进程版本不一致');
-      }
-      if (Array.isArray(cuaCompat.deprecatedTools) && cuaCompat.deprecatedTools.length > 0) {
-        parts.push(`已弃用：${cuaCompat.deprecatedTools.join(', ')}`);
-      }
-      detail = parts.join(' · ');
-    } else {
-      detail = formatCuaFailureDetail(cuaCompat);
-    }
-    items.push({
-      key: 'cuaDriver',
-      label: 'CUA 驱动',
-      ok,
-      tone: ok ? (cuaCompat.versionMismatch ? 'warn' : 'ok') : 'danger',
-      detail,
-      meta: '',
-      hint: ok ? '' : '如需使用 CUA 驱动，请启动或升级 CUA 服务'
-    });
-  } else if (cuaDaemon) {
-    const ok = !!cuaDaemon.ok;
-    items.push({
-      key: 'cuaDriver',
-      label: 'CUA 驱动',
-      ok,
-      tone: ok ? 'ok' : 'danger',
-      detail: ok ? '通过' : (cuaDaemon.error || '异常'),
-      meta: '',
-      hint: ok ? '' : '请确认 CUA 守护进程已启动'
-    });
-  }
   const macHost = probe.checks?.macAgentHost;
   if (macHost && typeof macHost === 'object') {
     const hostDetails = formatMacAgentHostDetails(macHost);

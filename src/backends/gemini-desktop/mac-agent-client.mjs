@@ -134,7 +134,8 @@ export class MacAgentAdminClient {
     }
   }
 
-  issueRun({ runId, ttlSec = 1800, cwd = null, outboxDir = null, allowedTools = null, depth = 1, readOnly = false, delivery }) {
+  issueRun({ runId, ttlSec = 1800, cwd = null, outboxDir = null, allowedTools = null, depth = 1, readOnly = false, delivery, memoryIsolated }) {
+    if (memoryIsolated === true) throw Error('Memory isolation requires the built-in PathGuard host.');
     return this.request('POST', '/admin/runs/issue', {
       run_id: runId,
       ttl_sec: ttlSec,

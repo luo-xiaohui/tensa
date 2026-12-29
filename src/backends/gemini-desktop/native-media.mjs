@@ -4,14 +4,14 @@
 //   3. `send` with `skipPrep: true` and `expectFolder`
 //
 // Maintains monotonic transaction state `tx` so a later Swift receipt can never clear
-// an earlier `uiMutated: true` latch. Enforces strict positive-proof gates for Branch A
-// (optional folder downgrade in same lock), Branch B (mandatory relay -> relay-not-connected),
-// and Branch C (zero-mutation pre-UI fallback whitelist).
+// an earlier `uiMutated: true` latch. Optional folder downgrade and mandatory
+// relay refusal both require positive evidence of the folder state.
 
+import { measure } from './dispatch-journal.mjs';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { realpathSync } from 'node:fs';
-import { parseSidebar, resolveNewConversation } from './cua-ax-parsers.mjs';
+import { parseSidebar, resolveNewConversation } from './ax-parsers.mjs';
 import { dispatchContext } from './desktop-runtime.mjs';
 import { abortError } from './native-helper.mjs';
 
@@ -200,6 +200,7 @@ export async function runNativeMediaTransaction({
   runtime,
   run,
   locked,
+  sendTextOnly = null,
   checkSessionGate,
   resolveWindow,
   windowTargetPayload,
@@ -207,9 +208,8 @@ export async function runNativeMediaTransaction({
   snapshotUnlocked,
   nativeSend,
   onFolder = null,
-  isFallbackSafe,
-  formatNativeNeverError,
-  fallbackPolicy,
+  isZeroMutationFailure,
+  formatNativeError,
   stats,
   identityTimeoutMs,
   identityIntervalMs,
@@ -243,8 +243,10 @@ export async function runNativeMediaTransaction({
   const requireFolder = Boolean(requireVisionFolder || keepFolder);
   const tx = createMediaTxState();
 
-  if ((priorFolder && !previous) || (keepFolder && !sameFolder(previous, connectFolder)) || candidates?.some(path => !path)) {
-    return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '目录与会话绑定路径不符。' } };
+  if ((args.memoryIsolated === true && (visionFolder || keepFolder || candidates?.length)) ||
+      (priorFolder && !previous) || (keepFolder && !sameFolder(previous, connectFolder)) || candidates?.some(path => !path)) {
+    return { res: { ok: false, code: 'folder-mismatch', phase: 'before-send', submitted: false,
+      fallbackSafe: false, error: '目录与会话绑定路径不符。' } };
   }
 
   // The page only shows a name, so what an earlier task left behind counts for the same process+window and for a while.
@@ -277,14 +279,14 @@ export async function runNativeMediaTransaction({
     const findWindow = () => resolveWindow({ launchIfMissing: true, autoLaunch, signal, onStatus });
     let win = await findWindow();
     if (!win) {
-      return isZeroMutationTx(tx) ? { fallback: true } : {
+      return {
         res: {
           ok: false,
           code: 'gemini-window-not-found',
           phase: 'before-send',
           uiMutated: tx.uiMutated,
           fallbackSafe: false,
-          error: 'Gemini.app main window not found',
+          error: '未找到可操作的 Gemini.app 主窗口。',
           backend: 'native'
         }
       };
@@ -293,7 +295,8 @@ export async function runNativeMediaTransaction({
     usedWindow = win;
     let windowVersion = runtime.cachedWindowVersion;
     if ((visionFolder || keepFolder) && !connectFolder) {
-      return { res: { ok: false, code: 'folder-mismatch', fallbackSafe: false, error: '需要完整的目录路径。' } };
+      return { res: { ok: false, code: 'folder-mismatch', phase: 'before-send', submitted: false,
+        fallbackSafe: false, error: '需要完整的目录路径。' } };
     }
     // Phase 1: prepare
     const context = dispatchContext.getStore();
@@ -353,13 +356,6 @@ export async function runNativeMediaTransaction({
         throw decorateAbort(err, tx);
       }
       absorbTxState(tx, err);
-      const explicitZeroMutation = err?.uiMutated === false
-        && err?.fallbackSafe === true
-        && isZeroMutationTx(tx)
-        && isFallbackSafe(err);
-      if (explicitZeroMutation && fallbackPolicy !== 'never') {
-        return { fallback: true, res: err };
-      }
       if (err?.uiMutated !== false) tx.uiMutated = true;
       return {
         res: {
@@ -375,7 +371,9 @@ export async function runNativeMediaTransaction({
     }
 
     absorbTxState(tx, prep);
-    if (mode === 'new' && (prep?.ok || prep?.code === 'folder-not-authorized') && runtime.leftoverFolders) {
+    const unavailable = prep?.code === 'folder-unavailable';
+    const missingFolder = unavailable || prep?.code === 'folder-not-authorized';
+    if (mode === 'new' && (prep?.ok || missingFolder) && runtime.leftoverFolders) {
       const sameWindow = runtime.leftoverFolders.window === windowIdentityKey(win);
       const expired = Date.now() - runtime.leftoverFolders.at >= LEFTOVER_MS;
       if (sameWindow || expired) runtime.leftoverFolders = null;
@@ -383,7 +381,7 @@ export async function runNativeMediaTransaction({
     if (mode === 'new' && candidates && prep?.folderSelectionAttempted === true) {
       leftover = [prep.selectedFolder || prep.connectedFolder].filter(Boolean);
     }
-    if (!prep?.ok) clearCachedWindowIfLost(prep);
+    if (!prep?.ok) clearCachedWindowIfLost(prep, win);
 
     if (context?.relay && (prep?.folderConnected || prep?.folderMutationAttempted || prep?.folderSelectionAttempted)) {
       context.relay.markAttached();
@@ -395,6 +393,10 @@ export async function runNativeMediaTransaction({
     prepForegroundMs = tx.folderForegroundMs;
 
     if (prep?.ok === true) {
+      if (args.memoryIsolated === true && (!hasCleanNoFolderProof(prep) || prep.folderConnected || prep.connectedFolder)) {
+        return { res: withPrepForeground({ ok: false, code: 'folder-mismatch', phase: 'before-send', submitted: false,
+          uiMutated: tx.uiMutated, fallbackSafe: false, error: '无法确认目录已断开，已停止发送。' }) };
+      }
       visionConnected = Boolean(prep.folderConnected);
       const reported = prep.connectedFolder || '';
       if (candidates && !keepFolder) {
@@ -407,16 +409,17 @@ export async function runNativeMediaTransaction({
         : reported === basename(connectFolder));
       if (visionConnected !== Boolean(connectFolder) || (visionConnected &&
           (!matches || (!selected && !sameFolder(previous, connectFolder))))) {
-        return { res: withPrepForeground({ ok: false, code: 'folder-mismatch', uiMutated: tx.uiMutated, fallbackSafe: false,
+        return { res: withPrepForeground({ ok: false, code: 'folder-mismatch', phase: 'before-send', submitted: false,
+          uiMutated: tx.uiMutated, fallbackSafe: false,
           error: '无法确认当前会话连接的完整目录路径，已停止发送。' }) };
       }
       connectedFolder = visionConnected ? connectFolder : '';
       expectFolder = connectedFolder;
-    } else if (prep?.code === 'folder-not-authorized') {
+    } else if (missingFolder) {
       const cleanProof = hasCleanNoFolderProof(prep);
       if (requireVisionFolder) {
         // Branch B: mandatory relay folder not authorized -> hard refuse with relay-not-connected,
-        // preserving exact positive proof fields for upper-layer relay-session.mjs. Never fall back to CUA.
+        // preserving exact positive proof fields for upper-layer relay-session.mjs.
         return {
           res: {
             ok: false,
@@ -447,7 +450,7 @@ export async function runNativeMediaTransaction({
         visionConnected = false;
         connectedFolder = '';
       } else {
-        // Proof missing or failed -> hard refuse, never fall back to CUA.
+        // Proof missing or failed: refuse the operation.
         tx.uiMutated = true;
         return {
           res: {
@@ -463,12 +466,6 @@ export async function runNativeMediaTransaction({
         };
       }
     } else {
-      // Branch C: check strict zero-mutation pre-UI fallback whitelist.
-      const safeToFallback = fallbackPolicy !== 'never'
-        && isZeroMutationTx(tx)
-        && isFallbackSafe(prep);
-      if (safeToFallback) return { fallback: true, res: prep };
-      const normalizedErr = prep?.message || prep?.error || formatNativeNeverError(prep);
       return {
         res: {
           ...(prep && typeof prep === 'object' ? prep : {}),
@@ -476,8 +473,8 @@ export async function runNativeMediaTransaction({
           code: prep?.code || 'prepare-failed',
           phase: prep?.phase || 'before-send',
           uiMutated: tx.uiMutated,
-          fallbackSafe: isZeroMutationTx(tx) && isFallbackSafe(prep),
-          error: fallbackPolicy === 'never' ? formatNativeNeverError(prep) : normalizedErr,
+          fallbackSafe: isZeroMutationTx(tx) && isZeroMutationFailure(prep),
+          error: formatNativeError(prep),
           backend: 'native'
         }
       };
@@ -486,12 +483,13 @@ export async function runNativeMediaTransaction({
     // Remember it before anything can stop this task.
     onFolder?.(connectedFolder);
     args.onFolder?.(connectedFolder, {
+      ...(unavailable && { reason: 'folder-unavailable' }),
       menuRows: prep?.folderMenuRows,
       ...(prepForegroundMs !== null && { foregroundMs: prepForegroundMs })
     });
     if (signal?.aborted) throw decorateAbort(abortError('Cancelled after Gemini native prepare'), tx);
     // The message, the task brief and the images depend on what was really connected.
-    if (resolveDelivery) ({ text, images } = await resolveDelivery(connectedFolder));
+    if (resolveDelivery) ({ text, images } = await resolveDelivery(connectedFolder, unavailable ? 'folder-unavailable' : undefined));
 
     // Phase 2: per-image paste-image under PasteboardGuard lease
     let baselineAttachments = Number.isFinite(prep?.baselineAttachments) ? prep.baselineAttachments : 0;
@@ -526,6 +524,7 @@ export async function runNativeMediaTransaction({
         let lastPasteRes = null;
         const stepBaseline = baselineAttachments;
         tx.lastPasteEvidence = null;
+        const pasteStart = Date.now();
         try {
           pasteRes = await runtime.pasteboard.withImageOnPasteboard(img, async lease => {
             if (signal?.aborted) {
@@ -614,10 +613,12 @@ export async function runNativeMediaTransaction({
               backend: 'native'
             })
           };
+        } finally {
+          measure('attachmentMs', pasteStart);
         }
 
         if (!pasteRes?.ok) {
-          clearCachedWindowIfLost(pasteRes);
+          clearCachedWindowIfLost(pasteRes, win);
           return {
             res: withPrepForeground({
               ...(pasteRes && typeof pasteRes === 'object' ? pasteRes : {}),
@@ -675,10 +676,6 @@ export async function runNativeMediaTransaction({
     absorbTxState(tx, sent);
 
     if (!sent?.ok) {
-      const safeToFallback = fallbackPolicy !== 'never'
-        && isZeroMutationTx(tx)
-        && isFallbackSafe(sent);
-      if (safeToFallback) return { fallback: true, res: sent };
       return {
         res: withPrepForeground({
           ...sent,
@@ -687,7 +684,7 @@ export async function runNativeMediaTransaction({
           fallbackSafe: false,
           pastedCount: tx.pastedCount,
           pasteAttempted: tx.pasteAttempted,
-          error: fallbackPolicy === 'never' ? formatNativeNeverError(sent) : (sent?.message || sent?.error || 'Gemini native send failed'),
+          error: formatNativeError(sent),
           backend: 'native'
         })
       };
@@ -799,6 +796,11 @@ export async function runNativeMediaTransaction({
     return { res: buildResult() };
   };
   const outcome = await locked(lockSignal, async st => {
+    // The preceding lock owner may have just failed to detach its folder.
+    const old = runtime.leftoverFolders;
+    if (args.memoryIsolated !== true && sendTextOnly && !(old?.folders?.length && Date.now() - old.at < LEFTOVER_MS)) {
+      return sendTextOnly(st);
+    }
     try {
       const out = await transact(st);
       if (!out.res?.ok) await dropLeftover(out.res);

@@ -67,34 +67,13 @@ test('permission levels and Git Worktree provide plain-language one-line descrip
   assert.ok(WORKTREE_DESCRIPTION.includes('分支') || WORKTREE_DESCRIPTION.includes('副本'));
 });
 
-test('describeGeminiDriver covers auto -> hybrid/native/cua, unprobed auto, and explicit native/cua', () => {
-  const autoHybrid = describeGeminiDriver('auto', { activeDriver: 'hybrid' });
-  assert.equal(autoHybrid.short, '混合（Native+CUA）');
-  assert.ok(autoHybrid.long.includes('auto → 混合'));
-  assert.equal(autoHybrid.tone, 'ok');
-
-  const autoCua = describeGeminiDriver('auto', { activeDriver: 'cua' });
-  assert.equal(autoCua.short, 'CUA');
-  assert.ok(autoCua.long.includes('auto → CUA'));
-  assert.equal(autoCua.tone, 'warn');
-
-  const autoNative = describeGeminiDriver('auto', { activeDriver: 'native' });
-  assert.equal(autoNative.short, '原生驱动');
-  assert.ok(autoNative.long.includes('auto → 原生驱动'));
-  assert.equal(autoNative.tone, 'ok');
-
-  const autoUnprobed = describeGeminiDriver('auto', null);
-  assert.equal(autoUnprobed.short, '自动（未探测）');
-  assert.equal(autoUnprobed.tone, 'neutral');
-
-  const explicitNative = describeGeminiDriver('native', null);
-  assert.equal(explicitNative.short, '原生驱动');
-  assert.equal(explicitNative.tone, 'ok');
-
-  const explicitCuaFail = describeGeminiDriver('cua', { checks: { cuaCompat: { ok: false } } });
-  assert.equal(explicitCuaFail.short, 'CUA');
-  assert.equal(explicitCuaFail.tone, 'warn');
-
+test('describeGeminiDriver reports native state independently of legacy preferences', () => {
+  for(const mode of ['auto','native','cua']) {
+    assert.deepEqual(describeGeminiDriver(mode,null),{short:'原生驱动',long:'原生驱动（待探测）',tone:'neutral'});
+    assert.deepEqual(describeGeminiDriver(mode,{available:false,checks:{nativeBinary:{ok:true},accessibility:{ok:true,axTrusted:true}}}),{short:'原生驱动',long:'原生驱动',tone:'ok'});
+    assert.equal(describeGeminiDriver(mode,{available:false}).tone,'neutral');
+    assert.equal(describeGeminiDriver(mode,{available:true,checks:{nativeBinary:{ok:false}}}).tone,'warn');
+  }
   // healthLabels delegates to describeGeminiDriver
   const perms = [
     { value: 'read-only', title: '只读' },
@@ -105,10 +84,10 @@ test('describeGeminiDriver covers auto -> hybrid/native/cua, unprobed auto, and 
   const labels = healthLabels(
     'gemini-desktop',
     { global: { permissionCeiling: 'full-access' }, platforms: { 'gemini-desktop': { desktopDriver: 'auto' } } },
-    { activeDriver: 'cua' },
+    { activeDriver: 'native' },
     perms
   );
-  assert.ok(labels.includes('CUA'));
+  assert.ok(labels.includes('原生驱动'));
 });
 
 test('describeRecoverableError covers composer-cleanup-required, 401, 403, network, and run-start errors', () => {

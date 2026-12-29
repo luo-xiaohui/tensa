@@ -32,7 +32,6 @@ export function buildId(root) {
     'scripts/install-universal.sh',
     'scripts/install-policy.mjs',
     'scripts/package-release.mjs',
-    'scripts/verify-cua-compat.mjs',
     'scripts/sync-skills.mjs',
     'scripts/run-node.sh',
     'scripts/run-pre-tool-hook.sh',

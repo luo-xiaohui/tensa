@@ -44,8 +44,8 @@ test('Gemini 模式卡分段说明限制、授权和前台行为，旧目录入�
   assert.equal(get(connected, 'gemini-folder-access').props.value, 'workspace');
   const row = byClass(connected, 'asub-setting-row').find(n => get(n, 'gemini-image-folders-toggle'));
   assert.match(textOf(row), /管理旧版图片目录/);
-  assert.match(textOf(get(connected, 'gemini-desktop-driver')), /屏幕辅助模式/);
-  assert.doesNotMatch(textOf(get(connected, 'gemini-desktop-driver')), /CUA/);
+  assert.equal(get(connected,'gemini-desktop-driver'),null);
+  assert.match(textOf(get(connected,'gemini-diag-driver')), /原生驱动/);
 });
 
 test('桌面空间单行显示标题和状态，忙碌和切换说明各占一行', async () => {

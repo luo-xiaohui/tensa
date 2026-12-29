@@ -15,6 +15,7 @@ import { gzipSync } from 'node:zlib';
 import { compareReleaseVersion, safeFetchBytes, validateReleaseManifest, verifyAndExtractTarball } from '../src/cli/release-verifier.mjs';
 import { acquireUpgradeLock, recoverPendingTransaction, removeStagingDir, swapVersionSymlinksAtomic } from '../src/cli/transaction.mjs';
 import { checkForUpdates, probeNativeAccessibilityPostUpgrade, rollbackRelease, upgradeRelease } from '../src/cli/updater.mjs';
+import { createDefaultSettings } from '../src/shared/profiles.mjs';
 import { assertSupportedAction, resolvePlatformCapabilities } from '../scripts/install-policy.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -175,12 +176,13 @@ test('SHA256, second checksum, Tar Slip, absolute, links, devices, modes, collis
   assert.equal(statSync(stagingDir).mode & 0o777, 0o700);
 });
 
-function payload(dir, version, extra = '', { minSchemaVersion = 8, universal = 'export {};' } = {}) {
+function payload(dir, version, extra = '', { minSchemaVersion = 8, universal = 'export {};', probeLog } = {}) {
+  const log = probeLog ? "echo probe >> '" + probeLog.replaceAll("'", "'\\''") + "'\n" : '';
   const manifestObj = { version, buildId: 'deadbeef', bridgeProtocol: 1, hostsysAbi: 1 };
   if (minSchemaVersion !== null) manifestObj.minSchemaVersion = minSchemaVersion;
   const entries = [['package.json', JSON.stringify({ version })], ['bin/tensa.mjs', 'export {};', '0', 0o755], ['scripts/universal.mjs', universal], ['dist/mcp-server.mjs', extra || 'export {};'], ['dist/db-worker.mjs', 'export {};'], ['sidecars/core/main.mjs', 'export {};'],
     ['dist/mac-agent-bridge.mjs', 'export {};'], ['dist/build-manifest.json', JSON.stringify(manifestObj)], ['dist/tensa-launcher', '#!/bin/sh\n', '0', 0o755],
-    ['dist/gemini-native-driver', '#!/bin/sh\n[ "$1" = probe ] && echo \'{ "ok": true, "axTrusted": false }\'\n', '0', 0o755]];
+    ['dist/gemini-native-driver', '#!/bin/sh\n' + log + '[ "$1" = probe ] && echo \'{ "ok": true, "axTrusted": false }\'\n', '0', 0o755]];
   if (process.platform === 'darwin') {
     const addon = join(dir, 'peercred.node');
     if (!existsSync(addon)) {
@@ -194,6 +196,48 @@ function payload(dir, version, extra = '', { minSchemaVersion = 8, universal = '
   }
   return archive(entries);
 }
+
+test('upgrade and rollback probe AX only for explicit Gemini intent', async t => {
+  const dir = temp(t);
+  const fromTarball = join(dir, 'offline.tar.gz');
+  const marker = join(dir, 'ax-calls');
+  const settings = createDefaultSettings();
+  const defaults = settings.platforms['gemini-desktop'];
+  const settingsPath = join(dir, 'state', 'settings.json');
+  mkdirSync(dirname(settingsPath), { recursive: true });
+  const opts = { tensaHome: join(dir, 'home'), pluginLinkPath: join(dir, 'plugin'),
+    fromTarball, dataDir: dir, applyServiceUpgrade: noop };
+  const calls = () => existsSync(marker) ? readFileSync(marker, 'utf8').trim().split('\n').length : 0;
+  async function upgrade(version, options) {
+    const bytes = payload(dir, version, '', { probeLog: marker });
+    writeFileSync(fromTarball, bytes);
+    return upgradeRelease({ ...opts, ...options, expectedSha256: hash(bytes) });
+  }
+  await upgrade('1.0.0', { probeNativeAx: false });
+  let patch = 0;
+  for (const [label, config, options, intent] of [
+    ['default', {}, {}, false],
+    ['legacy auto', { desktopDriver: 'auto' }, {}, false],
+    ['legacy cua', { desktopDriver: 'cua' }, {}, false],
+    ['builtin', { hostMode: 'builtin' }, {}, true],
+    ['explicit host', {}, { geminiHost: true }, true],
+    ['disabled', { enabled: false, hostMode: 'builtin' }, { geminiHost: true }, false],
+    ['hard off', { hostMode: 'builtin' }, { probeNativeAx: false }, false]
+  ]) {
+    settings.platforms['gemini-desktop'] = { ...defaults, ...config };
+    writeFileSync(settingsPath, JSON.stringify(settings));
+    for (const action of ['upgrade', 'rollback']) {
+      const before = calls();
+      const result = action === 'upgrade'
+        ? await upgrade('1.0.' + ++patch, options)
+        : await rollbackRelease({ ...opts, ...options });
+      const expected = intent && process.platform === 'darwin';
+      assert.equal(result.ok, true, label + ' ' + action);
+      assert.equal(calls() - before, Number(expected), label + ' ' + action);
+      assert.equal(Boolean(result.accessibilityWarning), expected, label + ' ' + action);
+    }
+  }
+});
 
 test('offline upgrade, immutable versions, digest conflict, failed service recovery and rollback', async t => {
   const dir = temp(t), tensaHome = join(dir, 'home'), pluginLinkPath = join(dir, 'plugin');

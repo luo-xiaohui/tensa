@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { join } from 'node:path';
-import { CuaGeminiDriver } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import { dispatchJournal } from '../src/backends/gemini-desktop/dispatch-journal.mjs';
 
 function deferred() {
@@ -29,7 +29,7 @@ function assertAbortError(err) {
 }
 
 test('withGuiLock preserves FIFO ordering and mutual exclusion', async () => {
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const gate1 = deferred();
   const gate2 = deferred();
   const events = [];
@@ -77,7 +77,7 @@ test('withGuiLock preserves FIFO ordering and mutual exclusion', async () => {
 });
 
 test('withGuiLock rejects immediately on pre-aborted signal without calling fn or leaking listeners', async () => {
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
 
   // Idle lock
   const acIdle = new AbortController();
@@ -120,7 +120,7 @@ test('withGuiLock rejects immediately on pre-aborted signal without calling fn o
 });
 
 test('withGuiLock cancels head, middle, and tail waiters promptly without calling fn or disturbing active op', async () => {
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const hold = deferred();
   const executed = [];
   const abortedCalled = [];
@@ -192,7 +192,7 @@ test('withGuiLock cancels head, middle, and tail waiters promptly without callin
 });
 
 test('withGuiLock does not release lock early when signal aborts after fn has entered', async () => {
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const gate1 = deferred();
   const gate2 = deferred();
   const order = [];
@@ -246,7 +246,7 @@ test('withGuiLock does not release lock early when signal aborts after fn has en
 });
 
 test('withGuiLock recovers cleanly when active fn throws synchronously or rejects asynchronously', async () => {
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const order = [];
 
   const p1 = driver.withGuiLock(() => {
@@ -272,7 +272,7 @@ test('withGuiLock recovers cleanly when active fn throws synchronously or reject
 });
 
 test('withGuiLock handles new requests arriving while queued and during interleaved cancellations', async () => {
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const gate1 = deferred();
   const gate3 = deferred();
   const order = [];
@@ -336,7 +336,7 @@ test('withGuiLock preserves measure("lockMs") per AsyncLocalStorage journal and 
     return dispatchJournal(dir, { sessionId: name, runId: name }, Date.now());
   };
 
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const j1 = makeJournal('j1');
   const j2 = makeJournal('j2');
   const j3 = makeJournal('j3');
@@ -364,76 +364,54 @@ test('withGuiLock preserves measure("lockMs") per AsyncLocalStorage journal and 
 
 test('driver call sites wire signal into withGuiLock and reject while queued without touching GUI or preflight', async () => {
   let preflightCalls = 0;
-  let cuaCalls = 0;
   let execCalls = 0;
-  const driver = new CuaGeminiDriver({
+  const runtime = new DesktopRuntime({
     checkPreflight: async () => {
       preflightCalls += 1;
       return { ok: true, launcherAppPath: '/tmp/Custom Gemini.app', tz: 'America/Los_Angeles', checkedAt: Date.now() };
     }
   });
-  driver.callCua = async () => {
-    cuaCalls += 1;
-    throw new Error('callCua must not be invoked for cancelled waiter');
-  };
-  driver._execScriptUnlocked = async () => {
-    execCalls += 1;
-    throw new Error('_execScriptUnlocked must not be invoked for cancelled waiter');
-  };
+  const driver = createNativeDriver(runtime, {runHelper: async () => { execCalls++; assert.fail(); }});
 
   const hold = deferred();
   const active = driver.withGuiLock(() => hold.promise);
 
   const cases = [
     {
-      name: 'runLockedScript',
-      run: signal => driver.runLockedScript('return 1;', { signal }),
-      expectThrow: true
-    },
-    {
       name: 'getSidebar',
-      run: signal => driver.getSidebar({ signal }),
-      expectThrow: true
+      run: signal => driver.getSidebar({ signal })
     },
     {
       name: 'dispatchNewTask (text)',
-      run: signal => driver.dispatchNewTask({ text: 'hello', signal }),
-      expectThrow: true
+      run: signal => driver.dispatchNewTask({ text: 'hello', signal })
     },
     {
       name: 'dispatchNewTask (images)',
-      run: signal => driver.dispatchNewTask({ text: 'hello', images: [{ relPath: 'a.png' }], signal }),
-      expectThrow: true
+      run: signal => driver.dispatchNewTask({ text: 'hello', images: [{ relPath: 'a.png' }], signal })
     },
     {
       name: 'replyToConversation (task-bound text)',
-      run: signal => driver.replyToConversation({ convId: 'c1', text: 'hi', shortTag: 'tag1', taskRoot: '/tmp/task', signal }),
-      expectThrow: true
+      run: signal => driver.replyToConversation({ convId: 'c1', text: 'hi', shortTag: 'tag1', taskRoot: '/tmp/task', signal })
     },
     {
       name: 'replyToConversation (generic)',
-      run: signal => driver.replyToConversation({ convId: 'c1', text: 'hi', signal }),
-      expectThrow: true
+      run: signal => driver.replyToConversation({ convId: 'c1', text: 'hi', signal })
     },
     {
       name: 'replyToConversation (images)',
-      run: signal => driver.replyToConversation({ convId: 'c1', text: 'hi', images: [{ relPath: 'a.png' }], signal }),
-      expectThrow: true
+      run: signal => driver.replyToConversation({ convId: 'c1', text: 'hi', images: [{ relPath: 'a.png' }], signal })
     },
     {
       name: 'inspectConversation',
-      run: signal => driver.inspectConversation({ convId: 'c1', signal }),
-      expectThrow: true
+      run: signal => driver.inspectConversation({ convId: 'c1', signal })
     },
     {
       name: 'detachVisionFolder',
-      run: signal => driver.detachVisionFolder({ convId: 'c1', shortTag: 'tag1', taskRoot: '/tmp/task', folder: 'imgs', signal }),
-      expectThrow: true
+      run: signal => driver.detachVisionFolder({ convId: 'c1', shortTag: 'tag1', taskRoot: '/tmp/task', folder: '/tmp/imgs', priorFolder: '/tmp/imgs', signal })
     },
     {
       name: 'stopConversation',
-      run: signal => driver.stopConversation({ convId: 'c1', signal }),
-      expectThrow: false
+      run: signal => driver.stopConversation({ convId: 'c1', signal })
     }
   ];
 
@@ -452,21 +430,14 @@ test('driver call sites wire signal into withGuiLock and reject while queued wit
   }
 
   for (const item of pending) {
-    if (item.expectThrow) {
-      await assert.rejects(item.promise, err => {
-        assertAbortError(err);
-        return true;
-      }, `${item.name} should reject with AbortError`);
-    } else {
-      const res = await item.promise;
-      assert.equal(res.ok, false);
-      assert.equal(res.code, 'ABORT_ERR');
-    }
+    await assert.rejects(item.promise, err => {
+      assertAbortError(err);
+      return true;
+    }, `${item.name} should reject with AbortError`);
     assert.equal(getEventListeners(item.ac.signal, 'abort').length, 0, `${item.name} should clean up abort listener`);
   }
 
   assert.equal(preflightCalls, 0);
-  assert.equal(cuaCalls, 0);
   assert.equal(execCalls, 0);
 
   hold.resolve('released');
@@ -477,26 +448,18 @@ test('requireVisionFolder rejects missing, blank, or image-conflicting folder be
   let lockCalls = 0;
   let preflightCalls = 0;
   let execCalls = 0;
-  let cuaCalls = 0;
-  const driver = new CuaGeminiDriver({
+  const runtime = new DesktopRuntime({
     checkPreflight: async () => {
       preflightCalls += 1;
       return { ok: true, launcherAppPath: '/tmp/Custom Gemini.app', tz: 'America/Los_Angeles', checkedAt: Date.now() };
     }
   });
-  const origLock = driver.withGuiLock.bind(driver);
-  driver.withGuiLock = (...args) => {
-    lockCalls += 1;
+  const origLock = runtime.withGuiLock.bind(runtime);
+  runtime.withGuiLock = (...args) => {
+    lockCalls++;
     return origLock(...args);
   };
-  driver._execScriptUnlocked = async () => {
-    execCalls += 1;
-    throw new Error('must not run script');
-  };
-  driver.callCua = async () => {
-    cuaCalls += 1;
-    throw new Error('must not call cua');
-  };
+  const driver = createNativeDriver(runtime, {runHelper: async () => { execCalls++; assert.fail(); }});
 
   // Hold the lock directly so any attempt to acquire it would block forever
   const hold = deferred();
@@ -528,57 +491,34 @@ test('requireVisionFolder rejects missing, blank, or image-conflicting folder be
   assert.equal(lockCalls, 0);
   assert.equal(preflightCalls, 0);
   assert.equal(execCalls, 0);
-  assert.equal(cuaCalls, 0);
 
   hold.resolve('done');
   await owner;
 });
 
-test('requireVisionFolder guard does not break normal attachments, keepFolder, or valid relay flows', async () => {
-  const driver = new CuaGeminiDriver();
-  const routed = [];
-  driver._dispatchNewTaskWithImages = async args => {
-    routed.push({ fn: '_dispatchNewTaskWithImages', requireVisionFolder: args.requireVisionFolder, visionFolder: args.visionFolder, images: args.images.length });
-    return { ok: true, submitted: true };
-  };
-  driver._replyWithImages = async args => {
-    routed.push({ fn: '_replyWithImages', requireVisionFolder: args.requireVisionFolder, visionFolder: args.visionFolder, images: args.images.length });
-    return { ok: true, submitted: true };
-  };
-  driver._runOnConversation = async () => {
-    routed.push({ fn: '_runOnConversation' });
-    return { ok: true, submitted: true };
-  };
-
-  // Normal inline attachments
-  await driver.dispatchNewTask({ text: 'img', images: [{ relPath: 'a.png' }] });
-  await driver.replyToConversation({ convId: 'c1', text: 'img', images: [{ relPath: 'a.png' }] });
-
-  // keepFolder follow-up without visionFolder
-  await driver.replyToConversation({ convId: 'c1', text: 'keep', keepFolder: '/tmp/relay' });
-
-  // Valid required vision folder relay flow
-  await driver.dispatchNewTask({ text: 'relay', requireVisionFolder: true, visionFolder: '/tmp/relay', images: [] });
-  await driver.replyToConversation({ convId: 'c1', text: 'relay', requireVisionFolder: true, visionFolder: '/tmp/relay', images: [] });
-
-  assert.deepEqual(routed, [
-    { fn: '_dispatchNewTaskWithImages', requireVisionFolder: false, visionFolder: '', images: 1 },
-    { fn: '_replyWithImages', requireVisionFolder: false, visionFolder: '', images: 1 },
-    { fn: '_runOnConversation' },
-    { fn: '_dispatchNewTaskWithImages', requireVisionFolder: true, visionFolder: '/tmp/relay', images: 0 },
-    { fn: '_replyWithImages', requireVisionFolder: true, visionFolder: '/tmp/relay', images: 0 }
-  ]);
+test('valid image and mandatory folder requests reach native prepare', async () => {
+  for (const args of [{images:[{relPath:'a.png'}]}, {visionFolder:'/tmp/relay',requireVisionFolder:true}]) {
+    const rt = new DesktopRuntime({checkPreflight:async()=>({ok:true,checkedAt:Date.now()})});
+    rt.cachedWindow = {pid:1,windowId:2};
+    const calls = [];
+    const driver = createNativeDriver(rt, {runHelper:async cmd => {
+      calls.push(cmd);
+      return {ok:false,code:'draft-present',uiMutated:false};
+    }});
+    await assert.rejects(driver.dispatchNewTask({text:'qa',...args}),{code:'draft-present'});
+    const res = await driver.replyToConversation({convId:'c1',text:'qa',...args});
+    assert.equal(res.code,'draft-present');
+    assert.deepEqual(calls,['prepare','prepare']);
+  }
 });
 
 test('slow dispatch announces the GUI queue once and clears it on grant without affecting FIFO', async t => {
   t.mock.timers.enable({apis:['setTimeout','Date'], now:1000});
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const hold = deferred();
   const messages = [];
   const active = driver.withGuiLock(() => hold.promise);
-  driver.ensureIpPreflight = async () => {};
-  driver._execScriptUnlocked = async () => ({ok:true,submitted:true});
-  const task = driver.dispatchNewTask({text:'qa', onStatus:s => messages.push(s)});
+  const task = driver.withGuiLock(() => ({submitted:true}), null, s => messages.push(s));
   t.mock.timers.tick(899);
   assert.deepEqual(messages, []);
   t.mock.timers.tick(4000);
@@ -592,7 +532,7 @@ test('slow dispatch announces the GUI queue once and clears it on grant without 
 
 test('cancelled and short GUI waits never publish stale queue messages', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
-  const driver = new CuaGeminiDriver();
+  const driver = new DesktopRuntime();
   const hold = deferred();
   const active = driver.withGuiLock(() => hold.promise);
   const signal = new AbortController();
@@ -608,40 +548,36 @@ test('cancelled and short GUI waits never publish stale queue messages', async t
   assert.deepEqual(messages, []);
 });
 
-for (const native of [false, true]) {
-  for (const op of ['getSidebar', 'inspectConversation']) {
-    test(`${native ? 'native' : 'CUA'} ${op}: delivery withdraws a queued probe but never interrupts admitted GUI work`, async () => {
-      const gui = new CuaGeminiDriver();
-      gui.cachedWindow = { pid: 99, windowId: 101 };
-      const entered = deferred(), finish = deferred();
-      const run = new AbortController(), current = new AbortController(), next = new AbortController();
-      const opts = probe => ({ convId: 'target', signal: run.signal, queueSignal: AbortSignal.any([run.signal, probe.signal]) });
-      let calls = 0;
-      const read = async ({ signal }) => {
-        calls++;
-        entered.resolve(signal);
-        await finish.promise;
-        return { ok: true, selectedConvId: 'target', md: '' };
-      };
-      gui._execScriptUnlocked = async (_, opts) => (await read(opts)).md;
-      gui._runOnConversationUnlocked = read;
-      const driver = native ? createNativeDriver(gui, { runHelper: (_, args, opts) => read(opts) }) : gui;
-      const active = driver[op](opts(current));
-      const activeSignal = await entered.promise;
-      const queued = driver[op](opts(next));
-      let passed = false;
-      const peer = gui.withGuiLock(() => { passed = true; });
-      current.abort();
-      next.abort();
-      await assert.rejects(queued, { name: 'AbortError' });
-      assert.equal(activeSignal, run.signal);
-      assert.equal(activeSignal.aborted, false);
-      assert.equal(passed, false);
-      finish.resolve();
-      await Promise.all([active, peer]);
-      assert.equal(passed, true);
-      assert.equal(calls, 1);
-      assert.equal(gui._guiWaiters.length, 0);
-    });
-  }
+for (const op of ['getSidebar', 'inspectConversation']) {
+  test(`native ${op}: delivery withdraws a queued probe but never interrupts admitted GUI work`, async () => {
+    const gui = new DesktopRuntime();
+    gui.cachedWindow = { pid: 99, windowId: 101 };
+    const entered = deferred(), finish = deferred();
+    const run = new AbortController(), current = new AbortController(), next = new AbortController();
+    const opts = probe => ({ convId: 'target', signal: run.signal, queueSignal: AbortSignal.any([run.signal, probe.signal]) });
+    let calls = 0;
+    const read = async ({ signal }) => {
+      calls++;
+      entered.resolve(signal);
+      await finish.promise;
+      return { ok: true, selectedConvId: 'target', md: '' };
+    };
+    const driver = createNativeDriver(gui, { runHelper: (_, args, opts) => read(opts) });
+    const active = driver[op](opts(current));
+    const activeSignal = await entered.promise;
+    const queued = driver[op](opts(next));
+    let passed = false;
+    const peer = gui.withGuiLock(() => { passed = true; });
+    current.abort();
+    next.abort();
+    await assert.rejects(queued, { name: 'AbortError' });
+    assert.equal(activeSignal, run.signal);
+    assert.equal(activeSignal.aborted, false);
+    assert.equal(passed, false);
+    finish.resolve();
+    await Promise.all([active, peer]);
+    assert.equal(passed, true);
+    assert.equal(calls, 1);
+    assert.equal(gui._guiWaiters.length, 0);
+  });
 }

@@ -61,21 +61,13 @@ function makeBaseGeminiProbe(extraChecks = {}) {
   };
 }
 
-test('geminiChecks preserves legacy 5/6 denominator and conditionally appends 7th macAgentHost item', () => {
+test('geminiChecks adds the host check to five native and launch guard checks', () => {
   const legacy5 = geminiChecks(makeBaseGeminiProbe());
   assert.equal(legacy5.items.length, 5);
   assert.equal(legacy5.passed, 5);
   assert.equal(legacy5.items.some(i => i.key === 'macAgentHost'), false);
 
-  const legacy6 = geminiChecks(makeBaseGeminiProbe({
-    cuaCompat: { ok: true, version: '0.4.0' }
-  }));
-  assert.equal(legacy6.items.length, 6);
-  assert.equal(legacy6.passed, 6);
-  assert.equal(legacy6.items[5].key, 'cuaDriver');
-
   const withHostOk = geminiChecks(makeBaseGeminiProbe({
-    cuaCompat: { ok: true, version: '0.4.0' },
     macAgentHost: {
       ok: true,
       mode: 'builtin',
@@ -88,29 +80,27 @@ test('geminiChecks preserves legacy 5/6 denominator and conditionally appends 7t
       activeRuns: 0
     }
   }));
-  assert.equal(withHostOk.items.length, 7);
-  assert.equal(withHostOk.passed, 7);
-  assert.equal(withHostOk.items[5].key, 'cuaDriver');
-  assert.equal(withHostOk.items[6].key, 'macAgentHost');
-  assert.equal(withHostOk.items[6].label, 'MCP 主机');
-  assert.equal(withHostOk.items[6].ok, true);
-  assert.match(withHostOk.items[6].detail, /内置主机/);
-  assert.match(withHostOk.items[6].detail, /已连接桥接/);
+  assert.equal(withHostOk.items.length, 6);
+  assert.equal(withHostOk.passed, 6);
+  assert.equal(withHostOk.items[5].key, 'macAgentHost');
+  assert.equal(withHostOk.items[5].label, 'MCP 主机');
+  assert.equal(withHostOk.items[5].ok, true);
+  assert.match(withHostOk.items[5].detail, /内置主机/);
+  assert.match(withHostOk.items[5].detail, /已连接桥接/);
 
   const withHostFail = geminiChecks(makeBaseGeminiProbe({
-    cuaCompat: { ok: true, version: '0.4.0' },
     macAgentHost: {
       ok: false,
       mode: 'unavailable',
       error: 'bridge unreachable'
     }
   }));
-  assert.equal(withHostFail.items.length, 7);
-  assert.equal(withHostFail.passed, 6);
-  assert.equal(withHostFail.items[6].ok, false);
+  assert.equal(withHostFail.items.length, 6);
+  assert.equal(withHostFail.passed, 5);
+  assert.equal(withHostFail.items[5].ok, false);
   assert.equal(withHostFail.open, true);
-  assert.match(withHostFail.items[6].detail, /主机离线/);
-  assert.match(withHostFail.items[6].detail, /bridge unreachable/);
+  assert.match(withHostFail.items[5].detail, /主机离线/);
+  assert.match(withHostFail.items[5].detail, /bridge unreachable/);
 });
 
 test('healthLabels keeps legacy output intact and appends concise macAgentHost mode chips', () => {
@@ -196,11 +186,11 @@ test('formatMacAgentHostSummary formats mode, port, armed, residency/hot-upgrade
 test('buildGeminiDiagnostics conditionally appends host chip without overriding existing detail copy', () => {
   const withoutHost = buildGeminiDiagnostics({
     policy: { desktopDriver: 'auto', autoImages: true, structuredDelivery: true },
-    probe: { available: true, version: '1.2.0', checks: { cuaOptional: { active: false, installed: false } } }
+    probe: { available: true, version: '1.2.0' }
   });
   assert.equal(withoutHost.chips.length, 2);
   assert.equal(withoutHost.chips.some(c => c.testId === 'agysub-gemini-diag-host'), false);
-  assert.match(withoutHost.detail, /原生驱动已完整就绪/);
+  assert.equal(withoutHost.detail,'');
 
   const withUnarmedHost = buildGeminiDiagnostics({
     policy: { desktopDriver: 'auto', autoImages: true, structuredDelivery: true },
@@ -364,12 +354,6 @@ test('geminiPanelHealth preserves existing copy and adds MCP host fallback only 
   });
   assert.deepEqual(directErr, { ready: false, text: '不可用 · 缺少辅助功能权限' });
 
-  // Higher-priority CUA error takes precedence
-  const cuaErr = geminiPanelHealth({
-    available: false,
-    checks: { cuaCompat: { ok: false, daemon: 'offline' }, macAgentHost: { ok: false } }
-  });
-  assert.deepEqual(cuaErr, { ready: false, text: '不可用 · 守护进程未运行' });
 });
 
 test('Full src/ui/** static redline scan: zero forbidden patterns and OverviewSubagents R22 slice lock', () => {

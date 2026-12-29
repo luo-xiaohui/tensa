@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
+import { assertMemoryIsolationCapability } from './memory-isolation.mjs';
 import { requiresHandoffV1 } from './handoff-contract.mjs';
 import { requiresVerificationV1, VERIFICATION_STATUSES, VERIFICATION_LIMITS, toVerificationSummary } from './verification-contract.mjs';
 import { getDataPaths, LIMITS } from './constants.mjs';
@@ -241,6 +242,7 @@ export class DaemonUdsClient {
   async request(state, method, params = {}, { onProgress, timeout } = {}) {
     if (this.conn !== state || state.sock.destroyed) throw disconnected('Stale connection.');
     // Check the actual connection, including a retry after an owner change.
+    assertMemoryIsolationCapability(state.capabilities, method, params);
     if (state.capabilities?.handoffV1 !== true && requiresHandoffV1(method, params)) {
       throw Object.assign(new Error('当前服务版本不支持交接，请更新并重启服务。'), { code: 'handoff-backend-incompatible' });
     }

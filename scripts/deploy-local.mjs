@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { acquireUpgradeLock, atomicJson } from '../src/cli/transaction.mjs';
-import { runningAppVersion } from '../src/backends/gemini-desktop/cua-preflight.mjs';
+import { runningAppVersion } from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import { DEFAULT_LAUNCH_LABEL, getTensaHomeDir } from '../src/shared/constants.mjs';
 import { acceptInstalled, cleanHostEnv, formatStep, installedStateDb } from './live-acceptance.mjs';
 

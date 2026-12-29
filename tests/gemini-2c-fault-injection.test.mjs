@@ -14,7 +14,7 @@ import { getDataPaths } from '../src/shared/constants.mjs';
 import { FAILURE_EVIDENCE, explainFailure, failureEvidence } from '../src/shared/failure-guide.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
-import { countAttachmentMarkers, pickTaggedSelectedConversation, resolveNewConversation } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
+import { countAttachmentMarkers, pickTaggedSelectedConversation, resolveNewConversation } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { desktopStop } from '../src/backends/gemini-desktop/cancellation-reconciler.mjs';
 import { cancellationProof } from '../src/backends/gemini-desktop/cancellation-proof.mjs';
 import { createNativeDriver, NATIVE_SWIFT_SOURCE } from '../src/backends/gemini-desktop/native-driver.mjs';
@@ -286,7 +286,7 @@ function fixture(t, state = {}) {
   };
   const driver = createNativeDriver(runtime, {
     launchApp: async () => { ui.actions.push('launch'); throw new Error('unexpected launch'); },
-    fallbackPolicy: 'never', identityTimeoutMs: 80, sleep: async () => {},
+    identityTimeoutMs: 80, sleep: async () => {},
     spawnObserver: async function* () {},
     async runHelper(cmd, p) {
       const task = active.getStore();

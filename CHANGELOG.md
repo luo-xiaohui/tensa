@@ -3,6 +3,22 @@
 All notable public releases of **Tensa** are documented in this file.
 Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/history/pre-1.0.md](docs/history/pre-1.0.md).
 
+## [1.3.0] - 2026-12-29
+
+A major architectural simplification and reliability release: completely removes external `cua-driver` runtime support to converge Gemini Desktop on the built-in macOS Swift Native single-driver stack, adds 4-client memory isolation (`isolateMemory`), hardens offscreen long-history sidebar patrol, and fixes false folder-authorization and verification-card warnings.
+
+### Added
+- **4-client memory isolation (`isolateMemory`)**: Added session-frozen memory isolation across Claude Code, OpenAI Codex, Antigravity CLI, and Gemini Desktop, with automatic symlink-safe `auto-path` upgrades for blind-review and isolated build directories (supporting Unicode path segments), fork inheritance, hard CLI memory controls, enforced `mac-agent-host` `PathGuard` filesystem boundaries for Gemini Desktop, and fail-closed compatibility checks against older daemon versions.
+
+### Changed
+- **Native single-driver convergence for Gemini Desktop**: Removed all external `cua-driver` runtime modules, Hybrid/Proxy wrappers, compatibility scripts, and UI driver selectors (~11,400 lines removed), extracting clean shared desktop modules (`desktop-async`, `desktop-preflight`, `ax-parsers`, `desktop-recovery`). Existing settings with `desktopDriver: "auto"` or `"cua"` migrate losslessly to `"native"`, and `install-policy` no longer forces the L3 native helper unless `--gemini-host` or resident `builtin` host mode is explicitly enabled.
+- **Hardened offscreen long-history patrol**: Improved background sidebar scrolling and row lookup with `onlyWhenBackground` guards, foreground rechecks before every scroll and scroll-restore step, bounded passive observation and cooldowns, and clear distinction between safe deferrals and real navigation failures (`navigation-row-unavailable` / `selection-unconfirmed`).
+
+### Fixed
+- **False folder-authorization prompts on early prepare failures**: Early Gemini Desktop `prepare` refusals now leave folder authorization status as `unchecked` instead of defaulting to `not-authorized`, preventing spurious authorization cards in the UI while preserving `before-send` delivery evidence.
+- **False warnings on planned/running verification cards**: Verification cards in `planned` or `running` states no longer render a yellow `无法确认验证记录` warning or a premature `查看输出` button, and card headers unify consistently on the latest summary.
+- **Edge-case identity, cancellation, and upgrade guards**: Bound cancellation double-confirm checks to process and window identity with a synchronous PID recheck immediately before `SIGKILL`; handled Unicode line separators (`U+2028`/`U+2029`) and untitled sidebar rows without allowing untitled rows into fallback conversation binding; attached uniform `phase: "before-send", submitted: false` evidence across pre-send refusals; aligned `windowTimedOut` diagnostics; and preserved L3 resident-build requirements across legacy `--gemini-host` upgrades.
+
 ## [1.2.0] - 2026-12-28
 
 A major workflow, reliability, and UX upgrade: unified composer backend/model switching, independent verification with macOS Seatbelt sandboxing, cross-backend handoff packages, Codex history anti-pollution, Gemini Desktop zero-foreground temp image viewing and independent Space isolation, unified Antigravity/Web shell, and one-command onboarding.

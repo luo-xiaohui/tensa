@@ -7,9 +7,10 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { DbClient } from '../src/db/client.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { failureFields, messageState, stoppedBeforeSend } from '../src/backends/gemini-desktop/failure-evidence.mjs';
-import { readRunningGeminiVersion } from '../src/backends/gemini-desktop/cua-preflight.mjs';
+import { readRunningGeminiVersion } from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import { sha256Hex } from '../src/backends/gemini-desktop/native-attach.mjs';
 import { recentOutcomes } from '../src/cli/failure-stats.mjs';
 import { formatDoctorResult } from '../src/cli/format.mjs';
@@ -110,7 +111,7 @@ test('every code the Gemini drivers can give is a known category', () => {
   for (const pattern of [`(?:[fF]ailure|fail|refuse|result|\\.code|menuFailure)\\((?:[^"\\n]{0,60}\\? )?${word}(?: : ${word})?`, `return ${word}`, `code = ${word}`, `"code": ${word}`])
     for (const m of swift.matchAll(new RegExp(pattern, 'g'))) for (const code of m.slice(1)) if (code) found.add(code);
   for (const m of read('native-driver.mjs').matchAll(/code: [^,}\n]*?\|\| '([a-z]+(?:-[a-z]+)+)'/g)) found.add(m[1]);
-  for (const name of ['native-driver', 'native-media', 'native-attach', 'window-state', 'cua-driver', 'cua-scripts', 'cua-images', 'cua-attachment-scripts', 'cua-ax-parsers', 'memory-pasteboard'])
+  for (const name of ['native-driver', 'native-media', 'native-attach', 'window-state', 'ax-parsers', 'memory-pasteboard'])
     for (const m of read(name + '.mjs').matchAll(/code: ?['"]([a-z]+(?:-[a-z]+)+)['"]/g)) found.add(m[1]);
   assert.ok(found.size > 60, 'the scan still finds the codes');
   // Only the stop command gives these, and it never fails a run by itself.
@@ -353,4 +354,32 @@ test('Gemini picture and desktop failures provide plain Chinese instructions', (
     assert.doesNotMatch(hint, /mac-agent-host|\/private\/tmp|AXMainWindow|NSOpenPanel|AXFullScreen|Connected Folders|RPC|UDS|MCP/);
   }
   assert.match(failureHint('gemini-space-window-unreachable'), /切到 Gemini 所在桌面.*点击一次主窗口再重试/);
+});
+
+test('navigation and disabled folders have distinct, actionable guidance', () => {
+  assert.match(failureHint('navigation-row-unavailable'), /手动打开目标对话/);
+  assert.match(failureHint('folder-unavailable'), /菜单项/);
+  assert.doesNotMatch(failureHint('folder-unavailable'), /授权/);
+});
+
+test('cancelling a resumed turn while preflight fails never stops the previous reply', async t => {
+  let cancel, cancellation, stops = 0;
+  const driver = createNativeDriver({
+    withGuiLock: fn => fn(),
+    async ensureIpPreflight() {
+      cancellation = cancel();
+      throw Object.assign(Error('TUN'), { code: 'clash-tun-down' });
+    }
+  }, { runHelper: assert.fail });
+  const out = await turn(t, {
+    driver: {
+      replyToConversation: driver.replyToConversation,
+      getSidebar: async () => [{ convId: 'target', status: 'Ready' }],
+      stopConversation: async () => { stops++; return { ok: false }; }
+    },
+    over: { ...resumed, registerAbortHandler(fn) { cancel = fn; } }
+  });
+  assert.equal((await cancellation).desktopStopProof?.kind, 'not-submitted');
+  assert.equal(stops, 0);
+  assert.equal(out.result.status, 'interrupted');
 });

@@ -9,7 +9,7 @@ import { createCodexBackend, resetCodexRolloutPathCache } from '../src/backends/
 import { appServerEvents } from '../src/backends/codex/app-server-events.mjs';
 import { createClaudeBackend } from '../src/backends/claude/index.mjs';
 import { createAgyStreamParser } from '../src/backends/agy/index.mjs';
-import { MODEL_LABELS, resolveModelUiLabel } from '../src/backends/gemini-desktop/cua-preflight.mjs';
+import { MODEL_LABELS, resolveModelUiLabel } from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import { ModelWindowRegistry } from '../src/shared/context-window.mjs';
 import { MODEL_CATALOG, formatModelLabel, normalizeModelId } from '../src/shared/model-catalog.mjs';
 import { normalizeRateLimits, parseQuotaError, parseQuotaResetAt } from '../src/core/quota-guard.mjs';
@@ -393,10 +393,10 @@ test('P2-02: Codex appServerEvents flush reconciles higher rollout totals after 
 });
 
 // ============================================================================
-// 4. P1-28: Model catalog, context window, CUA preflight, drift warning, Codex getCatalogMeta
+// 4. P1-28: Model catalog, context window, Desktop preflight, drift warning, Codex getCatalogMeta
 // ============================================================================
 
-test('P1-28: AGY context windows, scoped findCatalogEntry, and CUA MODEL_LABELS alignment', t => {
+test('P1-28: AGY context windows, scoped findCatalogEntry, and Desktop MODEL_LABELS alignment', t => {
   const dir = makeTempDir(t);
   const reg = new ModelWindowRegistry(join(dir, 'windows.json'));
 
@@ -414,7 +414,7 @@ test('P1-28: AGY context windows, scoped findCatalogEntry, and CUA MODEL_LABELS 
   assert.equal(normalizeModelId('claude', 'CLI default'), 'CLI default');
   assert.equal(formatModelLabel('agy', 'default'), 'CLI default');
 
-  // CUA MODEL_LABELS aligns with MODEL_CATALOG['gemini-desktop']
+  // Desktop MODEL_LABELS aligns with MODEL_CATALOG['gemini-desktop']
   assert.equal(MODEL_LABELS['gemini-helium'], 'Helium');
   assert.equal(MODEL_LABELS['gemini-4-helium'], 'Helium');
   assert.equal(resolveModelUiLabel('gemini-4-helium'), 'Helium');

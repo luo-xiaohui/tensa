@@ -2,11 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import { GeminiThinkingPoller } from '../src/backends/gemini-desktop/thinking-stream.mjs';
-import { composerValue, isNewChatTitle, resolveComposer } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
 import { resolveDesktopCapabilities } from '../src/backends/gemini-desktop/index.mjs';
-import { createNativeDriver, createHybridDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { relaySession } from '../src/backends/gemini-desktop/relay-session.mjs';
-import { visionConfig } from '../src/backends/gemini-desktop/vision-ui.mjs';
+import { verifyFolderBinding } from '../src/backends/gemini-desktop/vision-ui.mjs';
 import { prepareRun } from '../src/core/orchestrator-start.mjs';
 import { parseQuotaError } from '../src/core/quota-guard.mjs';
 import { getQuotaState } from '../src/ui/native/components/workspace-quota.mjs';
@@ -14,7 +13,7 @@ import { createDefaultSettings } from '../src/shared/profiles.mjs';
 
 test('thinking holds the shared lock through helper completion and yields without queueing', async () => {
   const runtime = new DesktopRuntime();
-  const driver = createHybridDriver(null, createNativeDriver(runtime, { fallbackPolicy: 'never' }));
+  const driver = createNativeDriver(runtime);
   const done = Promise.withResolvers();
   const signal = new AbortController().signal;
   const reads = [];
@@ -38,33 +37,28 @@ test('thinking holds the shared lock through helper completion and yields withou
   assert.deepEqual(reads, [true, false, false]);
 });
 
-test('Chinese titles and composer refusal layers', () => {
-  for (const title of [' 新建对话 ', '新对话', 'New chat']) assert.ok(isNewChatTitle(title));
-  assert.equal(isNewChatTitle('新对话 2'), false);
-  const area = '[7] AXTextArea (分配任务)';
-  assert.equal(resolveComposer(area, 'new').match[1], '7');
-  for (const [md, code] of [['', 'tree-incomplete'], ['AXWindow', 'composer-not-mounted'],
-    [area+'\n'+area, 'composer-ambiguous'], ['[1] AXTextArea (回复)', 'composer-wrong-mode'],
-    ['[2] AXTextArea (未知)', 'composer-draft-or-unknown'], ['[3] AXTextArea = "draft" (Reply)', 'composer-draft-present']]) {
-    assert.equal(resolveComposer(md, 'new').code, code);
-  }
-});
-
-test('native capability detail and original snapshot code survive without CUA', async () => {
-  const caps = resolveDesktopCapabilities({ nativeHealthy: true, hasCua: false });
+test('native capability detail and original snapshot code survive on Native', async () => {
+  const caps = resolveDesktopCapabilities({nativeBinary:{ok:true},accessibility:{ok:true,axTrusted:true,observerCapable:true}});
   assert.equal(caps.coverage, 'full');
   assert.deepEqual(caps.missingCapabilities, []);
-  assert.deepEqual(caps.capabilityDetails, { navigateOffscreen: false, observer: true,
+  assert.deepEqual(caps.capabilityDetails, { navigateOffscreen: true, observer: true,
     longConversationSnapshot: { maxElements: 2400, mayTruncate: true } });
   const runtime = new DesktopRuntime();
   runtime.cachedWindow = { pid: 1, windowId: 2 };
-  const driver = createNativeDriver(runtime, { fallbackPolicy: 'never', sleep: async () => {},
+  const driver = createNativeDriver(runtime, { sleep: async () => {},
     runHelper: async () => ({ ok: true, truncated: true }) });
   await assert.rejects(driver.getSidebar(), { code: 'tree-incomplete' });
 });
 
-test('folder conflict and read-only relay reject workspace overlap and invalid permissions', () => {
-  assert.ok(visionConfig({priorFolder:'/a/images', keepFolder:'/b/images'}).mismatch);
+test('folder conflict and read-only relay reject workspace overlap and invalid permissions', async () => {
+  const args = { convId: 'mine', priorFolder: '/a/images', keepFolder: '/b/images' };
+  assert.equal(verifyFolderBinding({ ...args, folder: args.keepFolder }), false);
+  const calls = [];
+  const driver = createNativeDriver(new DesktopRuntime(), { runHelper: cmd => calls.push(cmd) });
+  const result = await driver.replyToConversation({ ...args, text: 'hello' });
+  assert.equal(result.code, 'folder-mismatch');
+  assert.equal(result.fallbackSafe, false);
+  assert.deepEqual(calls, []);
   for (const permission of [undefined, 'bogus', 'read-only']) {
     const session = relaySession({permission, settings:{relayFolders:[process.cwd()]}, cwd:process.cwd(), notify() {}});
     session.prepare([{}]);
@@ -99,7 +93,7 @@ test('expired probe, explicit backend/model and cooling candidate preserve defau
 });
 
 for (const fault of ['paste-no-effect', 'clipboard-changed', 'unknown', 'cancel']) {
-  test('media cleanup required without CUA or Send on ' + fault, async () => {
+  test('media cleanup required without Send on ' + fault, async () => {
     const controller = new AbortController();
     const runtime = new DesktopRuntime();
     runtime.cachedWindow = { pid: 1, windowId: 2 };
@@ -110,7 +104,7 @@ for (const fault of ['paste-no-effect', 'clipboard-changed', 'unknown', 'cancel'
       return result;
     } };
     const calls = [];
-    const native = createNativeDriver(runtime, { fallbackPolicy: 'never', runHelper: async (cmd, args) => {
+    const native = createNativeDriver(runtime, { runHelper: async (cmd, args) => {
       calls.push(cmd);
       if (cmd === 'prepare') return { ok: true, folderConnected: false, baselineAttachments: 0 };
       if (fault === 'cancel') controller.abort();
@@ -118,7 +112,7 @@ for (const fault of ['paste-no-effect', 'clipboard-changed', 'unknown', 'cancel'
       if (args.baselineAttachments) return { ok: false, pasteState: 'not-pasted', code: fault };
       return { ok: true, pasteState: 'confirmed', attachmentCount: 1 };
     } });
-    const driver = createHybridDriver({ dispatchNewTask: () => assert.fail('unexpected CUA') }, native);
+    const driver = native;
     await assert.rejects(driver.dispatchNewTask({ text:'task', images:[{}, {}], signal:controller.signal }), {
       code:'composer-cleanup-required', pastedCount:fault === 'unknown' ? 0 : 1,
       uiMutated:true, fallbackSafe:false, causeCode:fault === 'cancel' ? 'ABORT_ERR' : fault
@@ -146,16 +140,7 @@ test('detach refuses a basename without a verified path', async () => {
   assert.equal(result.code, 'folder-mismatch');
 });
 
-test('blind-review regressions: JSON-unescaped inline composer value, id= metadata, and disabled fallback reason', () => {
-  const multilineLine = '[7] AXTextArea (Reply) [id=composer value="line1\\nline2"]';
-  assert.equal(resolveComposer(multilineLine, 'reply', null, undefined, 'line1\nline2').code, undefined);
-  assert.equal(resolveComposer(multilineLine, 'reply', null, undefined, 'other').code, 'composer-text-changed');
-  const state = {
-    markdown: '[7] AXTextArea (Reply) [id=composer]',
-    elements: [{ index: 7, role: 'AXTextArea', element_token: 'tok-7' }]
-  };
-  assert.equal(composerValue(state, 7), '');
-
+test('disabled backend fallback preserves the original reason', () => {
   const settings = createDefaultSettings();
   settings.global.defaultBackend = 'codex';
   Object.assign(settings.platforms.codex, { enabled: false, defaultPermission: 'read-only' });

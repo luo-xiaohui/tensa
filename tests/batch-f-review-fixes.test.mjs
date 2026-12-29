@@ -1,3 +1,5 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -7,7 +9,6 @@ import { getDataPaths } from '../src/shared/constants.mjs';
 import { redactObject, sanitizeToolArgs } from '../src/shared/redact.mjs';
 import { isClaudeAuthFailure } from '../src/backends/claude/index.mjs';
 import { codexItemTarget } from '../src/backends/codex/index.mjs';
-import { CuaGeminiDriver } from '../src/backends/gemini-desktop/cua-driver.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { createSessionDraftStore } from '../src/ui/native/components/workspace.mjs';
 
@@ -39,36 +40,20 @@ test('Batch F review P2: codexItemTarget skips leading null/pathless entries in 
   assert.equal(codexItemTarget({ type: 'file_change', changes: [null, { kind: 'update' }, { path: 'src/b.mjs' }] }), 'src/b.mjs');
 });
 
-test('Batch F review P1: cua-driver pinned skipFocus never rebinds from closed window A to window B', async () => {
-  const winA = { pid: 101, windowId: 1001, title: 'Same Title' };
-  const winB = { pid: 101, windowId: 2002, title: 'Same Title' };
-  const executedScripts = [];
-  const driver = new CuaGeminiDriver({
-    readSelectedConversation: async ({ windowId }) => {
-      if (windowId === 1001) return { ok: true, found: true, windowId: 1001, windowIdSupported: true, convId: 'conv-a', title: 'Same Title' };
-      return { ok: true, found: false, windowId, windowIdSupported: true };
-    }
-  });
-  driver.callCua = async (tool, params) => {
-    executedScripts.push(params.script);
-    if (params.script.includes('windowId: 1001')) {
-      return { value: { axTargetError: 'window 1001 closed' } };
-    }
-    if (params.script.includes('focusConversation')) {
-      return { value: { ok: false, code: 'conversation-not-found', error: 'missing in B' } };
-    }
-    return { value: { ok: true, md: 'WRONG_WINDOW_B' } };
-  };
-  driver.cachedWindow = winA;
-  driver.disableAgentCursor = async () => {};
-  driver.findMainWindow = async () => {
-    driver.cachedWindow = winB;
-    return winB;
-  };
-  const res = await driver.inspectConversation({ convId: 'conv-a' });
-  assert.equal(res.ok, false);
-  assert.ok(executedScripts.some(s => s.includes('windowId: 1001') && s.includes('if (true)')));
-  assert.ok(!executedScripts.some(s => s.includes('windowId: 2002') && s.includes('if (true)')));
+test('a stale window cannot provide a submission proof for a different pinned window', async () => {
+  const runtime = new DesktopRuntime();
+  const seen = [];
+  const driver = createNativeDriver(runtime, {runHelper: async (_, target) => {
+    seen.push(target.windowId);
+    return {ok:false, code:'process-identity-mismatch'};
+  }});
+  const expectedAppIdentity = {pid:101,windowId:1001,startUs:42};
+  driver.cachedWindow = expectedAppIdentity;
+  for (const id of [1001,2002]) {
+    driver.cachedWindow = {...expectedAppIdentity,windowId:id};
+    assert.equal((await driver.getSubmissionSnapshot({expectedAppIdentity})).code,'window-identity-mismatch');
+  }
+  assert.deepEqual(seen,[1001]);
 });
 
 test('Batch F review P1: stale queued Gemini ctx.settings cannot overwrite live onSettingsUpdated maxConcurrent', async () => {

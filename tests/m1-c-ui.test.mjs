@@ -17,7 +17,7 @@ const forbidden = /Seatbelt|sandbox-exec|argv|exitCode|stderr|stdout|snapshotHas
 const button = (tree, label) => findAll(tree, n => n.type === 'button' && textOf(n).includes(label))[0];
 const base = { status: 'passed', total: 3, passed: 3, durationMs: 24100, executionMode: 'seatbelt', workspaceScope: 'worktree' };
 
-function card(t, overrides) {
+function card(t, overrides, detailOverrides) {
   const calls = [];
   const harness = createMiniReact();
   const UI = createUiKit({ React: harness.R });
@@ -26,6 +26,7 @@ function card(t, overrides) {
     calls.push([method, params]);
     store.receive(id, { found: true, configured: true,
       commands: ['passed', 'failed', 'skipped'].map((status, index) => ({ status, index, label: '测试' + index, durationMs: 1234 })),
+      ...detailOverrides,
       ...(params.output ? params.offset ? { text: '**end**', nextOffset: null } : { text: '<img>', nextOffset: 5 } : {}) });
   } });
   t.after(() => store.dispose());
@@ -190,4 +191,119 @@ test('P2-07 metadata failure retries independently and pending output cannot upd
   output.resolve({ configured: true, text: 'late' });
   await pending;
   assert.equal(writes, before);
+});
+
+test('S3 planned card suppresses unknown-freshness warning and hides view-output button', async t => {
+  const verification = { status: 'planned', total: 2, passed: 0, durationMs: 0, freshness: 'unknown' };
+  const { render } = card(t, verification, {
+    verification,
+    commands: [
+      { index: 0, label: '测试0', status: 'planned' },
+      { index: 1, label: '测试1', status: 'planned' }
+    ]
+  });
+  const collapsed = render();
+  assert.match(textOf(collapsed), /等待验证/);
+  assert.doesNotMatch(textOf(collapsed), /无法确认验证记录/);
+  button(collapsed, '等待验证').props.onClick();
+  render();
+  await tick();
+  const open = render();
+  assert.doesNotMatch(textOf(open), /无法确认验证记录/);
+  assert.equal(button(open, '查看输出'), undefined);
+});
+
+test('S3 expanding a planned card updates title, counts and duration from the same result', async t => {
+  const { render } = card(t, { status: 'planned', total: 2, passed: 0, durationMs: 0 }, {
+    verification: { status: 'passed', total: 2, passed: 2, durationMs: 1200 },
+    commands: [0, 1].map(index => ({ index, status: 'passed' }))
+  });
+  const head = button(render(), '等待验证');
+  assert.equal(textOf(head), '等待验证 · 0/2 · 0.0 秒');
+  head.props.onClick();
+  render();
+  await tick();
+  assert.equal(textOf(button(render(), '验证通过')), '✓ 验证通过 · 2/2 · 1.2 秒');
+});
+
+test('S3 running card gates view-output button on finished command without false unknown warning', async t => {
+  const runningZero = { status: 'running', total: 2, passed: 0, durationMs: 500, freshness: 'unknown' };
+  const c0 = card(t, runningZero, {
+    verification: runningZero,
+    commands: [
+      { index: 0, label: '测试0', status: 'running' },
+      { index: 1, label: '测试1', status: 'planned' }
+    ]
+  });
+  const collapsed0 = c0.render();
+  assert.match(textOf(collapsed0), /正在验证改动/);
+  assert.doesNotMatch(textOf(collapsed0), /无法确认验证记录/);
+  button(collapsed0, '正在验证改动').props.onClick();
+  c0.render();
+  await tick();
+  const open0 = c0.render();
+  assert.doesNotMatch(textOf(open0), /无法确认验证记录/);
+  assert.equal(button(open0, '查看输出'), undefined);
+
+  const runningOne = { status: 'running', total: 2, passed: 1, durationMs: 1200, freshness: 'unknown' };
+  const c1 = card(t, runningOne, {
+    verification: runningOne,
+    commands: [
+      { index: 0, label: '测试0', status: 'passed', durationMs: 1200 },
+      { index: 1, label: '测试1', status: 'running' }
+    ]
+  });
+  const collapsed1 = c1.render();
+  assert.doesNotMatch(textOf(collapsed1), /无法确认验证记录/);
+  button(collapsed1, '正在验证改动').props.onClick();
+  c1.render();
+  await tick();
+  const open1 = c1.render();
+  assert.doesNotMatch(textOf(open1), /无法确认验证记录/);
+  assert.ok(button(open1, '查看输出'));
+});
+
+test('S3 non-terminal cards still surface honest incomplete/corrupt/unavailable warnings', t => {
+  for (const status of ['planned', 'running']) {
+    for (const extra of [{ incomplete: true }, { evidenceState: 'corrupt' }, { evidenceState: 'unavailable' }]) {
+      const text = textOf(card(t, { status, freshness: 'unknown', ...extra }).render());
+      assert.match(text, /验证记录不完整/);
+      assert.doesNotMatch(text, /无法确认验证记录/);
+    }
+  }
+});
+
+test('S3 verificationNotice handles non-terminal and all terminal statuses under freshness/evidence states', () => {
+  assert.deepEqual(verificationNotice({ status: 'planned', freshness: 'unknown' }), {
+    text: '等待验证', risk: '等待验证，请核对改动后再继续。'
+  });
+  assert.deepEqual(verificationNotice({ status: 'running', freshness: 'unknown' }), {
+    text: '正在验证改动', risk: '正在验证改动，请核对改动后再继续。'
+  });
+  for (const status of ['planned', 'running']) {
+    for (const extra of [{ incomplete: true }, { evidenceState: 'corrupt' }, { evidenceState: 'unavailable' }]) {
+      const notice = verificationNotice({ status, freshness: 'unknown', ...extra });
+      assert.match(notice.text, /验证记录不完整/);
+      assert.doesNotMatch(notice.text, /无法确认验证记录/);
+      assert.ok(notice.risk);
+    }
+  }
+  const terminals = ['passed', 'failed', 'timed_out', 'permission_denied', 'skipped', 'cancelled'];
+  for (const status of terminals) {
+    const unknown = verificationNotice({ status, freshness: 'unknown' });
+    assert.match(unknown.text, /无法确认验证记录/);
+    assert.ok(unknown.risk);
+
+    const stale = verificationNotice({ status, freshness: 'stale' });
+    assert.match(stale.text, /验证后文件已改动/);
+    assert.ok(stale.risk);
+
+    const during = verificationNotice({ status, snapshot: { changedDuringVerify: true } });
+    assert.match(during.text, /验证期间文件发生变化/);
+    assert.ok(during.risk);
+
+    const inc = verificationNotice({ status, incomplete: true });
+    assert.match(inc.text, /验证记录不完整/);
+    assert.ok(inc.risk);
+  }
 });

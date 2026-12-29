@@ -8,7 +8,7 @@ import {
   APPROVAL_AX_RECHECK_MS, AX_RECHECK_MS, approvalClearedByInspect, axRecheckIntervalMs,
   buildTaskBrief, createGeminiDesktopBackend
 } from '../src/backends/gemini-desktop/index.mjs';
-import { parseConversationState } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { GEMINI_APPROVAL_TEXT, resolveApprovalStatus } from '../src/ui/native/shared.mjs';
@@ -339,7 +339,7 @@ test('late approval inspection cannot overwrite newer outbox progress', async t 
 });
 
 test('a question about a failed backup waits for the user', async () => {
-  const { parseBackupQuestion } = await import('../src/backends/gemini-desktop/cua-ax-parsers.mjs');
+  const { parseBackupQuestion } = await import('../src/backends/gemini-desktop/ax-parsers.mjs');
   const card = (off = '') => ['- [133] AXGroup (Backup can’t be completed)', '- [134] AXHeading (Backup can’t be completed)',
     '- [135] AXStaticText (“home” is over the 100,000-file backup limit To back up files, connect a smaller folder.)',
     `- [137] AXButton (停止) [id=tab_stop_停止${off}]`, `- [138] AXButton (继续) [id=tab_stop_继续${off}]`].join('\n');

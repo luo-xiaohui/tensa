@@ -6,14 +6,14 @@ import { writeFileSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixture, cmd } from './m1-harness.mjs';
 
-async function setup(t, execute) {
+async function setup(t, execute, isolateMemory) {
   const f = await fixture(t, execute);
   const git = (...args) => execFileSync('git', args, { cwd: f.cwd, encoding: 'utf8' }).trim();
   git('init','-qb','main');
   writeFileSync(join(f.cwd,'file'), 'base');
   git('add','.');
   git('-c','user.name=test','-c','user.email=test@example.com','commit','-qm','base');
-  const source = await f.run(undefined, { worktree: true, worktreeBase: 'head', permission: 'read-only' });
+  const source = await f.run(undefined, { worktree: true, worktreeBase: 'head', permission: 'read-only', isolateMemory });
   await f.finish(source);
   const page = await f.orch.read({ runId: source.runId, section: 'handoff' });
   assert.equal(page.continuation.canDerive, true, JSON.stringify(page.warnings));
@@ -82,4 +82,13 @@ test('derive cross-backend, origin and fresh settings, replay, conflicts, H05 dr
   } finally { sql.close(); }
   writeFileSync(join(source.worktreePath,'file'),'drift');
   await assert.rejects(orch.run(params),{code:'handoff-snapshot-drifted'});
+});
+
+test('derived worktrees inherit memory isolation and reject a downgrade before replay', async t => {
+  const { orch, params, finish } = await setup(t, undefined, true);
+  const request = { ...params, idempotencyKey: 'derived-isolated' };
+  const result = await orch.run(request);
+  assert.equal((await finish(result)).isolationReason, 'inherited');
+  assert.equal((await orch.run(request)).memoryIsolation, 'hard');
+  await assert.rejects(orch.run({ ...request, isolateMemory: false }), { code: 'memory-isolation-downgrade' });
 });

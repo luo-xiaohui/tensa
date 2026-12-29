@@ -11,7 +11,6 @@ import {
 } from 'node:fs';
 import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
-import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 
 export const GEMINI_APP_PATH = '/Applications/Gemini.app';
@@ -19,7 +18,6 @@ export const GEMINI_INFO_PLIST = join(GEMINI_APP_PATH, 'Contents', 'Info.plist')
 export const DEFAULT_LAUNCHER_APP = GEMINI_APP_PATH;
 export const DEFAULT_AI_TZ_FILE = '';
 export const DEFAULT_TUN_PREFIX = '';
-export const DEFAULT_CUA_BIN = join(homedir(), '.local', 'bin', 'cua-driver');
 export const PREFLIGHT_TTL_MS = 30_000;
 
 const ZONEINFO_DIR = '/usr/share/zoneinfo';

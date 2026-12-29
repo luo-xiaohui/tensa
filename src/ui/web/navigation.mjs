@@ -85,20 +85,11 @@ export function CopyableCommand({text,onCopy,label='复制',copiedLabel='已复�
 }
 
 export function geminiPanelHealth(p){
-  const driver=String(p?.desktopDriver||p?.driver||p?.activeDriver||'').trim().toLowerCase();
-  const forceCua=driver==='cua';
-  const cua=p?.cuaCompat||p?.checks?.cuaCompat;
-  const cuaBad=Boolean(cua&&(cua.ok===false||(cua.state&&cua.state!=='ok')));
-  if(p?.available===true&&(!forceCua||!cuaBad))return {ready:true,text:'就绪'};
-  if(p?.available==null&&(!forceCua||!cuaBad))return null;
-  const cuaReason=(Array.isArray(cua?.errors)&&cua.errors.find(e=>typeof e==='string'&&e.trim())?.trim())
-    ||(cua?.daemon==='offline'?'守护进程未运行':cua?.daemon==='unhealthy'?'守护进程异常'
-      :(cua?.accessibility==='fail'||cua?.axCapability==='fail')?'缺少辅助功能权限'
-      :cua?.windowServer==='fail'?'窗口服务不可用'
-      :cua?.state==='incompatible'?'接口契约不兼容':'');
+  if(p?.available===true)return {ready:true,text:'就绪'};
+  if(p?.available==null)return null;
   const directReason=(typeof p?.error==='string'&&p.error.trim())||(typeof p?.reason==='string'&&p.reason.trim())||'';
-  const hostReason=!p?.available&&p?.checks?.macAgentHost?.ok===false?'MCP 主机未就绪':'';
-  const reason=forceCua?(cuaReason||directReason||hostReason):(directReason||cuaReason||hostReason);
+  const hostReason=p?.checks?.macAgentHost?.ok===false?'MCP 主机未就绪':'';
+  const reason=directReason||hostReason;
   return {ready:false,text:reason?`不可用 · ${reason}`:'不可用'};
 }
 

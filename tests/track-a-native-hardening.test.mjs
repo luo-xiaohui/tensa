@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import {
   createNativeDriver,
-  isFallbackSafe,
+  isZeroMutationFailure,
   selectNativeMainWindow,
   DEFAULT_NATIVE_HELPER,
   verifyNativeHelper
@@ -50,19 +50,19 @@ const MAIN_CANDIDATE = {
   hasSidebar: true
 };
 
-function strictNoCuaFallback() {
-  let cuaCalls = 0;
+function strictRuntime() {
+  let delegateCalls = 0;
   const trip = name => () => {
-    cuaCalls++;
-    throw new Error(`CUA method ${name} must never be called`);
+    delegateCalls++;
+    throw new Error(`delegated method ${name} must never be called`);
   };
   return {
     autoLaunch: true,
     cachedWindow: null,
-    get cuaCalls() { return cuaCalls; },
+    get delegateCalls() { return delegateCalls; },
     async withGuiLock(fn) { return fn(); },
     async ensureIpPreflight() { return { ok: true }; },
-    callCua: trip('callCua'),
+    foreignMethod: trip('foreignMethod'),
     findMainWindow: trip('findMainWindow'),
     listGeminiPids: trip('listGeminiPids'),
     dispatchNewTask: trip('dispatchNewTask'),
@@ -132,8 +132,8 @@ test('selectNativeMainWindow: excludes NON_MAIN_TITLES, tiny, auth, connector; p
   assert.equal(onlyConnector.connectorPageSeen, true);
 });
 
-test('zero-CUA pure text read/write without cachedWindow when fallback CUA methods all throw', async () => {
-  const fb = strictNoCuaFallback();
+test('Native text operations discover windows without delegating GUI actions', async () => {
+  const fb = strictRuntime();
   const h = scriptedHelper({
     discover: { ok: true, candidates: [MAIN_CANDIDATE], windowCount: 1 },
     snapshot: [snap(SIDEBAR), snap(AFTER_NEW), snap(SIDEBAR)],
@@ -151,7 +151,7 @@ test('zero-CUA pure text read/write without cachedWindow when fallback CUA metho
   assert.deepEqual(fb.cachedWindow, { pid: 4242, windowId: 77 });
   assert.equal(h.log.filter(x => x.cmd === 'discover').length, 1);
 
-  // Clear cachedWindow and verify reply, inspect, sidebar, stop all work via discover with 0 CUA calls
+  // Clear cachedWindow and verify reply, inspect, sidebar, stop all work via discover with 0 delegated calls
   fb.cachedWindow = null;
   const replied = await d.replyToConversation({ convId: 'conv1', text: 'follow up' });
   assert.equal(replied.ok, true);
@@ -171,30 +171,30 @@ test('zero-CUA pure text read/write without cachedWindow when fallback CUA metho
   assert.equal(stopped.ok, true);
   assert.equal(stopped.backend, 'native');
 
-  assert.equal(fb.cuaCalls, 0);
+  assert.equal(fb.delegateCalls, 0);
 });
 
-test('isFallbackSafe fail-closed: missing or true uiMutated is never fallback-safe', async () => {
-  assert.equal(isFallbackSafe({ ok: false, phase: 'before-send', code: 'model-mismatch', fallbackSafe: true }), false);
-  assert.equal(isFallbackSafe({ ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: true, fallbackSafe: true }), false);
-  assert.equal(isFallbackSafe({ ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: false, fallbackSafe: true }), true);
+test('isZeroMutationFailure fail-closed: missing or true uiMutated is never fallback-safe', async () => {
+  assert.equal(isZeroMutationFailure({ ok: false, phase: 'before-send', code: 'model-mismatch', fallbackSafe: true }), false);
+  assert.equal(isZeroMutationFailure({ ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: true, fallbackSafe: true }), false);
+  assert.equal(isZeroMutationFailure({ ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: false, fallbackSafe: true }), true);
 
   for (const sendReceipt of [
     { ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: true, fallbackSafe: true },
     { ok: false, phase: 'before-send', code: 'model-mismatch', fallbackSafe: true }
   ]) {
-    const fb = strictNoCuaFallback();
+    const fb = strictRuntime();
     fb.cachedWindow = { pid: 4242, windowId: 77 };
     const h = scriptedHelper({ snapshot: snap(SIDEBAR), send: sendReceipt });
     const d = createNativeDriver(fb, baseOpts(h));
     await assert.rejects(d.dispatchNewTask({ text: 'hello', modelLabel: '3.1 Pro' }), { code: 'model-mismatch' });
-    assert.equal(fb.cuaCalls, 0);
+    assert.equal(fb.delegateCalls, 0);
   }
 });
 
 test('guardComposer rejects draftLength < 0 or non-finite with composer-unverified (no send, no fallback)', async () => {
   for (const badDraft of [-1, Number.NaN, undefined]) {
-    const fb = strictNoCuaFallback();
+    const fb = strictRuntime();
     fb.cachedWindow = { pid: 4242, windowId: 77 };
     const h = scriptedHelper({
       snapshot: snap(SIDEBAR, { draftLength: badDraft }),
@@ -204,10 +204,10 @@ test('guardComposer rejects draftLength < 0 or non-finite with composer-unverifi
     const res = await d.dispatchNewTask({ convId: 'conv1', text: 'x' }).catch(err => err);
     assert.equal(res.code, 'composer-unverified', `dispatchNewTask draftLength=${String(badDraft)}`);
     assert.equal(h.log.filter(x => x.cmd === 'send').length, 0);
-    assert.equal(fb.cuaCalls, 0);
+    assert.equal(fb.delegateCalls, 0);
   }
   // replyToConversation relies on Swift atomic composer-unverified refusal inside send(mode: reply)
-  const fb = strictNoCuaFallback();
+  const fb = strictRuntime();
   fb.cachedWindow = { pid: 4242, windowId: 77 };
   const h = scriptedHelper({
     send: { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'composer-unverified' }
@@ -215,11 +215,11 @@ test('guardComposer rejects draftLength < 0 or non-finite with composer-unverifi
   const d = createNativeDriver(fb, baseOpts(h));
   const res = await d.replyToConversation({ convId: 'conv1', text: 'x' });
   assert.equal(res.code, 'composer-unverified');
-  assert.equal(fb.cuaCalls, 0);
+  assert.equal(fb.delegateCalls, 0);
 });
 
 test('replyToConversation passes expectedTitle, shortTag, taskRoot and B2b switchModel=false/allowFocus=true to Swift send(mode: reply)', async () => {
-  const fb = strictNoCuaFallback();
+  const fb = strictRuntime();
   fb.cachedWindow = { pid: 4242, windowId: 77 };
   const h = scriptedHelper({
     send: { ok: true, submitted: true, sendState: 'confirmed', started: true, uiMutated: true, currentModel: 'Neon' }
@@ -245,11 +245,11 @@ test('replyToConversation passes expectedTitle, shortTag, taskRoot and B2b switc
   assert.equal(sendCall.args.modelLabel, '');
   assert.equal(sendCall.args.switchModel, false);
   assert.equal(sendCall.args.allowFocus, true);
-  assert.equal(fb.cuaCalls, 0);
+  assert.equal(fb.delegateCalls, 0);
 });
 
-test('fallbackPolicy: never blocks images, folders, unselected conv, model mismatch, missing window, and Proxy forwarding with 0 CUA calls', async () => {
-  const fb = strictNoCuaFallback();
+test('Native refuses images, folders, unselected conv, model mismatch, missing window, and Proxy forwarding with 0 delegated calls', async () => {
+  const fb = strictRuntime();
   fb.cachedWindow = { pid: 4242, windowId: 77 };
   const h = scriptedHelper({
     discover: { ok: false, code: 'gemini-not-running', candidates: [], windowCount: 0, phase: 'before-send', uiMutated: false, fallbackSafe: true },
@@ -261,17 +261,17 @@ test('fallbackPolicy: never blocks images, folders, unselected conv, model misma
       ? { ok: false, phase: 'before-send', code: 'conversation-not-selected', uiMutated: false, fallbackSafe: true }
       : { ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: false, fallbackSafe: true, currentModel: 'Neon High' }
   });
-  const d = createNativeDriver(fb, baseOpts(h, { fallbackPolicy: 'never' }));
+  const d = createNativeDriver(fb, baseOpts(h, { }));
 
-  // Proxy allows read-only listGeminiPids while blocking all CUA methods
+  // Proxy allows read-only listGeminiPids while blocking all delegated methods
   assert.equal(typeof d.listGeminiPids, 'function');
   assert.equal('listGeminiPids' in d, true);
-  assert.equal(d.callCua, undefined);
+  assert.equal(d.foreignMethod, undefined);
   assert.equal(d.findMainWindow, undefined);
-  assert.equal('callCua' in d, false);
+  assert.equal('foreignMethod' in d, false);
   assert.deepEqual(d.cachedWindow, { pid: 4242, windowId: 77 });
 
-  // Images & folders now run via native media transaction (0 CUA calls even on failure)
+  // Images & folders now run via native media transaction (0 delegated calls even on failure)
   await assert.rejects(d.dispatchNewTask({ text: 'hi', images: ['/tmp/a.png'] }), err => Boolean(err?.code));
   await assert.rejects(d.dispatchNewTask({ text: 'hi', visionFolder: '/tmp/v' }), err => Boolean(err?.code));
   const imgReply = await d.replyToConversation({ convId: 'conv1', text: 'hi', images: ['/tmp/a.png'] });
@@ -281,17 +281,17 @@ test('fallbackPolicy: never blocks images, folders, unselected conv, model misma
   const keepReply = await d.replyToConversation({ convId: 'conv1', text: 'hi', keepFolder: '/tmp/v' });
   assert.equal(keepReply.ok, false);
 
-  // Unselected conversation -> precise Chinese error, no CUA fallback
+  // Unselected conversation -> precise Chinese error, no delegated fallback
   const unselReply = await d.replyToConversation({ convId: 'conv2', text: 'hi' });
   assert.equal(unselReply.ok, false);
   assert.equal(unselReply.code, 'conversation-not-selected');
-  assert.match(unselReply.error, /未在 Gemini\.app 中选中/);
+  assert.match(unselReply.error, /未能确认目标会话/);
 
   const unselInspect = await d.inspectConversation({ convId: 'conv2' });
   assert.equal(unselInspect.ok, false);
   assert.equal(unselInspect.code, 'conversation-not-selected');
 
-  // Model mismatch -> precise Chinese error, no CUA fallback
+  // Model mismatch -> precise Chinese error, no delegated fallback
   await assert.rejects(
     d.dispatchNewTask({ text: 'hi', modelLabel: '3.1 Pro' }),
     err => err.code === 'model-mismatch' && /模型/.test(err.message) && /Neon High/.test(err.message)
@@ -307,12 +307,12 @@ test('fallbackPolicy: never blocks images, folders, unselected conv, model misma
   await assert.rejects(d.dispatchNewTask({ text: 'hi' }), { code: 'gemini-window-not-found' });
   await assert.rejects(d.replyToConversation({ convId: 'conv1', text: 'hi' }), { code: 'gemini-window-not-found' });
 
-  // Unavailable helper -> native-fallback-disabled
-  const dMissing = createNativeDriver(fb, { helperPath: '/nonexistent/gemini-native-driver', fallbackPolicy: 'never' });
-  await assert.rejects(dMissing.dispatchNewTask({ text: 'hi' }), { code: 'native-fallback-disabled' });
-  await assert.rejects(dMissing.getSidebar(), { code: 'native-fallback-disabled' });
+  // Unavailable helper -> native-unavailable
+  const dMissing = createNativeDriver(fb, { helperPath: '/nonexistent/gemini-native-driver' });
+  await assert.rejects(dMissing.dispatchNewTask({ text: 'hi' }), { code: 'native-unavailable' });
+  await assert.rejects(dMissing.getSidebar(), { code: 'native-unavailable' });
 
-  assert.equal(fb.cuaCalls, 0);
+  assert.equal(fb.delegateCalls, 0);
 });
 
 test('built dist/gemini-native-driver stamp is verified and self-test passes', { skip: !existsSync(DEFAULT_NATIVE_HELPER) && 'helper not built' }, () => {

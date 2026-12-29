@@ -4,7 +4,7 @@ import { readProcessStartTime } from '../../shared/peer-auth.mjs';
 import { measure } from './dispatch-journal.mjs';
 import { PasteboardGuard } from './memory-pasteboard.mjs';
 import { clipboardCoordinator } from '../../mac-agent-host/mac-native.mjs';
-import { sleepAbortable } from './cua-async.mjs';
+import { sleepAbortable } from './desktop-async.mjs';
 import {
   DEFAULT_AI_TZ_FILE,
   DEFAULT_LAUNCHER_APP,
@@ -12,14 +12,14 @@ import {
   PREFLIGHT_TTL_MS,
   checkLauncherPreflightAsync,
   execFileText
-} from './cua-preflight.mjs';
-import * as recovery from './cua-recovery.mjs';
+} from './desktop-preflight.mjs';
+import * as recovery from './desktop-recovery.mjs';
 
 // Cross the shared GUI lock without exposing per-dispatch state on the driver.
 export const dispatchContext = new AsyncLocalStorage();
 
 /**
- * Zero-CUA shared desktop runtime owned by Gemini Desktop backend.
+ * Shared desktop runtime owned by Gemini Desktop backend.
  * Provides GUI serialization lock, IP/Clash/TZ preflight, cached window target,
  * in-memory pasteboard guard, and background launch / PID / deadlock recovery.
  */
@@ -46,6 +46,8 @@ export class DesktopRuntime {
     this.checkPreflight = typeof opts.checkPreflight === 'function' ? opts.checkPreflight : checkLauncherPreflightAsync;
     // pid -> procStartTime (only plugin-launched instances may ever be auto-restarted)
     this.pluginLaunchedPids = new Map();
+    this.leftoverFolders = null;
+    this.requiresFreshConversations = new Map();
     this._guiLocked = false;
     this._guiWaiters = [];
     this.pasteboard = Object.hasOwn(opts, 'pasteboard')

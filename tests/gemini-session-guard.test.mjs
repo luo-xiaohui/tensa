@@ -9,9 +9,9 @@ import { RunRegistry } from '../src/mac-agent-host/run-registry.mjs';
 import { MacAgentHostController } from '../src/backends/gemini-desktop/mac-agent-controller.mjs';
 import { runNativeMediaTransaction } from '../src/backends/gemini-desktop/native-media.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
-import { CuaGeminiDriver, dispatchContext } from '../src/backends/gemini-desktop/cua-driver.mjs';
-import { createGeminiDesktopBackend, GuardedCuaDriver } from '../src/backends/gemini-desktop/index.mjs';
-import { createHybridDriver, createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { dispatchContext } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
+import { isZeroMutationFailure, createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { sha256Hex } from '../src/backends/gemini-desktop/native-attach.mjs';
 import { createDisplayWakeKeeper, createMonotonicBudget, createSessionStateReader } from '../src/backends/gemini-desktop/session-guard.mjs';
 
@@ -92,37 +92,15 @@ function makeManualClock(startWall = 500_000, startMono = 10_000) {
   };
 }
 
-test('a2: locked pre-dispatch refuses before marking sending/unknown and never falls back to CUA', async t => {
+test('a2: locked pre-dispatch refuses before marking sending/unknown', async t => {
   const root = mkdtempSync(join(tmpdir(), 'tensa-a2-lock-pre-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const paths = getDataPaths(root);
-  let hybridNativeCalls = 0;
   let dispatchCalls = 0;
   let sidebarCalls = 0;
-  let cuaCalls = 0;
-
-  const nativeStub = {
-    async dispatchNewTask() {
-      hybridNativeCalls += 1;
-      return { ok: false, code: 'screen-locked', phase: 'before-send', uiMutated: false, fallbackSafe: false };
-    }
-  };
-  const cuaStub = {
-    async dispatchNewTask() {
-      cuaCalls += 1;
-      return { ok: true, submitted: true, convId: 'cua-should-not-run' };
-    }
-  };
-  const hybrid = createHybridDriver(cuaStub, nativeStub, { isCuaAvailable: () => true });
-  const hybridRes = await hybrid.dispatchNewTask({ text: 'hi' });
-  assert.equal(hybridRes.ok, false);
-  assert.equal(hybridRes.code, 'screen-locked');
-  assert.equal(hybridNativeCalls, 1);
   for (const code of ['screen-locked', 'display-asleep', 'session-state-unknown', 'input-busy']) {
-    nativeStub.dispatchNewTask = async () => ({ ok: false, code, phase: 'before-send', uiMutated: false, fallbackSafe: true });
-    assert.equal((await hybrid.dispatchNewTask({ text: 'hi' })).code, code);
+    assert.equal(isZeroMutationFailure({ok:false,code,phase:'before-send',uiMutated:false,fallbackSafe:true}),false);
   }
-  assert.equal(cuaCalls, 0, 'a hard refusal must override even an incorrect fallbackSafe flag');
 
   const backend = createGeminiDesktopBackend({
     paths,
@@ -168,7 +146,7 @@ test('a2: locked pre-dispatch refuses before marking sending/unknown and never f
 });
 
 test('a2 P1-1: lock occurring after GUI lock (during IP preflight) blocks nativeSend before helper send', async () => {
-  let cuaCalls = 0;
+  let delegateCalls = 0;
   let helperCalls = 0;
   let lockedNow = false;
   let probes = 0;
@@ -184,12 +162,12 @@ test('a2 P1-1: lock occurring after GUI lock (during IP preflight) blocks native
       lockedNow = true;
     },
     async dispatchNewTask() {
-      cuaCalls += 1;
+      delegateCalls += 1;
       return { ok: true, submitted: true };
     }
   };
   const native = createNativeDriver(runtime, {
-    fallbackPolicy: 'auto',
+
     checkSessionState: async () => {
       probes += 1;
       return {
@@ -217,7 +195,7 @@ test('a2 P1-1: lock occurring after GUI lock (during IP preflight) blocks native
     }
   }
   assert.equal(helperCalls, 0, 'no helper including snapshot may run after preflight locks');
-  assert.equal(cuaCalls, 0, 'CUA fallback must never run on screen-locked');
+  assert.equal(delegateCalls, 0, 'runtime delegation must never run on screen-locked');
 });
 
 test('a2 P1-1: last session check blocks Send after snapshot, but a lost Send stays unknown', async () => {
@@ -229,7 +207,7 @@ test('a2 P1-1: last session check blocks Send after snapshot, but a lost Send st
       async withGuiLock(fn) { return fn(); },
       async ensureIpPreflight() {}
     }, {
-      fallbackPolicy: 'never',
+
       checkSessionState: async () => ({ ok: true, ready: !asleep, displayAsleep: asleep }),
       async runHelper(cmd) {
         calls.push(cmd);
@@ -976,7 +954,7 @@ for (const stage of ['find', 'refind', 'second-image', 'detach-error', 'detach-g
         return { pid: 1, windowId: finds };
       },
       windowTargetPayload: () => ({}), clearCachedWindowIfLost: () => true,
-      fallbackPolicy: 'never', formatNativeNeverError: r => r.code, isFallbackSafe: () => false,
+      formatNativeError: r => r.code, isZeroMutationFailure: () => false,
       run: async op => {
         calls.push(op);
         if (op === 'prepare' && stage === 'refind' && finds === 1) return { ok: false, uiMutated: false };
@@ -1024,7 +1002,7 @@ for (const kind of ['reply', 'C1', 'N1', 'media']) {
       async ensureIpPreflight() {},
       pasteboard: { async withImageOnPasteboard(img, paste) { return paste({}); } }
     }, {
-      fallbackPolicy: 'never',
+
       async checkSessionState() {
         if (++probes === (media ? 5 : 3)) done = true;
         return { ok: true, ready: true };
@@ -1048,8 +1026,8 @@ for (const kind of ['reply', 'C1', 'N1', 'media']) {
 
 for (const desktopDriver of ['auto', 'cua']) {
   for (const reason of ['missing', 'source-mismatch']) {
-    test('CUA session fallback ' + desktopDriver + ' ' + reason, async t => {
-      const root = mkdtempSync(join(tmpdir(), 'tensa-cua-session-'));
+    test('session guards survive helper refusal ' + desktopDriver + ' ' + reason, async t => {
+      const root = mkdtempSync(join(tmpdir(), 'tensa-native-session-'));
       t.after(() => rmSync(root, { recursive: true, force: true }));
       let state, sends = 0, calls = 0;
       const reader = createSessionStateReader({
@@ -1066,8 +1044,7 @@ for (const desktopDriver of ['auto', 'cua']) {
       const backend = createGeminiDesktopBackend({
         paths: getDataPaths(root), sessionStateReader: reader, thinkingReader: null, notify() {},
         probeServices: {
-          desktopVersion: async () => '1', cuaInstalled: () => true,
-          verifyHelper: () => ({ ok: false, reason }), probeCuaDaemon: async () => ({ windows: [] }),
+          desktopVersion: async () => '1', verifyHelper: () => ({ ok: false, reason }),
           guardOptions: { launcherAppPath: root, aiTzFile: join(root, 'tz'), exec: async () => '' }
         },
         adminClient: {
@@ -1090,8 +1067,9 @@ for (const desktopDriver of ['auto', 'cua']) {
       ]) {
         state = sample;
         const probe = await backend.probe(settings, { forceRefresh: true });
-        assert.equal(probe.activeDriver, 'cua');
-        assert.equal(probe.available, Boolean(sample), JSON.stringify(probe));
+        assert.equal(probe.activeDriver, 'native');
+        assert.equal(probe.available, false);
+        assert.equal(probe.checks.nativeBinary.reason, reason);
         const { ctx } = makeContext(root, { settings, runId: 'run-' + calls, sessionId: 's-' + calls });
         assert.equal((await backend.execute(ctx)).errorCode, expected);
       }
@@ -1100,70 +1078,13 @@ for (const desktopDriver of ['auto', 'cua']) {
   }
 }
 
-for (const kind of ['reply', 'C1', 'N1', 'media', 'tampered']) {
-  test('CUA final guard prevents run_script: ' + kind, async t => {
-    const queue = new AbortController();
-    const { signal } = new AbortController();
-    const deliveryReady = new Error('delivery already received');
-    const win = { pid: 123, windowId: 234 };
-    const text = '[GD:abc-1:' + kind + '] continue';
-    let prepared = kind === 'reply' || kind === 'tampered', done = false, submissions = 0;
-    const driver = new GuardedCuaDriver({
-      async checkSessionState() {
-        if (prepared) {
-          await Promise.resolve();
-          done = true;
-          queue.abort();
-        }
-        return { ok: true, ready: true };
-      }
-    });
-    const lock = t.mock.method(driver.runtime, 'withGuiLock');
-    driver.cachedWindow = win;
-    driver.ensureIpPreflight = async () => {};
-    driver.disableAgentCursor = async () => {};
-    driver._confirmSelectedConversation = async () => ({ confirmed: false });
-    driver._pasteImagesUnlocked = async () => { prepared = true; return 1; };
-    // Keep the real guard and window verification. Only fake the CUA transport.
-    t.mock.method(CuaGeminiDriver.prototype, 'callCua', async (tool, args, opts) => {
-      if (tool === 'list_windows') {
-        return { windows: [{ pid: win.pid, window_id: win.windowId, bounds: { width: 900, height: 700 } }] };
-      }
-      assert.equal(tool, 'run_script');
-      if (args.script.includes(text)) {
-        submissions++;
-        assert.equal(opts.signal, null);
-        return { value: { ok: true, submitted: true } };
-      }
-      if (kind !== 'media') prepared = true;
-      return { value: { ok: true, title: 'task', prepared: true } };
-    });
-    const result = await dispatchContext.run({ verifyBeforeSend() {
-      assert.equal(kind, 'tampered');
-      assert.equal(done, true);
-      throw deliveryReady;
-    } }, () => driver.replyToConversation({
-      convId: 'own', text, signal, queueSignal: queue.signal,
-      ...(kind !== 'reply' && { taskRoot: '/tasks/abc', shortTag: 'abc' }),
-      ...(kind === 'media' && { images: [{}] }),
-      checkBeforeFollowup() { if (done && kind !== 'tampered') throw deliveryReady; }
-    })).catch(err => err);
-    assert.equal(done, true, result?.message);
-    assert.equal(submissions, 0);
-    assert.equal(lock.mock.calls[0].arguments[1], queue.signal);
-    assert.equal(result, deliveryReady);
-    assert.equal(result.beforeScript, true);
-    assert.notEqual(result.submissionUnconfirmed, true);
-  });
-}
-
-test('CUA fallback checks session availability across probe-error and axTrusted:false', async t => {
+test('Native probe refuses writes across probe-error and axTrusted:false', async t => {
   for (const scenario of [
     { name: 'probe-error', runProbe: async () => { throw Error('probe failed'); }, snap: { ok: false, ready: false }, expectAvailable: false },
     { name: 'ax-untrusted-unknown', runProbe: async () => ({ ok: true, axTrusted: false }), snap: { ok: false, ready: false }, expectAvailable: false },
     { name: 'ax-untrusted-locked', runProbe: async () => ({ ok: true, axTrusted: false }), snap: { ok: true, locked: true, displayAsleep: false, onConsole: true, ready: false }, expectAvailable: true }
   ]) {
-    const root = mkdtempSync(join(tmpdir(), `tensa-cua-probe-${scenario.name}-`));
+    const root = mkdtempSync(join(tmpdir(), `tensa-native-probe-${scenario.name}-`));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     let sessionReads = 0;
     const backend = createGeminiDesktopBackend({
@@ -1171,17 +1092,15 @@ test('CUA fallback checks session availability across probe-error and axTrusted:
       sessionStateReader: { async read() { sessionReads += 1; return scenario.snap; } },
       adminClient: { async health() { return { ok: true }; } },
       probeServices: {
-        desktopVersion: async () => '1', cuaInstalled: () => true,
+        desktopVersion: async () => '1',
         verifyHelper: () => ({ ok: true }), runProbe: scenario.runProbe,
-        probeCuaDaemon: async () => ({ windows: [] }),
         guardOptions: { launcherAppPath: root, aiTzFile: join(root, 'tz'), exec: async () => '' }
       }
     });
     const result = await backend.probe({ desktopDriver: 'auto' });
-    assert.equal(result.activeDriver, 'cua', scenario.name);
-    assert.equal(sessionReads, 1, scenario.name);
-    assert.equal(result.available, scenario.expectAvailable, scenario.name);
-    assert.equal(result.checks.sessionState.ok, scenario.snap.ok, scenario.name);
-    if (!scenario.expectAvailable) assert.match(result.error, /session-state-unknown/, scenario.name);
+    assert.equal(result.activeDriver, 'native');
+    assert.equal(sessionReads, 0);
+    assert.equal(result.available, false);
+    assert.match(result.error, /Native AX/);
   }
 });

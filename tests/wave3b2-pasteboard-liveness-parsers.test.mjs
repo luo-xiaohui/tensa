@@ -21,22 +21,17 @@ import {
   normalizeTz,
   readTimezoneFileAsync,
   readTimezoneFileSync
-} from '../src/backends/gemini-desktop/cua-preflight.mjs';
+} from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import {
   assertConfiguredRecoveryLauncher,
   recoverDeadlockedGemini,
-  recoverMissingWindow
-} from '../src/backends/gemini-desktop/cua-recovery.mjs';
-import { buildStopScript } from '../src/backends/gemini-desktop/cua-scripts.mjs';
+} from '../src/backends/gemini-desktop/desktop-recovery.mjs';
 import {
-  detectAttachmentError,
   parseConversationState,
   pickNewConversation
-} from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
+} from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { QuotaGuard, parseQuotaError, parseQuotaResetAt } from '../src/core/quota-guard.mjs';
 import { kernelProcessInfo } from '../src/shared/peer-auth.mjs';
-
-const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 
 // Valid 1x1 red PNG
 const VALID_1X1_PNG = Buffer.from(
@@ -331,10 +326,10 @@ test('P0-4 createConversationIdentity: deterministic sessionTag, collision-free 
 });
 
 // ============================================================================
-// 3. cua-preflight.mjs boundaries (TUN, .app, zoneinfo, FIFO ai-tz)
+// 3. desktop-preflight.mjs boundaries (TUN, .app, zoneinfo, FIFO ai-tz)
 // ============================================================================
 
-test('cua-preflight: TUN flags require UP+RUNNING (angle or hex 0x41) and fail-closed on unparseable flags', () => {
+test('desktop-preflight: TUN flags require UP+RUNNING (angle or hex 0x41) and fail-closed on unparseable flags', () => {
   assert.equal(isTunHeaderUpAndRunning('utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500'), true);
   assert.equal(isTunHeaderUpAndRunning('utun4: flags=8011<UP,POINTOPOINT,MULTICAST> mtu 1500'), false);
   assert.equal(isTunHeaderUpAndRunning('utun4: flags=8050<POINTOPOINT,RUNNING,MULTICAST> mtu 1500'), false);
@@ -351,7 +346,7 @@ test('cua-preflight: TUN flags require UP+RUNNING (angle or hex 0x41) and fail-c
   );
 });
 
-test('cua-preflight: .app bundle validation (probe warning vs strictLaunch) and zoneinfo / FIFO ai-tz', async t => {
+test('desktop-preflight: .app bundle validation (probe warning vs strictLaunch) and zoneinfo / FIFO ai-tz', async t => {
   const dir = makeTempDir(t);
   const emptyApp = join(dir, 'Empty.app');
   mkdirSync(emptyApp);
@@ -411,25 +406,13 @@ test('cua-preflight: .app bundle validation (probe warning vs strictLaunch) and 
 });
 
 // ============================================================================
-// 4. cua-recovery.mjs & cua-scripts.mjs (axStop)
+// 4. desktop-recovery.mjs
 // ============================================================================
 
-test('cua-recovery: refuses bare /Applications/Gemini.app and enforces 60s deadlock recovery cooldown', async () => {
+test('desktop-recovery: refuses bare /Applications/Gemini.app and enforces 60s deadlock recovery cooldown', async () => {
   assert.throws(() => assertConfiguredRecoveryLauncher('/Applications/Gemini.app'), { code: 'gemini-launcher-required' });
   assert.throws(() => assertConfiguredRecoveryLauncher(''), { code: 'gemini-launcher-required' });
   assert.equal(assertConfiguredRecoveryLauncher('/Applications/Gemini Launcher.app/'), '/Applications/Gemini Launcher.app');
-
-  // recoverMissingWindow refuses bare /Applications/Gemini.app
-  const bareDriver = {
-    launcherAppPath: '/Applications/Gemini.app',
-    _findGeminiAppPidsAsync: async () => [],
-    ensureIpPreflight: async () => ({ ok: true, launcherAppPath: '/Applications/Gemini.app', tz: 'UTC' }),
-    _launchAndTrackPluginPid: async () => { assert.fail('must never launch bare Gemini.app'); }
-  };
-  await assert.rejects(
-    recoverMissingWindow(bareDriver, { searchWindow: async () => ({ win: null, windowCount: 0 }), launchIfMissing: true, autoLaunch: true }),
-    { code: 'gemini-launcher-required' }
-  );
 
   // Deadlock recovery 60s cooldown + single-process check
   const realKill = process.kill;
@@ -467,60 +450,11 @@ test('cua-recovery: refuses bare /Applications/Gemini.app and enforces 60s deadl
   }
 });
 
-test('cua-scripts buildStopScript: disambiguates duplicate titles via convId+shortTag+taskRoot and verifies identity before clicking Stop', async () => {
-  const runStop = async ({ headingMatches, afterClickStopped = true }) => {
-    let clickedStop = false;
-    const clicks = [];
-    const runningTree = 'AXWindow "Gemini — Same Title"\n[9] AXButton (Stop) [id=stop_button]\n[2] AXTextArea (What\'s next?)';
-    const idleTree = 'AXWindow "Gemini — Same Title"\n[2] AXTextArea (What\'s next?)';
-    const dupSidebar = '- [10] AXButton (Same Title) [id=sidebar.conversation.c1]\n- [11] AXButton (Same Title) [id=sidebar.conversation.c2]';
-    const app = {
-      async getState(opts) {
-        if (opts.query === 'AXButton') return { tree_markdown: dupSidebar };
-        if (opts.query === 'sess1-run1') {
-          return {
-            tree_markdown: headingMatches
-              ? '[30] AXHeading ([GD:sess1-run1] read /tmp/t/turn-1-abcdef/TASK.md)'
-              : '[30] AXHeading ([GD:other-tag] read /tmp/other/turn-1-abcdef/TASK.md)'
-          };
-        }
-        return { tree_markdown: (clickedStop && afterClickStopped) ? idleTree : runningTree };
-      },
-      async click(idx) {
-        clicks.push(idx);
-        if (idx === 9) clickedStop = true;
-      }
-    };
-    const script = buildStopScript({
-      convId: 'c1',
-      taskRoot: '/tmp/t',
-      shortTag: 'sess1-run1',
-      skipFocus: true,
-      expectedTitle: 'Same Title'
-    });
-    const res = await new AsyncFunction('app', 'cua', script)(app, { sleep: async () => {} });
-    return { res, clicks };
-  };
-
-  // Mismatched task heading -> refuses BEFORE clicking Stop!
-  const drifted = await runStop({ headingMatches: false });
-  assert.equal(drifted.res.ok, false);
-  assert.equal(drifted.res.code, 'selection-drifted');
-  assert.deepEqual(drifted.clicks, [], 'must NOT click Stop when secondary identity verification fails');
-
-  // Matching task heading -> clicks Stop and confirms idle even with duplicate sidebar titles
-  const ok = await runStop({ headingMatches: true });
-  assert.equal(ok.res.ok, true);
-  assert.equal(ok.res.stopped, true);
-  assert.equal(ok.res.clickedStop, true);
-  assert.deepEqual(ok.clicks, [9]);
-});
-
 // ============================================================================
-// 5. cua-ax-parsers.mjs & quota-guard.mjs (Chinese errors, reset times, exact protection)
+// 5. ax-parsers.mjs & quota-guard.mjs (Chinese errors, reset times, exact protection)
 // ============================================================================
 
-test('cua-ax-parsers: weak quota guard, Chinese UI errors, attachment errors, and duplicate sidebar evidence', () => {
+test('ax-parsers: weak quota guard, Chinese UI errors, and duplicate sidebar evidence', () => {
   // Model prose mentioning "用量上限" without retry/alert/reset time must NOT trigger quotaExceeded
   const proseTree = 'AXStaticText (关于 API 的用量上限，我们建议在客户端实现指数退避和本地缓存。)';
   const proseState = parseConversationState(proseTree);
@@ -544,11 +478,6 @@ test('cua-ax-parsers: weak quota guard, Chinese UI errors, attachment errors, an
   assert.equal(parseConversationState('AXStaticText (执行失败)').failed, true);
   assert.equal(parseConversationState('AXStaticText (执行失败: /tmp/app/run.sh exit code 1)').failed, false);
   assert.equal(parseConversationState('AXStaticText (npm test 执行失败，退出码 2)').failed, false);
-
-  // Attachment errors in Chinese
-  for (const msg of ['粘贴失败', '附加失败', '无法附加', '无法粘贴']) {
-    assert.equal(detectAttachmentError(`AXStaticText (${msg})`), msg);
-  }
 
   // pickNewConversation preserves duplicate sidebar row evidence
   const dupRows = [

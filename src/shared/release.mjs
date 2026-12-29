@@ -1,8 +1,35 @@
-export const PLUGIN_VERSION = '1.2.0';
+export const PLUGIN_VERSION = '1.3.0';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.3.0",
+    "date": "2026-12-29",
+    "summary": "彻底移除外部 cua-driver 依赖并收敛为内置 Swift 原生单驱动架构，新增四端记忆隔离与盲审路径自动升级，同时加固 Gemini 桌面端离屏长历史巡检并修复授权误弹与验证卡片误报。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "新增四端记忆隔离策略（isolateMemory）：支持显式开启与盲审/独立构建目录自动升级（auto-path），按会话冻结并由分叉继承；CLI 后端执行硬隔离，Gemini 桌面端结合内置宿主 PathGuard 实施文件系统硬边界与云端软隔离。"
+      },
+      {
+        "type": "improve",
+        "text": "彻底移除外部 cua-driver 运行时与 Hybrid 代理层（净减约 1.14 万行代码），Gemini 桌面端收敛为内置 macOS Swift 原生单驱动，旧配置中的 auto / cua 自动无损迁移至 native，同时将原生辅助驱动安装要求与默认配置解耦。"
+      },
+      {
+        "type": "improve",
+        "text": "加固 Gemini 桌面端离屏长历史侧栏巡检：仅在后台安全执行有界滚动并在每步前重检前台状态、结束后恢复滚动位置，准确区分安全延迟与真实的会话切换失败（navigation-row-unavailable / selection-unconfirmed）。"
+      },
+      {
+        "type": "fix",
+        "text": "修复 Gemini 桌面端早期准备阶段失败时误报「未授权」并弹出文件夹授权卡片的问题，以及验证卡片处于「等待验证 / 运行中」时误报黄色「无法确认验证记录」警告并提前显示查看输出按钮的问题。"
+      },
+      {
+        "type": "fix",
+        "text": "补齐多处边界可靠性：取消任务双确认绑定进程与窗口身份并在强杀前同步重检 PID；支持含 Unicode 行分隔符的会话标题解析且禁止无标题会话参与兜底绑定；统一发送前拒绝的 before-send 证据并对齐历史常驻升级判定。"
+      }
+    ]
+  },
   {
     "version": "1.2.0",
     "date": "2026-12-28",

@@ -1,6 +1,8 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { parseConversationState, STOP_CONTROL } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CuaGeminiDriver, parseConversationState } from '../src/backends/gemini-desktop/cua-driver.mjs';
 
 const OLD_CARD = [
   '- [10] AXStaticText (Allow Gemini to run old_cmd on your machine?)',
@@ -51,19 +53,18 @@ test('real ids, Chinese labels; persistent-only is recognised but never a target
   assert.deepEqual([only.popupCount, only.action, only.allowButton], [1, 'ls', null]);
 });
 
-test('inspectConversation still reads deep tree when top only has history/containers', async () => {
-  const driver = new CuaGeminiDriver({});
-  let script = '';
-  driver._runOnConversation = async ({ buildScript }) => {
-    script = buildScript({ skipFocus: true, expectedTitle: '' });
-    return { ok: true, md: '' };
-  };
-  await driver.inspectConversation({ convId: 'c1' });
-  const line = script.split('\n').find(l => l.startsWith('const liveApproval'));
-  assert.ok(line && /if \(!liveApproval\(top\)\)/.test(script) && !/approval\.test\(top\)/.test(script));
-  const liveApproval = new Function(`${line}; return liveApproval;`)();
-  assert.equal(liveApproval(OLD_CARD.join('\n') + '\n- [20] AXButton (Always allow) [id=sidebar.conversation.x]'), false);
-  assert.equal(liveApproval('- [3] AXButton (Allow once)'), true);
+test('inspect preserves deep approvals and ignores history and sidebar labels', async () => {
+  const runtime = new DesktopRuntime();
+  runtime.cachedWindow = {pid:1,windowId:2};
+  const driver = createNativeDriver(runtime, {runHelper:async (cmd, args) => {
+    assert.equal(cmd,'inspect');
+    assert.equal(args.maxElements, 2400);
+    return {ok:true,complete:true,md:[...OLD_CARD, '- [20] AXButton (Always allow) [id=sidebar.conversation.x]',
+      '- [21] AXButton (Allow once)'].join('\n')};
+  }});
+  const {parsed} = await driver.inspectConversation({convId:'c1'});
+  assert.equal(parsed.allowButton,21);
+  assert.equal(parsed.popupCount,1);
 });
 
 test('comma-delimited controls and historic disabled buttons', () => {
@@ -74,4 +75,45 @@ test('comma-delimited controls and historic disabled buttons', () => {
   assert.equal(old.popupCount, 0);
   assert.equal(old.running, false);
   assert.equal(old.failed, false);
+});
+
+test('H8a-2 P1-2/P1-3/P1-4: prose & sidebar text never falsely trigger failure, stop or retry controls', async () => {
+  // Valid Chinese controls still work
+  assert.equal(parseConversationState('- [4] AXButton (停止回答)').running, true);
+  assert.equal(parseConversationState('- [5] AXButton (停止生成)').running, true);
+  const retryCn = parseConversationState('- [9] AXButton (再试一次)');
+  assert.equal(retryCn.tryAgainButton, 9);
+  assert.equal(retryCn.failed, true);
+
+  // Prose & sidebar traps must NOT falsely trigger
+  const adversarialTree = [
+    '- [1] AXStaticText (如果运行时发生错误，请记录日志并重试)',
+    '- [2] AXStaticText (步骤：选择账号后点击 AXButton (停止回答) 或 AXButton (新对话))',
+    '- [3] AXStaticText (出错了不要慌，检查日志即可)',
+    '- [21] AXButton (重试策略设计) [id=sidebar.conversation.c1]',
+    '- [22] AXButton (停止回答) [id=sidebar.conversation.c2]',
+    '- [23] AXButton (重试) [id=sidebar.conversation.c3]',
+    '- [24] AXRow (停止生成)'
+  ].join('\n');
+
+  assert.equal(STOP_CONTROL.test(adversarialTree), false);
+  const parsed = parseConversationState(adversarialTree);
+  assert.equal(parsed.running, false);
+  assert.equal(parsed.tryAgainButton, null);
+  assert.equal(parsed.failed, false);
+
+});
+
+test('Gemini connector permission prompt is identified without offering persistent approval as an action',()=>{
+  const request='- [1] AXStaticText (要允许 Gemini 使用“fs write”吗？)';
+  const card=parseConversationState([request,'- [2] AXButton (允许一次)','- [3] AXButton (始终允许)'].join('\n'));
+  assert.equal(card.action,'fs write');
+  assert.equal(card.allowButton,2);
+  assert.equal(card.popupCount,1);
+  const previous=parseConversationState([request,'- [2] AXButton (允许一次) [disabled]','- [3] AXButton (始终允许) [disabled, selected]'].join('\n'));
+  assert.equal(previous.popupCount,0);
+  assert.equal(previous.action,null);
+  const permanent=parseConversationState('- [1] AXStaticText (Allow Gemini to use “fs write”?)\n- [3] AXButton (Always allow)');
+  assert.equal(permanent.allowButton,null);
+  assert.equal(permanent.action,'fs write');
 });

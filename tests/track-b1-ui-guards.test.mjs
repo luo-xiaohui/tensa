@@ -12,28 +12,6 @@ import { createMiniReact, createStore, findAll, findByTestId, textOf } from './g
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-function makeCuaCompat(overrides = {}) {
-  return {
-    schemaVersion: 1,
-    ok: true,
-    state: 'ok',
-    version: '0.77.0',
-    daemonVersion: '0.77.0',
-    versionMismatch: false,
-    daemon: 'running',
-    accessibility: 'pass',
-    axCapability: 'pass',
-    windowServer: 'pass',
-    smoke: 'pass',
-    deprecatedTools: [],
-    capabilities: { read: true, textNew: true, textReply: true, images: true, launch: true, cursor: true },
-    errors: [],
-    warnings: [],
-    checkedAt: 1700000000000,
-    ...overrides
-  };
-}
-
 test('appBaseName extracts trailing app segment without node:path', () => {
   assert.equal(appBaseName(''), 'Gemini.app');
   assert.equal(appBaseName('   '), 'Gemini.app');
@@ -42,7 +20,7 @@ test('appBaseName extracts trailing app segment without node:path', () => {
   assert.equal(appBaseName('~/Applications/Custom Launcher.app'), 'Custom Launcher.app');
 });
 
-test('geminiChecks: open-source default hides skipped clashTun/aiTz (4/4) and labels launcher Gemini.app', () => {
+test('geminiChecks: open-source default hides skipped clashTun/aiTz (3/3) and labels launcher Gemini.app', () => {
   const res = geminiChecks({
     checks: {
       clashTun: { ok: true, skipped: true },
@@ -50,11 +28,10 @@ test('geminiChecks: open-source default hides skipped clashTun/aiTz (4/4) and la
       launcher: { ok: true, launcherAppPath: '/Applications/Gemini.app', custom: false },
       nativeBinary: { ok: true },
       accessibility: { ok: true, axTrusted: true },
-      cuaCompat: makeCuaCompat()
     }
   });
-  assert.equal(res.items.length, 4);
-  assert.equal(res.passed, 4);
+  assert.equal(res.items.length, 3);
+  assert.equal(res.passed, 3);
   assert.equal(res.open, false);
   assert.deepEqual(
     res.items.map(it => [it.key, it.label, it.ok]),
@@ -62,11 +39,10 @@ test('geminiChecks: open-source default hides skipped clashTun/aiTz (4/4) and la
       ['launcher', 'Gemini.app', true],
       ['nativeBinary', '原生桌面辅助组件', true],
       ['accessibility', '辅助功能权限', true],
-      ['cuaDriver', 'CUA 驱动', true]
     ]
   );
 
-  // Failure in default 4-item mode opens diagnostics with 3/4
+  // Failure in default 3-item mode opens diagnostics with 2/3
   const failed = geminiChecks({
     checks: {
       clashTun: { ok: true, skipped: true },
@@ -74,17 +50,16 @@ test('geminiChecks: open-source default hides skipped clashTun/aiTz (4/4) and la
       launcher: { ok: false, error: 'Gemini.app 未安装' },
       nativeBinary: { ok: true },
       accessibility: { ok: true, axTrusted: true },
-      cuaCompat: makeCuaCompat()
     }
   });
-  assert.equal(failed.items.length, 4);
-  assert.equal(failed.passed, 3);
+  assert.equal(failed.items.length, 3);
+  assert.equal(failed.passed, 2);
   assert.equal(failed.open, true);
   assert.equal(failed.items[0].label, 'Gemini.app');
   assert.equal(failed.items[0].detail, 'Gemini.app 未安装');
 });
 
-test('geminiChecks: strict guards show all 6 items with custom launcher, TUN prefix, and timezoneFile labels', () => {
+test('geminiChecks: strict guards show all 5 items with custom launcher, TUN prefix, and timezoneFile labels', () => {
   const res = geminiChecks({
     checks: {
       clashTun: { ok: true, prefix: '198.18.' },
@@ -92,11 +67,10 @@ test('geminiChecks: strict guards show all 6 items with custom launcher, TUN pre
       launcher: { ok: true, launcherAppPath: '~/Applications/MyLauncher.app', custom: true },
       nativeBinary: { ok: true },
       accessibility: { ok: true, axTrusted: true },
-      cuaCompat: makeCuaCompat()
     }
   });
-  assert.equal(res.items.length, 6);
-  assert.equal(res.passed, 6);
+  assert.equal(res.items.length, 5);
+  assert.equal(res.passed, 5);
   assert.equal(res.open, false);
   assert.deepEqual(
     res.items.map(it => [it.key, it.label, it.ok]),
@@ -106,7 +80,6 @@ test('geminiChecks: strict guards show all 6 items with custom launcher, TUN pre
       ['launcher', 'MyLauncher.app', true],
       ['nativeBinary', '原生桌面辅助组件', true],
       ['accessibility', '辅助功能权限', true],
-      ['cuaDriver', 'CUA 驱动', true]
     ]
   );
   assert.equal(res.items[1].detail, 'America/Los_Angeles');
@@ -173,7 +146,6 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
       launcher: { ok: true },
       nativeBinary: { ok: true },
       accessibility: { ok: true, axTrusted: true },
-      cuaCompat: makeCuaCompat()
     }
   };
 
@@ -184,11 +156,11 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
   let tree = render();
   flushEffects();
 
-  // Default health subtitle & 4/4 dynamic checks denominator
+  // Default health subtitle & 3/3 dynamic checks denominator
   const healthCard = findByTestId(tree, 'agysub-health-gemini-desktop');
   assert.match(textOf(healthCard), /后台操作 Gemini 桌面应用/);
   const checksNode = findByTestId(tree, 'agysub-gemini-checks');
-  assert.match(textOf(checksNode), /Gemini 深度自检 · 4\/4 通过/);
+  assert.match(textOf(checksNode), /Gemini 深度自检 · 3\/3 通过/);
 
   // Default auto-launch label and generic description
   settingsPage.open('backends');

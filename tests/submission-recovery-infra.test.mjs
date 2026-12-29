@@ -6,7 +6,7 @@ import test from 'node:test';
 import { RunRegistry } from '../src/mac-agent-host/run-registry.mjs';
 import { bindDelivery } from '../src/mac-agent-host/receipt.mjs';
 import { DbClient } from '../src/db/client.mjs';
-import { verifyPaneSubmission } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
+import { verifyPaneSubmission } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { explainFailure } from '../src/shared/failure-guide.mjs';
 
@@ -168,7 +168,7 @@ function driver(runHelper, locks = []) {
     cachedWindow: { pid: 12, expectedStartUs: 345, windowId: 6 },
     withGuiLock(fn, signal) { locks.push(signal); return fn(); },
     async ensureIpPreflight() {}
-  }, { runHelper, fallbackPolicy: 'never' });
+  }, { runHelper });
 }
 
 test('snapshot uses one read under the queue lock and refuses another process, start time or window', async () => {

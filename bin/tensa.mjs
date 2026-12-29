@@ -449,7 +449,7 @@ export async function runCli(argv = [], deps = {}) {
             dbPath: dataPaths.stateDb,
             expectedSha256: opts.sha256,
             dryRun: Boolean(opts['dry-run']),
-            geminiHost: Boolean(opts['gemini-host']),
+            geminiHost: !opts['no-gemini-host'] && (Boolean(opts['gemini-host']) || staysResident({ home, settingsPath: dataPaths.settingsJson })),
             home,
             ...(pluginLinkPath ? { pluginLinkPath } : {}),
             dataDir: dataPaths.root,

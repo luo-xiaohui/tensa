@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CuaGeminiDriver } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import { createProgressForwarder } from '../src/mcp/server.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { evaluateTurnPermissionOption, minPermission } from '../src/ui/native/shared.mjs';
@@ -10,7 +10,7 @@ import { diffHeaderPath } from '../src/ui/native/components/worktree-inspector.m
 test('Batch G review P1: ensureIpPreflight(force: true) never gets overwritten by slower stale non-forced check', async () => {
   let resolveA;
   let calls = 0;
-  const driver = new CuaGeminiDriver({});
+  const driver = new DesktopRuntime({});
   driver.checkPreflight = async () => {
     const id = ++calls;
     if (id === 1) {

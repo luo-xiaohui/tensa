@@ -105,24 +105,17 @@ export function probeHostsysAbi(addonPath, { exec = execFileSync, nodePath = pro
 export function resolveBuildRequirements({
   geminiHost = false,
   settings = null,
-  platform = process.platform,
-  home = '',
-  cuaBin = ''
+  platform = process.platform
 } = {}) {
   const geminiCfg = settings?.platforms?.['gemini-desktop'] || {};
   const hostMode = geminiCfg.hostMode ?? 'auto';
-  const desktopDriver = ['auto', 'native', 'cua'].includes(geminiCfg.desktopDriver)
-    ? geminiCfg.desktopDriver
-    : 'auto';
-  const requireGeminiDriver = Boolean(geminiHost || hostMode === 'builtin' || desktopDriver === 'native');
-  const resolvedCuaBin = cuaBin || (home ? join(home, '.local', 'bin', 'cua-driver') : '');
+  // Decoupled from desktopDriver (which now defaults to 'native') so pure Claude/Codex installs are never blocked.
+  const requireGeminiDriver = Boolean(geminiHost || hostMode === 'builtin');
   return {
     l1: true,
     l2: platform === 'darwin',
     l3: requireGeminiDriver,
-    desktopDriver,
-    hostMode,
-    cuaBin: resolvedCuaBin
+    hostMode
   };
 }
 
@@ -241,8 +234,6 @@ export function verifyLayer3GeminiDriver({
   pluginRoot,
   platform = process.platform,
   verifyHelper = verifyNativeHelper,
-  cuaBin = '',
-  desktopDriver = 'auto',
   required = false,
   legacyStrict = false
 } = {}) {
@@ -252,10 +243,8 @@ export function verifyLayer3GeminiDriver({
       ok: true,
       required: false,
       skipped: true,
-      desktopDriver,
       nativeHelper: null,
       axReader: null,
-      cuaAvailable: false,
       missing: [],
       problems: [],
       warnings: []
@@ -287,8 +276,6 @@ export function verifyLayer3GeminiDriver({
     warnings.push('Optional dist/gemini-ax-reader is missing or not executable.');
   }
 
-  const cuaAvailable = Boolean(cuaBin && isExecutableFile(cuaBin));
-
   if (legacyStrict) {
     if (!helperExists) missing.push('dist/gemini-native-driver');
     if (sourceExists && !stampExists) missing.push('dist/gemini-native-driver.stamp.json');
@@ -300,10 +287,8 @@ export function verifyLayer3GeminiDriver({
       ok: missing.length === 0 && problems.length === 0,
       required: true,
       skipped: false,
-      desktopDriver,
       nativeHelper: { path: helperPath, ...verdict },
       axReader,
-      cuaAvailable,
       missing,
       problems,
       warnings
@@ -313,50 +298,27 @@ export function verifyLayer3GeminiDriver({
   if (!required) {
     if (!nativeOk) {
       warnings.push(
-        `Optional dist/gemini-native-driver check failed (${verdict?.reason || (sourceExists && !stampExists ? 'stamp-missing' : 'missing')}). Run npm run build if you plan to use Gemini desktop automation.`
+        `Optional dist/gemini-native-driver check failed (${verdict?.reason || (sourceExists && !stampExists ? 'stamp-missing' : 'missing')}). Install Xcode Command Line Tools and run npm run build, or use a precompiled release package, if you plan to use Gemini desktop automation.`
       );
-    }
-    if (!nativeOk && !cuaAvailable) {
-      warnings.push('No Gemini desktop driver (native Swift helper or cua-driver) is currently available.');
     }
     return {
       layer: 'L3',
       ok: true,
       required: false,
       skipped: false,
-      desktopDriver,
       nativeHelper: { path: helperPath, ...verdict },
       axReader,
-      cuaAvailable,
       missing: [],
       problems: [],
       warnings
     };
   }
 
-  // Required L3 validation according to desktopDriver policy.
-  if (desktopDriver === 'native') {
-    if (!helperExists) missing.push('dist/gemini-native-driver');
-    if (sourceExists && !stampExists) missing.push('dist/gemini-native-driver.stamp.json');
-    if (!verdict?.ok) {
-      problems.push(`dist/gemini-native-driver check failed (${verdict?.reason || 'unknown'}). Run npm run build to rebuild the native driver and stamp.`);
-    }
-  } else if (desktopDriver === 'cua') {
-    if (!cuaAvailable) {
-      problems.push(`Gemini desktopDriver is set to "cua" but cua-driver is missing or not executable${cuaBin ? ` at ${cuaBin}` : ''}.`);
-    }
-    if (!nativeOk) {
-      warnings.push(`Optional dist/gemini-native-driver unavailable (${verdict?.reason || 'missing'}); using cua-driver.`);
-    }
-  } else {
-    // auto: require at least one of verified native helper OR executable CUA
-    if (!nativeOk && !cuaAvailable) {
-      problems.push(
-        `Gemini desktop driver unavailable: dist/gemini-native-driver failed (${verdict?.reason || 'missing'}) and cua-driver is not executable${cuaBin ? ` at ${cuaBin}` : ''}.`
-      );
-    } else if (!nativeOk && cuaAvailable) {
-      warnings.push(`dist/gemini-native-driver unavailable (${verdict?.reason || 'missing'}); falling back to cua-driver.`);
-    }
+  // Required L3 validation: strictly verify native Swift helper and stamp.
+  if (!helperExists) missing.push('dist/gemini-native-driver');
+  if (sourceExists && !stampExists) missing.push('dist/gemini-native-driver.stamp.json');
+  if (!verdict?.ok) {
+    problems.push(`dist/gemini-native-driver check failed (${verdict?.reason || 'unknown'}). Install Xcode Command Line Tools and run npm run build, or use a precompiled release package.`);
   }
 
   return {
@@ -364,10 +326,8 @@ export function verifyLayer3GeminiDriver({
     ok: missing.length === 0 && problems.length === 0,
     required: true,
     skipped: false,
-    desktopDriver,
     nativeHelper: { path: helperPath, ...verdict },
     axReader,
-    cuaAvailable,
     missing,
     problems,
     warnings

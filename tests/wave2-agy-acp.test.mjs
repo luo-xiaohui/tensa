@@ -28,9 +28,10 @@ function fixture(t, scenario = 'ok') {
     { id: 'thought_level', currentValue: 'low', options: [{ name: 'Extra', value: 'extra-id' }] },
     { id: 'mode', currentValue: 'default', options: [{ value: 'default' }] }
   ];
-  let policy;
+  let policy, env;
   function acpReplayFactory(input) {
     policy = input.policy;
+    env = input.env;
     const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
     const send = x => proc.stdout.write(JSON.stringify({ jsonrpc:'2.0', ...x })+'\n');
     const sessionId = scenario === 'fork' ? 'child' : 'A';
@@ -85,7 +86,7 @@ function fixture(t, scenario = 'ok') {
     onEvent:e => events.push(e), onUsage:u => usage.push(u), onBackendSessionId:id => ids.push(id) };
   const options = { paths, pluginRoot:join(root,'plugin') };
   const backend = createAgyBackend({ ...options, acpReplayFactory });
-  return { options, root, messages, events, ids, usage, context, policy:() => policy, run:extra => backend.execute({...context,...extra}) };
+  return { options, root, messages, events, ids, usage, context, env:() => env, policy:() => policy, run:extra => backend.execute({...context,...extra}) };
 }
 
 test('old settings merge stream-json and reject invalid transport', t => {
@@ -225,4 +226,12 @@ setInterval(() => {}, 10_000);
   assert.equal(res.errorCode, 'recursion-guard');
   assert.ok(childPid > 0);
   assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
+});
+
+test('agy ACP opts into memory isolation per run', async t => {
+  for (const memoryIsolated of [true, false]) {
+    const f = fixture(t);
+    await f.run({ startFingerprint: { transport: 'acp', memoryIsolated } });
+    assert.equal(f.env().AGY_DISABLE_MEMORY, memoryIsolated ? '1' : undefined);
+  }
 });

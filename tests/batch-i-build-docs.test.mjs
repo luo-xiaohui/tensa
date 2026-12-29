@@ -1,5 +1,5 @@
 // Batch I / Track I3 — build red lines, cross-machine distribution and rule/contract drift guards.
-//   P0-7  Swift -Onone on both targets, atomic launcher, native-driver stamp verification + cua fallback
+//   P0-7  Swift -Onone on both targets, atomic launcher, native-driver stamp verification + refusal
 //   P0-9  no checkout-specific absolute paths, stable Homebrew node path, --doctor dangling-path check,
 //         build fingerprint covers the launch/registration scripts
 //   P0-10 allowWebSearch documented; rules/AGENTS.md Quick Schemas track every public MCP parameter
@@ -263,7 +263,7 @@ test('P0-7: verifyNativeHelper refuses missing, unstamped, stale, tampered and -
       console.warn = original;
     }
     assert.equal(warnings.length, 1, `${why}: warns exactly once per artifact state`);
-    assert.match(warnings[0], /cua-driver/);
+    assert.match(warnings[0], /Refusing native helper.*npm run build/);
   }
   assert.deepEqual(verifyNativeHelper(helperLayout(t, { stamp: g => g })), { ok: true, reason: 'stamp-verified' });
   assert.deepEqual(verifyNativeHelper(join(tmp(t, 'agy-i3-none-'), 'dist/gemini-native-driver')), { ok: false, reason: 'missing' });
@@ -300,48 +300,40 @@ test('P0-7: verification re-evaluates when the source changes after a successful
   }
 });
 
-function fakeFallback() {
+function fakeRuntime() {
   const calls = [];
   return {
     autoLaunch: true,
     cachedWindow: { pid: 42, windowId: 7 },
     calls,
     async withGuiLock(fn) { calls.push('lock'); return fn(); },
-    async ensureIpPreflight() { return { ok: true }; },
-    async findMainWindow() { return { pid: 42, windowId: 7 }; },
-    async dispatchNewTask() { calls.push('fb.dispatchNewTask'); return { ok: true, submitted: true, backend: 'cua' }; },
-    async replyToConversation() { calls.push('fb.replyToConversation'); return { ok: true, submitted: true, backend: 'cua' }; },
-    async inspectConversation() { calls.push('fb.inspectConversation'); return { ok: true, parsed: {}, backend: 'cua' }; },
-    async stopConversation() { calls.push('fb.stopConversation'); return { ok: true, backend: 'cua' }; },
-    async getSidebar() { calls.push('fb.getSidebar'); return []; }
+    async ensureIpPreflight() { return { ok: true }; }
   };
 }
 
-test('P0-7: a stale native helper is never executed; every entry point falls back to cua-driver', async t => {
+test('P0-7: a stale native helper is never executed; all operations refuse safely', async t => {
   const helper = helperLayout(t, { stamp: g => ({ ...g, sourceSha256: 'a'.repeat(64) }) });
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const original = console.warn;
   console.warn = () => {};
   try {
     const d = createNativeDriver(fb, { helperPath: helper });
     assert.equal(d.isNativeAvailable(), false);
-    assert.equal((await d.dispatchNewTask({ text: 'x' })).backend, 'cua');
-    assert.equal((await d.replyToConversation({ convId: 'c', text: 'x' })).backend, 'cua');
-    assert.equal((await d.inspectConversation({ convId: 'c' })).backend, 'cua');
-    assert.equal((await d.stopConversation({ convId: 'c' })).backend, 'cua');
-    assert.deepEqual(await d.getSidebar(), []);
+    for (const op of ['dispatchNewTask','replyToConversation','inspectConversation','stopConversation','getSidebar','getSidebarEvidence']) {
+      await assert.rejects(d[op]({convId:'c',text:'x'}), {code:'native-unavailable',uiMutated:false,submitted:false});
+    }
     await assert.rejects(async () => { for await (const _ of d.observeConversation({ convId: 'c' })) { /* drain */ } }, { code: 'native-unavailable' });
   } finally {
     console.warn = original;
   }
   assert.equal(existsSync(`${helper}.ran`), false, 'stale helper binary never ran');
-  assert.deepEqual(fb.calls, ['fb.dispatchNewTask', 'fb.replyToConversation', 'fb.inspectConversation', 'fb.stopConversation', 'fb.getSidebar']);
+  assert.deepEqual(fb.calls, []);
 });
 
 test('P0-7: a stamp-verified helper is available; injected runHelper bypasses file checks', t => {
-  const fresh = createNativeDriver(fakeFallback(), { helperPath: helperLayout(t, { stamp: g => g }) });
+  const fresh = createNativeDriver(fakeRuntime(), { helperPath: helperLayout(t, { stamp: g => g }) });
   assert.equal(fresh.isNativeAvailable(), true);
-  const injected = createNativeDriver(fakeFallback(), { helperPath: '/nonexistent/gemini-native-driver', runHelper: async () => ({ ok: true }) });
+  const injected = createNativeDriver(fakeRuntime(), { helperPath: '/nonexistent/gemini-native-driver', runHelper: async () => ({ ok: true }) });
   assert.equal(injected.isNativeAvailable(), true);
 });
 
@@ -369,12 +361,16 @@ test('P0-7: build without swiftc warns about a stale native driver and installs 
   const env = { ...process.env, AGY_BUILD_SWIFTC: '' };
   delete env.AGY_SUBAGENT_RUN_ID;
   delete env.AGY_SUBAGENT_DEPTH;
-  const run = () => spawnSync(process.execPath, [join(root, 'scripts/build.mjs')], { cwd: root, env, encoding: 'utf8' });
+  const run = (...args) => spawnSync(process.execPath, [join(root, 'scripts/build.mjs'), ...args], { cwd: root, env, encoding: 'utf8' });
+
+  const strict = run('--require-gemini-native');
+  assert.equal(strict.status, 1);
+  assert.match(strict.stderr, /Required dist\/gemini-ax-reader build failed \(swiftc-unavailable-missing-binary\)/);
 
   let res = run();
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stderr, /WARNING: swiftc unavailable and gemini-native-driver\.swift changed since dist\/gemini-native-driver was built \(stamp sourceSha256 mismatch\)\. Keeping the STALE binary/);
-  assert.match(res.stderr, /falls back to cua-driver/);
+  assert.match(res.stderr, /runtime refuses it.*Xcode Command Line Tools.*precompiled release/);
   const launcher = join(dist, 'tensa-launcher');
   assert.ok(statSync(launcher).isFile() && (statSync(launcher).mode & 0o777) === 0o755, 'launcher is 0755');
   assert.deepEqual(readdirSync(dist).filter(f => f.includes('.tmp.')), [], 'no temp leftovers');
@@ -481,7 +477,6 @@ test('P0-9: build fingerprint changes when launch/registration scripts or manife
     'scripts/universal.mjs',
     'scripts/install-universal.sh',
     'scripts/install-policy.mjs',
-    'scripts/verify-cua-compat.mjs',
     'scripts/run-node.sh',
     'scripts/run-pre-tool-hook.sh',
     'assets/Tensa.icns',

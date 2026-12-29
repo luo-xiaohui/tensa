@@ -12,7 +12,7 @@ import {
   createGeminiThinkingReader,
   createGeminiSelectedConversationReader
 } from '../src/backends/gemini-desktop/thinking-stream.mjs';
-import { createNativeDriver, createHybridDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -48,12 +48,6 @@ function makeFakeFallback(overrides = {}) {
   });
   Object.assign(runtime, {
     ensureIpPreflight: async () => ({ ok: true, launcherAppPath: '/Applications/GeminiLauncher.app' }),
-    dispatchNewTask: async () => ({ ok: true, backend: 'cua' }),
-    replyToConversation: async () => ({ ok: true, backend: 'cua' }),
-    inspectConversation: async () => ({ ok: true, backend: 'cua' }),
-    stopConversation: async () => ({ ok: true, backend: 'cua' }),
-    getSidebar: async () => ([]),
-    detachVisionFolder: async () => ({ ok: true, detached: true, backend: 'cua' })
   }, overrides);
   return runtime;
 }
@@ -255,7 +249,7 @@ test('native-driver uses maxElements 2400, accepts controlsComplete on read-only
   const seen = [];
   const fallback = makeFakeFallback();
   const driver = createNativeDriver(fallback, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     sleep: async () => {},
     runHelper: async (cmd, payload) => {
@@ -318,11 +312,6 @@ test('native-driver uses maxElements 2400, accepts controlsComplete on read-only
     err => err?.code === 'tree-incomplete'
   );
 
-  // Hybrid driver exposes getSidebarEvidence
-  const hybrid = createHybridDriver(null, driver, { isCuaAvailable: () => false });
-  const hEv = await hybrid.getSidebarEvidence();
-  assert.equal(hEv.ok, true);
-  assert.equal(hEv.sidebarBounded, true);
 });
 
 test('resolveWindow rejects missing launcher with gemini-launcher-required and never bare-launches /Applications/Gemini.app', async () => {
@@ -332,7 +321,7 @@ test('resolveWindow rejects missing launcher with gemini-launcher-required and n
     ensureIpPreflight: async () => ({ ok: true, launcherAppPath: '' })
   });
   const driver = createNativeDriver(fallback, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     launchApp: async path => { launched.push(path); },
     runHelper: async cmd => {
@@ -361,7 +350,7 @@ test('resolveWindow 0-window deadlock recovery requires discoveryComplete && win
   });
   fbIncomplete.pluginLaunchedPids.set(700, '100');
   const drvIncomplete = createNativeDriver(fbIncomplete, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     launchTimeoutMs: 5,
     launchPollIntervalMs: 1,
@@ -380,7 +369,7 @@ test('resolveWindow 0-window deadlock recovery requires discoveryComplete && win
     _recoverDeadlockedGemini: async () => { throw new Error('must not kill user pid'); }
   });
   const drvUserPid = createNativeDriver(fbUserPid, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     runHelper: async () => ({ ok: true, discoveryComplete: true, windowCount: 0, appCount: 1, apps: [{ pid: 888, startUs: 200 }], candidates: [] })
   });
@@ -409,7 +398,7 @@ test('resolveWindow 0-window deadlock recovery requires discoveryComplete && win
     }
   });
   const drvCold = createNativeDriver(fbCold, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     now: () => clock,
     launchTimeoutMs: 12_000,
@@ -456,7 +445,7 @@ test('withFreshWindowRetry retries once on zero-mutation window-lost from cache,
   let discoverCount = 0;
   let inspectCount = 0;
   const driver = createNativeDriver(fallback, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     runHelper: async (cmd, payload) => {
       if (cmd === 'discover') {
@@ -502,7 +491,7 @@ test('onSubmitted fires immediately after Send confirms before 7s sidebar identi
   const fallback = makeFakeFallback();
   let snapshotCalls = 0;
   const driver = createNativeDriver(fallback, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     identityTimeoutMs: 50,
     identityIntervalMs: 10,
@@ -554,7 +543,7 @@ test('onSubmitted fires immediately after Send confirms before 7s sidebar identi
   // conversation-too-long is a hard refusal
   const fallback2 = makeFakeFallback();
   const driver2 = createNativeDriver(fallback2, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     runHelper: async cmd => {
       if (cmd === 'discover') {
@@ -576,7 +565,7 @@ test('observeConversation accepts controlsComplete truncated states and restarts
   let discoverCalls = 0;
   let observeCalls = 0;
   const driver = createNativeDriver(fallback, {
-    fallbackPolicy: 'never',
+
     available: () => true,
     runHelper: async cmd => {
       if (cmd === 'discover') {

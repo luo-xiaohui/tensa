@@ -3,8 +3,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'smol-toml';
 
-export function isolationArgs(ephemeral) {
+export function isolationArgs(ephemeral, memoryIsolated = false) {
   const args = ['-c', 'features.memories=false', '-c', 'notify=[]'];
+  if (memoryIsolated === true) args.push('-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false');
   if (ephemeral === true) args.push('-c', 'history.persistence="none"');
   return args;
 }

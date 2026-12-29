@@ -328,3 +328,60 @@ test('TASK.md wins exact depth ties, command hints and desktop hints discard arg
   assert.equal(buildTargetHint('mac_clipboard', { action: 'get', text: 'hidden' }), 'get');
   assert.equal(buildTargetHint('job_status', { job_id: 'a'.repeat(50) }).length, 40);
 });
+
+test('memory-isolated leases admit TASK.md bootstrap and only scoped file tools', async t => {
+  const { home, file, issue, call, actors, outboxDir } = setup(t);
+  const path = join(home, 'TASK.md');
+  writeFileSync(path, 'brief');
+  const { run_token: token } = issue('isolated', { memoryIsolated: true, outboxDir });
+  assert.equal((await call('fs_read', { path })).data.text, 'brief');
+  await assert.rejects(call('fs_read', { path: file }), /_run_token/);
+  await assert.rejects(call('fs_read', { path: join(home, '.gemini/memory/item') }), /_run_token/);
+  await assert.rejects(call('run_shell', { command: 'pwd', _run_token: token }), /policy_violation/);
+  assert.equal((await call('fs_read', { path: file, _run_token: token })).data.text, 'needle\n');
+  assert.equal(actors.at(-1).memoryIsolated, true);
+});
+
+test('isolated delivery admits progress and completion, then releases the tokenless guard', async t => {
+  const { issue, call, file, outboxDir, runs } = setup(t);
+  const { run_token } = issue('iso', { memoryIsolated: true, outboxDir, delivery, readOnly: true });
+  const args = { _run_token: run_token, handoff_nonce: delivery.handoff_nonce };
+  assert.ok(runs.runs.get('iso').allowedTools.includes('subagent_request_images'));
+  await call('subagent_progress', { ...args, message: 'working' });
+  assert.equal(JSON.parse(readFileSync(join(outboxDir, 'progress.json'))).message, 'working');
+  await assert.rejects(call('fs_read', { path: file }), /_run_token/);
+  await call('subagent_complete', { ...args, result: 'finished' });
+  assert.equal(readFileSync(join(outboxDir, 'RESULT.md'), 'utf8'), 'finished');
+  assert.equal(JSON.parse(readFileSync(join(outboxDir, 'DONE.json'))).status, 'completed');
+  assert.equal((await call('fs_read', { path: file })).data.text, 'needle\n');
+});
+
+test('isolated lease requires roots, limits tools and accepts a canonical TASK.md alias only', async t => {
+  const { home, cwd, outboxDir, runs, file, issue, call } = setup(t);
+  const spec = { memoryIsolated: true, cwd, outboxDir };
+  for (const key of ['cwd', 'outboxDir']) {
+    assert.throws(() => runs.issue('missing', { ...spec, [key]: undefined }), /workspace and outbox/);
+  }
+  const { run_token } = issue('iso', { ...spec, allowedTools: ['fs_read', 'run_shell'] });
+  assert.deepEqual(runs.runs.get('iso').allowedTools, ['fs_read']);
+  await assert.rejects(call('run_shell', { _run_token: run_token, command: 'pwd' }), /policy_violation/);
+  writeFileSync(join(home, 'TASK.md'), 'brief');
+  symlinkSync(home, join(home, 'alias'));
+  assert.equal((await call('fs_read', { path: join(home, 'alias/TASK.md') })).data.text, 'brief');
+  await assert.rejects(call('fs_read', { path: file }), /_run_token/);
+  await assert.rejects(call('fs_read', { path: join(home, 'alias/work/note.txt') }), /_run_token/);
+  for (const tool of ['mac_clipboard', 'mac_open', 'mac_applescript', 'job_status', 'job_list', 'run_shell']) {
+    await assert.rejects(call(tool, {}), /_run_token|policy_violation/);
+  }
+  await call('host_info', {});
+  rmSync(join(home, 'TASK.md'));
+  symlinkSync(file, join(home, 'TASK.md'));
+  await assert.rejects(call('fs_read', { path: join(home, 'TASK.md') }), /_run_token/);
+  const normal = join(home, 'normal');
+  mkdirSync(normal);
+  writeFileSync(join(normal, 'file'), 'ordinary');
+  issue('ordinary', { cwd: normal });
+  assert.equal((await call('fs_read', { path: join(normal, 'file') })).data.text, 'ordinary');
+  await runs.revoke('iso');
+  assert.equal((await call('fs_read', { path: file })).data.text, 'needle\n');
+});

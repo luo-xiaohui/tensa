@@ -1,3 +1,5 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -6,10 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
-import { CuaGeminiDriver } from '../src/backends/gemini-desktop/cua-driver.mjs';
 import {
   createGeminiSelectedConversationReader,
   createGeminiThinkingReader,
@@ -186,7 +186,7 @@ function collectText(node) {
 }
 
 // ============================================================================
-// F2 — Gemini AX reader --window-id scoping + cua-driver verification
+// F2 — Gemini AX reader --window-id scoping + Native verification
 // ============================================================================
 
 test('F2: compiled gemini-ax-reader validates --window-id cleanly and emits windowIdSupported', { skip: process.platform !== 'darwin' || !existsSync(AX_BIN) }, () => {
@@ -382,55 +382,12 @@ test('F2: thinking-stream readers & poller forward --window-id and reject unveri
   poller.stop();
 });
 
-test('F2: CuaGeminiDriver passes windowId and refuses skipFocus fast path when windowId mismatches or is unsupported', async () => {
-  const scenarios = [
-    { name: 'mismatched windowId', reply: { ok: true, found: true, windowId: 999, windowIdSupported: true, convId: 'c_target', title: 'Same', windowTitle: 'Gemini — Same', timedOut: false } },
-    { name: 'windowIdSupported false', reply: { ok: true, found: true, windowIdSupported: false, convId: 'c_target', title: 'Same', windowTitle: 'Gemini — Same', timedOut: false } },
-    { name: 'windowNotFound true', reply: { ok: true, found: false, windowNotFound: true, windowIdSupported: true, convId: '', title: '', windowTitle: '', timedOut: false } }
-  ];
-
-  for (const sc of scenarios) {
-    let draft = false;
-    let sidebarScans = 0;
-    const seenArgs = [];
-    const app = {
-      async getState({ query }) {
-        if (query === 'AXButton') {
-          sidebarScans += 1;
-          return { tree_markdown: '- [10] AXButton (Same) [id=sidebar.conversation.c_target]' };
-        }
-        return {
-          tree_markdown: [
-            '- [1] AXWindow "Gemini — Same"',
-            '- [2] AXTextArea (What’s next?)',
-            ...(draft ? ['- [3] AXButton (Send) [id=send_button]'] : [])
-          ].join('\n')
-        };
-      },
-      async click(index) { if (index === 3) draft = false; },
-      async setValue() { draft = true; }
-    };
-    const clock = { time: 0 };
-    const driver = new CuaGeminiDriver({
-      readSelectedConversation: async args => {
-        seenArgs.push(args);
-        return sc.reply;
-      }
-    });
-    driver.cachedWindow = { pid: 1234, windowId: 20 };
-    driver.cursorDisabled = true;
-    driver.ensureIpPreflight = () => ({ ok: true });
-    driver.callCua = async (_tool, { script }) => ({
-      value: await runInNewContext(`(async () => {\n${script}\n})()`, {
-        Date: { now: () => clock.time },
-        cua: { getApp: async () => app, sleep: async ms => { clock.time += ms; } }
-      })
-    });
-
-    const rep = await driver.replyToConversation({ convId: 'c_target', text: 'hi', shortTag: 't1' });
-    assert.equal(rep.ok, true, sc.name);
-    assert.equal(seenArgs[0].windowId, 20, `${sc.name}: must forward win.windowId`);
-    assert.ok(sidebarScans >= 1, `${sc.name}: must NOT skipFocus when window scoping is unconfirmed`);
+test('F2: inconsistent window or process identity refuses the snapshot before reading', async () => {
+  const runtime = new DesktopRuntime();
+  runtime.cachedWindow = {pid:1234, windowId:20, expectedStartUs:456};
+  const driver = createNativeDriver(runtime, {runHelper:assert.fail});
+  for (const expectedAppIdentity of [{pid:999}, {windowId:999}, {startUs:999}]) {
+    assert.deepEqual(await driver.getSubmissionSnapshot({expectedAppIdentity}), {ok:false,code:'window-identity-mismatch'});
   }
 });
 

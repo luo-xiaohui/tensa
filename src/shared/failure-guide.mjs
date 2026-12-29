@@ -60,6 +60,7 @@ const GUIDE = [
   ['screen-locked display-asleep', 'yours', USER, '电脑锁屏或显示器已息屏，操作不了 Gemini。', '解锁或点亮屏幕后重试。'],
   ['session-state-unknown', 'interface', RETRY, '暂时无法确认屏幕锁屏或息屏状态，已安全暂停操作。', '确认屏幕已解锁并点亮后重试。'],
   ['input-busy', 'yours', WAIT, '你正在持续键鼠输入，Tensa 为免打扰暂停了打开文件夹菜单。', '稍停一下输入后重试。'],
+  ['folder-unavailable', 'interface', USER, 'Gemini 已列出这个文件夹，但暂时无法选择。', '确认文件夹仍可访问，等 Gemini 中的菜单项恢复可用后重试。'],
   ['folder-not-authorized', 'yours', USER, 'Gemini 还没有这个文件夹的权限。', '在设置的“可以访问的文件夹”里授权，再重试。'],
 
   // Gemini's window did not behave as expected
@@ -97,6 +98,7 @@ const GUIDE = [
   ['gemini-ui-error', 'interface', RETRY, 'Gemini 桌面端报错，没有完成回答。', '请打开 Gemini 桌面端查看对应对话里的报错信息，处理后再重试。'],
 
   // Conversations
+  ['navigation-row-unavailable', 'conversation', USER, 'Gemini 侧栏中的目标对话暂时无法打开。', '请在 Gemini 中手动打开目标对话，等侧栏加载完成后重试。'],
   ['selection-unconfirmed selection-drifted vision-selection-drifted conversation-not-selected conversation-not-visible conversation-not-found conversation-ambiguous conversation-changed title-changed window-changed process-identity-mismatch window-identity-mismatch task-marker-unconfirmed', 'conversation', USER,
     '没能确认切到了正确的 Gemini 对话，为免发错位置已停止操作。', '请打开 Gemini 桌面端切回对应对话后再重试；如果该对话已被删除，请新开一个任务。'],
   ['conversation-busy conversation-busy-after-attach', 'conversation', WAIT, 'Gemini 还在回答这个对话的上一条。', '等它答完再重试。'],

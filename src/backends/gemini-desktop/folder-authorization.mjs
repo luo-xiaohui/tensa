@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isInsideFolder } from './folder-access.mjs';
-import { pickNewConversation } from './cua-ax-parsers.mjs';
+import { pickNewConversation } from './ax-parsers.mjs';
 import { uncertainSubmission } from './dispatch-journal.mjs';
 
 const refuse = (code, message) => ({ ok: false, code, message });
@@ -111,7 +111,7 @@ export function createFolderAuthorization({ getDriver, isBusy, validate = checkA
 
   async function perform(path, activate) {
     const driver = getDriver();
-    if (typeof driver?.checkFolder !== 'function') return refuse('native-unavailable', '授权需要原生桌面驱动，请在设置里把桌面驱动改为“自动”。');
+    if (typeof driver?.checkFolder !== 'function') return refuse('native-unavailable', '原生桌面驱动不可用，请修复原生桌面辅助组件后重试文件夹授权。');
     const check = () => driver.checkFolder({ path, autoLaunch: autoLaunch() });
     const before = await check();
     if (before.authorized) return { ok: true, result: 'already-authorized' };

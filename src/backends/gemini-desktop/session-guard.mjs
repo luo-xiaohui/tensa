@@ -8,8 +8,9 @@ export const DEFAULT_SLEEP_JUMP_THRESHOLD_MS = 15_000;
 export const DEFAULT_KEEP_AWAKE_MAX_MS = 2 * 60 * 60_000;
 export const DEFAULT_SESSION_STATE_TIMEOUT_MS = 2_500;
 
-// CUA-only installations can query CoreGraphics through the macOS JavaScript
-// bridge. No application automation, shell, user scripts or task data enter it.
+// Fallback JXA helper that queries CoreGraphics lock-screen/display-sleep state
+// when the native helper is unavailable or not ready. No application automation,
+// shell, user scripts or task data enter it.
 const execSystem = promisify(execFile);
 const SESSION_SCRIPT = `
   ObjC.import('CoreGraphics');

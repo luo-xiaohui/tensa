@@ -25,7 +25,7 @@ async function until(check) {
 }
 const accepted = { kind: 'accepted', turnId: 'U' };
 
-async function setup(t, steer = async () => accepted, experimentalAppServer = true) {
+async function setup(t, steer = async () => accepted, experimentalAppServer = true, isolateMemory) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(),'w2-native-')));
   const paths = getDataPaths(join(cwd,'data'));
   const db = new DbClient({dbPath:paths.stateDb,backupsDir:paths.backupsDir});
@@ -60,7 +60,7 @@ async function setup(t, steer = async () => accepted, experimentalAppServer = tr
     await db.close();
     rmSync(cwd,{recursive:true,force:true});
   });
-  const { sessionId,runId } = await orch.run({cwd,backend:'codex',prompt:'initial',permission:'read-only',waitMs:0});
+  const { sessionId,runId } = await orch.run({cwd,isolateMemory,backend:'codex',prompt:'initial',permission:'read-only',waitMs:0});
   await until(()=>runs[0]);
   const arm = () => wake.armBatch({runIds:[runId],owner:{verified:true,conversationId:'parent'},autoSingle:true});
   const finish = async (i=0) => {
@@ -539,4 +539,16 @@ test('quota-guard parses Codex month-day-year reset timestamps cleanly', async (
   assert.equal(res.isQuota, true);
   assert.equal(res.estimated, false);
   assert.equal(res.resetLabel, '明天 01:56');
+});
+
+test('native steer validates isolation before send, fallback and command replay', async t => {
+  const h = await setup(t, undefined, true, true);
+  assert.equal((await h.submit()).mode, 'native');
+  for (const commandId of ['cmd', 'different']) {
+    await assert.rejects(h.submit({ commandId, isolateMemory: false, fallback: 'queue' }),
+      { code: 'memory-isolation-downgrade' });
+  }
+  assert.equal(h.sends.length, 1);
+  assert.ok(!(await h.queue())?.item);
+  await h.finish();
 });

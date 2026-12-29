@@ -464,3 +464,25 @@ for (const transport of ['app-server', 'exec']) for (const takeover of ['run','e
     }
   });
 }
+
+for (const transport of ['exec', 'app-server']) {
+  for (const method of ['start', 'resume', 'fork']) {
+    for (const memoryIsolated of [true, false]) test(transport + ' memoryIsolated=' + memoryIsolated + ' on ' + method, async t => {
+      const f = fixture(t);
+      f.ctx.settings.platforms.codex.experimentalAppServer = transport === 'app-server';
+      await f.run({ startFingerprint: { transport, memoryIsolated },
+        isResume: method === 'resume', backendSessionId: method === 'resume' ? 'T' : '',
+        isFork: method === 'fork', forkFromBackendSessionId: 'parent' });
+      const { args } = f.trace()[0];
+      assert.equal(args[0], transport);
+      for (const flag of ['features.memories=false', 'notify=[]', 'memories.use_memories=false', 'memories.generate_memories=false']) {
+        if (!memoryIsolated && flag.startsWith('memories.')) {
+          assert.ok(!args.includes(flag), flag);
+          continue;
+        }
+        assert.equal(args.filter(x => x === flag).length, 1, flag);
+        assert.equal(args[args.indexOf(flag) - 1], '-c');
+      }
+    });
+  }
+}

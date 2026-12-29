@@ -8,7 +8,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertVerifiedNativeHelper,
-  createHybridDriver,
   createNativeDriver,
   DEFAULT_NATIVE_HELPER,
   execHelper,
@@ -190,107 +189,8 @@ test('B2a: Swift self-test covers AXHeading replyIdentityGate (positive & negati
   assert.equal(mismatch.fallbackSafe, true);
 });
 
-test('B2a: createHybridDriver capability routing (no-CUA pure text, vision refusal, model-switch refusal, uiMutated zero-fallback, default compat)', async () => {
-  const makeMocks = (nativeOverrides = {}) => {
-    const cuaCalls = [];
-    const cua = {
-      async dispatchNewTask(args) { cuaCalls.push({ op: 'dispatchNewTask', args }); return { ok: true, submitted: true, backend: 'cua' }; },
-      async replyToConversation(args) { cuaCalls.push({ op: 'replyToConversation', args }); return { ok: true, submitted: true, backend: 'cua' }; },
-      async getSidebar() { cuaCalls.push({ op: 'getSidebar' }); return [{ convId: 'from-cua' }]; },
-      async inspectConversation() { cuaCalls.push({ op: 'inspectConversation' }); return { ok: true, backend: 'cua' }; },
-      async stopConversation() { cuaCalls.push({ op: 'stopConversation' }); return { ok: true, backend: 'cua' }; }
-    };
-    const native = {
-      async dispatchNewTask() { return { ok: true, submitted: true, backend: 'native' }; },
-      async replyToConversation() { return { ok: true, submitted: true, backend: 'native' }; },
-      async getSidebar() { return [{ convId: 'from-native' }]; },
-      async inspectConversation() { return { ok: true, backend: 'native' }; },
-      async stopConversation() { return { ok: true, stopped: true, backend: 'native' }; },
-      async *observeConversation() { yield { type: 'end' }; },
-      ...nativeOverrides
-    };
-    return { cua, native, cuaCalls };
-  };
-
-  // 1. No-CUA pure text succeeds via native with 0 CUA calls
-  {
-    const { cua, native, cuaCalls } = makeMocks();
-    const hybrid = createHybridDriver(cua, native, { isCuaAvailable: () => false });
-    assert.equal((await hybrid.dispatchNewTask({ text: 'hello' })).backend, 'native');
-    assert.equal((await hybrid.replyToConversation({ convId: 'c1', text: 'hi' })).backend, 'native');
-    assert.equal(cuaCalls.length, 0);
-  }
-
-  // 2. Vision / folder payloads now execute native-first (0 CUA calls when native succeeds)
-  for (const payload of [
-    { text: 'x', images: ['/a.png'] },
-    { text: 'x', visionFolder: '/tmp/v' },
-    { convId: 'c1', text: 'x', priorFolder: '/tmp/p' },
-    { convId: 'c1', text: 'x', keepFolder: true }
-  ]) {
-    const op = payload.convId ? 'replyToConversation' : 'dispatchNewTask';
-    const { cua, native, cuaCalls } = makeMocks();
-    const noCua = createHybridDriver(cua, native, { isCuaAvailable: () => false });
-    assert.equal((await noCua[op](payload)).backend, 'native');
-    assert.equal(cuaCalls.length, 0);
-
-    const withCua = createHybridDriver(cua, native); // default isCuaAvailable: () => true
-    assert.equal((await withCua[op](payload)).backend, 'native');
-    assert.equal(cuaCalls.length, 0);
-  }
-
-  // 3. Model mismatch with uiMutated: false & fallbackSafe: true -> CUA when available, model-switch-unavailable when not
-  {
-    const mismatchErr = Object.assign(new Error('model mismatch'), {
-      ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, code: 'model-mismatch', currentModel: 'Neon High'
-    });
-    const { cua, native, cuaCalls } = makeMocks({
-      async dispatchNewTask() { throw mismatchErr; }
-    });
-    const noCua = createHybridDriver(cua, native, { isCuaAvailable: () => false });
-    await assert.rejects(noCua.dispatchNewTask({ text: 'hello', modelLabel: '3.1 Pro' }), { code: 'model-switch-unavailable' });
-    assert.equal(cuaCalls.length, 0);
-
-    const withCua = createHybridDriver(cua, native, { isCuaAvailable: () => true });
-    assert.equal((await withCua.dispatchNewTask({ text: 'hello', modelLabel: '3.1 Pro' })).backend, 'cua');
-    assert.equal(cuaCalls.length, 1);
-  }
-
-  // 4. Unselected conversation with uiMutated: false & fallbackSafe: true -> CUA when available, conversation-not-selected when not
-  {
-    const unsel = {
-      ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: true, code: 'conversation-not-selected'
-    };
-    const { cua, native, cuaCalls } = makeMocks({
-      async replyToConversation() { return unsel; }
-    });
-    const noCua = createHybridDriver(cua, native, { isCuaAvailable: () => false });
-    await assert.rejects(noCua.replyToConversation({ convId: 'c2', text: 'hi' }), { code: 'conversation-not-selected' });
-    assert.equal(cuaCalls.length, 0);
-
-    const withCua = createHybridDriver(cua, native, { isCuaAvailable: () => true });
-    assert.equal((await withCua.replyToConversation({ convId: 'c2', text: 'hi' })).backend, 'cua');
-    assert.equal(cuaCalls.length, 1);
-  }
-
-  // 5. uiMutated: true or submissionUnconfirmed: true NEVER falls back to CUA even when CUA is available
-  for (const unsafe of [
-    Object.assign(new Error('mutated'), { ok: false, phase: 'before-send', uiMutated: true, fallbackSafe: true, code: 'model-mismatch' }),
-    Object.assign(new Error('unknown'), { ok: false, phase: 'after-send', uiMutated: true, submissionUnconfirmed: true, code: 'send-unknown' })
-  ]) {
-    const { cua, native, cuaCalls } = makeMocks({
-      async dispatchNewTask() { throw unsafe; },
-      async replyToConversation() { throw unsafe; }
-    });
-    const withCua = createHybridDriver(cua, native, { isCuaAvailable: () => true });
-    await assert.rejects(withCua.dispatchNewTask({ text: 'hello' }), err => err === unsafe);
-    await assert.rejects(withCua.replyToConversation({ convId: 'c1', text: 'hi' }), err => err === unsafe);
-    assert.equal(cuaCalls.length, 0);
-  }
-});
-
-test('B2a: fallbackPolicy never allows listGeminiPids and performs native background launch without CUA', async () => {
-  let cuaCalls = 0;
+test('B2a: explicit runtime API allows listGeminiPids and performs native background launch', async () => {
+  let foreignCalls = 0;
   const launchCalls = [];
   const preflightCalls = [];
   const fb = {
@@ -303,8 +203,8 @@ test('B2a: fallbackPolicy never allows listGeminiPids and performs native backgr
       return { ok: true, launcherAppPath: '/Applications/Gemini.app' };
     },
     async listGeminiPids() { return [4242]; },
-    callCua() { cuaCalls++; throw new Error('CUA must not be called'); },
-    findMainWindow() { cuaCalls++; throw new Error('findMainWindow must not be called'); }
+    foreignMethod() { foreignCalls++; throw new Error('foreignMethod must not be called'); },
+    findMainWindow() { foreignCalls++; throw new Error('findMainWindow must not be called'); }
   };
 
   let discoverCount = 0;
@@ -326,7 +226,7 @@ test('B2a: fallbackPolicy never allows listGeminiPids and performs native backgr
   };
 
   const d = createNativeDriver(fb, {
-    fallbackPolicy: 'never',
+
     runHelper,
     launchApp: async launcherPath => { launchCalls.push(launcherPath); },
     identityTimeoutMs: 20,
@@ -336,9 +236,9 @@ test('B2a: fallbackPolicy never allows listGeminiPids and performs native backgr
     sleep: async () => {}
   });
 
-  // listGeminiPids is allowed in Proxy whitelist; CUA methods stay blocked
+  // listGeminiPids is explicitly exposed by the Native driver
   assert.deepEqual(await d.listGeminiPids(), [4242]);
-  assert.equal(d.callCua, undefined);
+  assert.equal(d.foreignMethod, undefined);
   assert.equal(d.findMainWindow, undefined);
 
   // dispatchNewTask triggers native background launch when discover reports gemini-not-running
@@ -347,5 +247,5 @@ test('B2a: fallbackPolicy never allows listGeminiPids and performs native backgr
   assert.equal(res.backend, 'native');
   assert.deepEqual(launchCalls, ['/Applications/Gemini.app']);
   assert.ok(preflightCalls.some(p => p.force === true), 'ensureIpPreflight({ force: true }) was called');
-  assert.equal(cuaCalls, 0);
+  assert.equal(foreignCalls, 0);
 });

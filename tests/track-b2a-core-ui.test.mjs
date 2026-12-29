@@ -8,12 +8,11 @@ import {
   launchAndTrackPluginPid,
   trackLaunchPids,
   recoverDeadlockedGemini
-} from '../src/backends/gemini-desktop/cua-recovery.mjs';
+} from '../src/backends/gemini-desktop/desktop-recovery.mjs';
 import { GeminiThinkingPoller } from '../src/backends/gemini-desktop/thinking-stream.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { geminiChecks, healthLabels } from '../src/ui/shared/diagnostics-model.mjs';
 import {
-  GEMINI_DESKTOP_DRIVER_OPTIONS,
   buildGeminiDiagnostics
 } from '../src/ui/native/components/settings-view.mjs';
 
@@ -44,8 +43,7 @@ test('launchAppBundle invokes /usr/bin/open -g -a without -n and rejects invalid
   );
 });
 
-test('launchAndTrackPluginPid uses launchAppBundle (never callCua launch_app), enforces launcherAppPath, and skips pre-existing PIDs', async () => {
-  const cuaCalls = [];
+test('launchAndTrackPluginPid uses launchAppBundle, enforces launcherAppPath, and skips pre-existing PIDs', async () => {
   const bundleCalls = [];
   const driver = {
     launcherAppPath: '/Applications/GeminiProxy.app',
@@ -55,7 +53,6 @@ test('launchAndTrackPluginPid uses launchAppBundle (never callCua launch_app), e
     now: () => Date.now(),
     sleep: () => Promise.resolve(),
     pluginLaunchedPids: new Map(),
-    callCua: async (op, args) => { cuaCalls.push({ op, args }); return { ok: true }; },
     launchAppBundle: async (path, opts) => { bundleCalls.push({ path, opts }); return { ok: true }; },
     _findGeminiAppPidsAsync: async () => [101, 202],
     _readProcessStartTimeAsync: async pid => `start-${pid}`,
@@ -72,7 +69,6 @@ test('launchAndTrackPluginPid uses launchAppBundle (never callCua launch_app), e
   assert.equal(bundleCalls.length, 0);
 
   const launch = await launchAndTrackPluginPid(driver, '/Applications/GeminiProxy.app', [101], null);
-  assert.equal(cuaCalls.length, 0, 'must never call cua launch_app');
   assert.deepEqual(bundleCalls.map(c => c.path), ['/Applications/GeminiProxy.app']);
   assert.equal(driver.pluginLaunchedPids.has(101), false, 'pre-existing PID must not be attributed');
   assert.deepEqual(driver.pluginLaunchedPids.get(202), {
@@ -119,7 +115,7 @@ test('recoverDeadlockedGemini verifies microsecond startUs, rejects PID reuse, a
             : '/Applications/GeminiUpdated.app'
         };
       },
-      _findGeminiAppPidsAsync: async () => [],
+      _findGeminiAppPidsAsync: async () => killed.length ? [] : [5555],
       sleep: async () => {},
       _launchAndTrackPluginPid: async (path, beforePids) => {
         relaunches.push({ path, beforePids });
@@ -175,10 +171,9 @@ function createTempPaths() {
   };
 }
 
-test('auto mode without cua-driver returns available=true, coverage=partial, and cuaOptional without running cuaCompat', async () => {
+test('legacy auto requests get full native coverage', async () => {
   const { paths, cleanup } = createTempPaths();
   try {
-    let cuaCompatCalls = 0;
     const backend = createGeminiDesktopBackend({
       paths,
       adminClient: { health: async () => ({ ok: true }) },
@@ -186,32 +181,26 @@ test('auto mode without cua-driver returns available=true, coverage=partial, and
       probeServices: {
         desktopVersion: async () => '1.2.3',
         appInstalled: () => true,
-        cuaInstalled: () => false,
         verifyHelper: () => ({ ok: true }),
         runProbe: async () => ({ ok: true, axTrusted: true, appRunning: false }),
-        probeCuaCompat: async () => { cuaCompatCalls++; return { ok: false, errors: ['should not run'] }; },
         guardOptions: { launcherAppPath: '', requireTunPrefix: '', timezoneFile: '' }
       }
     });
 
     const probe = await backend.probe({ platforms: { 'gemini-desktop': { desktopDriver: 'auto' } } }, { forceRefresh: true });
-    assert.equal(cuaCompatCalls, 0);
     assert.equal(probe.available, true);
     assert.equal(probe.activeDriver, 'native');
     assert.equal(probe.coverage, 'full');
     assert.deepEqual(probe.missingCapabilities, []);
-    assert.deepEqual(probe.checks.cuaOptional, {
-      installed: false,
-      active: false,
-      optionalFor: ['navigateOffscreen']
-    });
-    assert.equal(probe.checks.cuaCompat, undefined);
+    assert.equal(probe.capabilityDetails.navigateOffscreen,true);
+    assert.equal(probe.capabilityDetails.observer,false);
+    assert.doesNotMatch(JSON.stringify(probe.checks),/cua/i);
   } finally {
     cleanup();
   }
 });
 
-test('explicit native mode never falls back to CUA when native helper is missing', async () => {
+test('native is unavailable when native helper is missing', async () => {
   const { paths, cleanup } = createTempPaths();
   try {
     const backend = createGeminiDesktopBackend({
@@ -221,9 +210,7 @@ test('explicit native mode never falls back to CUA when native helper is missing
       probeServices: {
         desktopVersion: async () => '1.2.3',
         appInstalled: () => true,
-        cuaInstalled: () => true,
         verifyHelper: () => ({ ok: false, reason: 'helper binary missing' }),
-        probeCuaCompat: async () => ({ ok: true, version: '1.0.0', errors: [], warnings: [] }),
         guardOptions: { launcherAppPath: '', requireTunPrefix: '', timezoneFile: '' }
       }
     });
@@ -257,7 +244,6 @@ test('TCC responsible-process diagnosis reports standalone realpath or host app 
       probeServices: {
         desktopVersion: async () => '1.2.3',
         appInstalled: () => true,
-        cuaInstalled: () => false,
         verifyHelper: () => ({ ok: true }),
         runProbe: async () => ({ ok: true, axTrusted: false, appRunning: false }),
         guardOptions: { launcherAppPath: '', requireTunPrefix: '', timezoneFile: '' }
@@ -288,7 +274,7 @@ test('TCC responsible-process diagnosis reports standalone realpath or host app 
   }
 });
 
-test('machineProbe cache key isolates desktopDriver and launchGuards changes', async () => {
+test('machineProbe cache key isolates launchGuards and unifies driver aliases', async () => {
   const { paths, cleanup } = createTempPaths();
   try {
     let probeCalls = 0;
@@ -299,7 +285,6 @@ test('machineProbe cache key isolates desktopDriver and launchGuards changes', a
       probeServices: {
         desktopVersion: async () => { probeCalls++; return '1.2.3'; },
         appInstalled: () => true,
-        cuaInstalled: () => false,
         verifyHelper: () => ({ ok: true }),
         runProbe: async () => ({ ok: true, axTrusted: true, appRunning: false })
       }
@@ -317,21 +302,15 @@ test('machineProbe cache key isolates desktopDriver and launchGuards changes', a
     // Different launchGuards misses cache
     await backend.probe(s2);
     assert.equal(probeCalls, 2);
-    // Different desktopDriver misses cache
+    // Driver aliases share one probe, launch guard changes still invalidate it.
     await backend.probe(s3);
-    assert.equal(probeCalls, 3);
+    assert.equal(probeCalls, 2);
   } finally {
     cleanup();
   }
 });
 
-test('UI diagnostics render neutral cuaOptional, partial native labels without 实验/warn, and pass UI redlines', () => {
-  // 1. GEMINI_DESKTOP_DRIVER_OPTIONS removes 实验
-  const nativeOpt = GEMINI_DESKTOP_DRIVER_OPTIONS.find(o => o.value === 'native');
-  assert.ok(nativeOpt);
-  assert.doesNotMatch(nativeOpt.label, /实验/);
-
-  // 2. buildGeminiDiagnostics for native & partial auto
+test('Native diagnostics and static UI redlines', () => {
   const nativeDiag = buildGeminiDiagnostics({
     policy: { desktopDriver: 'native' },
     probe: { available: true, activeDriver: 'native', version: 'built-in' }
@@ -347,13 +326,12 @@ test('UI diagnostics render neutral cuaOptional, partial native labels without �
       activeDriver: 'native',
       coverage: 'full',
       version: 'built-in',
-      checks: { cuaOptional: { installed: false, active: false, optionalFor: ['navigateOffscreen'] } }
     }
   });
   const fullAutoDriverChip = fullAutoDiag.chips.find(c => c.key === 'driver');
   assert.equal(fullAutoDriverChip.tone, 'ok');
   assert.doesNotMatch(fullAutoDriverChip.label, /实验|纯文本/);
-  assert.equal(fullAutoDiag.detail, '原生驱动已完整就绪（极长历史会话定位可用屏幕辅助模式）');
+  assert.equal(fullAutoDiag.detail,'');
 
   // 3. healthLabels for full native (never 纯文本)
   const perms = [{ value: 'workspace-exec', title: '工作区执行' }, { value: 'full-access', title: '完全访问' }];
@@ -363,7 +341,6 @@ test('UI diagnostics render neutral cuaOptional, partial native labels without �
   const nativeLabels = healthLabels('gemini-desktop', {}, { activeDriver: 'native' }, perms);
   assert.ok(nativeLabels.includes('原生驱动'));
 
-  // 4. geminiChecks neutral cuaOptional item (does not mark red or open drawer)
   const checkView = geminiChecks({
     checks: {
       clashTun: { ok: true, skipped: true },
@@ -371,20 +348,11 @@ test('UI diagnostics render neutral cuaOptional, partial native labels without �
       launcher: { ok: true, launcherAppPath: '/Applications/Gemini.app' },
       nativeBinary: { ok: true },
       accessibility: { ok: true, axTrusted: true, appRunning: false },
-      cuaOptional: { installed: false, active: false, optionalFor: ['navigateOffscreen'] }
     },
     warnings: []
   });
-  const optItem = checkView.items.find(it => it.key === 'cuaOptional');
-  assert.deepEqual(
-    { key: optItem.key, label: optItem.label, ok: optItem.ok, detail: optItem.detail },
-    {
-      key: 'cuaOptional',
-      label: 'CUA 驱动（可选）',
-      ok: true,
-      detail: '未安装 · 原生驱动已完整就绪（极长历史会话定位可由 CUA 辅助）'
-    }
-  );
+  assert.deepEqual(checkView.items.map(row=>row.key),['launcher','nativeBinary','accessibility']);
+  assert.equal(checkView.passed,3);
   assert.equal(checkView.open, false);
 
   // 5. Static UI redlines on modified UI files
@@ -393,5 +361,31 @@ test('UI diagnostics render neutral cuaOptional, partial native labels without �
     for (const forbidden of ['innerHTML', 'dangerouslySetInnerHTML', 'window.confirm', 'backdrop-filter', 'node:', '⚠']) {
       assert.equal(src.includes(forbidden), false, `${rel} must not contain ${forbidden}`);
     }
+  }
+});
+
+test('deadlock recovery rechecks slot eligibility and the sole PID after preflight', async t => {
+  const kill = t.mock.method(process, 'kill', () => true);
+  for (const [finalPids, eligible] of [[[], true], [[5555, 6666], true], [[6666], true], [[5555], false]]) {
+    let checked = false, startReadAfterPreflight = false;
+    const driver = {
+      canRecoverDeadlock: () => !checked || eligible,
+      pluginLaunchedPids: new Map([[5555, { startUs: 777, causalConfirmed: true }]]),
+      _readProcessStartTimeAsync: async () => {
+        if (checked) startReadAfterPreflight = true;
+        return 't1';
+      },
+      _readProcessStartUs: () => 777,
+      // Another instance may appear while the asynchronous start-time read is pending.
+      _findGeminiAppPidsAsync: async () => startReadAfterPreflight ? finalPids : [5555],
+      ensureIpPreflight: async () => {
+        checked = true;
+        return { launcherAppPath: '/Applications/GeminiLauncher.app' };
+      }
+    };
+    assert.equal(await recoverDeadlockedGemini(driver, { targetPid: 5555, autoLaunch: true }), false);
+    assert.ok(startReadAfterPreflight);
+    assert.equal(kill.mock.callCount(), 0);
+    assert.ok(driver.pluginLaunchedPids.has(5555));
   }
 });

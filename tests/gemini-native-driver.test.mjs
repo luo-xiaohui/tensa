@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNativeDriver, NATIVE_SWIFT_SOURCE } from '../src/backends/gemini-desktop/native-driver.mjs';
-import { parseSidebar, parseConversationState } from '../src/backends/gemini-desktop/cua-driver.mjs';
+import { parseSidebar, parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 
 const SIDEBAR = [
   '- [0] AXButton (Old task) [id=sidebar.conversation.old selected]',
@@ -17,7 +17,7 @@ const AFTER = [
   '- [2] AXButton (Stop response) [id=stop_button]'
 ].join('\n');
 
-function fakeFallback() {
+function fakeRuntime() {
   const calls = [];
   let locks = 0;
   const fb = {
@@ -29,10 +29,10 @@ function fakeFallback() {
     async ensureIpPreflight() { calls.push('preflight'); return { ok: true }; },
     async findMainWindow() { calls.push('findMainWindow'); return { pid: 42, windowId: 7 }; },
     async listGeminiPids() { calls.push('listGeminiPids'); return [42]; },
-    async dispatchNewTask() { calls.push('fb.dispatchNewTask'); return { ok: true, submitted: true, backend: 'cua' }; },
-    async replyToConversation() { calls.push('fb.replyToConversation'); return { ok: true, submitted: true, backend: 'cua' }; },
-    async inspectConversation() { calls.push('fb.inspectConversation'); return { ok: true, parsed: {}, backend: 'cua' }; },
-    async stopConversation() { calls.push('fb.stopConversation'); return { ok: true, backend: 'cua' }; },
+    async dispatchNewTask() { calls.push('fb.dispatchNewTask'); return { ok: true, submitted: true, backend: 'unexpected' }; },
+    async replyToConversation() { calls.push('fb.replyToConversation'); return { ok: true, submitted: true, backend: 'unexpected' }; },
+    async inspectConversation() { calls.push('fb.inspectConversation'); return { ok: true, parsed: {}, backend: 'unexpected' }; },
+    async stopConversation() { calls.push('fb.stopConversation'); return { ok: true, backend: 'unexpected' }; },
     async getSidebar() { calls.push('fb.getSidebar'); return []; }
   };
   return fb;
@@ -56,7 +56,7 @@ const snap = (md, extra = {}) => ({ ok: true, md, selectedConvId: (/id=sidebar\.
 const opts = h => ({ runHelper: h.runHelper, identityTimeoutMs: 50, identityIntervalMs: 1, sleep: async () => {} });
 
 test('new task: lock + preflight reused, sent once, identity resolved', async () => {
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const h = fakeHelper({ snapshot: [snap(SIDEBAR), snap(AFTER)], send: { ok: true, submitted: true, sendState: 'confirmed', started: true } });
   const d = createNativeDriver(fb, opts(h));
   const res = await d.dispatchNewTask({ text: 'hello', shortTag: 't1' });
@@ -75,7 +75,7 @@ test('send-unknown is never retried and never falls back', async () => {
     { ok: false, phase: 'after-send', code: 'send-unknown', sendState: 'unknown', submissionUnconfirmed: true },
     new Error('helper crashed')
   ]) {
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     const h = fakeHelper({ snapshot: snap(SIDEBAR), send: sendResult });
     const d = createNativeDriver(fb, opts(h));
     await assert.rejects(d.dispatchNewTask({ text: 'x' }), err => err.code === 'send-unknown' && err.submissionUnconfirmed === true);
@@ -84,8 +84,8 @@ test('send-unknown is never retried and never falls back', async () => {
   }
 });
 
-test('reply send-unknown: one send, no cua fallback', async () => {
-  const fb = fakeFallback();
+test('reply send-unknown: one send, no replay', async () => {
+  const fb = fakeRuntime();
   const h = fakeHelper({ snapshot: snap(SIDEBAR), send: { ok: false, phase: 'after-send', code: 'send-unknown', sendState: 'unknown' } });
   const d = createNativeDriver(fb, opts(h));
   await assert.rejects(d.replyToConversation({ convId: 'old', text: 'go on' }), { code: 'send-unknown' });
@@ -95,16 +95,16 @@ test('reply send-unknown: one send, no cua fallback', async () => {
 
 test('user draft and attachments are protected (no send, no fallback)', async () => {
   for (const extra of [{ draftLength: 5 }, { attachments: 1 }]) {
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     const h = fakeHelper({ snapshot: snap(SIDEBAR, extra), send: { ok: true, submitted: true } });
     const d = createNativeDriver(fb, opts(h));
     await assert.rejects(d.dispatchNewTask({ text: 'x' }), err => /draft-present|attachment-present/.test(err.code));
     assert.equal(h.log.filter(c => c.cmd === 'send').length, 0);
     assert.ok(!fb.calls.includes('fb.dispatchNewTask'));
   }
-  // Reply relies on Swift atomic composer guard inside send(mode: reply) — never falls back to cua.
+  // Reply relies on Swift atomic composer guard inside send(mode: reply) — never falls back to another driver.
   for (const code of ['draft-present', 'attachment-present']) {
-    const fb = fakeFallback();
+    const fb = fakeRuntime();
     const h = fakeHelper({ send: { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code } });
     const d = createNativeDriver(fb, opts(h));
     const res = await d.replyToConversation({ convId: 'old', text: 'x' });
@@ -113,22 +113,22 @@ test('user draft and attachments are protected (no send, no fallback)', async ()
     assert.ok(!fb.calls.includes('fb.replyToConversation'));
   }
   // Attachment chip only visible in the rendered tree is caught too.
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const h = fakeHelper({ snapshot: snap(SIDEBAR + '\n- [5] AXButton (Remove image)'), send: { ok: true, submitted: true } });
   await assert.rejects(createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x' }), { code: 'attachment-present' });
   assert.equal(h.log.filter(c => c.cmd === 'send').length, 0);
 });
 
 test('helper draft refusal at send time (TOCTOU) is not overridden by fallback', async () => {
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const h = fakeHelper({ snapshot: snap(SIDEBAR), send: { ok: false, phase: 'before-send', code: 'draft-present' } });
   const res = await createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x' });
   assert.equal(res.code, 'draft-present');
   assert.ok(!fb.calls.includes('fb.replyToConversation'));
 });
 
-test('busy reply returns conversation-busy like cua', async () => {
-  const fb = fakeFallback();
+test('busy reply returns conversation-busy without replay', async () => {
+  const fb = fakeRuntime();
   const h = fakeHelper({
     send: { ok: false, phase: 'before-send', uiMutated: false, fallbackSafe: false, code: 'conversation-busy', error: 'Conversation is still running' }
   });
@@ -139,29 +139,24 @@ test('busy reply returns conversation-busy like cua', async () => {
   assert.ok(!fb.calls.includes('fb.replyToConversation'));
 });
 
-test('safe pre-send failures fall back to cua; images try native first and fall back only on safe pre-send failure', async () => {
-  let fb = fakeFallback();
-  let h = fakeHelper({ snapshot: snap(SIDEBAR), send: { ok: false, phase: 'before-send', code: 'model-mismatch', uiMutated: false, fallbackSafe: true } });
-  assert.equal((await createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x', modelLabel: '3.1 Pro' })).backend, 'cua');
-  fb = fakeFallback();
-  h = fakeHelper({ send: { ok: false, phase: 'before-send', code: 'ax-not-trusted', uiMutated: false, fallbackSafe: true } });
-  assert.equal((await createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'old', text: 'x' })).backend, 'cua');
-  fb = fakeFallback();
-  h = fakeHelper({ send: { ok: false, phase: 'before-send', code: 'conversation-not-visible', uiMutated: false, fallbackSafe: true } });
-  assert.equal((await createNativeDriver(fb, opts(h)).replyToConversation({ convId: 'other', text: 'x' })).backend, 'cua');
-  fb = fakeFallback();
-  h = fakeHelper({ prepare: { ok: false, phase: 'before-send', code: 'ax-not-trusted', uiMutated: false, fallbackSafe: true } });
-  assert.equal((await createNativeDriver(fb, opts(h)).dispatchNewTask({ text: 'x', images: ['/a.png'] })).backend, 'cua');
-  assert.deepEqual(h.log.map(c => c.cmd), ['prepare']);
-  // Missing helper binary -> pure fallback.
-  fb = fakeFallback();
-  const d = createNativeDriver(fb, { helperPath: '/nonexistent/gemini-native-driver' });
-  assert.equal((await d.dispatchNewTask({ text: 'x' })).backend, 'cua');
+test('pre-send refusals preserve the cause and never delegate', async () => {
+  for (const [code, command, reply] of [['model-mismatch','send',false], ['ax-not-trusted','send',true],
+    ['conversation-not-visible','send',true], ['ax-not-trusted','prepare',false]]) {
+    const rt = fakeRuntime();
+    const h = fakeHelper({ snapshot: snap(SIDEBAR), [command]: {ok:false,phase:'before-send',code,uiMutated:false,fallbackSafe:true} });
+    const driver = createNativeDriver(rt,opts(h));
+    if (reply) assert.equal((await driver.replyToConversation({convId:'old',text:'x'})).code,code);
+    else await assert.rejects(driver.dispatchNewTask({text:'x',images:command==='prepare'?['/a.png']:[]}),{code});
+    assert.equal(h.log.filter(c => c.cmd === command).length,1);
+    assert.ok(!rt.calls.some(c => c.startsWith('fb.')));
+  }
+  const d = createNativeDriver(fakeRuntime(), {helperPath:'/nonexistent/gemini-native-driver'});
+  await assert.rejects(d.dispatchNewTask({text:'x'}),{code:'native-unavailable'});
 });
 
 test('inspect reports approvals without clicking; stop is native when selected', async () => {
   const md = SIDEBAR + '\n- [4] AXStaticText (Allow Gemini to run rm -rf build on your machine?)\n- [5] AXButton (Allow once) [id=allow_button]';
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const h = fakeHelper({ inspect: snap(md), stop: { ok: true, stopped: true, clickedStop: true } });
   const d = createNativeDriver(fb, opts(h));
   const insp = await d.inspectConversation({ convId: 'old' });
@@ -174,7 +169,7 @@ test('inspect reports approvals without clicking; stop is native when selected',
 });
 
 test('observeConversation emits state and approval events', async () => {
-  const fb = fakeFallback();
+  const fb = fakeRuntime();
   const approvalMd = SIDEBAR + '\n- [4] AXStaticText (Allow Gemini to run ls on your machine?)\n- [5] AXButton (Allow once) [id=allow_button]';
   const d = createNativeDriver(fb, {
     runHelper: async () => ({ ok: true }),
@@ -191,9 +186,11 @@ test('observeConversation emits state and approval events', async () => {
   assert.equal(events[2].action, 'ls');
 });
 
-test('unknown members are forwarded to the fallback (CuaGeminiDriver compatibility)', async () => {
-  const fb = fakeFallback();
+test('runtime methods are explicit and unknown properties stay private', async () => {
+  const fb = fakeRuntime();
   const d = createNativeDriver(fb, opts(fakeHelper({})));
+  assert.equal(d.findMainWindow, undefined);
+  assert.strictEqual(d.runtime, fb);
   assert.deepEqual(await d.listGeminiPids(), [42]);
   d.cachedWindow = null;
   assert.equal(fb.cachedWindow, null);
@@ -222,5 +219,15 @@ test('swift helper compiles with system swiftc and its tree format matches Node 
     assert.throws(() => execFileSync(bin, ['bogus'], { input: '{}', stdio: 'pipe' }), e => e.status === 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isolated text dispatch refuses residual and unverified folders before send', async () => {
+  for (const prepare of [{ ok: true, folderConnected: true }, { ok: true }]) {
+    const h = fakeHelper({ snapshot: snap(SIDEBAR), prepare });
+    const driver = createNativeDriver(fakeRuntime(), opts(h));
+    await assert.rejects(driver.dispatchNewTask({ text: 'blind', memoryIsolated: true }), { code: 'folder-mismatch' });
+    assert.ok(h.log.some(c => c.cmd === 'prepare'));
+    assert.ok(!h.log.some(c => c.cmd === 'send'));
   }
 });

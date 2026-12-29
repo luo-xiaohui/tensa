@@ -1,3 +1,4 @@
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -13,7 +14,6 @@ import {
   validateSettings
 } from '../src/shared/profiles.mjs';
 import {
-  CuaGeminiDriver,
   DEFAULT_AI_TZ_FILE,
   DEFAULT_LAUNCHER_APP,
   DEFAULT_TUN_PREFIX,
@@ -21,7 +21,7 @@ import {
   checkLauncherPreflightAsync,
   isValidAppBundlePath,
   probeLauncherGuards
-} from '../src/backends/gemini-desktop/cua-driver.mjs';
+} from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { manage } from '../scripts/universal.mjs';
 
@@ -174,12 +174,12 @@ test('Track B1: custom launchGuards enforce launcher, TUN prefix, timezone file,
 
   // Red line: configured custom launcher must reject bare /Applications/Gemini.app launch
   let launched = false;
-  const driver = new CuaGeminiDriver({
+  const driver = new DesktopRuntime({
     launcherAppPath: customApp,
     requireTunPrefix: '198.18.',
     timezoneFile: tzFile
   });
-  driver.callCua = async () => {
+  driver.launchAppBundle = async () => {
     launched = true;
     return { ok: true };
   };
@@ -208,10 +208,10 @@ test('Track B1: listGeminiPids dynamically matches configured custom launcher pr
     return `${pids.join('\n')}\n`;
   };
 
-  const defaultDriver = new CuaGeminiDriver({ execPgrep: makePgrep() });
+  const defaultDriver = new DesktopRuntime({ execPgrep: makePgrep() });
   assert.deepEqual(await defaultDriver.listGeminiPids(), [201]);
 
-  const customDriver = new CuaGeminiDriver({
+  const customDriver = new DesktopRuntime({
     launcherAppPath: '/Users/alice/Applications/Custom Proxy.app',
     execPgrep: makePgrep()
   });
@@ -319,7 +319,7 @@ test('Track B1: onSettingsUpdated hot-reloads launchGuards and invalidates prefl
   writeFileSync(tzFile, 'UTC\n');
 
   const preflightCalls = [];
-  const driver = new CuaGeminiDriver({
+  const driver = new DesktopRuntime({
     launcherAppPath: appA,
     checkPreflight: async opts => {
       preflightCalls.push({ ...opts });
@@ -331,12 +331,9 @@ test('Track B1: onSettingsUpdated hot-reloads launchGuards and invalidates prefl
   const backend = createGeminiDesktopBackend({
     paths: getDataPaths(dir),
     driver,
-    nativeDriver: { isNativeAvailable: () => true },
     adminClient: { async health() { adminProbes += 1; return { ok: true }; } },
     probeServices: {
       desktopVersion: async () => '1.0',
-      cuaInstalled: () => true,
-      probeCuaDaemon: async () => ({ windows: [] }),
       verifyHelper: () => ({ ok: true }),
       runProbe: async () => ({ ok: true, axTrusted: true, appRunning: false })
     }

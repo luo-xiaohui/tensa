@@ -1,4 +1,4 @@
-import { sleepAbortable } from './cua-async.mjs';
+import { sleepAbortable } from './desktop-async.mjs';
 
 export const DEFAULT_LIVE_VERIFY_MS = 45_000;
 export const DEFAULT_TOTAL_VERIFY_MS = 180_000;

@@ -12,7 +12,7 @@ import {
   recordForeignSidebarRows,
   verifySubmissionAttempt
 } from '../src/backends/gemini-desktop/submission-verifier.mjs';
-import { pickNewConversation, verifyPaneSubmission } from '../src/backends/gemini-desktop/cua-ax-parsers.mjs';
+import { pickNewConversation, verifyPaneSubmission } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { desktopStop } from '../src/backends/gemini-desktop/cancellation-reconciler.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 

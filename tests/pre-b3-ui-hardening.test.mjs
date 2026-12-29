@@ -230,68 +230,40 @@ test('Item 3: workspace-sidebar removes dead imports and workspace auto-selects 
   assert.match(wsSrc, /grouped\.attentionSessions/);
 });
 
-// --- Item 4: Embedded panel geminiPanelHealth adapts optional cua-driver ---
-test('Item 4: geminiPanelHealth returns ready when available and driver is not forced to cua', () => {
-  assert.deepEqual(
-    geminiPanelHealth({ available: true, cuaCompat: { ok: false, daemon: 'offline' } }),
-    { ready: true, text: '就绪' }
-  );
-  assert.deepEqual(
-    geminiPanelHealth({ available: true, desktopDriver: 'auto', checks: { cuaCompat: { ok: false, state: 'unavailable' } } }),
-    { ready: true, text: '就绪' }
-  );
-  assert.deepEqual(
-    geminiPanelHealth({ available: true, desktopDriver: 'native', cuaCompat: { ok: false, daemon: 'offline' } }),
-    { ready: true, text: '就绪' }
-  );
-  assert.deepEqual(
-    geminiPanelHealth({ available: true, desktopDriver: 'cua', cuaCompat: { ok: false, daemon: 'offline' } }),
-    { ready: false, text: '不可用 · 守护进程未运行' }
-  );
-  assert.deepEqual(
-    geminiPanelHealth({ available: false, error: 'Native Helper 不可用', cuaCompat: { ok: false, daemon: 'offline' } }),
-    { ready: false, text: '不可用 · Native Helper 不可用' }
-  );
-  assert.equal(
-    geminiPanelHealth({ available: null, cuaCompat: { ok: false, daemon: 'offline' } }),
-    null
-  );
+test('Item 4: panel health uses backend availability even for legacy policies', () => {
+  for(const desktopDriver of ['auto','native','cua']) {
+    assert.deepEqual(geminiPanelHealth({available:true,desktopDriver}),{ready:true,text:'就绪'});
+    assert.deepEqual(geminiPanelHealth({available:false,desktopDriver,error:'Native Helper 不可用'}),
+      {ready:false,text:'不可用 · Native Helper 不可用'});
+    assert.equal(geminiPanelHealth({available:null,desktopDriver}),null);
+  }
 });
 
-// --- Item 5: SettingsView controlled checks drawer + 5 diagnostic copy fixes ---
-test('Item 5: healthLabels does not mislabel auto without active CUA as hybrid', () => {
-  const settings = { global: {}, platforms: { 'gemini-desktop': { desktopDriver: 'auto' } } };
-  const labelsAutoNoCua = healthLabels('gemini-desktop', settings, { checks: { cuaOptional: { active: false } } }, PERMS);
-  assert.ok(labelsAutoNoCua.includes('原生驱动'));
-  assert.ok(!labelsAutoNoCua.includes('混合（Native+CUA）'));
-
-  const labelsAutoActiveCua = healthLabels('gemini-desktop', settings, { checks: { cuaOptional: { active: true } } }, PERMS);
-  assert.ok(labelsAutoActiveCua.includes('混合（Native+CUA）'));
-
-  const labelsHybrid = healthLabels('gemini-desktop', settings, { activeDriver: 'hybrid' }, PERMS);
-  assert.ok(labelsHybrid.includes('混合（Native+CUA）'));
-
-  const labelsCua = healthLabels('gemini-desktop', settings, { activeDriver: 'cua' }, PERMS);
-  assert.ok(labelsCua.includes('CUA'));
+test('Item 5: health labels track native readiness', () => {
+  const settings = {global:{},platforms:{'gemini-desktop':{desktopDriver:'auto'}}};
+  for (const ok of [true,false]) {
+    const labels = healthLabels('gemini-desktop',settings,{available:false,checks:{nativeBinary:{ok}}},PERMS);
+    assert.ok(labels.includes(ok?'原生驱动':'原生驱动（未就绪）'));
+  }
 });
 
-test('Item 5: buildGeminiDiagnostics sets driverTone=err when explicit cua driver is unavailable or incompatible', () => {
+test('Item 5: buildGeminiDiagnostics reports native helper availability', () => {
   const diagUnavail = buildGeminiDiagnostics({
     policy: { desktopDriver: 'cua' },
-    probe: { available: false, checks: { cuaCompat: { ok: false } } }
+    probe: { available: false, checks: { nativeBinary: { ok: false } } }
   });
   const chip1 = diagUnavail.chips.find(c => c.key === 'driver');
-  assert.equal(chip1.tone, 'err');
+  assert.equal(chip1.tone,'warn');
 
   const diagOk = buildGeminiDiagnostics({
     policy: { desktopDriver: 'cua' },
-    probe: { available: true, checks: { cuaCompat: { ok: true } } }
+    probe: { available: true, checks: { nativeBinary: { ok: true } } }
   });
   const chip2 = diagOk.chips.find(c => c.key === 'driver');
   assert.equal(chip2.tone, 'ok');
 });
 
-test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua version suffix, and wires controlled checks drawer', () => {
+test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, shows app version, and wires controlled checks drawer', () => {
   const settings = {
     global: { defaultBackend: 'codex', defaultPermission: 'workspace-exec', permissionCeiling: 'full-access', maxConcurrent: 4 },
     platforms: {
@@ -326,7 +298,7 @@ test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua
     Switch: ({ checked }) => React.createElement('input', { type: 'checkbox', defaultChecked: checked })
   };
 
-  // Case A: gemini-desktop unavailable (not explicitly uninstalled) -> badge '不可用', no cua suffix when cuaOptional inactive
+  // Case A: gemini-desktop unavailable (not explicitly uninstalled) -> badge '不可用', no legacy driver suffix
   const storeA = makeStore({
     claude: { available: true, version: '1.0.0' },
     codex: { available: true, version: '0.50.0' },
@@ -336,8 +308,7 @@ test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua
       version: '3.2.0',
       checks: {
         launcher: { ok: true, installed: true },
-        cuaCompat: { ok: false, version: '0.9.1' },
-        cuaOptional: { active: false }
+        nativeBinary: {ok:false}
       }
     }
   });
@@ -348,7 +319,6 @@ test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua
   assert.doesNotMatch(htmlA, /cua v0\.9\.1/);
   assert.match(htmlA, /data-testid="agysub-health-refresh-quota-codex"/);
 
-  // Case B: cuaOptional active -> shows cua version suffix; explicitly uninstalled -> shows '未安装'
   const storeB = makeStore({
     claude: { available: true, version: '1.0.0' },
     codex: { available: true, version: '0.50.0' },
@@ -358,14 +328,14 @@ test('Item 5: SettingsView renders 不可用 badge for gemini-desktop, gates cua
       version: '3.2.0',
       checks: {
         launcher: { ok: false, installed: false },
-        cuaCompat: { ok: true, version: '0.9.1' },
-        cuaOptional: { active: true }
+        nativeBinary: {ok:true}
       }
     }
   });
   const { SettingsView: SettingsViewB } = createSettingsView({ UI, store: storeB });
   const htmlB = allPages(SettingsViewB);
-  assert.match(htmlB, /v3\.2\.0 · cua v0\.9\.1/);
+  assert.match(htmlB, /v3\.2\.0/);
+  assert.doesNotMatch(htmlB, /cua v/i);
   assert.match(htmlB, /data-testid="agysub-backend-card-gemini-desktop"[^>]*>[\s\S]*?未安装/);
 
   // Verify controlled checks drawer logic in source

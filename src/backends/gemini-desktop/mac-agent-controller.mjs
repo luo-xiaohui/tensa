@@ -342,6 +342,9 @@ export class MacAgentHostController {
         host.ownerLock?.assertHeld(host.ownerEpoch);
         if (host.isDraining()) throw Error('Mac host stopping.');
       }
+      if (spec.memoryIsolated === true && mode !== 'builtin') {
+        throw Error('Memory isolation requires the built-in PathGuard host.');
+      }
       const issued = mode === 'builtin' ? host.runs.issue(spec) : await this.external.issueRun(spec);
       const generation = issued?.generation ?? null;
       const legacyUnversioned = mode === 'external' && !generation;
