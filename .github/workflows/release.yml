@@ -55,15 +55,18 @@ jobs:
           fi
 
   package:
-    timeout-minutes: 25
+    timeout-minutes: 35
     needs: preflight
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
             arch: arm64
+            test_concurrency: 4
           - runner: macos-15-intel
             arch: x64
+            test_concurrency: 2
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -76,7 +79,7 @@ jobs:
       - run: npm run build -- --require-gemini-native
       - run: ./dist/gemini-native-driver --self-test
       - run: ./dist/gemini-ax-reader --self-test
-      - run: node --test --test-concurrency=4 tests/*.test.mjs
+      - run: node --test --test-concurrency=${{ matrix.test_concurrency }} tests/*.test.mjs
       - run: node scripts/package-release.mjs --arch ${{ matrix.arch }} --out release --repo "$GITHUB_REPOSITORY"
       - name: Smoke test unpacked release archive in isolated physical temp dir
         run: node scripts/smoke-release.mjs --tarball release/tensa-*-darwin-${{ matrix.arch }}.tar.gz --arch ${{ matrix.arch }}
