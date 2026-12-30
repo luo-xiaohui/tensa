@@ -3,6 +3,13 @@
 All notable public releases of **Tensa** are documented in this file.
 Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/history/pre-1.0.md](docs/history/pre-1.0.md).
 
+## [1.3.2] - 2026-12-30
+
+A hotfix release restoring Gemini Desktop new-task dispatch after a server-side UI copy update.
+
+### Fixed
+- **Gemini Desktop Task-mode detection with unified composer placeholder**: Gemini Desktop (`1.159.5.1849`) began keeping the `"Ask Gemini"` composer placeholder even when Task mode (`chat-input-mode-assign`) is selected, causing new tasks to time out with `tree-incomplete` or fail with `composer-wrong-mode`. The native Swift driver now treats a uniquely selected `chat-input-mode-assign` toggle (with `chat-input-mode-ask` unselected) as authoritative Task-mode proof across `prepareNewTask`, `resolveComposer`, `newTaskGate`, `send`, `pasteImage`, and rollback checks while remaining fail-closed whenever Chat mode is selected or toggle state conflicts.
+
 ## [1.3.1] - 2026-12-29
 
 A UX and reliability polish release: simplifies Gemini Desktop local tools setup with zero-step legacy bridge continuity and safe pure-AX connector prefill, redesigns session handoff into a calm modal dialog while silencing auto-compact banners, tightens left-aligned action bars across the UI, and hardens Gemini Customize-page recovery, background conversation switching, and wait continuity.

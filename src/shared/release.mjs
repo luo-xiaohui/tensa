@@ -1,8 +1,19 @@
-export const PLUGIN_VERSION = '1.3.1';
+export const PLUGIN_VERSION = '1.3.2';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.3.2",
+    "date": "2026-12-30",
+    "summary": "紧急适配 Gemini 桌面端 Task 模式占位文案变更：即使输入框保持「Ask Gemini」，仍按已选中的 Task 模式按钮（chat-input-mode-assign）准确识别并派发新任务。",
+    "items": [
+      {
+        "type": "fix",
+        "text": "修复 Gemini 桌面端（1.159.5.1849 服务端文案灰度）在已选中 Task 模式时输入框占位文案保持「Ask Gemini」导致新建任务超时报 tree-incomplete 或 composer-wrong-mode 的问题，并保持 Chat 模式显式选中或状态冲突时的 fail-closed 拦截。"
+      }
+    ]
+  },
   {
     "version": "1.3.1",
     "date": "2026-12-29",

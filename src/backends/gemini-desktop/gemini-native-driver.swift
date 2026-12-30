@@ -102,6 +102,14 @@ func isComposer(_ n: NodeInfo, mode: String) -> Bool {
     let list = mode == "new" ? taskPlaceholders : taskPlaceholders + replyPlaceholders
     return list.contains { l.hasPrefix(norm($0)) }
 }
+// Gemini 1.159+ can keep the "Ask Gemini" placeholder even when Task mode (chat-input-mode-assign) is selected.
+func isComposer(_ n: NodeInfo, mode: String, in nodes: [NodeInfo]) -> Bool {
+    guard n.role == "AXTextArea", !n.inHistory, !n.inSidebar else { return false }
+    if mode != "new" { return isComposer(n, mode: mode) }
+    if isChatModeSelected(nodes) { return false }
+    if isComposer(n, mode: "new") { return true }
+    return isComposer(n, mode: "reply") && isTaskModeSelected(nodes)
+}
 // Compile once even in -Onone builds. Dynamic marker values are compared literally.
 let folderPattern = try! NSRegularExpression(pattern: #"Remove this selection|移除此选择|移除此选项|移除所选"#)
 let attachmentIDPattern = try! NSRegularExpression(pattern: #"attach(ment)?[_-]?(chip|item|preview|thumbnail|remove)|thumbnail|file[_-]?chip|image[_-]?preview|media[_-]?preview"#)
@@ -459,8 +467,23 @@ func isNewChatWindow(_ nodes: [NodeInfo]) -> Bool {
     // Customize may retain the title of the chat it overlays.
     newChatTitles.contains(norm(windowTitle(nodes))) && !hasCustomizeMarker(nodes)
 }
+func isTaskModeControl(_ n: NodeInfo) -> Bool {
+    n.role == "AXButton" && !n.inSidebar && !n.inMenu
+        && n.ident == "chat-input-mode-assign" && ["task", "任务", "任務"].contains(norm(n.label))
+}
 func isTaskModeButton(_ n: NodeInfo) -> Bool {
-    n.role == "AXButton" && n.enabled && n.ident == "chat-input-mode-assign" && ["task", "任务"].contains(norm(n.label))
+    isTaskModeControl(n) && n.enabled
+}
+func isChatModeSelected(_ nodes: [NodeInfo]) -> Bool {
+    nodes.contains {
+        $0.role == "AXButton" && !$0.inSidebar && !$0.inMenu
+            && $0.ident == "chat-input-mode-ask" && $0.selected
+    }
+}
+func isTaskModeSelected(_ nodes: [NodeInfo]) -> Bool {
+    let assign = nodes.filter(isTaskModeControl)
+    guard assign.count == 1, assign[0].selected else { return false }
+    return !isChatModeSelected(nodes)
 }
 /// "Neon High, Choose model" -> "Neon High"
 func modelName(_ label: String) -> String {
@@ -566,7 +589,7 @@ func taskSwitchGate(_ nodes: [NodeInfo], complete: Bool, selection: SelectionSta
 func newTaskGate(_ nodes: [NodeInfo], wantModel: String, selection: SelectionState) -> String? {
     guard isNewChatWindow(nodes) else { return "title-changed" }
     guard selection == .none else { return "conversation-changed" }
-    guard nodes.contains(where: { isComposer($0, mode: "new") }) else { return "task-mode-lost" }
+    guard nodes.contains(where: { isComposer($0, mode: "new", in: nodes) }) else { return "task-mode-lost" }
     return modelMatches(currentModel(nodes), wantModel) ? nil : "model-mismatch"
 }
 /// Reopening either menu requires positive proof that we never pressed its item.
@@ -947,7 +970,7 @@ func isRestoredToNewChat(_ nodes: [NodeInfo], complete: Bool, selection: Selecti
         guard !rowTitle.isEmpty, windowTitle(nodes) == rowTitle else { return false }
         let hasHeading = nodes.contains { $0.role == "AXHeading" && !$0.inSidebar && !$0.ident.hasPrefix("sidebar.") }
         guard !hasHeading else { return false }
-        let newComposers = nodes.indices.filter { isComposer(nodes[$0], mode: "new") }
+        let newComposers = nodes.indices.filter { isComposer(nodes[$0], mode: "new", in: nodes) }
         return newComposers.count == 1
     }
     return false
@@ -2505,7 +2528,7 @@ func resolveComposer(_ tree: LiveTree, mode: String, allowControlsComplete: Bool
     guard let area = areas.first else { return "composer-not-mounted" }
     guard areas.count == 1 else { return "composer-ambiguous" }
     guard isComposer(area, mode: "reply"), draftText(area).isEmpty else { return "composer-draft-or-unknown" }
-    return isComposer(area, mode: mode) ? nil : "composer-wrong-mode"
+    return isComposer(area, mode: mode, in: tree.nodes) ? nil : "composer-wrong-mode"
 }
 
 func canNavigate(_ t: LiveTree, deadline: Date, allowControlsComplete: Bool = false) -> Bool {
@@ -3607,7 +3630,7 @@ extension OperationContext {
         }
         try verifyClipboard()
         func pasteOnce() throws {
-            guard let ci = t.first({ isComposer($0, mode: target.mode) }) else {
+            guard let ci = t.first({ isComposer($0, mode: target.mode, in: t.nodes) }) else {
                 throw DriverError.code("no-textarea", "Input unavailable")
             }
             let menu = try openMenu(w, control: t.elements[ci], folder: false)
@@ -3621,7 +3644,7 @@ extension OperationContext {
                 }
                 let fresh = w.read()
                 try checkBaseline(fresh, menuOpen: true)
-                guard let input = fresh.first({ isComposer($0, mode: target.mode) }),
+                guard let input = fresh.first({ isComposer($0, mode: target.mode, in: fresh.nodes) }),
                       CFEqual(t.elements[ci], fresh.elements[input]),
                       let originalMenu = menu.menus.first, let currentMenu = fresh.menus.first,
                       CFEqual(menu.elements[originalMenu], fresh.elements[currentMenu]),
@@ -3851,7 +3874,7 @@ extension OperationContext {
             return failure(actualModel == nil && mode == "new" ? "model-selector-missing" : "model-mismatch",
                            "Model selector differs", fallbackAllowed: true, extra: ["currentModel": actualModel ?? ""])
         }
-        guard let ci = t.first({ isComposer($0, mode: mode) }) else { return failure("no-textarea", "Composer unavailable") }
+        guard let ci = t.first({ isComposer($0, mode: mode, in: t.nodes) }) else { return failure("no-textarea", "Composer unavailable") }
         var composer = t.elements[ci]
         guard prepareAX(composer, until: deadline) else { return failure("composer-unverified", "Composer unavailable") }
         try w.requireInteractive()
@@ -3870,8 +3893,8 @@ extension OperationContext {
         var gate: String? = "not-checked"
         let ready = poll(4.5) { end in
             t = w.read(until: end)
-            let matches = t.complete ? t.nodes.indices.filter({ isComposer(t.nodes[$0], mode: mode) }) : []
-            let fresh = matches.count == 1 ? matches[0] : (t.complete ? t.first({ isComposer($0, mode: mode) }) : nil)
+            let matches = t.complete ? t.nodes.indices.filter({ isComposer(t.nodes[$0], mode: mode, in: t.nodes) }) : []
+            let fresh = matches.count == 1 ? matches[0] : (t.complete ? t.first({ isComposer($0, mode: mode, in: t.nodes) }) : nil)
             var same = fresh.map { CFEqual(t.elements[$0], composer) } ?? false
             // SwiftUI can recreate the underlying AXTextArea when transitioning from empty placeholder
             // to populated text. Accept a re-bound unique composer in the same window/selection only when
@@ -4136,7 +4159,7 @@ extension OperationContext {
         }
         waitIfNewChatBusy(w, tree: &t)
         func hasTask(_ tree: LiveTree) -> Bool {
-            tree.complete && tree.first { isComposer($0, mode: "new") } != nil
+            tree.complete && tree.first { isComposer($0, mode: "new", in: tree.nodes) } != nil
         }
         if !hasTask(t) && t.first(isTaskModeButton) == nil {
             _ = poll(2.5) { end in
@@ -5793,7 +5816,19 @@ func selfTest() -> [String: Any] {
     check(taskSwitchGate(nc + [NodeInfo(role: "AXButton", label: "X", ident: "sidebar.conversation.c9", selected: true)], complete: true, selection: .selected(id: "c9", source: .button))
           == "conversation-changed", "task-switch-conv")
     check(newTaskGate(nc, wantModel: "", selection: .none) == "task-mode-lost", "new-gate-chat-mode")
+    var ncSelected = nc
+    ncSelected[3].selected = true
+    let chatAskUnselected = NodeInfo(role: "AXButton", label: "Chat", ident: "chat-input-mode-ask")
+    let chatAskSelected = NodeInfo(role: "AXButton", label: "Chat", ident: "chat-input-mode-ask", selected: true)
+    check(newTaskGate(ncSelected + [chatAskUnselected], wantModel: "Neon High", selection: .none) == nil
+          && resolveComposer(LiveTree(nodes: ncSelected + [chatAskUnselected]), mode: "new") == nil,
+          "new-gate-task-selected-ask-placeholder")
+    check(newTaskGate(ncSelected + [chatAskSelected], wantModel: "Neon High", selection: .none) == "task-mode-lost"
+          && resolveComposer(LiveTree(nodes: ncSelected + [chatAskSelected]), mode: "new") == "composer-wrong-mode",
+          "new-gate-task-chat-conflict")
     nc[1].label = "Assign a task"
+    check(newTaskGate(nc + [chatAskSelected], wantModel: "Neon High", selection: .none) == "task-mode-lost",
+          "new-gate-explicit-chat-blocks-assign-placeholder")
     check(newTaskGate(nc, wantModel: "Neon High", selection: .none) == nil, "new-gate-ok")
     check(newTaskGate(nc, wantModel: "Pro", selection: .none) == "model-mismatch", "new-gate-model")
     check(newTaskGate(ncTitle.enumerated().map { $0.offset == 1 ? nc[1] : $0.element }, wantModel: "", selection: .none) == "title-changed", "new-gate-title")
