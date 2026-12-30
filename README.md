@@ -229,6 +229,10 @@ npm test
 
 On Linux, use `npm run build:js` and `npm run test:portable`. Please read [Contributing](CONTRIBUTING.md) before you send a change.
 
+## About the name
+
+Tensa comes from *tensegrity*—a structure where separate rigid rods do not touch, yet hold together under balanced tension and share the load. Tensa works the same way: it leaves each coding agent you already use intact and connects them with six lightweight tools, so different vendors can share work and check each other.
+
 ## Credits
 
 Model prices come from [models.dev](https://models.dev). The usage page took ideas from [CC Switch](https://github.com/farion1231/cc-switch).

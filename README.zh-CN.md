@@ -227,6 +227,10 @@ npm test
 
 Linux 上用 `npm run build:js` 和 `npm run test:portable`。提交改动前请看[参与开发](CONTRIBUTING.md)。
 
+## 名字的由来
+
+Tensa 来自 *tensegrity*（张拉整体）——一种靠连续张力把彼此独立的刚性杆件拉成整体的结构，杆件之间并不直接焊死，受力却由整体共同分担。这里的思路也一样：不取代、也不揉合你本机装好的各个代理，只用六个轻量工具把它们连起来，让不同厂商的模型各自独立运行、互相检查、分摊额度。
+
 ## 致谢
 
 模型单价来自 [models.dev](https://models.dev)。用量页的统计方式参考了 [CC Switch](https://github.com/farion1231/cc-switch)。
