@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path';
 import { suggestFolders } from '../backends/gemini-desktop/folder-authorization.mjs';
 import { OVERVIEW_LIMIT } from '../shared/overview.mjs';
 import { MODEL_CATALOG } from '../shared/profiles.mjs';
-import { REVIEW_MODEL, HANDOFF_LINEAGE, WORKBENCH_HANDOFF } from './request-identity.mjs';
+import { sessionOwnerKey } from './orchestrator-helpers.mjs';
+import { UI_INHERIT_SOURCE, REVIEW_MODEL, HANDOFF_LINEAGE, WORKBENCH_HANDOFF } from './request-identity.mjs';
 import { inferModelFamily, validateHandoffOperation } from '../shared/handoff-contract.mjs';
 import { toVerificationSummary, VERIFICATION_LIMITS } from '../shared/verification-contract.mjs';
 import { LIMITS } from '../shared/constants.mjs';
@@ -150,6 +151,29 @@ function markFromUi(obj) {
   return obj;
 }
 
+async function inheritSource(db, host, input) {
+  const sessionId = typeof input.retryOfSessionId === 'string' && input.retryOfSessionId.trim();
+  if (!sessionId || input.sourceIntent !== 'inherit' || input.sessionId ||
+      ['retryMode', 'retryOfRunId', 'quotaOriginRunId', 'bypassCooldown', 'replayOriginalPrompt'].some(key => input[key] !== undefined)) {
+    throw Object.assign(new Error('普通继承仅适用于新会话。'), { code: 'invalid-retry-source' });
+  }
+  const source = await db.call('getSession', { sessionId, includeOwnerKey: true });
+  const expectedOwner = ['agy', 'antigravity'].includes(host) ? '' : host;
+  const ownerKey = source && sessionOwnerKey(source);
+  const conversationId = source?.conversationId || '';
+  if (!host || !source || source.origin === 'host-native' || source.isHostNative || nativeTarget(source.sessionId)
+      || (host !== 'workbench' && ownerKey !== expectedOwner)
+      || (input.hostKind !== undefined && input.hostKind !== (ownerKey || 'antigravity'))
+      || (input.conversationId !== undefined && input.conversationId !== conversationId)
+      || (input.handoffSourceRunId && !await db.call('ownsTargets', {
+        ownerKey, sessionId, runIds: [input.handoffSourceRunId], requireRunInSession: true
+      }))) {
+    throw Object.assign(new Error('当前宿主无法使用这条记录。'), { code: 'host-scope-denied' });
+  }
+  input[UI_INHERIT_SOURCE] = true;
+  input.notifyOnComplete = ownerKey === '' && Boolean(conversationId.trim()) && input.notifyOnComplete === true;
+}
+
 function runParams(method, { hostKind, ownerKey, conversationId, trustedUiWake, ...params }) {
   const resume = Boolean(String(params.sessionId || '').trim());
   const retrySid = String(params.retryOfSessionId || '').trim();
@@ -159,7 +183,7 @@ function runParams(method, { hostKind, ownerKey, conversationId, trustedUiWake, 
   const wake = canWake ? { notifyOnComplete: true, noNativeWake: false, trustedUiWake: true }
     : { notifyOnComplete: false, noNativeWake: true };
   if (method === 'runs.fork') return markFromUi({ ...normalized, ...wake });
-  const request = { ...normalized, waitMs: 0, notifyOnComplete: false };
+  const request = { ...normalized, waitMs: 0, notifyOnComplete: false, noNativeWake: true };
   if (resume) return markFromUi({ ...request, ...wake });
   if (retrySid) {
     // Let 2A/2C inherit verified ownerKey & conversationId from the source session instead of
@@ -353,6 +377,9 @@ export class UiRpcRouter {
         }
       }
       const derived = params?.worktreeFromSessionId !== undefined || params?.worktreeFromRunId !== undefined;
+      if (params?.sourceIntent !== undefined && (method !== 'runs.start' || derived)) {
+        throw Object.assign(new Error('普通继承仅适用于新会话。'), { code: 'invalid-retry-source' });
+      }
       const handoff = method === 'runs.handoff' || method === 'sessions.handoffSummary' || derived;
       const authenticatedHost = sess.hostKind ?? this.hostKind ?? (connector ? 'antigravity' : '');
       if ((handoff || isMutation(method) || method.startsWith('worktree.') || method === 'runs.queue.get' || method === 'runs.verify') &&
@@ -594,6 +621,9 @@ export class UiRpcRouter {
           }
         }
         const { _inheritedOwner, _verifiedAttribution, _verifiedOwner, _quotaRetry, ...input } = params;
+        if (input.sourceIntent !== undefined) {
+          await inheritSource(this.orchestrator.db ?? this.orchestrator._db, authenticatedHost, input);
+        }
         if (scoped) input.hostKind = authenticatedHost === 'agy' ? 'antigravity' : authenticatedHost;
         const request = runParams(method, input);
         if (reviewed) {

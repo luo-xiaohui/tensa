@@ -648,8 +648,20 @@ function restoredWakeTransfer(fromRunId, toRunId) {
 function transferWake(sessionId, fromRunId, toRunId, kind, commandId, now) {
   stmt(`INSERT INTO run_links(from_run_id, to_run_id, session_id, kind, command_id, created_at)
     VALUES (?, ?, ?, ?, ?, ?)`).run(fromRunId, toRunId, sessionId, kind, commandId, now);
+  return rebindWakeBatches(fromRunId, toRunId, now, kind === 'quota_retry' ? sessionId : '');
+}
+
+function rebindWakeBatches(fromRunId, toRunId, now, quotaSessionId) {
+  // Only native Antigravity sessions can own a push. A wait may have
+  // transferred to another conversation since the original dispatch.
   const batches = stmt(`SELECT * FROM wake_batches WHERE state = 'armed'
-    AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)`).all(fromRunId);
+    AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+    AND (? = '' OR EXISTS (
+      SELECT 1 FROM runs r JOIN sessions src ON src.session_id = r.session_id
+      JOIN sessions dst ON dst.session_id = ?
+      WHERE r.run_id = ? AND src.owner_key = '' AND src.owner_key = dst.owner_key
+        AND src.conversation_id = dst.conversation_id AND dst.conversation_id = wake_batches.owner_conv_id
+    ))`).all(fromRunId, quotaSessionId, quotaSessionId, fromRunId);
   const update = stmt(`UPDATE wake_batches SET run_ids_json = ?, run_ids_key = ?, mode = ?, generation = generation + 1,
     attempts = 0, last_error = '', updated_at = ? WHERE batch_id = ? RETURNING *`);
   return batches.map(row => {
@@ -1159,6 +1171,7 @@ const handlers = {
     queuedFollowUpRevision = '',
     queuedFollowUpItemId = '',
     wakeHoldFromRunId = '',
+    resumeQuotaFromRunId = '',
     linkFromRunId = '',
     linkKind = '',
     commandId = '',
@@ -1467,13 +1480,19 @@ const handlers = {
           clearHold(session.sessionId);
         }
       }
+      // A plain resume takes over push delivery only. Keep historical waits
+      // on the original turn (with supersededBy), without creating a run_link.
+      if (isResume && resumeQuotaFromRunId && !wakeTransferFromRunId) {
+        reboundWakeBatches = rebindWakeBatches(resumeQuotaFromRunId, run.runId, now, session.sessionId);
+      }
       if (quotaRetry?.sourceRunId && wakeTransferFromRunId !== quotaRetry.sourceRunId) {
         stmt(`INSERT INTO run_links(from_run_id, to_run_id, session_id, kind, command_id, created_at)
           VALUES (?, ?, ?, 'quota_retry', ?, ?)`).run(quotaRetry.sourceRunId, run.runId, session.sessionId, commandId || '', now);
       }
       db.exec('COMMIT');
       if (consumed) dispatchPrompts.delete(consumed.item_id);
-      return { deduplicated: false, response: acceptResponse, reboundWakeBatches, wakeTransferFromRunId };
+      return { deduplicated: false, response: acceptResponse, reboundWakeBatches, wakeTransferFromRunId,
+        ...(!wakeTransferFromRunId && reboundWakeBatches.length && { resumeQuotaFromRunId }) };
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
       throw err;
@@ -1873,7 +1892,10 @@ const handlers = {
     let wakeTransfer;
     if (includeWakeTransfer) {
       const link = stmt('SELECT from_run_id FROM run_links WHERE to_run_id=?').get(runId);
-      if (link) wakeTransfer = restoredWakeTransfer(link.from_run_id, runId);
+      // Push-only quota resumes have no run_link. Reconcile their committed
+      // batch snapshot too if acceptRun lost its response.
+      const transfer = restoredWakeTransfer(link?.from_run_id || '', runId);
+      if (link || transfer.reboundWakeBatches.length) wakeTransfer = transfer;
     }
     const usageRow = stmt('SELECT * FROM usage_metrics WHERE run_id = ?').get(runId) || null;
     const statusLineRow = stmt("SELECT payload_json FROM events WHERE run_id = ? AND item_id = 'status_line'").get(runId);

@@ -756,6 +756,72 @@ test('Slice 2 P1/P2 regressions: quota edge cases, maintenance recovery/invalid 
   assert.equal(submitCall[1].hostKind, 'claude');
   assert.equal(submitCall[1].conversationId, undefined);
   assert.equal(submitCall[1].systemPrompt, 'sys');
-  assert.equal(submitCall[1].mcpProfile, 'minimal');
-  assert.equal(submitCall[1].cacheTtl, 'native-1h');
+  assert.equal(submitCall[1].backend, 'codex');
+  assert.equal(submitCall[1].mcpProfile, undefined);
+  assert.equal(submitCall[1].cacheTtl, undefined);
+});
+
+test('插话条显示投递结果，整条可展开和收起完整多行文本', t => {
+  const { workspace, store } = setup(t, [row('a', 'running')]);
+  const text = '第一行\n' + '长插话'.repeat(80) + '末尾';
+  const labels = { sending: '插入发送中', accepted: '插入已送达', queued: '插入已排队',
+    rejected: '插入已拒绝', unknown: '插入待核实', other: '已插入' };
+  store.state.runEvents.set('run-a', Object.keys(labels).map(delivery => ({
+    type: 'user_steer', itemId: 'steer:' + delivery, payload: { delivery, text }
+  })));
+  const items = () => findAll(workspace(), n => n.props['data-testid'] === 'agysub-user-steer');
+  assert.deepEqual(items().map(item => textOf(item.children[0])), Object.values(labels));
+  const item = () => items()[1];
+  assert.equal(item().type, 'button');
+  assert.equal(item().props['aria-expanded'], false);
+  item().props.onClick();
+  assert.equal(item().props['aria-expanded'], true);
+  assert.equal(items()[0].props['aria-expanded'], false);
+  assert.equal(textOf(item().children[1]), text);
+  item().props.onClick();
+  assert.equal(item().props['aria-expanded'], false);
+});
+
+for (const enabled of [true, false]) {
+  test('额度横幅和续跑反馈遵循自动唤醒开关 ' + enabled, async t => {
+    const { workspace, store } = setup(t);
+    if (!enabled) byId(workspace(), 'agysub-wake-parent-toggle').props.onClick();
+    const banner = textOf(byId(workspace(), 'agysub-quota-banner'));
+    assert.equal(banner.includes('30 秒内切号'), enabled);
+    store.request = async (method, params) => {
+      assert.equal(params.notifyOnComplete, enabled);
+      return { sessionId: 'a', runId: 'next', wakeArmed: enabled };
+    };
+    await byId(workspace(), 'agysub-quota-resume').props.onClick();
+    Object.assign(store.state.sessions[0], { latestRunId: 'next', status: 'running' });
+    store.state.details.get('a').runs.push({ runId: 'next', status: 'running' });
+    assert.equal(textOf(workspace()).includes('续跑已开始，完成后会自动唤醒原主对话'), enabled);
+  });
+}
+
+test('外部宿主和无法推送的会话隐藏额度自动唤醒提示', t => {
+  for (const hostKind of ['codex', 'claude', 'antigravity']) {
+    const { workspace, store } = setup(t, [row('a', 'paused_quota', { hostKind })]);
+    if (hostKind === 'antigravity') store.state.status.wakeupCapability = { nativePushAvailable: false };
+    const banner = byId(workspace(), 'agysub-quota-banner');
+    assert.ok(banner);
+    assert.doesNotMatch(textOf(banner), /30 秒|自动唤醒/);
+  }
+});
+
+test('展开的插话条拖选文字松手时保持展开，清空选区后可以收起', t => {
+  const { workspace, store } = setup(t, [row('a', 'running')]);
+  store.state.runEvents.set('run-a', [
+    { type: 'user_steer', itemId: 'steer:1', payload: { delivery: 'accepted', text: '插话内容' } }
+  ]);
+  let selection = '';
+  replace(t, 'getSelection', () => ({ toString: () => selection }));
+  const item = () => byId(workspace(), 'agysub-user-steer').props;
+  item().onClick();
+  selection = '插话';
+  item().onClick();
+  assert.equal(item()['aria-expanded'], true);
+  selection = '';
+  item().onClick();
+  assert.equal(item()['aria-expanded'], false);
 });

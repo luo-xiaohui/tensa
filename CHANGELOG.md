@@ -3,6 +3,21 @@
 All notable public releases of **Tensa** are documented in this file.
 Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/history/pre-1.0.md](docs/history/pre-1.0.md).
 
+## [1.3.3] - 2026-12-30
+
+A workflow reliability and UX refinement release: preserves conversation ownership and parent wakeups across retry/reopen flows, adds lock-free backoff for Gemini Desktop `input-busy` pauses and a 30-second quota-switch wakeup grace window, polishes Overview, steer-pill, retry-button, and settings layouts, and hardens KeepAlive upgrades.
+
+### Added
+- **Lock-free Gemini Desktop `input-busy` backoff**: Shortened in-lock Swift input pause checks to 1.2s with explicit pre-send safety evidence (`inputBusyRetrySafe`) and added an outer lock-free backoff loop (`2/4/6/8/10s` × up to 8 retries / 75s budget) across new tasks, replies, and image follow-ups with live progress status, immediate abort support, and strict fail-closed side-effect checks.
+- **30-second quota wakeup grace & seamless resume handoff**: Pure quota-paused batches (`paused_quota` / `quota-exceeded` / `backend-quota-cooldown` with no non-quota hard errors) now wait 30 seconds before waking the parent conversation while still surfacing immediately in UI and queries. Switching accounts and clicking Continue within 30 seconds hands the batch over in place without wasting a coordinator turn, then wakes the parent once the resumed run finishes; UI banners and agent rules/skills clarify this behavior.
+
+### Changed
+- **Clearer recovery labels, unified Overview header toggle, expandable steer pills, and settings footer order**: Renamed recovery buttons to **编辑后重试 / 改配置重开 / 提权并重开** with tooltips; consolidated Overview expand/collapse into the top-right header beside the broom icon; upgraded mid-run steer pills to **插入发送中 / 插入已送达 / 插入已排队 / 插入已拒绝 / 插入待核实** with click-to-expand multiline text (preserving drag-to-copy selection); moved **每日自动检查更新** above the version footer row in Settings and removed the redundant `立即生效` badge.
+
+### Fixed
+- **Preserved ownership & parent wakeup on fresh retries and prefilled reruns**: Added server-verified `sourceIntent: "inherit"` so Turn-1 pre-send retries, cross-model/cross-backend fresh dispatches, and prefilled/elevated reruns retain `conversationId`, `role`/`title`, memory isolation, and parent wakeup without tripping quota dedup locks; Turn-1 verified `not-sent` retries skip redundant handoff summaries; native and Web dialogs share consistent original/current/detached association and wakeup capability gating.
+- **KeepAlive upgrade drain race & clean `service-busy` rollback**: Replaced SQLite's 100ms `busy_timeout` wait in `drainOwner` with 5ms polling and fast epoch-change detection, and ensured pre-transition `service-busy` refusals commit rollback cleanly without leaving a stuck `transaction.json`.
+
 ## [1.3.2] - 2026-12-30
 
 A hotfix release restoring Gemini Desktop new-task dispatch after a server-side UI copy update.

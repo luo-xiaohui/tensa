@@ -712,6 +712,17 @@ test('idle rollback and manager refuse a busy owner lock without touching DB or 
     }
     assert.deepEqual(snapshot(), before);
   } finally { owner.close(); db.close(); }
+
+  // A service-busy drain refusal before any service/DB change rolls back cleanly without leaving a stuck transaction.
+  const busyRes = await manage(['--upgrade'], {
+    ...opts, transactional: true,
+    ctl: () => 'pid = 42',
+    pidInfo: () => ({ startUs: 123 }),
+    beforeServiceStart: assert.fail
+  }).catch(err => err);
+  assert.ok(busyRes instanceof Error);
+  assert.equal(readlinkSync(current), second.targetVersionDir);
+  assert.ok(!existsSync(join(tensaHome, 'transaction.json')));
 });
 
 test('dry runs inspect full archive, package and installed native artifacts without probing ABI', async t => {

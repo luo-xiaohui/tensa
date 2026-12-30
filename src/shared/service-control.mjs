@@ -26,8 +26,23 @@ export function createServiceControl({ platform = process.platform, inspect = ke
       } catch (err) { if (err.errcode !== 5) throw err; }
       if (!matchesOwner(owner, launchPid(), epoch())) throw Error('Unexpected active owner.');
       signal(owner.pid, 'SIGINFO');
-      db.exec('PRAGMA busy_timeout = ' + Math.max(1, Math.trunc(timeout)));
-      db.exec('BEGIN EXCLUSIVE');
+      db.exec('PRAGMA busy_timeout = 0');
+      const deadline = Date.now() + Math.max(1, Math.trunc(timeout));
+      for (;;) {
+        try {
+          db.exec('BEGIN EXCLUSIVE');
+          break;
+        } catch (err) {
+          if (err.errcode !== 5) throw err;
+          if (epoch() !== owner.ownerEpoch) {
+            throw Error('Running owner changed or did not drain cleanly.');
+          }
+          if (Date.now() >= deadline) {
+            throw Error('Running owner busy. Drain timed out. Retry when idle.');
+          }
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+      }
       if (existsSync(paths.daemonJson) || epoch() !== owner.ownerEpoch)
         throw Error('Running owner changed or did not drain cleanly.');
       return db;

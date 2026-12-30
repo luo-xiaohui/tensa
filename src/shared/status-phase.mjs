@@ -1,3 +1,5 @@
+export const QUOTA_PAUSE_CODES = Object.freeze(['quota-exceeded', 'backend-quota-cooldown', 'model-quota-exceeded']);
+
 export const STATUS_PHASES = new Set([
   'running', 'compacting', 'verifying', 'waiting_approval', 'input_required', 'auth_required', 'paused', 'done', 'error'
 ]);

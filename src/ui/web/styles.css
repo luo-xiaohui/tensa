@@ -456,6 +456,7 @@ body{margin:0;background:var(--background);color:var(--foreground)}
   border-bottom:1px solid color-mix(in srgb,var(--border) 55%,transparent);
   background:color-mix(in srgb,var(--background) 96%,transparent);
 }
+#app .asub-user-steer:hover{background:var(--hover)}
 #app .asub-ws-title{font-size:13.5px;font-weight:600;letter-spacing:-.01em}
 #app .asub-ws-head-sep{opacity:.45}
 #app .asub-ws-header .asub-btn{

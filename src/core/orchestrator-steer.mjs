@@ -1,3 +1,4 @@
+import { QUOTA_PAUSE_CODES } from '../shared/status-phase.mjs';
 import { MEMORY_SOURCE, hasBlindPath, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { verificationPlan, validateRoute } from './orchestrator-start.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -24,6 +25,7 @@ function digestFields(operation, params, legacy = false) {
     notifyOnComplete: params.notifyOnComplete !== false,
     ...(params.handoffSourceRunId && { handoffSourceRunId: params.handoffSourceRunId }),
     ...(params.retryOfRunId ? { retryOfRunId: params.retryOfRunId } : {}),
+    ...(params.sourceIntent ? { sourceIntent: params.sourceIntent } : {}),
     ...(params.retryOfSessionId ? { retryOfSessionId: params.retryOfSessionId } : {}),
     ...(operation === 'run' && params.isolateMemory !== undefined && { isolateMemory: params.isolateMemory }),
     ...(params.autoPath && { autoPath: true }),
@@ -90,9 +92,9 @@ export function _releaseWakeTransfer(orch, runId) {
 
 export function _syncWakeTransfer(orch, accept) {
   const { wakeTransferFromRunId: from, reboundWakeBatches, response: { runId } } = accept;
-  if (!from) return;
-  orch.eventBus.rebindRun(from, runId);
-  orch.wakeupManager?.syncReboundBatches(from, runId, reboundWakeBatches);
+  if (!from && !accept.resumeQuotaFromRunId) return;
+  if (from) orch.eventBus.rebindRun(from, runId);
+  orch.wakeupManager?.syncReboundBatches(from || accept.resumeQuotaFromRunId, runId, reboundWakeBatches);
 }
 
 export async function _reserve(orch, operation, params) {
@@ -761,7 +763,7 @@ export async function _uiWakeSource(orch, params, session, ownerKey, fork) {
     const run = await orch.db.call('getRun', { runId: params.retryOfRunId });
     const validQuotaSource = run?.sessionId === source.sessionId && (
       run.status === 'paused_quota'
-      || ['quota-exceeded', 'backend-quota-cooldown'].includes(run.errorCode)
+      || QUOTA_PAUSE_CODES.includes(run.errorCode)
       || (params?.[VERIFIED_QUOTA_HANDOFF_SYM] === true && isAccountRecoveryFailure(run))
     );
     if (validQuotaSource) {
@@ -780,7 +782,10 @@ export async function _armRunWake(orch, runId, params, ownerKey, owner) {
   if (!manager || params.noNativeWake || ownerKey) {
     return { wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'wakeup_disabled' };
   }
-  const existing = [...(manager.batches?.values() || [])].find(b => b.state === 'armed' && b.runIds.includes(runId));
+  // A fast replacement can finish between acceptRun and auto-single registration.
+  const existing = [...(manager.batches?.values() || [])].find(b =>
+    ['armed', 'sending', 'delivered', 'acked'].includes(b.state)
+    && b.ownerConversationId === owner?.conversationId && b.runIds.includes(runId));
   if (existing) return { wakeArmed: true, wakeMode: 'push', batchId: existing.batchId };
   const info = await manager.armBatch({
     runIds: [runId], mode: 'all', owner, notifyOnComplete: params.notifyOnComplete !== false, autoSingle: true

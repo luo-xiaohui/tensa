@@ -1,3 +1,4 @@
+import { QUOTA_PAUSE_CODES } from '../../../shared/status-phase.mjs';
 import { quoteForFollowUp, normalizeLineBreaks } from '../../../shared/handoff-contract.mjs';
 /**
  * Upgraded Native Subagent Workspace View (reusing Powertools' acclaimed `SubagentWorkspaceView`
@@ -20,7 +21,7 @@ import { createReceiptLedger, createWebReceiptLedger, freezeReceipt, sendWithRec
 import { resizeDraft, mergingAgent, CONFIRM_WINDOW_MS, SESSION_DRAFT_CACHE_MAX, createSessionDraftStore, describeHistoryStatus, isVerifying } from './workspace-helpers.mjs';
 import { createTurnViews, turnRecoveryKind, useTurnState, useTurnRefs } from './workspace-turn.mjs';
 import { describeLiveStatus, useStreamTracking, useWorkspaceQuotes, useUsageSummary } from './workspace-stream.mjs';
-import { useQuotaRecovery, getQuotaState, isAccountResumeError } from './workspace-quota.mjs';
+import { useQuotaRecovery, canCleanRetry, getQuotaState, isAccountResumeError } from './workspace-quota.mjs';
 import {
   createWorkspaceSidebar, groupHistory, useHistoryGroups, useHistoryKeyboard, useHistoryDrawerState, useHistoryDrawerEffects,
   isEmbeddedSweepableRow, isEmbeddedSweptRow, readEmbeddedSweepCutoff, writeEmbeddedSweepCutoff,
@@ -29,7 +30,7 @@ import {
 import { createWorkspaceHeader, useDockedMenu } from './workspace-header.mjs';
 import { clearBlockerDrafts, getBlockerQuestion } from './blocker-question-card.mjs';
 import { workspaceRoute } from '../../shared/unified-model-picker.mjs';
-import { handoffParams, sourceDirectory } from './handoff-params.mjs';
+import { handoffParams, buildFreshSessionParams, freshSourceParams } from './handoff-params.mjs';
 import { reviewedHash } from './workspace-handoff.mjs';
 import { failureHint } from '../../../shared/failure-guide.mjs';
 import { useContextHandoff } from './context-handoff.mjs';
@@ -665,22 +666,27 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const view = { selectedId, session, latestRun, currentPermission, isDocked, isRunning, isReadOnlyNative, sending, composerDisabledReason };
     const supportsClearCooldown = typeof store.supportsMethod === 'function' ? store.supportsMethod('backend.clearCooldown') : true;
     const sessionBackendHealth = session?.backend ? store.state.status?.backendHealth?.[session.backend] : null;
+    const [quotaWakeRunId, setQuotaWakeRunId] = R.useState('');
     const [quotaResume, setQuotaResume] = R.useState(null);
     const failedResume = quotaResume?.sessionId === selectedId && quotaResume.runId === latestRun?.runId
       && ['failed', 'auth_required'].includes(latestRun.status) && isAccountResumeError(latestRun) ? quotaResume : null;
     const isSessionQuotaFailed = Boolean(failedResume || latestRun?.status === 'paused_quota'
-      || latestRun?.errorCode === 'quota-exceeded' || latestRun?.errorCode === 'backend-quota-cooldown');
+      || QUOTA_PAUSE_CODES.includes(latestRun?.errorCode));
     const hostKind = session?.hostKind || summaryRow?.hostKind || 'antigravity';
     const showWakeParent = !isReadOnlyNative && !adapter?.readOnly && !adapter?.embedded
       && hostKind === 'antigravity' && Boolean(session?.conversationId)
       && store.state.status?.wakeupCapability?.nativePushAvailable !== false;
-    const effectiveWakeParent = showWakeParent && (wakeParentOverrideBySession[selectedId]
+    const retryWakeParent = showWakeParent && (wakeParentOverrideBySession[selectedId] ?? true);
+    const resumeWakeParent = showWakeParent && (wakeParentOverrideBySession[selectedId]
       ?? (session.conversationId === activeConvId || isSessionQuotaFailed));
     const quota = getQuotaState({
       view, runs, supportsClearCooldown, sessionBackendHealth, isSessionQuotaFailed,
       sessions: allSessions, failedResume, supportsHandoffSummary: store.supportsMethod?.('sessions.handoffSummary') === true
     });
     const { nativeSid } = quota;
+    const cleanRetry = !isRunning && latestRun?.runId === latestRunId && canCleanRetry({
+      session, runs, latestRun, latestEvents, nativeSid, isSessionQuotaFailed, isCancelUnconfirmed
+    });
     const canResume = Boolean(!session?.startFingerprint?.ephemeral && (nativeSid || isRunning || detailRunning));
     const confirmed = latestRun?.status === 'completed' && latestRun.runId === latestRunId;
     const route = session && workspaceRoute(store.state, confirmed ? {
@@ -692,7 +698,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         setActionError(null);
         closeTransfer();
       }
-    }, canResume, pendingPermBySession[selectedId] || currentPermission || 'read-only', sending || Boolean(composerDisabledReason));
+    }, canResume, pendingPermBySession[selectedId] || currentPermission || 'read-only', sending || Boolean(composerDisabledReason), cleanRetry);
+    const effectiveWakeParent = route?.fresh ? retryWakeParent : resumeWakeParent;
     const sourceRun = isRunning || detailRunning
       ? runs.findLast(run => run.status === 'completed') : latestRun;
     const forkDisabledReason = adapter?.readOnly ? '当前宿主仅支持查看'
@@ -900,17 +907,18 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const current = () => version === transferRevision.current && selectedIdRef.current === selectedId
         && (explicitSlot ? answerVer === answerRevision.current : draftStore.getRev(selectedId) === revision);
       let frozen = frozenDispatch(selectedId, revision, explicitSlot);
-      let reading = !direct && !frozen;
+      const skipSummary = direct || cleanRetry;
+      let reading = !skipSummary && !frozen;
       try {
         const summary = reading ? await readSummary(sourceRun, 'handoff') : null;
         if (!current()) return false;
         reading = false;
         frozen ??= await freezeReceipt(receipts, 'runs.start', Object.freeze({
-          backend: route.form.backend, ...route.params, permission: route.permission,
-          cwd: sourceDirectory(session, resumeCwd, summary?.result.worktreePath),
-          prompt: direct ? text : summary.text + '\n\n本轮指令：\n' + text,
-          ...(summary && { handoffSourceRunId: sourceRun.runId }),
-          notifyOnComplete: effectiveWakeParent
+          ...buildFreshSessionParams(session, {
+            backend: route.form.backend, ...route.params, previousPath: summary?.result.worktreePath,
+            text: skipSummary ? text : summary.text + '\n\n本轮指令：\n' + text
+          }, resumeCwd, route.permission, retryWakeParent),
+          ...(summary && { handoffSourceRunId: sourceRun.runId })
         }));
         if (!current()) return false;
         pendingFresh.current.set(slot, { revision, dispatch: frozen });
@@ -1265,7 +1273,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       try {
         const res = await sendWithReceipt(receipts, 'runs.fork', {
           sessionId: sourceSessionId,
-          permission: forkPermission,
+          permission: forkPermission, notifyOnComplete: retryWakeParent,
           prompt: customPrompt || '请基于当前上下文继续独立分析并给出改进建议。'
         }, params => store.request('runs.fork', params), r => Boolean(r?.sessionId && r?.runId));
         clearPendingPermission(sourceSessionId);
@@ -1319,7 +1327,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       return () => { pendingTransfer.current = null; };
     }, [selectedId, unified]);
     const { resumeAfterQuota, handoff, quotaRetryBusy } = useQuotaRecovery(R, {
-      latestRunId, setQuotaResume, openHandoff: unified ? openHandoff : null,
+      latestRunId, setQuotaResume, setQuotaWakeRunId, openHandoff: unified ? openHandoff : null,
       store, adapter, receipts, view, quota, scroll, resumeCwd, selectedIdRef, effectiveWakeParent,
       setSending, setActionError, failAction, setWsNotice, pendingPermBySession, clearPendingPermission,
       selectSession, loadDetailSafe
@@ -1332,7 +1340,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const contextHandoff = useContextHandoff(R, {
       openHandoff: unified ? openHandoff : null,
       eligible: canAct && quota.supportsHandoffSummary && !isSessionQuotaFailed,
-      view, latestRunId, selectedIdRef, store, receipts, resumeCwd, effectiveWakeParent,
+      view, latestRunId, selectedIdRef, store, receipts, resumeCwd, effectiveWakeParent: retryWakeParent,
       setSending, setActionError, failAction, selectSession, loadDetailSafe, setCtxOpen, onOpenNewRunDraft
     });
     const activeTransfer = interactive && transfer && transfer.sessionId === selectedId
@@ -1398,9 +1406,14 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const isQuota = activeTransfer.mode === 'quota';
       const retry = isQuota ? { retryMode: 'handoff', retryOfSessionId: selectedId,
         retryOfRunId: activeTransfer.runId, quotaOriginRunId: quota.failedResume?.sourceRunId || activeTransfer.runId } : {};
-      Object.assign(params, retry, { handoffSourceRunId: activeTransfer.runId });
+      if (!isQuota && !inheritWorktree) Object.assign(params, freshSourceParams(session, retryWakeParent));
+      Object.assign(params, retry, { handoffSourceRunId: activeTransfer.runId, notifyOnComplete: retryWakeParent });
       if (dialog) {
-        if (isQuota) params.quotaSnapshot = { backend: session.backend, fields: activeTransfer.bypass };
+        if (isQuota) {
+          params.hostKind = activeTransfer.source.hostKind;
+          params.conversationId = activeTransfer.source.conversationId;
+          params.quotaSnapshot = { backend: session.backend, fields: activeTransfer.bypass };
+        }
         onOpenNewRunDraft(params);
         closeTransfer();
         return;
@@ -1414,19 +1427,17 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       try {
         // Include the source turn and mode in the receipt digest even for identical summary prompts.
         const sameQuota = activeTransfer.mode === 'quota' && params.backend === session.backend;
-        const contextWake = !inheritWorktree && activeTransfer.mode === 'context' && effectiveWakeParent;
         const identity = { ...params, targetBackend: params.backend, inheritWorktree,
           sourceTurn: activeTransfer.key, mode: activeTransfer.mode };
         const accepted = await sendWithReceipt(receipts, 'runs.start', identity,
           ({ idempotencyKey }) => store.request('runs.start', {
             ...params,
             ...(sameQuota ? activeTransfer.bypass : {}),
-            ...(activeTransfer.mode === 'context' ? { notifyOnComplete: effectiveWakeParent } : {}),
-            ...(contextWake ? { retryOfSessionId: selectedId } : {}),
             idempotencyKey
           }),
           reply => Boolean(reply?.runId && reply.sessionId && reply.sessionId !== selectedId));
         if (selectedIdRef.current === selectedId) {
+          if (isQuota && retryWakeParent && accepted.wakeArmed && !accepted.deduplicated) setQuotaWakeRunId(accepted.runId);
           closeTransfer();
           selectSession(accepted.sessionId);
         }
@@ -1460,9 +1471,12 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       const current = () => pendingRecovery.current === request && selectedIdRef.current === selectedId;
       try {
         let prompt = latestRun.prompt || latestRun.promptSummary;
-        if (!latestRun.prompt && (latestRun.promptTruncated || !prompt)) {
+        if (latestRun.requiresOriginal || latestRun.legacy || latestRun.truncated || /<redacted(?:-[^>]*)?>/i.test(prompt || ''))
+          throw Error('原任务说明不完整或已脱敏，请手动填写完整指令。');
+        if (latestRun.promptTruncated || !prompt) {
           const result = await store.loadRunPrompt(latestRunId);
           if (!current()) return;
+          if (result?.requiresOriginal) throw Error('原任务包含已脱敏的内容，请手动填写完整指令。');
           if (result?.truncated || result?.legacy) throw Error('仅保存了部分任务说明，请手动补充完整内容。');
           prompt = result?.prompt;
         }
@@ -1493,10 +1507,11 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             nextPermission = stepped;
           }
           onOpenNewRunDraft?.({
-            backend: targetBackend, cwd: latestRun.cwd || session.cwd || '',
-            model: latestRun.model ?? session.model ?? '', effort: latestRun.effort ?? session.effort ?? '',
-            ...(session.worktreePath ? { worktree: true } : {}),
-            permission: nextPermission, prompt
+            ...buildFreshSessionParams(session, {
+              backend: targetBackend, text: prompt, model: latestRun.model ?? session.model ?? '',
+              effort: latestRun.effort ?? session.effort ?? '', isolated: Boolean(session.worktreePath)
+            }, latestRun.cwd || resumeCwd, nextPermission, retryWakeParent),
+            linkConversation: Boolean(session.conversationId)
           });
         }
       } catch (err) {
@@ -1507,7 +1522,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     }
 
     const renderTurns = prepareTurns({
-      view, state: turnState, refs: turnRefs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover,
+      view, state: turnState, refs: turnRefs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover, cleanRetry,
       blocker
     });
     const labels = getSessionLabels({ session, summaryRow, effectiveStatus });
@@ -1822,9 +1837,18 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             scroll, quota, resumeAfterQuota, handoff: activeTransfer ? null : handoff, quotaRetryBusy, selectSession,
             contextHandoff: activeTransfer ? null : contextHandoff, blocker,
             fillReply: text => restoreDraftForSession(selectedId, text), onAnswerChange: invalidateAnswer, usageSummary,
-            wakeParent: { showWakeParent, effectiveWakeParent, setWakeParentOverrideBySession },
+            wakeParent: { showWakeParent, effectiveWakeParent, toggleWakeParent: () => {
+              clearPendingFresh(selectedId);
+              invalidateTransfer();
+              setWakeParentOverrideBySession(prev => ({ ...prev, [selectedId]: !effectiveWakeParent }));
+            } },
             input: { inputRef, draft, updateDraft, quotes, updateQuotes },
-            notices: { wsNotice, setWsNotice, actionError, setActionError },
+            notices: {
+              wsNotice: wsNotice || (quotaWakeRunId && quotaWakeRunId === latestRunId && isRunning && showWakeParent
+                ? '续跑已开始，完成后会自动唤醒原主对话。' : ''),
+              dismissNotice: () => wsNotice ? setWsNotice('') : setQuotaWakeRunId(''),
+              setWsNotice, actionError, setActionError
+            },
             queue: {
               queueItems, daemonQueue, localQueue, queueTarget, supportsQueueUpdate, canEnqueueFollowUp, supportsSteer,
               queueEdit, setQueueEdit, cancellingQueue, saveQueueEdit, retryFollowUp, cancelFollowUp

@@ -187,7 +187,7 @@ export class Orchestrator {
 
   async _getWakeupRunSummary(id) {
     const r = await this.db.call('getRun', { runId: id });
-    return r ? { status: r.status, sessionId: r.sessionId, backend: r.backend, role: r.role || r.backend } : null;
+    return r ? { status: r.status, errorCode: r.errorCode, sessionId: r.sessionId, backend: r.backend, role: r.role || r.backend } : null;
   }
 
   async _writeFinalRun(payload) {
@@ -616,7 +616,7 @@ export class Orchestrator {
       }
       if (this.stopping || saved?.runId !== run.runId || saved.sessionId !== session.sessionId ||
           saved.backend !== session.backend || saved.status !== 'queued' || saved.pid || saved.pgid) throw err;
-      return { ...saved.wakeTransfer, response: {
+      return { ...saved.wakeTransfer, resumeQuotaFromRunId: payload.resumeQuotaFromRunId, response: {
         ...readIsolation(saved),
         runId: saved.runId, sessionId: saved.sessionId, backend: saved.backend, turn: saved.turn,
         status: saved.status, effectivePermission: saved.permission,
@@ -807,6 +807,10 @@ export class Orchestrator {
           idempotencyRequestDigest,
           queuedFollowUpRevision, queuedFollowUpItemId,
           ...retryLink,
+          resumeQuotaFromRunId: isResume && !ownerKey && verifiedOwner?.verified === true
+            && verifiedOwner.conversationId === existingSession.conversationId
+            && this.wakeupManager?.isQuotaBuffered?.(existingSession.latestRunId)
+            ? existingSession.latestRunId : '',
           quotaRetry: params._quotaRetry || null,
           worktree: worktreeRecord,
           isResume
@@ -1554,6 +1558,7 @@ export class Orchestrator {
 
   async shutdown() {
     this.stopping = true;
+    this.wakeupManager?.suppressAllForShutdown?.();
     await Promise.allSettled([...this.pendingDerivations.values()].map(p => p.done));
     this.quotaGuard.dispose();
     this.codexAuthWatch?.close();

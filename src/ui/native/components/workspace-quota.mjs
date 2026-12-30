@@ -1,6 +1,17 @@
+import { QUOTA_PAUSE_CODES } from '../../../shared/status-phase.mjs';
+import { failureEvidence } from '../../../shared/failure-guide.mjs';
 import { handoffParams } from './handoff-params.mjs';
 import { BACKEND_LABEL } from '../shared.mjs';
 import { sendWithReceipt } from '../../shared/receipt.mjs';
+
+export function canCleanRetry({ session, runs, latestRun, latestEvents, nativeSid, isSessionQuotaFailed, isCancelUnconfirmed }) {
+  if (isSessionQuotaFailed || isCancelUnconfirmed || session?.turnCount !== 1 || runs.length !== 1
+      || latestRun?.turn !== 1 || latestRun.status !== 'failed' || nativeSid || session.backendSessionId
+      || latestRun.finalText || latestRun.outputBytes > 0 || latestRun.toolCount > 0
+      || ['quota-exceeded', 'model-quota-exceeded', 'backend-quota-cooldown', 'rate-limit'].includes(latestRun.errorCode)) return false;
+  const evidence = failureEvidence(latestEvents);
+  return evidence?.sent === 'not-sent' && !(evidence.textWritten && !evidence.rollbackVerified);
+}
 
 export function isAccountResumeError(error) {
   return /session-not-found|thread-not-found|missing-thread-id|no conversation found|auth[-_]required|codex-turn-failed/i
@@ -43,7 +54,7 @@ export function getQuotaState({
   );
   const isQuotaPausedRow = s => s.status === 'paused_quota' || s.latestRunStatus === 'paused_quota'
     || ((s.status === 'failed' || s.latestRunStatus === 'failed')
-      && ['quota-exceeded', 'backend-quota-cooldown'].includes(s.latestErrorCode || s.errorCode));
+      && QUOTA_PAUSE_CODES.includes(s.latestErrorCode || s.errorCode));
   const sessionStatus = session?.latestRunStatus || session?.status || '';
   const isCompletedHistory = Boolean(
     !isSessionQuotaFailed
@@ -62,7 +73,7 @@ export function getQuotaState({
 
 // Bind the same render snapshot as the cooldown banner, keeping the receipt ledger shared with manual sends.
 export function useQuotaRecovery(R, {
-  latestRunId, setQuotaResume, openHandoff,
+  latestRunId, setQuotaResume, setQuotaWakeRunId, openHandoff,
   store, adapter, receipts, view, quota, scroll, resumeCwd, selectedIdRef, effectiveWakeParent,
   setSending, setActionError, failAction, setWsNotice, pendingPermBySession, clearPendingPermission,
   selectSession, loadDetailSafe
@@ -215,36 +226,16 @@ export function useQuotaRecovery(R, {
         // re-dispatch cleanly as a fresh session preserving original host ownership, prompt, and execution config.
         const originalPrompt = await loadIntactOriginalPrompt();
         const hasWorktreeConfig = Boolean(session.worktreePath || fp.worktreePath);
-        const ownerHostKind = ['workbench', 'antigravity', 'claude', 'codex'].includes(session.hostKind)
-          ? session.hostKind
-          : (session.conversationId ? 'antigravity' : undefined);
-        const includeUntracked = Array.isArray(fp.includeUntracked) && fp.includeUntracked.length > 0
-          ? fp.includeUntracked
-          : undefined;
         startParams = {
-          backend: session.backend,
-          cwd: session.cwd || resumeCwd,
-          prompt: originalPrompt,
-          permission: passPermission || savedPerm || fp.permission || undefined,
-          model: session.model || fp.model || undefined,
-          effort: session.effort || fp.effort || undefined,
-          title: session.title || undefined,
-          role: session.role || undefined,
-          systemPrompt: fp.systemPrompt || undefined,
-          mcpProfile: fp.mcpProfile || undefined,
-          cacheTtl: fp.cacheTtl || undefined,
-          worktree: hasWorktreeConfig || undefined,
-          worktreeBase: hasWorktreeConfig && fp.worktreeBase ? fp.worktreeBase : undefined,
-          includeUntracked,
+          ...handoffParams(session, { text: originalPrompt, isolated: hasWorktreeConfig }, resumeCwd, passPermission || savedPerm),
           ephemeral: fp.ephemeral ? true : undefined,
-          oneShot: fp.oneShot ? true : undefined,
-          allowWebSearch: Boolean(fp.allowWebSearch),
-          hostKind: ownerHostKind,
-          conversationId: ownerHostKind === 'antigravity' ? (session.conversationId || undefined) : undefined
+          oneShot: fp.oneShot ? true : undefined
         };
         isReceipt = res => Boolean((res?.deduplicated && res?.sessionId) || (res?.runId && res?.sessionId));
       }
 
+      // Quota retry resolves external attribution from the verified retry run.
+      if (startParams.hostKind !== 'antigravity') delete startParams.conversationId;
       startParams.notifyOnComplete = effectiveWakeParent;
       startParams.retryOfRunId = quota.failedResume?.sourceRunId || latestRun.runId;
       if (submit || !canResumeAfterQuota) startParams.retryOfSessionId = targetSessionId;
@@ -281,6 +272,7 @@ export function useQuotaRecovery(R, {
         void store.loadStatus?.().catch(() => {});
         return;
       }
+      if (effectiveWakeParent && accepted.wakeArmed) setQuotaWakeRunId(accepted.runId);
       if (eligible && !submit) {
         // runs.start acknowledges dispatch before the account can reject the thread.
         setQuotaResume({ sessionId: targetSessionId, runId: accepted.runId, sourceRunId: latestRun.runId });

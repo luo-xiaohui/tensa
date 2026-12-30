@@ -194,8 +194,7 @@ test('workspace empty state trial run, native example copy, liveEventsVersion, a
   const settingsSrc = readSrc('src/ui/native/components/settings-view.mjs');
   assert.ok(settingsSrc.includes('describeGeminiDriver'));
   assert.ok(settingsSrc.includes('macHost?.connectorId'));
-  assert.match(settingsSrc, /'data-testid': 'agysub-immediate-badge' }, '立即生效'/);
-  assert.equal(settingsSrc.match(/立即生效/g).length, 1);
+  assert.doesNotMatch(settingsSrc, /agysub-immediate-badge|立即生效/);
   assert.ok(!settingsSrc.includes('即时生效'));
   assert.ok(settingsSrc.includes('未检测到的平台（'));
   assert.ok(settingsSrc.includes('agysub-default-backend-quick-switch'));

@@ -377,9 +377,9 @@ test('SettingsView renders usage on its own page, structured deep checks, stream
   assert.ok(!findByTestId(tree, 'agysub-gemini-folder-access'));
   assert.ok(!findByTestId(tree, 'agysub-gemini-folder-access-readonly'));
 
-  // Immediate badge on daily auto update
+  // Daily auto update has no immediate-effect badge.
   assert.equal(findByTestId(show('global'), 'agysub-immediate-badge'), null);
-  assert.equal(textOf(findByTestId(show('health'), 'agysub-immediate-badge')), '立即生效');
+  assert.equal(findByTestId(show('health'), 'agysub-immediate-badge'), null);
   tree = show('backends');
 
   // Dirty sticky bar remains visible when switching to diagnostics tab

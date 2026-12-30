@@ -202,33 +202,35 @@ test('#13 latest failure only fills, focuses or opens a same-backend draft, with
   let focused = 0;
   let tree = render();
   assert.equal(byClass(tree, 'asub-error-actions').length, 1);
-  assert.equal(button(tree, '提权重试（预填）'), undefined);
+  assert.equal(button(tree, '提权并重开'), undefined);
   input(tree).props.ref.current = { focus: () => focused++ };
-  await button(tree, '填入输入框重试').props.onClick();
+  await button(tree, '编辑后重试').props.onClick();
   assert.equal(input(render()).props.value, '原任务');
   assert.equal(focused, 1);
-  await button(tree, '新开预填重跑').props.onClick();
-  const base = { backend: 'codex', cwd: '/project', model: 'test-model', effort: 'high', prompt: '原任务' };
+  await button(tree, '改配置重开').props.onClick();
+  const base = { backend: 'codex', cwd: '/project', model: 'test-model', effort: 'high', prompt: '原任务',
+    role: undefined, title: 'failed', hostKind: 'antigravity', conversationId: 'c', linkConversation: true,
+    retryOfSessionId: 'failed', sourceIntent: 'inherit', notifyOnComplete: true, allowWebSearch: false };
   assert.deepEqual(drafts.pop(), { ...base, permission: 'read-only' });
   for (const reason of ['permission-denied', 'sandbox', 'read-only', 'write-denied', 'forbidden', '只读']) {
     latest.errorMessage = reason;
     for (const [permission, expectedNext] of [['read-only', 'workspace-exec'], ['workspace-exec', 'full-access']]) {
       latest.permission = permission;
       tree = render();
-      await button(tree, '提权重试（预填）').props.onClick();
+      await button(tree, '提权并重开').props.onClick();
       assert.deepEqual(drafts.pop(), { ...base, permission: expectedNext });
     }
     latest.permission = 'full-access';
-    assert.equal(button(render(), '提权重试（预填）'), undefined);
+    assert.equal(button(render(), '提权并重开'), undefined);
   }
   latest.permission = 'read-only';
-  assert.equal(textOf(byClass(render({ onOpenNewRunDraft: null }), 'asub-error-actions')[0]), '填入输入框重试');
+  assert.equal(textOf(byClass(render({ onOpenNewRunDraft: null }), 'asub-error-actions')[0]), '编辑后重试');
   latest.errorMessage = '';
   for (const errorCode of ['quota-exceeded', 'backend-quota-cooldown']) {
     latest.errorCode = errorCode;
     tree = render();
     assert.equal(byClass(tree, 'asub-error-actions').length, 0);
-    assert.doesNotMatch(textOf(tree), /切换后端|新开预填重跑|填入输入框重试/);
+    assert.doesNotMatch(textOf(tree), /切换后端|改配置重开|编辑后重试/);
   }
   latest.errorCode = 'input-required';
   await button(render(), '回复补充输入').props.onClick();
@@ -260,15 +262,21 @@ test('#13 long prompt is fetched intact on click and stale replies cannot replac
     assert.equal(id, run.runId);
     return { prompt };
   };
-  await button(render(), '新开预填重跑').props.onClick();
+  await button(render(), '改配置重开').props.onClick();
   assert.equal(drafts.pop().prompt, prompt);
+  for (const flag of ['requiresOriginal', 'legacy']) {
+    store.loadRunPrompt = async () => ({ [flag]: true, prompt: 'partial' });
+    await button(render(), '改配置重开').props.onClick();
+    assert.deepEqual(drafts, []);
+    assert.match(textOf(render()), /脱敏|部分任务说明/);
+  }
   store.loadRunPrompt = async () => ({ truncated: true, prompt: 'cut' });
-  await button(render(), '填入输入框重试').props.onClick();
+  await button(render(), '编辑后重试').props.onClick();
   assert.match(textOf(render()), /部分任务说明/);
   assert.equal(input(render()).props.value, '');
   const gate = Promise.withResolvers();
   store.loadRunPrompt = () => gate.promise;
-  const pending = button(render(), '新开预填重跑').props.onClick();
+  const pending = button(render(), '改配置重开').props.onClick();
   findAll(render(), n => n.props.role === 'option' && textOf(n).includes('second'))[0].props.onClick();
   gate.resolve({ prompt });
   await pending;
@@ -471,7 +479,7 @@ test('#13 prefilled dialog preserves worktree isolation, original backend and th
   ]);
   store.state.details.get('wt').runs[0].errorCode = 'permission-denied';
   store.state.modelCatalog = { claude: [{ id: 'test-model', efforts: ['high'] }] };
-  await button(render(), '提权重试（预填）').props.onClick();
+  await button(render(), '提权并重开').props.onClick();
   const Dialog = createNewRunDialog({ React: R });
   const form = () => expand(R.createElement(Dialog, { store, draft: drafts[0] }), 'dialog');
   const field = name => findAll(form(), n => n.props.name === name)[0].props;
@@ -486,4 +494,43 @@ test('#13 prefilled dialog preserves worktree isolation, original backend and th
   assert.equal(field('permission').value, 'read-only');
   assert.equal(field('backend').value, 'claude');
   assert.deepEqual(calls, []);
+});
+
+test('首轮发送前失败可编辑后直接重发，跨对话默认唤醒且尊重铃铛', async t => {
+  for (const muted of [false, true]) {
+    const session = row('first', 'failed', { turnCount: 1, hostKind: 'antigravity', memoryIsolated: true });
+    const { render, store, drafts } = setup(t, [session], { web: true, currentConversationId: () => 'other' });
+    Object.assign(store.state.details.get('first').runs[0], { turn: 1, errorCode: 'start-failed' });
+    store.state.runEvents.set(session.latestRunId, [
+      { type: 'delivery_warning', payload: { code: 'failure-evidence', sent: 'not-sent' } }
+    ]);
+    const calls = [];
+    store.request = async (method, params) => {
+      calls.push([method, params]);
+      return { runId: 'next', sessionId: 'new' };
+    };
+    store.refreshSessions = async () => {};
+    let tree = render();
+    assert.match(button(tree, '编辑后重试').props.title, /保持原对话归属/);
+    assert.match(input(tree).props.placeholder, /不附带摘要/);
+    assert.equal(button(tree, '查看摘要'), undefined);
+    const bell = findAll(tree, n => n.props['aria-label'] === '完成后唤醒主对话：已开启')[0];
+    assert.ok(bell);
+    if (muted) bell.props.onClick();
+    await button(render(), '改配置重开').props.onClick();
+    assert.equal(drafts[0].notifyOnComplete, !muted);
+    await button(render(), '编辑后重试').props.onClick();
+    input(render()).props.onChange({ target: { value: 'edited' } });
+    findByTestId(render(), 'agysub-composer-send').props.onClick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.map(([method]) => method), ['runs.start']);
+    const params = calls[0][1];
+    assert.equal(params.prompt, 'edited');
+    assert.equal(params.sourceIntent, 'inherit');
+    assert.equal(params.retryOfSessionId, 'first');
+    assert.equal(params.conversationId, 'c');
+    assert.equal(params.notifyOnComplete, !muted);
+    assert.equal(params.isolateMemory, true);
+    assert.equal(params.handoffSourceRunId, undefined);
+  }
 });

@@ -292,9 +292,9 @@ for (const web of [false, true]) {
     assert.deepEqual(params, {
       backend: 'codex', model: 'gpt-test', effort: 'high', permission: 'read-only', cwd: '/src',
       prompt: '已编辑', title: 'a', role: '作者', hostKind: 'antigravity', conversationId: 'c',
-      worktree: true, worktreeBase: 'snapshot', includeUntracked: ['example.txt'], mcpProfile: 'minimal',
-      cacheTtl: 'native-1h', systemPrompt: '规则', allowWebSearch: true,
-      notifyOnComplete: true, retryOfSessionId: 'a'
+      worktree: true, worktreeBase: 'snapshot', includeUntracked: ['example.txt'],
+      systemPrompt: '规则', allowWebSearch: true,
+      notifyOnComplete: true, retryOfSessionId: 'a', sourceIntent: 'inherit'
     });
     assert.equal(get(panel), null);
     assert.deepEqual(loaded, ['fresh']);
@@ -350,7 +350,9 @@ test('#23 reject worktree sources for both actions and retain the draft after un
   await get(submit).props.onClick();
   assert.equal(calls[1][1].idempotencyKey, calls[2][1].idempotencyKey);
   assert.equal(calls[1][1].hostKind, 'claude');
-  assert.equal(calls[1][1].conversationId, undefined);
+  assert.equal(calls[1][1].conversationId, session.conversationId);
+  assert.equal(calls[1][1].sourceIntent, 'inherit');
+  assert.equal(calls[1][1].retryOfSessionId, session.sessionId);
   assert.equal(calls[1][1].notifyOnComplete, false);
   assert.ok(!('bypassCooldown' in calls[1][1]));
 });

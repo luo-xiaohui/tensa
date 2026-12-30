@@ -164,9 +164,9 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
 
   function renderComposer({
     view, route, transfer, preview, forkConfirm, scroll, quota, resumeAfterQuota, handoff, quotaRetryBusy = false, selectSession, contextHandoff, blocker, fillReply, onAnswerChange, usageSummary,
-    wakeParent: { showWakeParent, effectiveWakeParent, setWakeParentOverrideBySession },
+    wakeParent: { showWakeParent, effectiveWakeParent, toggleWakeParent },
     input: { inputRef, draft, updateDraft, quotes, updateQuotes },
-    notices: { wsNotice, setWsNotice, actionError, setActionError },
+    notices: { wsNotice, setWsNotice, dismissNotice, actionError, setActionError },
     queue: {
       queueItems, daemonQueue, localQueue, queueTarget, supportsQueueUpdate, canEnqueueFollowUp, supportsSteer,
       queueEdit, setQueueEdit, cancellingQueue, saveQueueEdit, retryFollowUp, cancelFollowUp
@@ -313,7 +313,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         }),
         wsNotice && h('div', { className: 'asub-alert', 'data-tone': 'ok', style: { padding: '6px 10px' } },
           h('span', null, wsNotice),
-          h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': '关闭提示', onClick: () => setWsNotice('') }, h(UI.Icon, { name: 'close', size: 12 }))
+          h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': '关闭提示', onClick: dismissNotice }, h(UI.Icon, { name: 'close', size: 12 }))
         ),
         !modal && error,
         actionError?.conflict?.sessionId && typeof selectSession === 'function' && h('button', { className: 'asub-conflict-jump', type: 'button', 'data-testid': 'agysub-conflict-jump',
@@ -348,7 +348,9 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         },
           h('span', { className: 'asub-queued-text' },
             quotaMessage(),
-            quota.otherPausedCount > 0 && `（同后端另有 ${quota.otherPausedCount} 个挂起会话）`),
+            quota.otherPausedCount > 0 && `（同后端另有 ${quota.otherPausedCount} 个挂起会话）`,
+            isSessionQuotaFailed && !quota.failedResume && showWakeParent && effectiveWakeParent
+              && '。30 秒内切号并点「继续」不会打扰主对话。续跑完成后会自动唤醒原主对话，无需手动通知。'),
           !adapter?.embedded && h(QuotaReminder, {
             key: selectedId, backend: session.backend, health: sessionBackendHealth, disabled: sending,
             onMessage: ({ tone, text }) => {
@@ -368,7 +370,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               : (sessionFp.forkedFrom ? '首轮分叉尚未建立后端会话，将以原父会话上下文重新创建分叉' : '首轮尚未建立后端会话，将以原任务与当前配置重新派发'),
             onClick: () => resumeAfterQuota()
           }, canResumeAfterQuota
-            ? (wasBlockedBeforeStart ? '已切号 · 重发原指令' : '已切号 · 恢复并重试')
+            ? (wasBlockedBeforeStart ? '已切号 · 重发原指令' : '已切号，继续')
             : (sessionFp.forkedFrom ? '已切号 · 重新创建分叉' : '已切号 · 以原任务重派')),
           !handoff?.draft && !adapter?.embedded && sessionBackendHealth?.state === 'cooldown' && supportsClearCooldown && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-clear',
@@ -399,7 +401,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           h('span', { title: route.hint },
             (isRunning || queueItems.length > 0) && (route.fresh ? '最近完成轮另开，不打断当前轮 · ' : '仅用于新追问 · '),
             route.adapted && '权限已适配 · ', route.hint),
-          route.fresh && preview && h(UI.Button, { size: 'sm', disabled: sending, 'data-testid': 'agysub-route-preview', onClick: preview }, '查看摘要'),
+          route.fresh && !route.cleanRetry && preview && h(UI.Button, { size: 'sm', disabled: sending, 'data-testid': 'agysub-route-preview', onClick: preview }, '查看摘要'),
           route.selection && h(UI.Button, { size: 'sm', disabled: sending, onClick: route.reset }, '还原'))
         ),
         (() => {
@@ -412,11 +414,11 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           disabled: !session || Boolean(composerDisabledReason),
           readOnly: sending,
           'aria-busy': sending ? 'true' : undefined,
-          placeholder: composerDisabledReason ? undefined : route?.fresh ? '发送时将带摘要新开会话' : isRunning ? '运行中，追问将排队…' : '继续追问…',
-          title: composerDisabledReason || (route?.fresh ? '发送时将带摘要新开会话' : isRunning
+          placeholder: composerDisabledReason ? undefined : route?.cleanRetry ? route.hint : route?.fresh ? '发送时将带摘要新开会话' : isRunning ? '运行中，追问将排队…' : '继续追问…',
+          title: composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? '发送时将带摘要新开会话' : isRunning
             ? (canSteerNow ? 'Enter 排队追问 · ⌘Enter 立即切入 · Shift+Enter 换行 · ⌘. 停止' : 'Enter 排队追问 · 当前不支持立即切入 · Shift+Enter 换行 · ⌘. 停止')
             : 'Enter 发送，Shift+Enter 换行'),
-          'aria-label': composerDisabledReason ? '追问输入框' : route?.fresh ? '发送时将带摘要新开会话' : isRunning
+          'aria-label': composerDisabledReason ? '追问输入框' : route?.cleanRetry ? route.hint : route?.fresh ? '发送时将带摘要新开会话' : isRunning
             ? (canSteerNow ? '追问（Enter 排队，⌘Enter 立即切入，Shift+Enter 换行，⌘. 停止）' : '追问（Enter 排队，当前不支持立即切入，Shift+Enter 换行，⌘. 停止）')
             : '继续追问（Enter 发送，Shift+Enter 换行）',
           onChange: e => {
@@ -580,7 +582,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               'aria-label': effectiveWakeParent ? '完成后唤醒主对话：已开启' : '完成后唤醒主对话：已关闭',
               disabled: sending,
               title: effectiveWakeParent ? '完成后唤醒主对话：已开启（点击关闭）' : '完成后唤醒主对话：已关闭（点击开启）',
-              onClick: () => setWakeParentOverrideBySession(prev => ({ ...prev, [selectedId]: !effectiveWakeParent }))
+              onClick: toggleWakeParent
             }, lineIcon(h, effectiveWakeParent ? 'bell' : 'bellOff', 15)),
             isRunning && !adapter?.readOnly && h('button', {
               type: 'button',
@@ -611,8 +613,8 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               className: 'asub-send-btn no-focus-ring',
               'data-testid': 'agysub-composer-send',
               disabled: !session || sending || Boolean(composerDisabledReason) || (isRunning && !route?.fresh && !canEnqueueFollowUp && Boolean(localQueue)) || (!draft.trim() && quotes.length === 0),
-              title: composerDisabledReason || (route?.fresh ? '带摘要新开会话' : isRunning ? '加入追问队列' : '发送追问'),
-              'aria-label': composerDisabledReason || (route?.fresh ? '带摘要新开会话' : isRunning ? '加入追问队列' : '发送追问'),
+              title: composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? '带摘要新开会话' : isRunning ? '加入追问队列' : '发送追问'),
+              'aria-label': composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? '带摘要新开会话' : isRunning ? '加入追问队列' : '发送追问'),
               onClick: () => { void sendPrompt(); }
             }, h(UI.Icon, { name: 'arrow_upward', size: 15 }))
           )

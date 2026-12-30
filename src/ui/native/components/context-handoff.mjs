@@ -1,7 +1,7 @@
 import { sendWithReceipt } from '../../shared/receipt.mjs';
 import { fmtPct } from '../shared.mjs';
 import { renderSummaryDialog } from './handoff-dialog.mjs';
-import { handoffParams } from './handoff-params.mjs';
+import { buildFreshSessionParams } from './handoff-params.mjs';
 
 export function useContextHandoff(R, {
   eligible, openHandoff, view, latestRunId, selectedIdRef, store, receipts, resumeCwd, effectiveWakeParent,
@@ -71,7 +71,7 @@ export function useContextHandoff(R, {
     if (!active?.text.trim() || sending || submitting.current || !current()) return;
     setActionError(null);
     try {
-      const params = handoffParams(session, active, resumeCwd, latestRun.permission);
+      const params = buildFreshSessionParams(session, active, resumeCwd, latestRun.permission, effectiveWakeParent);
       if (dialog) {
         onOpenNewRunDraft(params);
         setDraft(null);
@@ -79,9 +79,6 @@ export function useContextHandoff(R, {
       }
       submitting.current = true;
       setSending(true);
-      params.notifyOnComplete = effectiveWakeParent;
-      // UI wake requires a verified source session. No quota retry link or cooldown override.
-      if (effectiveWakeParent) params.retryOfSessionId = selectedId;
       const accepted = await sendWithReceipt(receipts, 'runs.start', params,
         request => store.request('runs.start', request),
         res => Boolean(res?.runId && res.sessionId && res.sessionId !== selectedId));

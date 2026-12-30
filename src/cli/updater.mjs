@@ -309,9 +309,9 @@ async function activate(options, targetVersionDir, version, database, replacemen
     if (err.rollback?.status === 'blocked') throw err;
     try {
       rollbackSymlinks({ tensaHome, tx, keepJournal: true });
-      if (err.code === 'owner-lock-unavailable' && tx.phase === 'links-swapped' &&
+      if (['owner-lock-unavailable', 'service-busy'].includes(err.code) && tx.phase === 'links-swapped' &&
           !options.stopRunningService && (!database || !existsSync(database.before))) {
-        // The idle lock failed before any service or database transition.
+        // The pre-transition drain or idle lock failed before any service or database change.
         commitTransaction(tensaHome);
       } else await restoreOld(options, tx);
     } catch (restoreError) {

@@ -315,7 +315,14 @@ test('OverviewSubagents filters archived extraConvRows, excludes host-native fro
   expand(R.createElement(DockedSubagentPane, { sessionId: 'need-input', conversationId: 'conv-1', nativeTab: true }), 'dock');
   assert.equal(typeof capturedWorkspaceProps?.onOpenNewRunDraft, 'function');
   capturedWorkspaceProps.onOpenNewRunDraft({ backend: 'claude', prompt: 'hello' });
-  assert.deepEqual(openedDrafts, [{ tab: 'workspace', draft: { backend: 'claude', prompt: 'hello' } }]);
+  assert.deepEqual(openedDrafts, [{ tab: 'workspace', sessionId: 'need-input', draft: { backend: 'claude', prompt: 'hello' } }]);
+
+  await t.test('改配置重开使用侧栏刚切换到的会话', () => {
+    store.state.auxSessionId = 'need-input';
+    capturedWorkspaceProps.onSelectionChange('need-auth');
+    capturedWorkspaceProps.onOpenNewRunDraft({ backend: 'codex' });
+    assert.deepEqual(openedDrafts.at(-1), { tab: 'workspace', sessionId: 'need-auth', draft: { backend: 'codex' } });
+  });
 
   // Abort error banner + armedAbort reset on convId change
   store.state.sessions = [

@@ -393,6 +393,7 @@ function Workbench(){
       surface:'web',
       embedded,
       draft:newRun,
+      returnConvId:adapter.currentConversationId(),
       submission,
       pickDirectory:chooseFolder,
       loadingConfig,

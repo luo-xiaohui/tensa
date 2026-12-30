@@ -2131,11 +2131,14 @@ final class OperationContext {
     var folderRestoreMs: Int?
     var sidebarBefore: [String]?
     var observedModel: String?
+    let command: String
+    var nonNavigationMutation = false
     let media: Bool
     let forceNoFallback: Bool
     let deadline: Date
 
     init(command: String, durationMs: Int = 30_000, skipPrep: Bool = false) {
+        self.command = command
         media = command == "prepare" || command == "paste-image" || command == "detach-folder"
             || (command == "send" && skipPrep)
         forceNoFallback = command == "paste-image" || (command == "send" && skipPrep)
@@ -2175,17 +2178,30 @@ final class OperationContext {
         _ = folderForegroundSampler.stopAndJoin()
     }
 
+    func inputBusyRetrySafe(_ fields: [String: Any]) -> Bool {
+        guard command == "prepare", fields["stage"] as? String == "prepare",
+              fields["code"] as? String == "input-busy", fields["phase"] as? String == "before-send",
+              fields["textWritten"] as? Bool != true, fields["submitted"] as? Bool != true,
+              fields["submissionUnconfirmed"] as? Bool != true, fields["pressReported"] == nil,
+              (fields["sendState"] as? String ?? "not-sent") == "not-sent" else { return false }
+        return (!uiMutated || navigationAttempted) && !nonNavigationMutation && !modelSwitchAttempted
+            && !pasteAttempted && !folderMutationAttempted && !folderSelectionAttempted && !folderConnected
+            && menuClosed == true && readComplete == true && attachmentCount == 0 && stillUploading == false
+    }
+
     func addEvidence(to fields: inout [String: Any]) {
         if let connectorStage { fields["stage"] = connectorStage }
         fields["baselineAttachments"] = baselineAttachments
         fields["attachmentCount"] = attachmentCount
         fields["readComplete"] = readComplete
         fields["stillUploading"] = stillUploading
+        fields["navigationAttempted"] = navigationAttempted
+        fields["modelSwitchAttempted"] = modelSwitchAttempted
+        if command == "prepare" { fields["stage"] = command }
+        fields["inputBusyRetrySafe"] = inputBusyRetrySafe(fields)
         let fg = folderForegroundSampler.stopAndJoin()
         guard media else { return }
         if forceNoFallback { fields["fallbackSafe"] = false }
-        fields["navigationAttempted"] = navigationAttempted
-        fields["modelSwitchAttempted"] = modelSwitchAttempted
         fields["folderConnected"] = folderConnected
         fields["connectedFolder"] = connectedFolder
         fields["folderState"] = folderState
@@ -2224,8 +2240,6 @@ final class OperationContext {
         result["uiMutated"] = uiMutated
         addEvidence(to: &result)
         if uiMutated { result["fallbackSafe"] = false }
-        if navigationAttempted { result["navigationAttempted"] = true }
-        if modelSwitchAttempted { result["modelSwitchAttempted"] = true }
         if let popoverDismissed { result["popoverDismissed"] = popoverDismissed }
         return result
     }
@@ -2263,8 +2277,6 @@ func fail(_ code: String, _ msg: String, phase: String = "before-send", ctx: Ope
     }
     if let ctx {
         ctx.addEvidence(to: &r)
-        r["navigationAttempted"] = ctx.navigationAttempted
-        r["modelSwitchAttempted"] = ctx.modelSwitchAttempted
         if let dismissed = ctx.popoverDismissed { r["popoverDismissed"] = dismissed }
     }
     let mutated = ctx?.uiMutated == true || r["uiMutated"] as? Bool == true
@@ -2621,6 +2633,7 @@ func revealSidebarRow(_ w: DriverWindow, tree t: inout LiveTree, target: FocusTa
                 if !prepareAX(bar, until: ctx.deadline)
                     || !scroll.write({ AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: current)) == .success }) {
                     ctx.uiMutated = true
+                    ctx.nonNavigationMutation = true
                 }
             }
         }
@@ -2648,7 +2661,12 @@ extension OperationContext {
     func openSidebar(_ w: DriverWindow, tree t: inout LiveTree, targetConvId: String = "", allowControlsComplete: Bool = false) {
         guard !awaitsApproval(t.nodes), let i = collapsedSidebarToggle(t.nodes) else { return }
         if hasCustomizeMarker(t.nodes) && !w.canLeaveCustomize(t) { return }
-        guard prepareAX(t.elements[i], until: deadline), press(t.elements[i]) else { return }
+        guard prepareAX(t.elements[i], until: deadline) else { return }
+        if command == "prepare" {
+            navigationAttempted = true
+            uiMutated = true
+        }
+        guard press(t.elements[i]) else { return }
         _ = poll(3) { end in
             let now = w.read(until: end, targetConvId: targetConvId, allowControlsComplete: allowControlsComplete)
             guard now.complete || (allowControlsComplete && now.controlsComplete), collapsedSidebarToggle(now.nodes) == nil else { return false }
@@ -3136,6 +3154,7 @@ extension OperationContext {
         guard mayClearBlank(t), let i = t.first({ isComposer($0, mode: "reply") }),
               CFEqual(t.elements[i], composer), w.sameWindow(), blank() else { return false }
         uiMutated = true
+        nonNavigationMutation = true
         _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
         t = w.read()
         return true
@@ -3144,8 +3163,8 @@ extension OperationContext {
     /// A click or a key anywhere can close an open menu, or land in it, so wait for a short pause. Never waits long.
     /// Returns false if the user is still actively typing/clicking when the pause budget expires.
     @discardableResult
-    func waitForInputPause() -> Bool {
-        let end = min(deadline.addingTimeInterval(-12), Date().addingTimeInterval(5))
+    func waitForInputPause(maxWait: TimeInterval = 1.2) -> Bool {
+        let end = min(deadline.addingTimeInterval(-12), Date().addingTimeInterval(maxWait))
         func busyNow() -> Bool {
             [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].contains(where: {
                 CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.8
@@ -3188,7 +3207,7 @@ extension OperationContext {
 
     func openMenu(_ w: DriverWindow, control: AXUIElement, folder: Bool) throws -> LiveTree {
         let kind = folder ? "folder" : "paste"
-        try checkMenuInput(folder: folder, quiet: waitForInputPause())
+        try checkMenuInput(folder: folder, quiet: waitForInputPause(maxWait: folder && command == "prepare" ? 1.2 : 5))
         rememberUserWindow(besides: w.pid)
         let openBudget = menuOpenTimeout(folder: folder)
         guard prepareAX(control, until: min(deadline, Date().addingTimeInterval(openBudget))) else {
@@ -3199,6 +3218,7 @@ extension OperationContext {
         if folder { beginFolderForeground(gemini: w.pid) }
         let result = try withMenuSession(readSessionState()) {
             uiMutated = true
+            nonNavigationMutation = true
             menuClosed = false
             contextStable = false
             return AXUIElementPerformAction(control, action as CFString)
@@ -3424,13 +3444,9 @@ extension OperationContext {
             return failure("tree-incomplete", "Incomplete AX tree", extra: ["reason": t.timedOut ? "timed-out" : t.ioError ? "ipc" : "truncated"])
         }
         if let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
-        openSidebar(w, tree: &t)
-        clearStrayBlank(w, tree: &t)
-        sidebarBefore = t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) }
         let mode = a["mode"] as? String ?? ""
         let model = (a["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let want = mode == "new" && norm(model) != "active" ? model : ""
-        let initial = try MediaTarget(a, tree: t, mode: mode)
         let prior = normalizedFolderPath(a["priorFolder"] as? String ?? "")
         let single = a["connectFolder"] as? String ?? ""
         let candidates = (a["connectFolders"] as? [String] ?? (single.isEmpty ? [] : [single])).map(normalizedFolderPath)
@@ -3438,6 +3454,17 @@ extension OperationContext {
               candidates.allSatisfy({ $0.hasPrefix("/") && !folderBaseName($0).isEmpty }) else {
             throw DriverError.code("folder-mismatch", "Missing requested folder")
         }
+        func avoidActiveInput(_ tree: LiveTree) throws {
+            guard !candidates.isEmpty else { return }
+            recordMedia(tree)
+            try checkMenuInput(folder: true, quiet: waitForInputPause(maxWait: 0))
+        }
+        // A new task cannot reuse a conversation's folder. Replies must inspect the target first.
+        if mode == "new" && t.folder.count == 0 { try avoidActiveInput(t) }
+        openSidebar(w, tree: &t)
+        clearStrayBlank(w, tree: &t)
+        sidebarBefore = t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) }
+        let initial = try MediaTarget(a, tree: t, mode: mode)
         if mode == "new" {
             waitIfNewChatBusy(w, tree: &t)
             let afterWait = t.nodes.filter(isConversationButton).compactMap { conversationID($0.ident) }
@@ -3460,6 +3487,7 @@ extension OperationContext {
                                                  allowFocus: a["allowFocus"] as? Bool ?? true, ctx: self) { return error }
         clearStrayBlank(w, tree: &t)
         try checkEmpty(t, target: initial, until: deadline)
+        if t.folder.count == 0 { try avoidActiveInput(t) }
         if mode == "new" && !modelMatches(currentModel(t.nodes), want) {
             guard a["allowModelSwitch"] as? Bool ?? true else {
                 throw DriverError.code("model-mismatch", "Model switching disabled")
@@ -3480,6 +3508,7 @@ extension OperationContext {
             // After the user chose a folder in Gemini's own window, whatever they chose is on the page.
             let leftovers = mode != "new" ? [] : a["dropFolder"] as? Bool == true ? [t.folder.chipLabel] : a["leftoverFolders"] as? [String] ?? []
             if let own = t.folder.matchingLeftover(leftovers) {
+                try avoidActiveInput(t)
                 try removeFolder(w, tree: &t, target: target, folder: own)
                 try checkEmpty(t, target: target, until: deadline)
             } else if mode == "new" {
@@ -3493,6 +3522,7 @@ extension OperationContext {
                 if candidates.contains(prior) && a["reselectFolder"] as? Bool != true {
                     folder = prior
                 } else {
+                    try avoidActiveInput(t)
                     try removeFolder(w, tree: &t, target: target, folder: prior)
                     try checkEmpty(t, target: target, until: deadline)
                 }
@@ -4178,6 +4208,7 @@ extension OperationContext {
             return failure("task-mode-missing", "Task mode button unavailable", fallbackAllowed: true)
         }
         uiMutated = true
+        nonNavigationMutation = true
         guard press(t.elements[tb]) else { return failure("task-mode-missing", "Task button press failed") }
         guard poll(5.0, { end in
             t = w.read(until: end)
@@ -6069,6 +6100,33 @@ func selfTest() -> [String: Any] {
     waveCheck("a5-menu-input-isolation", busyCode == "input-busy" &&
               (try? checkMenuInput(folder: false, quiet: false)) != nil &&
               !mayReopenMenu(attempt: 1, picked: false, code: busyCode, retryCodes: folderMenuRetryCodes))
+    let busyPrep = OperationContext(command: "prepare")
+    func safeBusy(_ extra: [String: Any] = [:]) -> Bool {
+        busyPrep.failure("input-busy", "test", extra: extra)["inputBusyRetrySafe"] as? Bool == true
+    }
+    check(!safeBusy(), "input-busy-missing-tree")
+    busyPrep.readComplete = true
+    busyPrep.menuClosed = true
+    busyPrep.attachmentCount = 0
+    busyPrep.stillUploading = false
+    check(safeBusy(), "input-busy-untouched")
+    check(busyPrep.failure("input-busy", "test", phase: "after-send")["inputBusyRetrySafe"] as? Bool == false
+          && !safeBusy(["submitted": true]) && !safeBusy(["sendState": "unknown"]), "input-busy-send")
+    busyPrep.readComplete = false
+    check(!safeBusy(), "input-busy-incomplete")
+    busyPrep.readComplete = true
+    busyPrep.uiMutated = true
+    check(!safeBusy(), "input-busy-unexplained-mutation")
+    busyPrep.navigationAttempted = true
+    check(safeBusy() && !safeBusy(["textWritten": true]) && !safeBusy(["pressReported": false]), "input-busy-navigation")
+    for flag in [\OperationContext.modelSwitchAttempted, \.pasteAttempted, \.folderMutationAttempted,
+                 \.folderSelectionAttempted, \.nonNavigationMutation, \.folderConnected] {
+        busyPrep[keyPath: flag] = true
+        check(!safeBusy(), "input-busy-side-effect")
+        busyPrep[keyPath: flag] = false
+    }
+    busyPrep.menuClosed = false
+    check(!safeBusy(), "input-busy-open-menu")
     func menuActionBlocked(_ sample: [String: Any], expected: String) -> Bool {
         var actions = 0
         do {

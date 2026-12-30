@@ -317,8 +317,11 @@ for (const kind of ['resume', 'redispatch', 'refork']) {
       await h.store.request('runs.fork', { sessionId: parent.sessionId, prompt: 'fork task' });
       failed = await h.at(1);
     }
+    const { batchId } = await h.arm(failed);
     await h.complete(failed, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
     assert.equal((await h.db.call('getSession', { sessionId: failed.sessionId })).latestStatusPhase, 'paused');
+    await until(() => h.wake.isQuotaBuffered(failed.runId));
+    assert.equal(h.pushes.length, 0);
     h.initialize = true;
     await h.store.loadStatus();
     await h.refresh(failed.sessionId);
@@ -336,6 +339,9 @@ for (const kind of ['resume', 'redispatch', 'refork']) {
     assert.equal(next.prompt, kind === 'resume' ? '继续' : failed.prompt);
     assert.equal((await h.db.call('getSession', { sessionId: next.sessionId })).conversationId, 'parent');
     assert.deepEqual(h.links(), [[failed.runId, next.runId, 'quota_retry']]);
+    assert.deepEqual(h.wake.batches.get(batchId).runIds, [next.runId]);
+    assert.equal(h.wake.batches.size, 1);
+    assert.equal(h.wake.quotaGrace.size, 0);
     await h.complete(next);
     await until(() => h.pushes.length);
     assert.deepEqual(h.pushes, [{ owner: 'parent', ids: [next.runId], ready: [next.runId] }]);
@@ -665,13 +671,20 @@ test('wait keeps an unlinked quota pause and points to the latest same-session t
   const first = await h.start();
   const { sessionId } = first;
   const read = (...runIds) => h.orch.wait({ runIds, waitMs: 0, noNativeWake: true });
+  const { batchId } = await h.arm(first);
+  const other = await h.wake.armBatch({ runIds: [first.runId], owner: { verified: true, conversationId: 'other' } });
   await h.complete(first, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
   const paused = (await read(first.runId)).results[0];
   assert.equal(paused.status, 'paused_quota');
   assert.equal('supersededBy' in paused, false);
+  assert.equal(h.orch.eventBus.runStates.get(first.runId), 'paused_quota');
+  assert.equal(h.pushes.length, 0);
   h.orch.quotaGuard.clear('codex');
   const second = await h.store.request('runs.start', { sessionId, prompt: '继续', notifyOnComplete: true });
   assert.deepEqual(h.links(), []);
+  assert.deepEqual(h.wake.batches.get(batchId).runIds, [second.runId]);
+  assert.deepEqual(h.wake.batches.get(other.batchId).runIds, [first.runId]);
+  assert.equal(h.wake.quotaGrace.size, 1);
   const old = await read(first.runId);
   assert.deepEqual(old.stillRunning, []);
   assert.equal(old.results[0].status, paused.status);
@@ -692,6 +705,7 @@ for (const enabled of [true, false]) {
   test('UI quota resume after the pause already woke the parent honors wake toggle ' + enabled, async t => {
     const h = await fixture(t);
     const first = await h.start();
+    h.wake.quotaGraceMs = 0;
     await h.arm(first);
     await h.complete(first, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
     await until(() => h.pushes.length === 1);
@@ -709,5 +723,116 @@ for (const enabled of [true, false]) {
     if (enabled) await until(() => h.pushes.length === 2);
     assert.deepEqual(h.pushes.map(p => [p.owner, ...p.ready]),
       enabled ? [['parent', first.runId], ['parent', next.runId]] : [['parent', first.runId]]);
+  });
+}
+
+test('普通重开在 SQLite 保留原对话并仅在开启通知时唤醒一次', async t => {
+  const h = await fixture(t);
+  const first = await h.start({ isolateMemory: true });
+  await h.complete(first);
+  for (const notifyOnComplete of [false, true]) {
+    const next = await h.start({ sourceIntent: 'inherit', retryOfSessionId: first.sessionId, notifyOnComplete });
+    assert.notEqual(next.sessionId, first.sessionId);
+    const saved = await h.db.call('getSession', { sessionId: next.sessionId });
+    assert.equal(saved.conversationId, 'parent');
+    assert.equal(saved.startFingerprint.memoryIsolated, true);
+    assert.deepEqual(h.links(), []);
+    await h.complete(next);
+    if (notifyOnComplete) await until(() => h.pushes.length);
+    assert.deepEqual(h.pushes, notifyOnComplete ? [{ owner: 'parent', ids: [next.runId], ready: [next.runId] }] : []);
+  }
+});
+
+test('同一个幂等键区分普通继承和旧重试协议', async t => {
+  const h = await fixture(t);
+  const source = await h.start();
+  await h.complete(source);
+  const request = {
+    cwd: h.cwd, backend: 'codex', prompt: 'retry', permission: 'read-only',
+    retryOfSessionId: source.sessionId, notifyOnComplete: false, idempotencyKey: 'fresh-same-key'
+  };
+  const fresh = { ...request, sourceIntent: 'inherit' };
+  const accepted = await h.store.request('runs.start', fresh);
+  await h.complete(await h.at(1));
+  assert.equal((await h.store.request('runs.start', fresh)).runId, accepted.runId);
+  await assert.rejects(h.store.request('runs.start', request), { code: 'idempotency-conflict' });
+  assert.equal(h.runs.length, 2);
+});
+
+test('parallel quota retries inherit the coalesced wait in SQLite and dispatch only once', async t => {
+  const h = await fixture(t);
+  const first = await h.start();
+  const second = await h.start();
+  await h.arm(first);
+  await h.arm(second);
+  const { batchId } = await h.orch.wait({
+    runIds: [first.runId, second.runId], waitMs: 0, mode: 'all',
+    _verifiedOwner: { verified: true, conversationId: 'parent' }
+  });
+  const quota = { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' };
+  await h.complete(first, quota);
+  await h.complete(second, quota);
+  await until(() => h.wake.isQuotaBuffered(second.runId));
+  h.orch.quotaGuard.clear('codex');
+  const start = source => h.store.request('runs.start', {
+    sessionId: source.sessionId, retryOfRunId: source.runId, prompt: '继续', notifyOnComplete: true
+  });
+  const a = await start(first);
+  const b = await start(second);
+  assert.equal(a.batchId, batchId);
+  assert.equal(b.batchId, batchId);
+  const armed = await h.db.call('listWakeBatches', { states: ['armed'] });
+  assert.deepEqual(armed.map(row => row.runIds), [[a.runId, b.runId]]);
+  assert.equal(h.wake.quotaGrace.size, 0);
+  await h.complete(await h.at(2));
+  assert.equal(h.pushes.length, 0);
+  await h.complete(await h.at(3));
+  await until(() => h.pushes.length);
+  assert.deepEqual(h.pushes, [{ owner: 'parent', ids: [a.runId, b.runId], ready: [a.runId, b.runId] }]);
+});
+
+test('plain quota resume recovers the original batch even when the SQLite commit reply is lost', async t => {
+  const h = await fixture(t);
+  const first = await h.start();
+  const { batchId } = await h.arm(first);
+  await h.complete(first, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
+  await until(() => h.wake.isQuotaBuffered(first.runId));
+  h.orch.quotaGuard.clear('codex');
+  const call = h.db.call.bind(h.db);
+  let lost = false;
+  t.mock.method(h.db, 'call', async (method, params) => {
+    const result = await call(method, params);
+    if (method === 'acceptRun' && !lost) {
+      lost = true;
+      throw Error('lost reply');
+    }
+    return result;
+  });
+  const next = await h.store.request('runs.start', { sessionId: first.sessionId, prompt: '继续', notifyOnComplete: true });
+  assert.equal(lost, true);
+  assert.equal(next.batchId, batchId);
+  assert.equal(h.wake.quotaGrace.size, 0);
+  assert.deepEqual(h.links(), []);
+  await h.complete(await h.at(1));
+  await until(() => h.pushes.length);
+  assert.deepEqual(h.pushes, [{ owner: 'parent', ids: [next.runId], ready: [next.runId] }]);
+});
+
+for (const source of ['retryOfRunId', 'retryOfSessionId', 'quotaOriginRunId']) {
+  test('fresh quota replacement takes over the native batch using only ' + source, async t => {
+    const h = await fixture(t);
+    const first = await h.start();
+    const { batchId } = await h.arm(first);
+    await h.complete(first, { status: 'failed', errorCode: 'quota-exceeded', errorMessage: 'Usage limit. Try again in 30 minutes.' });
+    await until(() => h.wake.isQuotaBuffered(first.runId));
+    h.orch.quotaGuard.clear('codex');
+    const next = await h.orch.run({ backend: 'codex', cwd: h.cwd, prompt: first.prompt, permission: 'read-only',
+      notifyOnComplete: true, trustedUiWake: true, [source]: source === 'retryOfSessionId' ? first.sessionId : first.runId });
+    assert.notEqual(next.sessionId, first.sessionId);
+    assert.equal(next.batchId, batchId);
+    assert.equal(h.wake.quotaGrace.size, 0);
+    await h.complete(await h.at(1));
+    await until(() => h.pushes.length);
+    assert.deepEqual(h.pushes, [{ owner: 'parent', ids: [next.runId], ready: [next.runId] }]);
   });
 }

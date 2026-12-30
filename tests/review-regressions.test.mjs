@@ -366,7 +366,8 @@ test('R4. PreToolUse Hook ServerName isolation & fast-path + Daemon console-tick
       body: JSON.stringify({ backend: 'codex', cwd: tmp, prompt: 'hello', title: 'Injected Title' })
     });
     const runData = await runRes.json();
-    await new Promise(r => setTimeout(r, 200));
+    assert.ok(runData.runId, JSON.stringify(runData));
+    await daemon.orchestrator.runPromises.get(runData.runId);
 
     const archRes = await fetch(`${base}/api/sessions/${encodeURIComponent(runData.sessionId)}/archive`, {
       method: 'POST',
@@ -726,13 +727,13 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   harness.reset();
   assert.equal(harness.render(OverviewSubagents), null);
 
-  // 4. Collapsed limit 6 + "显示其余 N 个子智能体"
+  // 4. Collapsed limit 6 + "显示全部 (N)"
   convId = 'conv_MANY';
   store.state.sessions = Array.from({ length: 9 }, (_, i) => ({ sessionId: `m${i}`, conversationId: 'conv_MANY', status: 'idle', latestRunStatus: 'completed', title: `M${i}`, backend: 'codex', updatedAt: now - i }));
   harness.reset();
   const ovMany = harness.render(OverviewSubagents);
   assert.equal(findAll(ovMany, n => n.props?.className === 'asub-ov-row-title').length, 6);
-  assert.equal(textOf(findAll(ovMany, n => n.props?.className === 'asub-ov-more')[0]), '显示其余 3 个子智能体');
+  assert.equal(textOf(findAll(ovMany, n => n.props?.['data-testid'] === 'agysub-overview-toggle-swept')[0]), '显示全部 (3)');
 
   // 5. Workspace: in-place Worktree review + Powertools-style grouped sidebar with "清空已完成"
   const wsStore = makeFakeStore([

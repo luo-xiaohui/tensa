@@ -111,12 +111,20 @@ export function createNewRunForm({ React }) {
 
     const [backend, setBackend] = React.useState(() => initialBackend(config, draft?.backend, probes));
     const [hostKind, setHostKind] = React.useState(() =>
-      draft?.hostKind ? normalizeHostKind(draft.hostKind) : readRememberedHostKind(storage)
+      draft?.hostKind ? normalizeHostKind(draft.hostKind)
+        : draft?.conversationId ? 'antigravity' : readRememberedHostKind(storage)
     );
-    const [originalId, setOriginalId] = React.useState(draft?.conversationId || '');
-    const [linkConversation, setLinkConversation] = React.useState(() =>
-      typeof draft?.linkConversation === 'boolean' ? draft.linkConversation : true
+    const [{ sourceConvId, sourceSessionId, sourceIntent, sourceHost }] = React.useState(() => ({
+      sourceConvId: draft?.conversationId || '',
+      sourceSessionId: draft?.retryOfSessionId || '',
+      sourceIntent: draft?.sourceIntent,
+      sourceHost: draft?.hostKind || (draft?.conversationId ? 'antigravity' : hostKind)
+    }));
+    const hasOriginalSource = sourceIntent === 'inherit' && Boolean(sourceSessionId);
+    const [association, setAssociation] = React.useState(
+      draft?.linkConversation === false ? 'none' : sourceConvId ? 'original' : 'current'
     );
+    const [notifyOnComplete, setNotifyOnComplete] = React.useState(draft?.notifyOnComplete !== false);
     const [modelSelect, setModelSelect] = React.useState(() => {
       const initial = typeof draft?.model === 'string' ? draft.model.trim() : '';
       if (!initial) return '';
@@ -140,7 +148,7 @@ export function createNewRunForm({ React }) {
       const { worktreeFromSessionId, worktreeFromRunId, expectedSnapshotHash } = draft;
       return { worktreeFromSessionId, worktreeFromRunId, expectedSnapshotHash };
     });
-    const [allowWebSearch, setAllowWebSearch] = React.useState(() => Boolean(draft?.allowWebSearch));
+    const [allowWebSearch, setAllowWebSearch] = React.useState(() => Boolean(draft?.allowWebSearch && draft.backend === backend));
     const [prompt, setPrompt] = React.useState(() => draft?.prompt || '');
     const [pending, setPending] = React.useState(false);
     const [picking, setPicking] = React.useState(false);
@@ -307,8 +315,14 @@ export function createNewRunForm({ React }) {
     const effortOptions = effortOptionsForModel(catalog, backend, effectiveModel, profile.model);
     const effectiveEffort = effortOptions.includes(effort) ? effort : '';
     const showWebSearch = canAllowWebSearch(backend, effectivePermission);
-    const showLinkConv = !embedded && surface === 'native' && Boolean(originalId || returnConvId) && hostKind === 'antigravity';
-    const linkedToOriginal = showLinkConv && linkConversation && originalId && originalId !== returnConvId;
+    const canLink = host => !embedded && host === 'antigravity'
+      && (hasOriginalSource ? sourceHost === host && Boolean(sourceConvId)
+        : surface === 'native' && Boolean(sourceConvId || returnConvId));
+    const showLinkConv = canLink(hostKind);
+    const linkConversation = association !== 'none';
+    const linkedToOriginal = showLinkConv && association === 'original';
+    const canWake = store?.state?.status?.wakeupCapability?.nativePushAvailable !== false;
+    const showWake = canWake && linkedToOriginal && hasOriginalSource;
     const recentWorkspaces = workspacesState.status === 'loading'
       ? []
       : workspacesState.status === 'loaded'
@@ -355,10 +369,15 @@ export function createNewRunForm({ React }) {
       const nextPrompt = String(overrides && 'prompt' in overrides ? overrides.prompt : prompt);
       const nextWorktree = Boolean(overrides && 'worktree' in overrides ? overrides.worktree : worktree);
       const nextWebSearch = Boolean(overrides && 'allowWebSearch' in overrides ? overrides.allowWebSearch : allowWebSearch);
-      const nextLinkConv = Boolean(overrides && 'linkConversation' in overrides ? overrides.linkConversation : linkConversation);
+      const nextAssociation = overrides?.association ?? association;
       const nextShowWebSearch = canAllowWebSearch(nextBackend, nextPerm);
-      const targetId = overrides?.linkConversation && returnConvId ? returnConvId : originalId || returnConvId;
-      const nextShowLinkConv = !embedded && surface === 'native' && nextHostKind === 'antigravity';
+      const quotaHandoff = draft?.retryMode === 'handoff';
+      const detached = quotaHandoff && (nextHostKind !== sourceHost || nextAssociation === 'none'
+        || (nextAssociation === 'current' && Boolean(sourceConvId || canLink(nextHostKind))));
+      const targetId = !detached && canLink(nextHostKind) && nextAssociation !== 'none'
+        ? nextAssociation === 'original' ? sourceConvId : returnConvId : '';
+      const inherit = !detached && hasOriginalSource && !embedded && nextHostKind === sourceHost
+        && (!sourceConvId || nextAssociation === 'original');
 
       const data = {
         backend: nextBackend,
@@ -369,15 +388,17 @@ export function createNewRunForm({ React }) {
       if (draft?.ephemeral && nextBackend === 'codex') data.ephemeral = true;
       if (draft?.handoffSourceRunId) {
         data.handoffSourceRunId = draft.handoffSourceRunId;
-        if (draft.retryMode === 'handoff' && draft.quotaSnapshot?.backend === nextBackend)
-          Object.assign(data, draft.quotaSnapshot.fields);
-        if (draft.retryMode === 'handoff') Object.assign(data, { retryMode: 'handoff',
-          retryOfSessionId: draft.retryOfSessionId, retryOfRunId: draft.retryOfRunId, quotaOriginRunId: draft.quotaOriginRunId });
+        if (quotaHandoff && !detached) {
+          if (draft.quotaSnapshot?.backend === nextBackend) Object.assign(data, draft.quotaSnapshot.fields);
+          Object.assign(data, { retryMode: 'handoff', retryOfSessionId: draft.retryOfSessionId,
+            retryOfRunId: draft.retryOfRunId, quotaOriginRunId: draft.quotaOriginRunId });
+        }
       }
       if (!embedded) data.hostKind = nextHostKind;
       if (draft?.title) data.title = draft.title;
       if (draft?.role) data.role = draft.role;
-      if (draft?.systemPrompt) data.systemPrompt = draft.systemPrompt;
+      if (draft?.isolateMemory) data.isolateMemory = true;
+      if (draft?.systemPrompt && nextBackend === draft.backend) data.systemPrompt = draft.systemPrompt;
       if (nextBackend === 'claude' && draft?.backend === 'claude') {
         if (draft.mcpProfile) data.mcpProfile = draft.mcpProfile;
         if (draft.cacheTtl) data.cacheTtl = draft.cacheTtl;
@@ -389,8 +410,14 @@ export function createNewRunForm({ React }) {
         if (inheritance) Object.assign(data, inheritance);
       }
       if (nextShowWebSearch && nextWebSearch) data.allowWebSearch = true;
-      if (nextShowLinkConv && nextLinkConv && targetId) {
-        data.conversationId = targetId;
+      if (targetId) data.conversationId = targetId;
+      else if (inherit && sourceConvId) data.conversationId = sourceConvId;
+      if (inherit) Object.assign(data, { retryOfSessionId: sourceSessionId, sourceIntent });
+      if (hasOriginalSource) {
+        data.notifyOnComplete = Boolean(canWake && inherit && nextHostKind === 'antigravity' && sourceConvId
+          && (overrides?.notifyOnComplete ?? notifyOnComplete));
+      } else if (quotaHandoff) {
+        data.notifyOnComplete = canWake && !detached && draft.notifyOnComplete === true;
       }
       return data;
     }
@@ -506,11 +533,11 @@ export function createNewRunForm({ React }) {
       const nextPerm = initialPermission(nextProfile, explicitPerm);
       setPermission(nextPerm);
       setAllowWebSearch(false);
-      scheduleReceiptCheck({ backend: next, permission: nextPerm, model: nextModel, effort: '' });
+      scheduleReceiptCheck({ backend: next, permission: nextPerm, model: nextModel, effort: '', allowWebSearch: false });
     }
 
     function chooseHost(value) {
-      const next = writeRememberedHostKind(value, storage);
+      const next = draft ? normalizeHostKind(value) : writeRememberedHostKind(value, storage);
       setHostKind(next);
       scheduleReceiptCheck({ hostKind: next });
     }
@@ -561,10 +588,18 @@ export function createNewRunForm({ React }) {
       scheduleReceiptCheck({ allowWebSearch: next });
     }
 
+    function changeAssociation(next) {
+      setAssociation(next);
+      scheduleReceiptCheck({ association: next });
+    }
+
     function toggleLinkConversation(next) {
-      if (next && returnConvId) setOriginalId('');
-      setLinkConversation(next);
-      scheduleReceiptCheck({ linkConversation: next });
+      changeAssociation(next ? (sourceConvId ? 'original' : 'current') : 'none');
+    }
+
+    function toggleWake(next) {
+      setNotifyOnComplete(next);
+      scheduleReceiptCheck({ notifyOnComplete: next });
     }
 
     function editPrompt(next) {
@@ -574,7 +609,8 @@ export function createNewRunForm({ React }) {
 
     return {
       backend, backendInfo, choices, profile, traffic, touchedRef,
-      hostKind, linkConversation, showLinkConv, linkedToOriginal,
+      hostKind, linkConversation, showLinkConv, linkedToOriginal, sourceConvId, association,
+      changeAssociation, showWake, notifyOnComplete, toggleWake,
       modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
       effortOptions, effectiveEffort,
       cwd, recentWorkspaces, firstRecentPath,
@@ -601,7 +637,8 @@ export function createNewRunDialog({ React }) {
     const { embedded = false, draft = null, pickDirectory = null, canSubmit = true, onClose } = props;
     const {
       backend, backendInfo, choices, profile, traffic, touchedRef,
-      hostKind, linkConversation, showLinkConv, linkedToOriginal,
+      hostKind, linkConversation, showLinkConv, linkedToOriginal, sourceConvId, association,
+      changeAssociation, showWake, notifyOnComplete, toggleWake,
       modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
       effortOptions, effectiveEffort,
       cwd, recentWorkspaces, firstRecentPath,
@@ -715,12 +752,18 @@ export function createNewRunDialog({ React }) {
               checked: linkConversation,
               onChange: e => toggleLinkConversation(e.target.checked)
             }),
-            h('span', null, linkedToOriginal ? '关联到原对话' : '关联到当前对话')
+            h('span', null, sourceConvId && association !== 'current'
+              ? `关联原对话（#${sourceConvId.slice(0, 8)}）` : '关联到当前对话')
+          ),
+          showWake && h('label', { className: 'asub-form-check' },
+            h('input', { type: 'checkbox', name: 'notifyOnComplete', checked: notifyOnComplete,
+              onChange: e => toggleWake(e.target.checked) }),
+            h('span', null, '完成后唤醒原对话主代理')
           )
         ),
-        linkedToOriginal && props.returnConvId && h('div', { className: 'asub-form-hint', role: 'status' },
+        linkedToOriginal && props.returnConvId && props.returnConvId !== sourceConvId && h('div', { className: 'asub-form-hint', role: 'status' },
           '原样重试仍归属原对话。改为关联当前对话会派发新任务。',
-          h('button', { type: 'button', disabled: pending, onClick: () => toggleLinkConversation(true) }, '改为关联当前对话')
+          h('button', { type: 'button', disabled: pending, onClick: () => changeAssociation('current') }, '改为关联当前对话')
         ),
 
         // Row 2: 本次模型 + 推理强度

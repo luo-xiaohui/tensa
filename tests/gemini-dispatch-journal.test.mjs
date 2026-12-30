@@ -99,3 +99,30 @@ test('failed paste records real elapsed time and keeps diagnostic text out of th
   assert.equal(JSON.parse(data).metrics.attachmentMs, 8123);
   assert.doesNotMatch(data, /private-attachment/);
 });
+
+test('input backoff persists only its own totals, including the final refusal', async t => {
+  const { submitWithInputBackoff } = await import('../src/backends/gemini-desktop/busy-wait.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'input-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = dispatchJournal(dir, {}, Date.now());
+  let clock = 0;
+  await submitWithInputBackoff({
+    metrics: journal.metrics, now: () => clock, sleep: async ms => { clock += ms; },
+    attempt: () => journal.run(async () => ({
+      ok: false, code: 'input-busy', stage: 'prepare', phase: 'before-send', uiMutated: false,
+      readComplete: true, menuClosed: true, attachmentCount: 0, stillUploading: false,
+      pasteAttempted: false, folderSelectionAttempted: false, folderMutationAttempted: false,
+      error: 'private-example.png'
+    }))
+  });
+  journal.mark('failed');
+  const raw = readFileSync(join(dir, 'dispatch.json'), 'utf8');
+  assert.doesNotMatch(raw, /private-example/);
+  const { metrics } = JSON.parse(raw);
+  assert.equal(metrics.inputBusyWaitMs, 60_000);
+  assert.equal(metrics.inputBusyRetries, 8);
+  assert.equal(metrics.inputBusyRefusals, 9);
+  assert.equal(metrics.inputBusyExhausted, true);
+  assert.equal(metrics.busyWaitMs, 0);
+  assert.equal(metrics.busyRetries, 0);
+});

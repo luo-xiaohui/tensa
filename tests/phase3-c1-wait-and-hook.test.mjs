@@ -344,6 +344,28 @@ test('drain rechecks PID before signaling and fences owner replacement with the 
     assert.deepEqual(signals, [[42,'SIGINFO']]);
     assert.throws(() => db.exec('BEGIN EXCLUSIVE'), { errcode: 5 });
   } finally { fence.close(); }
+
+  // Delayed release under KeepAlive: short polling acquires the exclusive lock quickly instead of sleeping in 100ms SQLite busy backoff.
+  db.exec('BEGIN EXCLUSIVE');
+  const asyncControl = createServiceControl({ platform: 'darwin', inspect: () => ({ startUs: 123 }),
+    signal() { setTimeout(() => db.exec('ROLLBACK'), 30); } });
+  const startMs = Date.now();
+  const fastFence = await asyncControl.drainOwner({ paths, owner, launchPid: () => 42, timeout: 2000 });
+  try {
+    assert.ok(Date.now() - startMs < 500, 'drainOwner should acquire released lock well before KeepAlive respawn');
+  } finally { fastFence.close(); }
+
+  // Epoch change while waiting fails fast instead of stalling for full timeout.
+  db.exec('BEGIN EXCLUSIVE');
+  const racedControl = createServiceControl({ platform: 'darwin', inspect: () => ({ startUs: 123 }),
+    signal() { setTimeout(() => writeFileSync(join(paths.runtimeDir, 'owner.epoch'), '3'), 20); } });
+  const raceStart = Date.now();
+  await assert.rejects(
+    racedControl.drainOwner({ paths, owner, launchPid: () => 42, timeout: 5000 }),
+    /Running owner changed or did not drain cleanly/
+  );
+  assert.ok(Date.now() - raceStart < 500, 'drainOwner should detect owner epoch change without waiting for full timeout');
+  db.exec('ROLLBACK');
 });
 
 test('hook expires a hung claim silently and discards any late reply', async t => {

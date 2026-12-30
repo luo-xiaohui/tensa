@@ -135,14 +135,14 @@ test('1. turnRecoveryKind docked fallback, stepped elevate & ceiling check, dock
     }
   });
   let tree = render();
-  await button(tree, '提权重试（预填）').props.onClick();
+  await button(tree, '提权并重开').props.onClick();
   assert.equal(drafts.length, 0, 'blocked at ceiling should not silently prefill original permission');
   tree = render();
   assert.match(textOf(tree), /权限上限.*前往设置调高权限上限/);
 
   // Raising ceiling allows stepping workspace-exec -> full-access
   settings.platforms.codex.permissionCeiling = 'full-access';
-  await button(render(), '提权重试（预填）').props.onClick();
+  await button(render(), '提权并重开').props.onClick();
   assert.equal(drafts.length, 1);
   assert.equal(drafts[0].permission, 'full-access');
 
@@ -242,7 +242,7 @@ test('2. Multiline queue textarea & Composer P1/P2 polish', async t => {
     },
     settings: (() => { const s = createDefaultSettings(); s.platforms.codex.permissionCeiling = 'workspace-exec'; return s; })()
   });
-  await button(closeable.render(), '提权重试（预填）').props.onClick();
+  await button(closeable.render(), '提权并重开').props.onClick();
   const errTree = closeable.render();
   assert.match(textOf(errTree), /权限上限/);
   assert.match(textOf(errTree), /队列项错误详情/);

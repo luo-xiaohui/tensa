@@ -1,3 +1,5 @@
+import { sleepAbortable } from './desktop-async.mjs';
+import { uncertainSubmission } from './dispatch-journal.mjs';
 import { stoppedBeforeSend } from './failure-evidence.mjs';
 
 export const isInventoryRefusal = err =>
@@ -59,5 +61,80 @@ export async function sendWhenFree(options) {
     if (!untouchedBusy(last) || now() >= deadline) return last;
     onWait(last.code === 'approval-pending' ? 'approval' : 'busy');
     await sleep(Math.min(RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)], Math.max(1, deadline - now())));
+  }
+}
+
+const INPUT_BACKOFF_MS = [2000, 4000, 6000, 8000, 10000, 10000, 10000, 10000];
+const INPUT_WAIT_MS = 75_000;
+
+// Legacy helpers omit negative Send evidence. Menu, folder, paste and tree proof must be explicit.
+export function canRetryInputBusy(res) {
+  return res?.code === 'input-busy' && res.stage === 'prepare' && res.phase === 'before-send'
+    && stoppedBeforeSend(res) && !uncertainSubmission(res)
+    && [res.ok, res.submitted, res.submissionUnconfirmed, res.textWritten, res.folderConnected,
+      res.modelSwitchAttempted, res.attachedInUi, res.visionConnected].every(v => v === undefined || v === false)
+    && res.pressReported == null && (res.sendState == null || res.sendState === 'not-sent')
+    && res.pasteAttempted === false && (res.pastedCount === undefined || res.pastedCount === 0)
+    && (res.pasteState == null || res.pasteState === 'not-pasted')
+    && res.folderMutationAttempted === false && res.folderSelectionAttempted === false
+    && res.readComplete === true && res.menuClosed === true && res.attachmentCount === 0 && res.stillUploading === false
+    && ((res.uiMutated === false && (res.navigationAttempted === undefined || res.navigationAttempted === false))
+      || (res.uiMutated === true && res.inputBusyRetrySafe === true && res.navigationAttempted === true));
+}
+
+/**
+ * Each attempt owns and releases its own GUI lock. The deadline is the last admissible
+ * queue time (the caller reserves the hard timeout margin). Never interrupt an admitted send.
+ */
+export async function submitWithInputBackoff({
+  attempt, signal, stopped = () => false, deadline = Infinity, sleep = sleepAbortable, now = Date.now,
+  onWait = () => {}, onRetry = () => {}, maxRetries = 8, backoffMs = INPUT_BACKOFF_MS, metrics
+}) {
+  let until = deadline;
+  let last;
+  let thrown;
+  const finish = (exhausted = false) => {
+    if (metrics && exhausted) metrics.inputBusyExhausted = true;
+    if (thrown) throw last;
+    return last;
+  };
+  for (let retry = 0; ; retry++) {
+    if (signal?.aborted || stopped()) return null;
+    let queueSignal = signal;
+    if (retry) {
+      const remaining = until - now();
+      if (!(remaining > 0)) return finish(true);
+      const timeout = AbortSignal.timeout(Math.ceil(remaining));
+      queueSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      onRetry(retry);
+      if (signal?.aborted || stopped()) return null;
+      if (metrics) metrics.inputBusyRetries++;
+    }
+    let result, failed = false;
+    try {
+      result = await attempt(queueSignal);
+    } catch (error) {
+      result = error;
+      failed = true;
+    }
+    if (retry && queueSignal.aborted && !signal?.aborted && !uncertainSubmission(result)
+        && (result?.code === 'ABORT_ERR' || result?.name === 'AbortError') && stoppedBeforeSend(result)) {
+      return finish(true);
+    }
+    last = result;
+    thrown = failed;
+    if (metrics && last?.code === 'input-busy') metrics.inputBusyRefusals++;
+    if (!canRetryInputBusy(last)) return finish();
+    if (!retry) until = Math.min(deadline, now() + INPUT_WAIT_MS);
+    if (signal?.aborted || stopped()) return null;
+    const ms = backoffMs[Math.min(retry, backoffMs.length - 1)];
+    if (retry >= maxRetries || !(ms >= 0 && now() + ms < until)) return finish(true);
+    onWait(retry + 1, ms, maxRetries);
+    const start = now();
+    try {
+      await sleep(ms, signal);
+    } finally {
+      if (metrics) metrics.inputBusyWaitMs += Math.max(0, now() - start);
+    }
   }
 }

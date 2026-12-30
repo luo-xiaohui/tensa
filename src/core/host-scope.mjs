@@ -29,6 +29,7 @@ export function externalRunParams({
   allowCrossOwnerHandoff,
   trustedUiWake,
   _fromUi,
+  sourceIntent,
   retryOfSessionId,
   retryOfRunId,
   quotaOriginRunId,

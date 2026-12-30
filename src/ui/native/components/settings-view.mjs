@@ -2053,13 +2053,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           )
         ),
 
-        page === 'health' && renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
         page === 'health' && (supportsUpdateStatus || updateInfo !== null) && h(InsetCard, null,
           h(Row, {
-            label: h('span', { className: 'asub-label-with-badge' },
-              h('span', null, '每日自动检查更新'),
-              h('span', { className: 'asub-inline-badge', 'data-testid': 'agysub-immediate-badge' }, '立即生效')
-            ),
+            label: '每日自动检查更新',
             description: '每天看一次 GitHub 上有没有新版本，不会自动安装。',
             rightElement: h(UI.Switch, {
               'aria-label': '每日自动检查更新',
@@ -2069,6 +2065,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             })
           })
         ),
+        page === 'health' && renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
 
         page === 'storage' && h(Group, { anchor: 'storage' }, h(StorageCleanupPanel, { focused: true })),
 

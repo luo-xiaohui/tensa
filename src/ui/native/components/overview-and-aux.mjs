@@ -574,6 +574,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       delete next[convId]; // Move to the end before trimming the oldest conversations.
       next[convId] = { cutoff };
       writeOverviewCleared(next);
+      setExpandedAll(false);
       setSweep({ convId, dismissedMap: next, showSwept: false });
     };
 
@@ -614,10 +615,12 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       sweepLocalFinished(clearableSessions);
     };
 
+    const expanded = showSwept || effectiveExpandedAll;
     const toggleSwept = e => {
       e?.stopPropagation?.();
-      if (!showSwept) setOpen(true);
-      setSweep({ convId, dismissedMap, showSwept: !showSwept });
+      if (!expanded) setOpen(true);
+      setExpandedAll(!expanded);
+      setSweep({ convId, dismissedMap, showSwept: !expanded && sweptConvSessions.length > 0 });
     };
 
     const GROUP_LABEL = { conv: '当前对话', unattributed: '未归属', other: '其他对话' };
@@ -798,13 +801,13 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
             title: `${activeCount} 个运行中`
           }, String(activeCount))
         ),
-        (sweptConvSessions.length > 0 || showSwept) && h('button', {
+        (sweptConvSessions.length > 0 || expanded || overflow > 0) && h('button', {
           type: 'button', className: 'asub-ov-swept',
           'data-testid': 'agysub-overview-toggle-swept',
-          'aria-expanded': showSwept,
-          title: showSwept ? '收起历史会话' : `显示本对话的全部会话，包括收起的 ${sweptConvSessions.length} 个`,
+          'aria-expanded': expanded,
+          title: expanded ? '收起历史会话' : `显示本对话的全部会话，包括收起的 ${overflow + sweptConvSessions.length} 个`,
           onClick: toggleSwept
-        }, showSwept ? '收起' : '显示历史'),
+        }, expanded ? '收起' : overflow ? `显示全部 (${overflow + sweptConvSessions.length})` : '显示历史'),
         canBroomClear && h('button', {
           type: 'button',
           className: broomArmed ? 'asub-ov-icon-act asub-ov-clear asub-ov-clear-armed' : 'asub-ov-icon-act asub-ov-clear',
@@ -850,11 +853,6 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
             ...(actions?.openFullPage ? { type: 'button', onClick: () => actions.openFullPage({ tab: 'settings', settingsSection: 'health' }) } : {})
           }, p.label))),
         ...rowsWithHeads,
-        overflow > 0 && h('button', {
-          type: 'button',
-          className: 'asub-ov-more',
-          onClick: e => { e?.stopPropagation?.(); setExpandedAll(v => !v); }
-        }, effectiveExpandedAll ? '收起子智能体' : `显示其余 ${overflow} 个子智能体`),
         showSwept && historyExtra.convId === convId && historyExtra.cursor && h('button', {
           type: 'button', className: 'asub-ov-more',
           'data-testid': 'agysub-overview-load-more-history',
@@ -993,7 +991,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         nativeTab,
         onClose: actions.closeAuxPane,
         onToggleFullscreen: sid => actions.openFullPage({ tab: 'workspace', sessionId: sid || sessionId }),
-        onOpenNewRunDraft: draft => actions.openFullPage?.({ tab: 'workspace', draft: draft || {} }),
+        onOpenNewRunDraft: draft => actions.openFullPage?.({ tab: 'workspace', sessionId: store.state.auxSessionId || sessionId, draft: draft || {} }),
         onSelectionChange: sid => {
           // Keep the native aux tab pill (title/status) and per-conversation auxByConv in sync
           if (sid && store.state.auxSessionId && sid !== store.state.auxSessionId) {

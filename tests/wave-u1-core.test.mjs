@@ -730,8 +730,9 @@ test('definite archive refusal counts as failed and allows subsequent targets',a
   assert.deepEqual([result.processed,result.skipped,result.failed,result.uncertain??0],[1,0,1,0]);
 });
 
-for (const change of ['edit','route','refused']) test('fresh send discards the frozen binding after '+change,async t=>{
-  const {store,chooseCodex,byId,input,calls,render}=composer(t);
+for (const change of ['edit','route','refused','wake']) test('fresh send discards the frozen binding after '+change,async t=>{
+  const {store,chooseCodex,byId,input,calls,render,session}=composer(t);
+  if(change==='wake') session.conversationId='parent';
   let reads=0;
   store.loadHandoffPackage=async()=>({summaryPrompt:'summary '+ ++reads});
   store.request=async (m,p)=>{
@@ -742,6 +743,7 @@ for (const change of ['edit','route','refused']) test('fresh send discards the f
   chooseCodex();
   byId('composer-send').props.onClick();
   await until(()=>calls.length);
+  if(change==='wake') byId('wake-parent-toggle').props.onClick();
   if(change==='edit') input().props.onChange({target:{value:'edited',style:{}}});
   if(change==='route'){
     if(!byId('workspace-model').props['aria-expanded']) byId('workspace-model').props.onClick();
@@ -756,6 +758,7 @@ for (const change of ['edit','route','refused']) test('fresh send discards the f
   assert.equal(reads,2);
   assert.notEqual(calls[1].idempotencyKey,calls[0].idempotencyKey);
   assert.match(calls[1].prompt,/summary 2/);
+  if(change==='wake') assert.deepEqual(calls.map(p=>p.notifyOnComplete),[true,false]);
 });
 
 test('idle steer rechecks session archival under its reservation before promoting a follow-up',async t=>{

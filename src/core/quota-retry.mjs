@@ -1,19 +1,16 @@
+import { QUOTA_PAUSE_CODES } from '../shared/status-phase.mjs';
 import { MEMORY_SOURCE, hasBlindPath, readIsolation, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { normalizeVerifyCommands } from '../shared/verification-contract.mjs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { sessionOwnerKey } from './orchestrator-helpers.mjs';
-import { WORKBENCH_HANDOFF } from './request-identity.mjs';
+import { WORKBENCH_HANDOFF, UI_INHERIT_SOURCE } from './request-identity.mjs';
 import { MCP_SCOPED_SYM } from './host-scope.mjs';
 
 export const QUOTA_SOURCE_BACKEND = Symbol('quotaSourceBackend');
 export const VERIFIED_QUOTA_HANDOFF_SYM = Symbol.for('tensa.verifiedQuotaHandoff');
 
-const QUOTA_ERROR_CODES = new Set([
-  'quota-exceeded',
-  'backend-quota-cooldown',
-  'rate-limit'
-]);
+const QUOTA_ERROR_CODES = new Set([...QUOTA_PAUSE_CODES, 'rate-limit']);
 
 const ACCOUNT_RECOVERY_FAILURE_CODES = new Set([
   ...QUOTA_ERROR_CODES,
@@ -108,6 +105,7 @@ function inheritOwnerParams(params, sourceSession) {
  * }>}
  */
 export async function resolveQuotaRetry(orch, operation, params = {}) {
+  const inheritOnly = params[UI_INHERIT_SOURCE] === true;
   const retryOfRunId = String(params?.retryOfRunId || '').trim();
   const retryOfSessionId = String(params?.retryOfSessionId || '').trim();
   const retryMode = String(params?.retryMode || '').trim();
@@ -175,10 +173,10 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
     lockSourceRunId = latest.runId;
     lockSourceSessionId = latest.sessionId;
   } else {
-    if (retryOfRunId) {
-      sourceRun = await orch.db.call('getRun', { runId: retryOfRunId });
+    if (retryOfRunId || (!retryOfSessionId && quotaOriginRunId)) {
+      sourceRun = await orch.db.call('getRun', { runId: retryOfRunId || quotaOriginRunId });
       if (!sourceRun) {
-        throw Object.assign(new Error(`Run "${retryOfRunId}" not found.`), { code: 'run-not-found' });
+        throw Object.assign(new Error(`Run "${retryOfRunId || quotaOriginRunId}" not found.`), { code: 'run-not-found' });
       }
       sourceSession = await orch.db.call('getSession', { sessionId: sourceRun.sessionId, includeOwnerKey: true });
       if (!sourceSession) {
@@ -189,11 +187,11 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
       if (!sourceSession) {
         throw Object.assign(new Error(`Session "${retryOfSessionId}" not found.`), { code: 'session-not-found' });
       }
-      sourceRun = sourceSession.latestRun ||
+      if (!inheritOnly) sourceRun = sourceSession.latestRun ||
         (sourceSession.latestRunId ? await orch.db.call('getRun', { runId: sourceSession.latestRunId }) : null);
     }
 
-    if (isQuotaInterruptedRun(sourceRun)) {
+    if (!inheritOnly && isQuotaInterruptedRun(sourceRun)) {
       isQuotaRetry = true;
       lockSourceRunId = sourceRun.runId;
       lockSourceSessionId = sourceSession.sessionId;
@@ -250,6 +248,8 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
     }
   }
 
+  inheritedParams.retryOfSessionId ||= sourceSession.sessionId;
+  inheritedParams.retryOfRunId ||= sourceRun.runId;
   const requestDigest = computeQuotaRetryDigest({
     operation,
     sourceRunId: lockSourceRunId,

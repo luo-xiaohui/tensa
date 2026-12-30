@@ -235,20 +235,17 @@ test('Group 1.3: OverviewSubagents persists expandedAll/showSwept across unmount
   const render1 = () => { const tr = m1.expand(m1.R.createElement(Ov1)); m1.flushEffects(); return tr; };
 
   let tree = render1();
-  const moreBtn = findAll(tree, n => n.type === 'button' && /显示其余/.test(textOf(n)))[0];
+  const moreBtn = findAll(tree, n => n.type === 'button' && /显示全部/.test(textOf(n)))[0];
   assert.ok(moreBtn, 'should render expand-more button');
   let stopped = false;
   moreBtn.props.onClick({ stopPropagation: () => { stopped = true; } });
-  assert.equal(stopped, true, '显示其余 N 个子智能体 must call stopPropagation');
+  assert.equal(stopped, true, '显示全部 N 个子智能体 must call stopPropagation');
 
   tree = render1();
-  const sweptBtn = findAll(tree, n => n.type === 'button' && /显示历史/.test(textOf(n)))[0];
-  assert.ok(sweptBtn, 'should render 显示历史 button');
-  let sweptStopped = false;
-  sweptBtn.props.onClick({ stopPropagation: () => { sweptStopped = true; } });
-  assert.equal(sweptStopped, true, '显示历史 must call stopPropagation');
-  render1();
-
+  assert.equal(textOf(moreBtn), '显示全部 (2)');
+  const toggles = findAll(tree, n => n.props?.['data-testid'] === 'agysub-overview-toggle-swept');
+  assert.equal(toggles.length, 1);
+  assert.equal(textOf(toggles[0]), '收起');
   assert.equal(store.state.overviewUiByConv.get('conv-p')?.expandedAll, true);
   assert.equal(store.state.overviewUiByConv.get('conv-p')?.showSwept, true);
 
@@ -263,6 +260,9 @@ test('Group 1.3: OverviewSubagents persists expandedAll/showSwept across unmount
   assert.ok(rowTitles2.includes('OldSwept'), 'remounted OverviewSubagents must restore showSwept=true from overviewUiByConv');
   const activeOnlyBtn = findAll(tree2, n => n.type === 'button' && /^收起$/.test(textOf(n)))[0];
   assert.ok(activeOnlyBtn, 'remounted OverviewSubagents must render 收起 when showSwept=true');
+  activeOnlyBtn.props.onClick();
+  assert.equal(store.state.overviewUiByConv.get('conv-p').expandedAll, false);
+  assert.equal(store.state.overviewUiByConv.get('conv-p').showSwept, false);
 });
 
 // ===========================================================================
@@ -626,7 +626,7 @@ test('Overview history sweep: hover-intent debounce prevents sessions.detail flo
   const renderOv = () => { const tr = m.expand(m.R.createElement(OverviewSubagents)); m.flushEffects(); return tr; };
 
   let tree = renderOv();
-  const moreBtn = findAll(tree, n => n.props?.className === 'asub-ov-more')[0];
+  const moreBtn = findAll(tree, n => n.props?.['data-testid'] === 'agysub-overview-toggle-swept')[0];
   assert.ok(moreBtn, 'should show expand button for 20 rows');
   moreBtn.props.onClick({ stopPropagation() {} });
   tree = renderOv();

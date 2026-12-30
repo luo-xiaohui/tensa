@@ -176,7 +176,9 @@ test('服务档位支持预设、自定义和保存，更新开关仅留在运�
   const { store, render, saves } = setup();
   store.supportsMethod = m => m === 'update.status';
   assert.equal(get(render('global'), 'toggle-auto-check-daily'), null);
-  assert.equal(textOf(get(render('health'), 'immediate-badge')), '立即生效');
+  const health = render('health');
+  assert.equal(get(health, 'immediate-badge'), null);
+  assert.match(textOf(health), /每日自动检查更新[\s\S]*Tensa[\s\S]*更新记录/);
   assert.ok(get(render('health'), 'toggle-auto-check-daily'));
   assert.match(textOf(render()), /实际不会超过顶部「默认策略」里的全局上限/);
   assert.match(textOf(render()), /纯后台命令行运行/);

@@ -128,7 +128,7 @@ export function createUnifiedModelPicker({ UI, Widgets }) {
 }
 
 // Keep the selection in the workspace, so changing sessions never submits or loses a choice.
-export function workspaceRoute(state, session, selection, update, canResume, permission, disabled) {
+export function workspaceRoute(state, session, selection, update, canResume, permission, disabled, cleanRetry = false) {
   const { settings, modelCatalog, status, probes } = state;
   const backend = selection?.backend || session.backend;
   const profile = backendProfile(settings, backend);
@@ -168,10 +168,10 @@ export function workspaceRoute(state, session, selection, update, canResume, per
     chooseEffort(value) { patch({ effort: value }); }
   };
   const label = (entry?.label || model || '默认模型') + (effort ? '（' + effortShort(effort) + '）' : '');
-  const hint = cross ? '发送时将携上下文切换至 ' + shortBackend(backend) + ' · ' + label
+  const hint = cleanRetry ? '重新发起（不附带摘要）' : cross ? '发送时将携上下文切换至 ' + shortBackend(backend) + ' · ' + label
     : !canResume ? '发送时将带摘要新开会话'
     : !changed ? '' : fresh ? '发送时将携上下文新开会话使用 ' + label : '下轮将改用 ' + label;
-  return { form, fresh, cross, changed, hint, selection, invalid: selection?.custom && !model.trim(),
+  return { form, fresh, cleanRetry, cross, changed, hint, selection, invalid: selection?.custom && !model.trim(),
     reset: () => update(null), choosePermission: permission => patch({ permission }),
     permission: chosenPermission, adapted: adapted !== permission && !selection?.permission,
     params: { model: model.trim(), effort } };

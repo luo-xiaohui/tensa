@@ -16,7 +16,7 @@ const EMPTY_EVENTS = Object.freeze([]);
 const EMPTY_MAP = Object.freeze({});
 
 const ACTION_LABELS = {
-  reply: '回复补充输入', elevate: '提权重试（预填）', fill: '填入输入框重试', reopen: '新开预填重跑'
+  reply: '回复补充输入', elevate: '提权并重开', fill: '编辑后重试', reopen: '改配置重开'
 };
 const FILL_AFTER_LOOKING = '确认 Gemini 桌面端未收到后，填入输入框';
 
@@ -66,6 +66,23 @@ export function createTurnViews({ UI, Widgets, store }) {
   const VerificationResult = createVerificationResult({ UI, store });
   const FolderAuthorize = createFolderAuthorize({ UI, store });
 
+  function UserSteer({ seg }) {
+    const [expanded, setExpanded] = R.useState(false);
+    const label = { sending: '插入发送中', accepted: '插入已送达', queued: '插入已排队',
+      rejected: '插入已拒绝', unknown: '插入待核实' }[seg.delivery] || '已插入';
+    return h('button', {
+      type: 'button', className: 'asub-queue-item asub-user-steer', 'data-testid': 'agysub-user-steer',
+      'aria-expanded': expanded, onClick: () => {
+        if (expanded && globalThis.getSelection?.()?.toString?.()) return;
+        setExpanded(open => !open);
+      }
+    },
+      h('strong', null, label),
+      h('span', { className: 'asub-queued-text' }, seg.text),
+      h(UI.Icon, { name: 'chevron_right', size: 14, className: 'asub-prompt-chev' })
+    );
+  }
+
   function FolderPrompt({ folders, visionMode }) {
     useStoreSlices(R, store, ['settings']);
     if (store.state.settings?.platforms?.['gemini-desktop']?.folderAccess === 'off') return null;
@@ -102,7 +119,12 @@ export function createTurnViews({ UI, Widgets, store }) {
         ),
         recovery && h('div', { className: 'asub-error-actions' },
           ...buttons.map(action => h('button', {
-            key: action, type: 'button', onClick: () => ctx.recover?.(action)
+            key: action, type: 'button', onClick: () => ctx.recover?.(action),
+            title: action === 'fill' ? mayHaveSent ? FILL_AFTER_LOOKING : ctx.cleanRetry
+              ? '将原指令填回下方输入框，可直接修改后重发（保持原对话归属）'
+              : '将本轮指令填回下方输入框，在当前对话继续重试'
+              : action === 'reopen' ? '打开任务配置窗，可调整后端、模型、权限或目录后重新发起（保持原对话归属）'
+              : action === 'elevate' ? '打开任务配置窗并预选更高权限，确认后重新发起（保持原对话归属）' : undefined
           }, mayHaveSent && action === 'fill' ? FILL_AFTER_LOOKING : ACTION_LABELS[action]))
         ),
         errObj.retry && h('div', { className: 'asub-recovery-actions' },
@@ -774,12 +796,7 @@ export function createTurnViews({ UI, Widgets, store }) {
         )
       ),
       ...segs.flatMap(seg => {
-        if (seg.type === 'user_steer') {
-          const label = { sending: '发送中', accepted: '已送达当前轮', queued: '已排队',
-            rejected: '已拒绝', unknown: '投递待核实' }[seg.delivery] || '插话';
-          return [h('div', { key: seg.key, className: 'asub-queue-item', 'data-testid': 'agysub-user-steer' },
-            h('strong', null, '你 · ' + label), h('span', { className: 'asub-queued-text' }, seg.text))];
-        }
+        if (seg.type === 'user_steer') return [h(UserSteer, { key: seg.key, seg })];
         if (seg.type === 'activity_trace') return [renderActivityTraceSeg(seg, view)];
         if (seg.type === 'thinking') return [renderThinkingSeg(seg, view)];
         if (seg.type === 'toolGroup') return [renderToolGroupSeg(seg, view)];
@@ -808,7 +825,7 @@ export function createTurnViews({ UI, Widgets, store }) {
     );
   }, sameTurnProps);
 
-  function prepareTurns({ view, state, refs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover, blocker }) {
+  function prepareTurns({ view, state, refs, runs, latestEvents, resumeCwd, copyText, copiedKey, recovery, recover, cleanRetry, blocker }) {
     const { session, latestRun } = view;
     const {
       expandedVerify, setExpandedVerify, expandedThinking, setExpandedThinking, expandedGroups, setExpandedGroups,
@@ -831,6 +848,7 @@ export function createTurnViews({ UI, Widgets, store }) {
     if (!turnCtx.copyCode) {
       turnCtx.copyCode = (code, key) => turnCtx.copyText?.(String(code ?? ''), key || 'md-code');
     }
+    turnCtx.cleanRetry = cleanRetry;
     turnCtx.recover = recovery ? recover : null;
     turnCtx.toggleVerify = (runId, open) => setExpandedVerify(prev => ({ ...prev, [runId]: open }));
     turnCtx.toggleExpandedThinking = (runId, key, val) => toggleBucket(setExpandedThinking, runId, key, val);

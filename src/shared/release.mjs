@@ -1,8 +1,35 @@
-export const PLUGIN_VERSION = '1.3.2';
+export const PLUGIN_VERSION = '1.3.3';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.3.3",
+    "date": "2026-12-30",
+    "summary": "修复首轮失败重试与新开预填丢失原对话归属和自动唤醒，新增 Gemini 桌面端键鼠活跃放锁退避重试与额度耗尽 30 秒切号唤醒缓冲，并全面打磨重试按钮文案、Overview 顶部统一展开/收起、可展开插话条、设置页更新排布及 KeepAlive 升级稳定性。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "Gemini 桌面端直连文件夹遇到持续键鼠输入（input-busy）时，Swift 驱动将单次锁内等待缩短至 1.2s 并附带严格安全证据，JS 外层在释放 GUI 锁后自动退避重试（最多 8 次 / 总预算 75s），覆盖首轮、续聊与补图三路且支持实时进度显示与立即取消。"
+      },
+      {
+        "type": "feat",
+        "text": "新增纯额度耗尽 30 秒主代理唤醒缓冲：UI 仍即时提示额度耗尽，普通报错或完成保持 0 延迟唤醒；30 秒内切号并点继续自动原地接棒原批次，不白耗主对话上下文，跑完后一次性自动唤醒，并在额度横幅、续跑提示与主代理规则中明确说明。"
+      },
+      {
+        "type": "fix",
+        "text": "修复首轮发送前失败点击「编辑后重试」、底部换模型/换后端另开、以及「改配置重开 / 提权并重开」丢失原对话 conversationId 与主代理唤醒的问题；首轮未发出的失败支持跳过冗余交接摘要直接干净重发，原生端与网页控制台统一支持三态对话关联与唤醒门控。"
+      },
+      {
+        "type": "improve",
+        "text": "打磨四处高频交互：失败恢复按钮改为直观的「编辑后重试 / 改配置重开 / 提权并重开」；Overview 展开与收起统一移至顶部右上角；运行中插话条改用「插入已送达」系列标签并支持点击展开多行全文与拖选复制；设置页「每日自动检查更新」卡片调至版本号行上方并移除「立即生效」标签。"
+      },
+      {
+        "type": "fix",
+        "text": "修复 macOS KeepAlive 守护进程升级期间 100ms SQLite busy_timeout 抢锁竞态，并让 service-busy 拒升走干净回滚，避免留下待恢复事务锁死后续升级。"
+      }
+    ]
+  },
   {
     "version": "1.3.2",
     "date": "2026-12-30",

@@ -121,7 +121,8 @@ async function album(t, { sidebar, reply, over = {} }) {
   const deliver = fields => writeFileSync(join(out, 'DONE.json'), JSON.stringify({ task_id: 'gd', turn: 1, handoff_nonce: nonce(), ...fields }));
   const backend = createGeminiDesktopBackend({
     paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
-    adminClient: { paths: { eventsJsonl: join(root, 'log') }, issueRun: async () => ({ run_token: 'abc', run_secret: 'def' }), renewRun: async () => {},
+    // Token scrubbing must never match a substring of the random hex handoff nonce.
+    adminClient: { paths: { eventsJsonl: join(root, 'log') }, issueRun: async () => ({ run_token: 'test-run-token', run_secret: 'test-run-secret' }), renewRun: async () => {},
       revokeRun: async () => ({ state: 'drained', still_alive: [], in_flight_calls: 0 }) },
     watchOutbox(dir) {
       out = dir;

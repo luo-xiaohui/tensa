@@ -91,8 +91,9 @@ test('Item 1: isSweepableOverviewRow whitelists archived+cleaned worktree rows a
 
 test('Item 1: OverviewSubagents keeps toggle-swept collapse button visible whenever showSwept is active', () => {
   const src = fs.readFileSync(path.join(ROOT, 'src/ui/native/components/overview-and-aux.mjs'), 'utf8');
+  assert.match(src, /const expanded = showSwept \|\| effectiveExpandedAll/);
   assert.match(src, /const showSwept = Boolean\(sameConv && sweep\.showSwept\)/);
-  assert.match(src, /\(sweptConvSessions\.length > 0 \|\| showSwept\) && h\('button'/);
+  assert.match(src, /\(sweptConvSessions\.length > 0 \|\| expanded \|\| overflow > 0\) && h\('button'/);
   assert.match(src, /if \(!approvalError && !showSwept && primaryList\.length === 0/);
 });
 

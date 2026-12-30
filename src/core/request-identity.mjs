@@ -6,6 +6,7 @@ import { SCOPED_IDEMPOTENCY_KEY_SYM } from './host-scope.mjs';
 export const REVIEW_MODEL = Symbol('reviewModel');
 export const HANDOFF_LINEAGE = Symbol('handoffLineage');
 export const WORKBENCH_HANDOFF = Symbol('workbenchHandoff');
+export const UI_INHERIT_SOURCE = Symbol('uiInheritSource');
 export const REQUEST_IDENTITY_SYM = Symbol('tensa.requestIdentity');
 
 function isTrustedScopedKey(params, rawKey) {

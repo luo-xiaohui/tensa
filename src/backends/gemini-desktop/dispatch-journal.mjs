@@ -17,7 +17,9 @@ export function measure(key, start) {
 export function dispatchJournal(dir, identity, started) {
   const file = join(dir, 'dispatch.json');
   const { shortTag } = identity.shortTag ? identity : createConversationIdentity(identity);
-  const record = {foreignIds: [], appIdentity: null, generation: null, convId: '', ...identity, shortTag, history:[], metrics:{startupMs:0, lockMs:0, guiMs:0, busyWaitMs:0, busyRetries:0, attachmentMs:0, approvals:0, pickupMs:null}};
+  const record = {foreignIds: [], appIdentity: null, generation: null, convId: '', ...identity, shortTag, history:[], metrics:{startupMs:0, lockMs:0, guiMs:0, busyWaitMs:0, busyRetries:0,
+    inputBusyWaitMs:0, inputBusyRetries:0, inputBusyRefusals:0, inputBusyExhausted:false,
+    attachmentMs:0, approvals:0, pickupMs:null}};
   let submitted = false;
   function mark(phase, fields = {}) {
     const now = Date.now();

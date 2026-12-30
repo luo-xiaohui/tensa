@@ -25,7 +25,7 @@ import {
 } from './session-guard.mjs';
 import { createVisionManifest } from './vision-manifest.mjs';
 import { FAILURE_EVIDENCE, failureHint } from '../../shared/failure-guide.mjs';
-import { BUSY_RESERVE_MS, BUSY_WAIT_MS, isInventoryRefusal, sendWhenFree, untilFree } from './busy-wait.mjs';
+import { BUSY_RESERVE_MS, BUSY_WAIT_MS, isInventoryRefusal, sendWhenFree, submitWithInputBackoff, untilFree } from './busy-wait.mjs';
 import { GEMINI_VERSION_FILE, versionCheckText } from '../../shared/gemini-version.mjs';
 import { createVersionCheck } from './version-check.mjs';
 import { failureFields, messageState, stoppedBeforeSend } from './failure-evidence.mjs';
@@ -2487,6 +2487,46 @@ export function createGeminiDesktopBackend({
             });
           return submission;
         };
+        // Only repeat the send transaction. The delivery number, relay fallback and
+        // staged batch belong to the whole message, including all its attempts.
+        const submitPatiently = async (args, start, tag = turnTag) => {
+          const probe = new AbortController();
+          const waitSignal = AbortSignal.any([signal, probe.signal]);
+          const remaining = budget.remainingHardBudgetMs();
+          try {
+            const result = await submitWithInputBackoff({
+              signal: waitSignal, sleep: sleepAbortable, metrics: journal.metrics,
+              now: () => performance.now(),
+              deadline: performance.now() + remaining - BUSY_RESERVE_MS,
+              stopped: () => Boolean(abortPromise || (queuedProbe === probe && hasPendingDelivery())),
+              attempt: queueSignal => {
+                // sendWhenFree can reuse these args after a conversation-busy receipt.
+                args.queueSignal = queueSignal;
+                if (queuedProbe === probe) args.checkBeforeFollowup = checkBeforeFollowup;
+                return submit(start, tag);
+              },
+              onWait: (n, ms, max) => {
+                queuedProbe = probe;
+                ensureOutboxWatcher();
+                onStatusLine(`检测到键鼠活跃，已释放 Gemini 界面，等待输入间隙重试（${n}/${max}，${ms / 1000} 秒后）…`, 'retrying');
+                if (hasPendingDelivery()) probe.abort();
+              },
+              onRetry: () => onStatusLine('正在重新检查 Gemini 窗口和输入框…', 'retrying')
+            });
+            if (result == null || (probe.signal.aborted && result.code === 'ABORT_ERR')) {
+              checkBeforeFollowup();
+              throw Object.assign(new Error('Gemini Desktop dispatch aborted'), { code: 'ABORT_ERR' });
+            }
+            if (result.code === 'input-busy') trail.last = result;
+            return result;
+          } catch (error) {
+            if (probe.signal.aborted && error?.code === 'ABORT_ERR') checkBeforeFollowup();
+            if (error?.code === 'input-busy') trail.last = error;
+            throw error;
+          } finally {
+            if (queuedProbe === probe) queuedProbe = null;
+          }
+        };
         /** Whether Gemini is still answering this conversation. Read from the sidebar, which opens nothing. */
         let sawGemini = false;
         const conversationState = async (until, { onSessionUnready = null } = {}) => {
@@ -2550,22 +2590,24 @@ export function createGeminiDesktopBackend({
               // Once Gemini was seen open, a missing window means that the user closed it.
               // Kept in one object: a fallback from the relay folder to attachments is written into it and must last.
               if (sawGemini) replyArgs.autoLaunch = false;
-              return submit(() => relay.send(a=>driver.replyToConversation(sendArgs(a)),replyArgs,stagedImages,writeBrief));
+              return submitPatiently(replyArgs, () => relay.send(a=>driver.replyToConversation(sendArgs(a)),replyArgs,stagedImages,writeBrief));
             } });
             if (signal?.aborted && !rep?.submitted) throw Object.assign(new Error('Gemini Desktop resume aborted'), { code: 'ABORT_ERR' });
             if (!rep?.ok || !rep?.submitted) {
               throw Object.assign(new Error(rep?.error || failureHint(rep?.code) || 'Failed to reply in Gemini.app'), { code: rep?.code || 'resume-failed' });
             }
           } else {
-            const disp = await submit(async () => {
-              const res = await relay.send(a=>driver.dispatchNewTask(sendArgs(a)),{
-                text: initial.text, ...relay.options(initial.images,visionFolder,priorFolder), ...workspaceArgs,
-                ...sendIdentity(),
-                modelLabel: resolveModelUiLabel(model),
-                autoLaunch: runAutoLaunch,
-                signal,
-                onStatus: msg => onStatusLine(msg, 'running')
-              },stagedImages,writeBrief);
+            const dispatchArgs = {
+              text: initial.text, ...relay.options(initial.images,visionFolder,priorFolder), ...workspaceArgs,
+              ...sendIdentity(),
+              modelLabel: resolveModelUiLabel(model),
+              autoLaunch: runAutoLaunch,
+              signal,
+              onStatus: msg => onStatusLine(msg, 'running')
+            };
+            const disp = await submitPatiently(dispatchArgs, async () => {
+              const res = await relay.send(a=>driver.dispatchNewTask(sendArgs(a)),dispatchArgs,stagedImages,writeBrief);
+              if (res?.ok === false) throw Object.assign(new Error(res.error || failureHint(res.code)), res);
               if (outboxClosed || exit.signal.aborted) return res;
               convId = res.foreignIds?.includes(res.convId) || foreignIds.has(res.convId) || res.identityPending || uncertainSubmission(res) ? '' : (res.convId || '');
               identityPending = !convId;
@@ -3041,7 +3083,7 @@ export function createGeminiDesktopBackend({
                 const refuse = code => {
                   const question = geminiImageQuestion({
                     requestedImages: extra.map(image => image.relPath),
-                    question: isInventoryRefusal({ code }) ? failureHint(code)
+                    question: isInventoryRefusal({ code }) || code === 'input-busy' ? failureHint(code)
                       : code === 'conversation-busy' ? 'Gemini 一直在回答上一条，图片没有补发。等它答完，续聊并重新附上图片。'
                       : code === 'approval-pending' ? 'Gemini 在等你确认一个操作，图片没有补发。处理弹框后，续聊并重新附上图片。'
                       : 'Gemini 未确认收到补图。请检查原会话的附件和草稿，保留已完成的工作。'
@@ -3148,7 +3190,7 @@ export function createGeminiDesktopBackend({
                 // The number has changed, so a conversation that became free at the last moment still gets its try.
                 const receipt = await sendWhenFree({ ...pause, deadline: Math.max(pause.deadline, Date.now() + 10_000), send: async () => {
                   try {
-                    return await submit(()=>relay.send(a=>driver.replyToConversation(sendArgs(a)),args,extra,()=>writeBrief(pending.slice(1))), turnTag + ':I' + round);
+                    return await submitPatiently(args, () => relay.send(a=>driver.replyToConversation(sendArgs(a)),args,extra,()=>writeBrief(pending.slice(1))), turnTag + ':I' + round);
                   } catch (error) {
                     if (error === deliveryReady) return { deliveryReady: true };
                     // These errors precede Send. An ambiguous Send still goes through reconciliation.

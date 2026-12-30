@@ -1,6 +1,7 @@
 // Gemini Desktop Swift AX adapter. DesktopRuntime owns the GUI lock, preflight,
 // window cache, pasteboard and process recovery. A possible Send is never replayed.
 
+import { failureHint } from '../../shared/failure-guide.mjs';
 import { completeAppIdentity, matchesAppIdentity } from './cancellation-proof.mjs';
 import { dispatchContext } from './desktop-runtime.mjs';
 import { isSessionReady, makeSessionRefusal, sessionRefusalCode } from './session-guard.mjs';
@@ -271,6 +272,9 @@ const NATIVE_ERROR_META_KEYS = [
   'popoverDismissed',
   'modelSwitchAttempted',
   'navigationAttempted',
+  'inputBusyRetrySafe',
+  'sendState',
+  'pressReported',
   'submissionUnconfirmed',
   'sidebarBefore',
   'appIdentity',
@@ -346,6 +350,7 @@ export function isZeroMutationFailure(res) {
 
 function formatNativeError(res) {
   switch (res?.code) {
+    case 'input-busy': return failureHint('input-busy');
     case 'composer-ambiguous': return '检测到多个输入框，已停止发送。';
     case 'composer-draft-or-unknown': return '输入框有草稿或无法识别，已保留原内容。';
     case 'composer-not-mounted': return '输入框尚未加载。';
@@ -841,7 +846,7 @@ export function createNativeDriver(runtime, opts = {}) {
    * GUI lock with the caller's AbortSignal forwarded. `st` tracks the send lifecycle so a lock-level
    * failure (abort, deadlock recovery, timeout) after Send began can never look like a safe failure.
    */
-  const locked = async (signal, fn) => {
+  const locked = async (queueSignal, fn, signal = queueSignal) => {
     const st = { sendStarted: false, confirmed: null };
     try {
       return await runtime.withGuiLock(async () => {
@@ -850,7 +855,7 @@ export function createNativeDriver(runtime, opts = {}) {
           if (refusal) return { res: refusal, errRes: refusal };
         }
         return await fn(st);
-      }, signal || undefined);
+      }, queueSignal || undefined);
     } catch (err) {
       if (err?.submissionUnconfirmed) throw err;
       if (st.confirmed) return { res: st.confirmed };
@@ -1044,6 +1049,7 @@ export function createNativeDriver(runtime, opts = {}) {
       }
       requireAvailable(args);
       const sendTextOnly = async st => {
+        args.checkBeforeFollowup?.();
         await runtime.ensureIpPreflight();
         const refusal = await checkSessionGate(signal);
         if (refusal) return { res: refusal, errRes: refusal };
@@ -1062,7 +1068,7 @@ export function createNativeDriver(runtime, opts = {}) {
           const sent = await nativeSend(win, {
             mode: 'new', text, modelLabel, switchModel: true, expectAttachments: 0,
             ...(needFresh ? { forceNewChat: true, ...(freshReq.rolledBackConvId ? { detourConvId: freshReq.rolledBackConvId } : {}) } : {})
-          }, st, signal, initialBeforeIds);
+          }, st, signal, initialBeforeIds, args.checkBeforeFollowup);
           if (!sent.ok) {
             return { res: { ...sent, error: formatNativeError(sent) }, errRes: sent };
           }
@@ -1251,7 +1257,7 @@ export function createNativeDriver(runtime, opts = {}) {
           };
           return { res: st.confirmed };
         });
-      });
+      }, signal);
       return outcome.res;
     },
 

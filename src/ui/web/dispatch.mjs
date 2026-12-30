@@ -21,10 +21,12 @@ export function createSubmission(store, { ledger = createWebReceiptLedger({ embe
     const wasPending = unresolved.has(input);
     // Derive the recovery checkbox from what actually went on the wire, even
     // when no conversation was available. Keep UI flags out of the request.
+    // Never restore a stale source after the user detached or rebound the draft.
+    const { sourceIntent, retryOfSessionId, notifyOnComplete, conversationId, ...draftOptions } = recovery || {};
     const entry = unresolved.get(input) ?? {
       data: { ...data },
       draft: {
-        ...recovery, ...data,
+        ...draftOptions, ...data,
         ...(data.hostKind === 'antigravity' && { linkConversation: Boolean(data.conversationId) })
       }
     };

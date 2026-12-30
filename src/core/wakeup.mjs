@@ -1,3 +1,4 @@
+import { QUOTA_PAUSE_CODES } from '../shared/status-phase.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
@@ -28,7 +29,10 @@ function canonicalRunIdsKey(runIds) {
  * PreToolUse ownership claims + ANTIGRAVITY_AGENTAPI_EXE send-message + SQLite persistence & retry).
  */
 export class WakeupManager {
-  constructor({ paths = getDataPaths(), env = process.env, execFileFn = execFile, db = null, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS } = {}) {
+  constructor({
+    paths = getDataPaths(), env = process.env, execFileFn = execFile, db = null,
+    retryDelaysMs = DEFAULT_RETRY_DELAYS_MS, quotaGraceMs = 30_000
+  } = {}) {
     this.paths = paths;
     this.claimsDir = join(paths.runtimeDir, 'owner-claims');
     this.env = env;
@@ -36,6 +40,9 @@ export class WakeupManager {
     this.db = db;
     this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
     this.batches = new Map(); // batchId -> batchRecord
+    this.quotaGraceMs = quotaGraceMs;
+    this.quotaPaused = new Map(); // batchId -> paused members, even before mode=all qualifies
+    this.quotaGrace = new Map(); // batchId -> original deadline timer
     this.retryTimers = new Map(); // batchId -> timeout
     this.deferredRuns = new Set(); // runIds paused during steer / queued follow-up handoff
     this.shuttingDown = false;
@@ -46,7 +53,15 @@ export class WakeupManager {
     this.db = db;
   }
 
-  _clearRetry(batchId) {
+  _clearTimers(batchId, replacedRunId = null) {
+    const paused = this.quotaPaused.get(batchId);
+    paused?.delete(replacedRunId);
+    // A partial takeover keeps the original deadline for remaining pauses.
+    if (!replacedRunId || !paused?.size) {
+      this.quotaPaused.delete(batchId);
+      clearTimeout(this.quotaGrace.get(batchId)?.timer);
+      this.quotaGrace.delete(batchId);
+    }
     clearTimeout(this.retryTimers.get(batchId));
     this.retryTimers.delete(batchId);
   }
@@ -135,7 +150,7 @@ export class WakeupManager {
             // Prefer manual batch (autoSingle === false) over auto-single batch.
             if (duplicate.autoSingle && !rec.autoSingle) {
               duplicate.state = 'suppressed';
-              this._clearRetry(duplicate.batchId);
+              this._clearTimers(duplicate.batchId);
               await this._persistTransition(duplicate);
             } else {
               rec.state = 'suppressed';
@@ -299,7 +314,7 @@ export class WakeupManager {
           return { ok: false, reason: 'source_changed' };
         }
         this.batches.set(batch.batchId, batch);
-        this._clearRetry(batch.batchId);
+        this._clearTimers(batch.batchId);
         return result;
       } catch {
         return { ok: false, reason: 'persistence_failed' };
@@ -396,9 +411,13 @@ export class WakeupManager {
       if (this.shuttingDown) return fallback('shutting_down');
       for (const b of suppressed) {
         b.state = 'suppressed';
-        this._clearRetry(b.batchId);
+        this._clearTimers(b.batchId);
       }
-      this._clearRetry(id);
+      // Repeating the same wait during a partial takeover must not erase
+      // the deadline just because mode=all now has a running member.
+      if (matching?.runIdsKey !== runIdsKey || matching.mode !== normMode || !this.quotaPaused.has(id)) {
+        this._clearTimers(id);
+      }
       this.batches.set(id, rec);
       this._prune();
       return armed;
@@ -419,7 +438,7 @@ export class WakeupManager {
         if (committed === false) deferred = true;
         if (!committed || this.batches.get(b.batchId) !== b) continue;
         b.state = 'acked';
-        this._clearRetry(b.batchId);
+        this._clearTimers(b.batchId);
       }
       return { deferred };
     });
@@ -436,7 +455,7 @@ export class WakeupManager {
       if (!batch.runIds.includes(toRunId)) continue;
       const live = this.batches.get(batch.batchId);
       if (live && live.generation >= batch.generation) continue;
-      this._clearRetry(batch.batchId);
+      this._clearTimers(batch.batchId, fromRunId);
       const normalized = batch.runIds.length === 1 && batch.mode === 'any' ? { ...batch, mode: 'all' } : batch;
       this.batches.set(batch.batchId, normalized);
     }
@@ -461,7 +480,7 @@ export class WakeupManager {
         batch.generation = (batch.generation || 1) + 1;
         batch.attempts = 0;
         batch.lastError = '';
-        this._clearRetry(batch.batchId);
+        this._clearTimers(batch.batchId, fromId);
         const duplicate = [...this.batches.values()].find(other =>
           other !== batch
           && other.state === 'armed'
@@ -472,10 +491,11 @@ export class WakeupManager {
         if (duplicate) {
           if (duplicate.autoSingle && !batch.autoSingle) {
             duplicate.state = 'suppressed';
-            this._clearRetry(duplicate.batchId);
+            this._clearTimers(duplicate.batchId);
             if (this.db) await this._persistTransition(duplicate);
           } else {
             batch.state = 'suppressed';
+            this._clearTimers(batch.batchId);
             if (this.db) await this._persistTransition(batch);
             continue;
           }
@@ -507,6 +527,7 @@ export class WakeupManager {
   suppressAllForShutdown() {
     this.shuttingDown = true;
     this.deferredRuns.clear();
+    for (const id of this.quotaPaused.keys()) this._clearTimers(id);
     for (const t of this.retryTimers.values()) clearTimeout(t);
     this.retryTimers.clear();
     for (const b of this.batches.values()) {
@@ -514,6 +535,37 @@ export class WakeupManager {
         b.state = 'suppressed';
       }
     }
+  }
+
+  isQuotaBuffered(runId) {
+    for (const paused of this.quotaPaused.values()) {
+      if (paused.has(runId)) return true;
+    }
+    return false;
+  }
+
+  _startQuotaGrace(batchId, getRunSummaryFn) {
+    const grace = { expired: false, timer: null };
+    const expire = async () => {
+      if (this.quotaGrace.get(batchId) !== grace) return;
+      grace.expired = true;
+      try {
+        // A takeover may commit while the summaries are being read.
+        let generation;
+        do {
+          generation = this.batches.get(batchId)?.generation;
+          await this.evaluateBatchNow(batchId, getRunSummaryFn);
+        } while (this.quotaGrace.get(batchId) === grace && this.batches.get(batchId)?.generation !== generation);
+      } catch {
+        // A transient DB read failure must not strand an otherwise settled batch.
+        if (this.quotaGrace.get(batchId) !== grace) return;
+        grace.timer = setTimeout(expire, 1000);
+        grace.timer.unref?.();
+      }
+    };
+    grace.timer = setTimeout(expire, this.quotaGraceMs);
+    grace.timer.unref?.();
+    this.quotaGrace.set(batchId, grace);
   }
 
   async onRunTerminal(runId, getRunSummaryFn, onlyBatchId = null) {
@@ -526,6 +578,8 @@ export class WakeupManager {
       const generation = batch.generation;
 
       const ready = [];
+      const quotaIds = new Set();
+      let hardError = false;
       let pendingCount = 0;
       for (const id of batch.runIds) {
         if (this.deferredRuns.has(id)) {
@@ -534,10 +588,16 @@ export class WakeupManager {
         }
         const info = await getRunSummaryFn(id);
         if (info && TERMINAL_RUN_STATUSES.has(info.status)) {
+          if (info.status === 'paused_quota' || (info.status === 'failed' && QUOTA_PAUSE_CODES.includes(info.errorCode))) {
+            quotaIds.add(id);
+          } else if (info.status !== 'completed') {
+            hardError = true;
+          }
           ready.push({
             runId: id,
             sessionId: info.sessionId || '',
             status: info.status,
+            ...(info.status === 'failed' && quotaIds.has(id) && { errorCode: info.errorCode }),
             role: sanitizeShort(info.role || info.backend || 'subagent', 60)
           });
         } else {
@@ -548,9 +608,18 @@ export class WakeupManager {
       const conditionMet = batch.mode === 'any'
         ? ready.length >= 1
         : (ready.length > 0 && pendingCount === 0);
-      if (!conditionMet) continue;
-
       if (!this._isCurrent(batch, generation, 'armed')) continue;
+      const grace = this.quotaGrace.get(batch.batchId);
+      // Once the batch qualified, report any remaining pause at expiry even
+      // when a replacement is still running. Hard errors break grace immediately.
+      if (quotaIds.size) this.quotaPaused.set(batch.batchId, quotaIds);
+      else if (this.quotaPaused.has(batch.batchId)) this._clearTimers(batch.batchId);
+      const reportOutstanding = grace && quotaIds.size && (hardError || grace.expired);
+      if (!conditionMet && !reportOutstanding) continue;
+      if (quotaIds.size && !hardError && this.quotaGraceMs > 0 && !grace?.expired) {
+        if (!grace) this._startQuotaGrace(batch.batchId, getRunSummaryFn);
+        continue;
+      }
       await this._attemptDispatch(batch, generation, ready, pendingCount);
     }
   }
@@ -570,11 +639,14 @@ export class WakeupManager {
         }
       } catch (err) {
         if (!this._isCurrent(batch, generation, 'sending')) return false;
+        this._clearTimers(batch.batchId);
         batch.state = 'failed';
         batch.lastError = 'Could not persist wake intent';
         await this._persistTransition(batch);
         return false;
       }
+      if (!this._isCurrent(batch, generation, 'sending')) return false;
+      this._clearTimers(batch.batchId);
       return true;
     });
     if (!sending || !this._isCurrent(batch, generation, 'sending')) return;
@@ -649,6 +721,9 @@ export class WakeupManager {
       pendingCount
     };
     let nextHint = `Call subagent_wait({ runIds: ${JSON.stringify(ready.map(r => r.runId))}, waitMs: 0 }) to collect results.`;
+    if (ready.some(r => r.status === 'paused_quota' || QUOTA_PAUSE_CODES.includes(r.errorCode))) {
+      nextHint += ' If still paused, tell the user to switch accounts and click 继续 in Tensa. Completion wakes this conversation automatically.';
+    }
     const render = (entries, shortened = false) => {
       const omittedReadyCount = ready.length - entries.length;
       const truncation = shortened || omittedReadyCount > 0 ? { truncated: true, omittedReadyCount } : {};

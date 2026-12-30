@@ -235,7 +235,7 @@ export async function runNativeMediaTransaction({
   } = args;
 
   let { text, images = [] } = args;
-  const lockSignal = mode === 'reply' ? (queueSignal ?? signal) : signal;
+  const lockSignal = queueSignal ?? signal;
   // `connectFolders` lists acceptable workspace folders. The helper reports which one it connected.
   const candidates = Array.isArray(connectFolders) ? connectFolders.map(folderPath) : null;
   let connectFolder = folderPath(visionFolder || keepFolder);
@@ -270,7 +270,7 @@ export async function runNativeMediaTransaction({
   };
 
   const transact = async st => {
-    if (mode === 'reply') args.checkBeforeFollowup?.();
+    args.checkBeforeFollowup?.();
     await runtime.ensureIpPreflight();
     const refusal = await checkSessionGate?.(signal);
     if (refusal) return { res: refusal, errRes: refusal };
@@ -471,8 +471,9 @@ export async function runNativeMediaTransaction({
           ...(prep && typeof prep === 'object' ? prep : {}),
           ok: false,
           code: prep?.code || 'prepare-failed',
-          phase: prep?.phase || 'before-send',
-          uiMutated: tx.uiMutated,
+          // Never manufacture the explicit before-send or untouched proof for a retry.
+          phase: prep?.code === 'input-busy' ? prep.phase : prep?.phase || 'before-send',
+          uiMutated: prep?.code === 'input-busy' ? prep.uiMutated : tx.uiMutated,
           fallbackSafe: isZeroMutationTx(tx) && isZeroMutationFailure(prep),
           error: formatNativeError(prep),
           backend: 'native'
@@ -649,7 +650,7 @@ export async function runNativeMediaTransaction({
     }
 
     // The answer may have arrived while the page was being prepared.
-    if (mode === 'reply') args.checkBeforeFollowup?.();
+    args.checkBeforeFollowup?.();
 
     const sendText = visionConnected && expectFolder && !candidates && !String(text || '').includes('图片目录已连接')
       ? `${text}${VISION_FOLDER_PROMPT_SUFFIX}`
@@ -672,7 +673,7 @@ export async function runNativeMediaTransaction({
     tx.lastPasteEvidence = null;
     initialBeforeIds = extractSidebarIds(prep?.sidebarBefore);
     const sent = await nativeSend(win, sendPayload, st, signal, initialBeforeIds,
-      mode === 'reply' ? args.checkBeforeFollowup : undefined);
+      args.checkBeforeFollowup);
     absorbTxState(tx, sent);
 
     if (!sent?.ok) {
@@ -809,7 +810,7 @@ export async function runNativeMediaTransaction({
       await dropLeftover(err);
       throw err;
     }
-  }).catch(err => {
+  }, signal).catch(err => {
     if (err?.submissionUnconfirmed && usedWindow) {
       Object.assign(err, submissionEvidence(usedWindow, initialBeforeIds, err));
     }
