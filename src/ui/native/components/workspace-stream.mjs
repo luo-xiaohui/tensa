@@ -62,6 +62,7 @@ export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, m
     || isPaused
     || isDiagnosticPhase
     || isDiagnosticLiveStatus
+    || liveStatusLine.startsWith('Gemini 仍在运行')
     || liveTone === 'warn'
     || liveTone === 'err'
   );

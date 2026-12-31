@@ -2137,7 +2137,7 @@ final class OperationContext {
     let forceNoFallback: Bool
     let deadline: Date
 
-    init(command: String, durationMs: Int = 30_000, skipPrep: Bool = false) {
+    init(command: String, durationMs: Int = 30_000, skipPrep: Bool = false, glance: Bool = false) {
         self.command = command
         media = command == "prepare" || command == "paste-image" || command == "detach-folder"
             || (command == "send" && skipPrep)
@@ -2153,7 +2153,8 @@ final class OperationContext {
         case "space-status": seconds = 3
         case "isolate-space", "recall-space": seconds = 18
         case "observe": seconds = Double(min(max(durationMs, 0), 600_000)) / 1000
-        default: seconds = 14
+        // A look at a parallel task may not hold up anyone who wants to send or stop.
+        default: seconds = glance ? 4 : 14
         }
         deadline = Date().addingTimeInterval(seconds)
     }
@@ -2808,6 +2809,14 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
 func inspect(_ a: [String: Any], ctx: OperationContext) throws -> [String: Any] {
     let w = try DriverWindow(a, ctx: ctx)
     let target = FocusTarget(a)
+    // A conversation that is already open needs no switch, but the user may be reading it.
+    if a["refuseWhenActive"] as? Bool == true, NSRunningApplication(processIdentifier: w.pid)?.isActive != false {
+        return ctx.failure("gemini-active-no-focus", "Gemini is active", fallbackAllowed: true)
+    }
+    // A question can also open in a window of its own, which the chat tree does not show.
+    if a["refuseWhenActive"] as? Bool == true, !w.singleUnblockedWindow() {
+        return ctx.failure("approval-pending", "Another window or dialog is open", fallbackAllowed: true)
+    }
     var t = w.read(targetConvId: target.convId, allowControlsComplete: true)
     if let error = focusConversation(w, tree: &t, target: target, allowFocus: a["allowFocus"] as? Bool ?? false,
                                      onlyWhenBackground: a["onlyWhenBackground"] as? Bool ?? false,
@@ -6988,7 +6997,8 @@ if command == "keep-display-awake" {
 if command == "discover" { out(discover(OperationContext(command: command))); exit(0) }
 let input = command == "observe" ? Data((readLine() ?? "").utf8) : FileHandle.standardInput.readDataToEndOfFile()
 let a = ((try? JSONSerialization.jsonObject(with: input.isEmpty ? Data("{}".utf8) : input)) as? [String: Any]) ?? [:]
-let ctx = OperationContext(command: command, durationMs: a["durationMs"] as? Int ?? 30_000, skipPrep: a["skipPrep"] as? Bool ?? false)
+let ctx = OperationContext(command: command, durationMs: a["durationMs"] as? Int ?? 30_000, skipPrep: a["skipPrep"] as? Bool ?? false,
+                           glance: a["refuseWhenActive"] as? Bool ?? false)
 let preUiFallbackCodes: Set<String> = [
     "ax-not-trusted", "gemini-window-not-found", "tree-incomplete",
     "no-textarea", "conversation-not-visible", "gemini-active-no-focus"

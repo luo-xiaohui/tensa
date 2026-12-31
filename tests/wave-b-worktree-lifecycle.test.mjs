@@ -441,3 +441,44 @@ test('who brought the changes in is kept, and a merge can be viewed after its wo
     run: { runId: 'run_hand2', status: 'running', permission: 'workspace-exec' }, isResume: true });
   assert.equal((await get('hand')).worktreeLanding, null);
 });
+
+test('a missing worktree with commits nobody merged is closed on request and keeps its branch', async t => {
+  const { repo, seed, op, get } = await fixture(t);
+  const wt = await seed('gone');
+  const { branch_name: branch } = (await get('gone')).worktree;
+  write(wt, 'work', 'kept');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'work');
+  const head = git(wt, 'rev-parse', 'HEAD');
+  rmSync(wt, { recursive: true });
+  await assert.rejects(op('worktree_cleanup', 'gone'));
+  assert.equal((await get('gone')).worktree.status, 'active');
+  const res = await op('worktree_cleanup', 'gone', { force: true });
+  assert.deepEqual([res.cleaned, res.keptBranch], [true, branch]);
+  assert.equal(git(repo, 'rev-parse', branch), head);
+  assert.equal((await get('gone')).worktree.status, 'cleaned');
+});
+
+test('startup leaves the registrations of other missing worktrees alone', async t => {
+  const { repo, seed, orch } = await fixture(t);
+  await seed('ours');
+  const other = join(repo, '..', 'someone-else');
+  git(repo, 'worktree', 'add', '-q', '-b', 'theirs', other);
+  rmSync(other, { recursive: true });
+  await orch.reconcileOrphans();
+  assert.match(git(repo, 'worktree', 'list', '--porcelain'), /someone-else/);
+});
+
+test('commits made after a merge survive when the worktree directory is lost', async t => {
+  const { repo, seed, orch, get, db } = await fixture(t);
+  const wt = await seed('merged');
+  const { branch_name: branch } = (await get('merged')).worktree;
+  write(wt, 'later', 'new');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'later');
+  const head = git(wt, 'rev-parse', 'HEAD');
+  await db.call('updateWorktree', { sessionId: 'merged', status: 'merged', snapshotHash: 'x' });
+  rmSync(wt, { recursive: true });
+  assert.equal((await orch.cleanupWorktree({ sessionId: 'merged', force: true })).keptBranch, branch);
+  assert.equal(git(repo, 'rev-parse', branch), head);
+});

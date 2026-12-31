@@ -49,8 +49,10 @@ function extractSingleNonPipedCommand(rawCommand, depth = 0) {
     if (quote) {
       if (quote === "'" && ch === "'") {
         quote = null;
-      } else if (quote === '"' && ch === '"' && cmd[i - 1] !== '\\') {
+      } else if (quote === '"' && ch === '"') {
         quote = null;
+      } else if (quote === '"' && ch === '\\' && /["\\$`]/.test(cmd[i + 1] || '')) {
+        cur += cmd[++i];
       } else {
         cur += ch;
       }
@@ -225,7 +227,9 @@ export function classifyCommandDisplay({
     const notRepoText = /not a git repository/i.test(errText);
     const sandboxText = /operation not permitted|sandbox|read-only file system|unable to create .*\.lock/i.test(errText);
     const inRepo = isInsideGitRepo(cwd);
-    if (notRepoText || (rawExit === 128 && inRepo === false)) {
+    // `git -C <dir>` and `git clone` do not depend on the current directory.
+    const elsewhere = prog === 'git' && tokens.some((t, i) => i > 0 && /^(?:-C|--git-dir(?:=.*)?|--work-tree(?:=.*)?|clone|init)$/.test(t));
+    if (notRepoText || (rawExit === 128 && inRepo === false && !sandboxText && !elsewhere)) {
       return {
         rawExitCode: rawExit,
         displayState: 'error',

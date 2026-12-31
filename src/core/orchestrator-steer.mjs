@@ -318,7 +318,7 @@ export async function dispatchFollowUp(orch, {
   } catch (err) {
     const canQueue = fallback === 'queue' && ['run-mismatch', 'no-active-run', 'steer-not-native', 'steer-not-ready'].includes(err.code);
     if (!canQueue && !(fallback === 'interrupt' && err.code === 'no-active-run')) throw err;
-    return { ...await orch.enqueue(request), mode: 'queued', steered: false, fallbackReason: err.code };
+    return { ...await orch.enqueue({ ...request, steerTarget: `steer:${fallback}:${expectedRunId || ''}` }), mode: 'queued', steered: false, fallbackReason: err.code };
   }
 }
 
@@ -350,8 +350,11 @@ export async function enqueue(orch, {
   permission = '',
   notifyOnComplete,
   notifyParent = notifyOnComplete !== false,
-  expectedRunId
+  expectedRunId,
+  steerTarget
 }) {
+  // A steer that could not be delivered is queued for whatever runs then, but stays the same request.
+  const fallback = steerTarget || undefined;
   const text = typeof prompt === 'string' ? prompt.trim() : '';
   if (orch.stopping) throw Object.assign(new Error('Daemon is shutting down.'), { code: 'daemon-stopping' });
   if (typeof sessionId !== 'string' || !sessionId || !text || text.length > 200_000) {
@@ -365,7 +368,7 @@ export async function enqueue(orch, {
   resolveIsolation({ session, isolateMemory, paths: [cwd] });
   // Replayed commands must not consume admission slots or trip duplicate-dispatch.
   if (commandId) {
-    const existing = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId, route });
+    const existing = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId, fallback, route });
     if (existing?.runId) return { sessionId, runId: existing.runId, deduplicated: true, queued: existing };
     // Already queued is the answer, also when the run it was sent under has ended since.
     if (existing) return { sessionId, queued: existing };
@@ -378,7 +381,7 @@ export async function enqueue(orch, {
     checkExpectedRun(orch, sessionId, expectedRunId);
     queued = await orch.db.call('enqueueFollowUp', {
       expectedRunId,
-      sessionId, prompt: text, revision: randomUUID(), commandId, permission, notifyParent, route
+      sessionId, prompt: text, revision: randomUUID(), commandId, permission, notifyParent, fallback, route
     });
   } finally { unlock?.(); release(); }
   if (queued.runId) return { sessionId, runId: queued.runId, deduplicated: true, queued };
@@ -510,7 +513,12 @@ export async function _steer(orch, {
     const previous = await orch.db.call('getSteerDelivery', { sessionId, commandId, digest });
     if (previous) return orch._deliveryResponse({ ...previous, deduplicated: true });
     if (text) {
-      const queued = await orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, expectedRunId });
+      const lookup = target => orch.db.call('getQueuedCommand', { sessionId, commandId, prompt: text, permission, notifyParent, ...target });
+      // It may have fallen back to the queue the first time.
+      const queued = await lookup({ expectedRunId }).catch(err => {
+        if (err.code !== 'idempotency-conflict') throw err;
+        return lookup({ fallback: `steer:${fallback ?? 'queue'}:${expectedRunId || ''}` });
+      });
       if (queued) return { sessionId, commandId, mode: 'queued', steered: false, queued, deduplicated: true,
         ...(queued.runId && { runId: queued.runId }) };
     }
@@ -632,7 +640,8 @@ export async function _interruptSteer(orch, sessionId, activeRunId, queued, comm
   }
   const current = orch.activeRuns.get(activeRunId);
   if (!current || current.executionPhase === 'verifying' || current.settling) {
-    if (queued.wakeHoldFromRunId) {
+    // A run that has just ended leaves its wakeup to the queued instruction. One under verification still reports itself.
+    if (queued.wakeHoldFromRunId && current?.executionPhase === 'verifying') {
       await orch.db.call('releaseWakeHold', { sessionId, fromRunId: queued.wakeHoldFromRunId }).catch(() => {});
       orch._releaseWakeTransfer(queued.wakeHoldFromRunId);
     }

@@ -161,10 +161,15 @@ test('desktop settings and brief are isolated per turn', () => {
   const cfg = Object.freeze({ folderAccess: 'home', folderAccessReadOnly: true, visionAutoConnect: true, relayFolders: ['/tmp'] });
   assert.equal(desktopRunSettings(cfg, false), cfg);
   assert.deepEqual(desktopRunSettings(cfg, true), { folderAccess: 'off', folderAccessReadOnly: false,
-    visionAutoConnect: false, relayFolders: [], tempImageView: false });
+    visionAutoConnect: false, relayFolders: [] });
+  assert.equal(desktopRunSettings({ ...cfg, tempImageView: false }, true).tempImageView, false, 'the user setting still applies');
   const args = { permission: 'read-only', cwd: '/tmp', prompt: 'task', outboxDir: '/tmp/out' };
   assert.doesNotMatch(buildTaskBrief(args), /无记忆盲审/);
-  assert.match(buildTaskBrief({ ...args, memoryIsolated: true }), /^# 无记忆盲审[\s\S]*memory_\*[\s\S]*conversations:\*/);
+  const blind = buildTaskBrief({ ...args, memoryIsolated: true });
+  assert.match(blind, /^# 无记忆盲审[\s\S]*memory_\*[\s\S]*conversations:\*/);
+  assert.doesNotMatch(blind, /本轮图片除外/);
+  const seeing = buildTaskBrief({ ...args, memoryIsolated: true, images: [{ relPath: 'a.png' }], tempPaths: ['/private/tmp/x/a.png'] });
+  assert.match(seeing, /禁止连接文件夹[^\n]*本轮图片除外[^\n]*临时副本/);
 });
 
 test('desktop workspace and host deny memory roots and aliases', t => {

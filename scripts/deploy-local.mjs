@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { formatCliError } from '../src/cli/errors.mjs';
 import { acquireUpgradeLock, atomicJson } from '../src/cli/transaction.mjs';
 import { runningAppVersion } from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import { DEFAULT_LAUNCH_LABEL, getTensaHomeDir } from '../src/shared/constants.mjs';
@@ -42,7 +43,11 @@ export function createStore(dir) {
   };
 }
 
-const isBusy = err => /busy|owner\.lock|owner-lock-unavailable|already in progress/i.test(`${err?.code} ${err?.message}`);
+// The installer runs as a separate command, so only its printed message is left. That text is translated.
+const printed = (err, code) => String(err?.message).includes(formatCliError({ code }));
+const isBusy = err => printed(err, 'service-busy') ||
+  /busy|owner\.lock|owner-lock-unavailable|already in progress/i.test(`${err?.code} ${err?.message}`);
+const isConflict = err => printed(err, 'file-conflict') || /File conflict/.test(err?.message);
 
 async function isLive(deps, record) {
   const live = await deps.live();
@@ -60,7 +65,7 @@ async function switchTo(deps, record, { repair = false } = {}) {
   for (let told = false; ; told = true) {
     try { await deps.install(deps.store.archive(record), { force }); break; }
     catch (err) {
-      if (repair && !force && /File conflict/.test(err?.message)) {
+      if (repair && !force && isConflict(err)) {
         deps.log(`${err.message.trim().split('\n').pop()}\n先备份再恢复这些文件。`);
         force = true;
         continue;

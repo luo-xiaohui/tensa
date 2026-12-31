@@ -89,6 +89,7 @@ import {
   MacAgentAdminClient,
   MacAgentEventsTailer
 } from './mac-agent-client.mjs';
+import { createProcessPatrol, patrolSeconds } from './process-patrol.mjs';
 import { createGeminiThinkingReader, GeminiThinkingPoller, GeminiThinkingStream } from './thinking-stream.mjs';
 
 function atomicWrite(filePath, text, flush = false) {
@@ -319,6 +320,15 @@ function isCompleteSidebarSnapshot(ev) {
 
 export function axRecheckIntervalMs(waitingApproval) {
   return waitingApproval ? APPROVAL_AX_RECHECK_MS : AX_RECHECK_MS;
+}
+
+/** What to show while Gemini works out of sight. `at` is the last visible sign, `text` what the task itself reported. */
+export function quietStatusLine({ at = 0, text = '', now = Date.now() } = {}) {
+  if (!at) return 'Gemini 仍在运行 · 过程暂不可见';
+  const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+  const ago = minutes ? `${minutes} 分钟前` : '不到 1 分钟前';
+  const chars = Array.from(text.replace(/\s+/g, ' ').trim());
+  return `Gemini 仍在运行 · ` + (chars.length ? `${ago}：${chars.slice(0, 60).join('')}${chars.length > 60 ? '…' : ''}` : `上次活动在${minutes ? ' ' : ''}${ago}`);
 }
 
 /** Evidence that the pending approval is gone: a successful inspect with no action and no popup. */
@@ -722,7 +732,8 @@ export function buildTaskBrief({
     ...(memoryIsolated === true ? [
       '# 无记忆盲审',
       '禁止读写任何客户端记忆、跨会话历史或其他会话产物。禁止调用 memory_*、conversations:* 和任何记忆检索工具。',
-      '仅依据当前授权工作目录与本任务书作答。禁止连接文件夹，文件访问仅通过 ' + connectorRef + '。',
+      '仅依据当前授权工作目录与本任务书作答。禁止连接文件夹，文件访问仅通过 ' + connectorRef +
+        (tempPaths ? '。本轮图片除外：仅用 Gemini 自带看图工具查看下列临时副本。' : '。'),
       ''
     ] : []),
     `# Subagent Task Brief (${taskId} / Run ${runId} / Turn ${turn})`,
@@ -1367,6 +1378,15 @@ export function createGeminiDesktopBackend({
   }
 
   const activeTags = new Set();
+  const patrol = createProcessPatrol({
+    interval: () => typeof driver.peekConversation === 'function' ? patrolSeconds(liveSettings) : 0,
+    // A stop that is not confirmed yet is still being checked in Gemini.
+    isBusy: () => Boolean(spaceOperation) || folderAuthorization.active || connectorSetup.active || isolatedRuns.size > 0,
+    visit: (target, look) => driver.peekConversation(target, look),
+    selected: options => driver.selectedConversation(options),
+    free: signal => runtime.whenGuiFree?.(signal)
+  });
+  runtime.onGuiWaiter = patrol.interrupt;
   const connectorSetup = createConnectorSetup({
     logger,
     getDriver: () => driver,
@@ -1455,6 +1475,7 @@ export function createGeminiDesktopBackend({
         cachedProbe = null;
         pendingProbe = null;
       }
+      patrol.refresh();
       drainGeminiSlotWaiters(currentMaxConcurrent);
     },
     holdRecoveredRun(runId, settings, onReclaimed, sessionId) {
@@ -1533,7 +1554,7 @@ export function createGeminiDesktopBackend({
           delay(6000, null, { ref: false, signal: ctx.signal }).catch(() => null)]);
         if (checked?.result === 'problem' && !ctx.signal?.aborted) ctx.onStatusLine(versionCheckText(checked), 'running');
       }
-      try { result = await backend.executeTurn(ctx, trail); } catch (err) { error = err; }
+      try { result = await backend.executeTurn(ctx, trail); } catch (err) { error = err; } finally { patrol.remove(ctx.runId); }
       // Gemini may not have been open yet when the task started.
       if (!error && result?.status === 'completed' && versionCheck) void versionCheck.record(startedOn || await versionCheck.running(), [ctx.turn > 1 ? 'reply' : 'new', ...(trail.pasted ? ['image'] : [])]);
       const code = error?.code || result?.errorCode;
@@ -1772,13 +1793,70 @@ export function createGeminiDesktopBackend({
       let waitingApproval = false;
       let lastApprovalFingerprint = '';
       let progressRevision = 0;
+      // Host events can arrive while the message is still being sent, so this state lives here too.
+      let progressCounter = 0;
+      let lastProgressMsg = '';
+      let lastProgressPhase = '';
+      let lastVisible = { at: 0, text: '' };
+      let quietLine = false;
+      let progressFromEvents = false;
+      // A stop keeps its own status line while late events are still being drained.
+      const ending = () => outboxClosed || Boolean(abortPromise) || signal?.aborted === true;
+      const noteVisible = (text = '') => {
+        if (ending()) return;
+        // Cut only after redaction: a shortened key is no longer recognised as one.
+        lastVisible = { at: Date.now(), text: text && redactRunSecrets(redactText(text), runToken, runSecret) };
+        if (quietLine && !text && !waitingApproval) onStatusLine('Gemini Desktop 正在执行任务…', 'running');
+        quietLine = false;
+      };
+      /**
+       * One reported step. The built-in host reports every accepted message as an event. progress.json keeps only
+       * the last one, so it is read for hosts and connectors that send no such event.
+       */
+      const showProgress = (message, phase = 'running', event = false) => {
+        if (ending() || (progressFromEvents && !event)) return;
+        progressFromEvents ||= event;
+        const msg = redactRunSecrets(String(message || '').trim(), runToken, runSecret);
+        if (!msg || msg === '<redacted>' || /_run_token|handoff_nonce/i.test(msg)) return;
+        if (!event && msg === lastProgressMsg && phase === lastProgressPhase) return;
+        const changed = msg !== lastProgressMsg;
+        lastProgressMsg = msg;
+        lastProgressPhase = phase;
+        if (changed) {
+          thinkingStream?.finish();
+          onEvent({
+            itemId: `gdprog:${++progressCounter}`,
+            type: 'thinking_done',
+            status: 'done',
+            payload: { text: msg, milestone: true }
+          });
+          progressRevision++;
+        }
+        noteVisible(msg);
+        // Only the inspected target can report a live approval.
+        if (!waitingApproval) onStatusLine(msg, 'running');
+        markProgress();
+        resetIdleTracking();
+      };
       const clearApprovalWait = ({ statusText = 'Gemini Desktop 已获批准，继续执行…', emit = true } = {}) => {
         if (!waitingApproval) return false;
         waitingApproval = false;
         lastApprovalFingerprint = '';
-        if (emit) onStatusLine(statusText, 'running');
+        if (emit && !ending()) onStatusLine(statusText, 'running');
         return true;
       };
+
+      // Everything from the first click to the confirmed conversation counts as dispatching: it relies on what is on screen.
+      let dispatching = true, followingUp = false, inspectAlert = false, approvalSeen = false;
+      if (thinkingReader) {
+        patrol.add(runId, {
+          busy: () => dispatching || followingUp || approvalSeen || (identityPending && !rebindRefusal) || !thinkingPoller?.canRead(),
+          absent: () => (outboxClosed && !abortPromise) || !convId || Boolean(rebindRefusal),
+          target: () => ({ convId, shortTag: locateTag, taskRoot: join(paths.geminiDir, sessionId) }),
+          look: stop => thinkingPoller?.look(stop),
+          attention: () => { inspectAlert = true; signalWake(); }
+        });
+      }
 
       const runTask = async () => {
         if (signal?.aborted) {
@@ -1790,6 +1868,7 @@ export function createGeminiDesktopBackend({
           thinkingStream = new GeminiThinkingStream({ turn, onEvent, onProgress: latestStep => {
             markProgress();
             resetIdleTracking();
+            noteVisible();
             if (!waitingApproval) onStatusLine(latestStep, 'running');
           } });
         }
@@ -1977,11 +2056,14 @@ export function createGeminiDesktopBackend({
             resetIdleTracking();
             // A fresh tool start/end means the pending approval was granted. A background job_end
             // is not evidence of that (it can finish while a new approval is still pending).
-            if (ev.phase === 'start' || ev.phase === 'end') {
+            // Reporting progress runs next to a tool that still waits for the user, so it proves nothing.
+            if (ev.tool !== 'subagent_progress' && (ev.phase === 'start' || ev.phase === 'end')) {
               progressRevision++;
               clearApprovalWait({ statusText: `Gemini Desktop 已获批准，正在执行 ${ev.tool || '工具'}…` });
             }
           }
+          if (ev.tool === 'subagent_progress' && ev.phase === 'end' && ev.status === 'ok' && ev.nonce_verified === true &&
+              effectiveHostMode === 'builtin') showProgress(ev.message, 'running', true);
           if (!['start', 'end', 'job_end'].includes(ev.phase) || ev.tool?.startsWith('subagent_') ||
               (ev.tool === 'fs_write' && typeof ev.target_hint === 'string' && ev.target_hint && resolve(canonicalCwd, ev.target_hint).startsWith(canonicalOutbox + sep))) return;
           // Align job_end with the original job_start card itemId!
@@ -1994,6 +2076,7 @@ export function createGeminiDesktopBackend({
 
           verifiedToolIds.add(itemId);
           if (outboxClosed) lateToolEvents++;
+          else noteVisible();
           if (ev.phase === 'start') {
             if (!outboxClosed) thinkingStream?.finish();
             onEvent({
@@ -2696,14 +2779,12 @@ export function createGeminiDesktopBackend({
         if (visionMode) journal.metrics.visionMode = visionMode;
         settleDispatch('ok', { target: convId || '(pending)', folderAccess, ...(visionMode && {visionMode}) });
         trail.pasted = visionMode === 'paste';
-        onStatusLine(workspaceFolder ? 'Gemini 已连接工作区文件夹，正在执行任务…'
-          : connected ? 'Gemini 已连接图片目录，正在执行任务…' : 'Gemini Desktop 正在执行任务…', 'running');
+        // A step can be reported before the dispatch itself returns, and checking the delivery overwrites the line.
+        if (!ending()) onStatusLine(lastProgressMsg || (workspaceFolder ? 'Gemini 已连接工作区文件夹，正在执行任务…'
+          : connected ? 'Gemini 已连接图片目录，正在执行任务…' : 'Gemini Desktop 正在执行任务…'), 'running');
 
         const outboxReader = new OutboxEventsReader(outboxEventsPath);
         let stepCounter = 0;
-        let progressCounter = 0;
-        let lastProgressMsg = '';
-        let lastProgressPhase = '';
         const shownSteps = new Map();
 
         const consumeOutboxStreams = () => {
@@ -2724,34 +2805,15 @@ export function createGeminiDesktopBackend({
             });
             progressRevision++;
             clearApprovalWait({ emit: false });
-            onStatusLine(stepText, 'running');
+            noteVisible(stepText);
+            if (!ending()) onStatusLine(stepText, 'running');
             markProgress();
             resetIdleTracking();
           }
-          if (existsSync(progressPath)) {
+          if (!progressFromEvents && existsSync(progressPath)) {
             try {
               const p = JSON.parse(readFileSync(progressPath, 'utf8'));
-              const msg = String(p?.message || '').trim();
-              const phase = p?.phase || 'running';
-              if (msg && (msg !== lastProgressMsg || phase !== lastProgressPhase)) {
-                const msgChanged = msg !== lastProgressMsg;
-                lastProgressMsg = msg;
-                lastProgressPhase = phase;
-                if (msgChanged) {
-                  thinkingStream?.finish();
-                  onEvent({
-                    itemId: `gdprog:${++progressCounter}`,
-                    type: 'thinking_done',
-                    status: 'done',
-                    payload: { text: msg, milestone: true }
-                  });
-                  progressRevision++;
-                }
-                // Only the inspected target can report a live approval.
-                if (!waitingApproval) onStatusLine(msg, 'running');
-                markProgress();
-                resetIdleTracking();
-              }
+              showProgress(p?.message, p?.phase || 'running');
             } catch {}
           }
         };
@@ -2828,7 +2890,6 @@ export function createGeminiDesktopBackend({
           }
         };
 
-        let inspectAlert = false;
         let lastAxAt = 0;
         let lastInspectAt = 0;
         let lastOffscreenInspectAt = -Infinity;
@@ -2851,6 +2912,7 @@ export function createGeminiDesktopBackend({
             canRead: () => !locked && !budget.inWakeGrace() && !budget.hasPendingWake() && !waitingApproval && !abortPromise && !signal?.aborted,
             tryWithGuiLock: driver.tryWithGuiLock?.bind(driver)
               ?? driver.runtime?.tryWithGuiLock?.bind(driver.runtime),
+            paused: patrol.visiting,
             onSnapshot: snapshot => {
               // Consume boundaries already on disk before publishing the sampled AX steps.
               eventsTailer.poll();
@@ -2872,6 +2934,12 @@ export function createGeminiDesktopBackend({
               for await (const ev of driver.observeConversation({ convId, signal: controller.signal, intervalMs: 1500, durationMs: 600_000 })) {
                 if (ev.convId && ev.convId !== convId) continue;
                 if (ev.parsed?.quotaExceeded || ev.parsed?.failed || ev.quotaExceeded || ev.failed) inspectAlert = true;
+                if (ev.selected != null) approvalSeen = Boolean(ev.selected && ev.approval);
+                // The question is on screen now. Nobody switches away, and the task is told without waiting for its next check.
+                if (approvalSeen && !waitingApproval) {
+                  patrol.interrupt();
+                  inspectAlert = true;
+                }
                 if (inspectAlert || (ev.selected && (ev.approval || waitingApproval))) {
                   lastAxAt = 0;
                   signalWake();
@@ -2881,6 +2949,7 @@ export function createGeminiDesktopBackend({
               signal?.removeEventListener('abort', onAbort);
               controller.abort();
               if (observation === controller) observation = null;
+              approvalSeen = false;
               lastObsExitAt = Date.now();
             }
           })().catch(() => {}); // Polling remains active if observation is unavailable.
@@ -2901,6 +2970,7 @@ export function createGeminiDesktopBackend({
         void lockCheck?.then(initialSnap => {
           locked = !isSessionReady(initialSnap);
           thinkingPoller.start();
+          dispatching = false;
         }).catch(() => {});
 
         const failLeaseExpired = async () => {
@@ -2998,6 +3068,7 @@ export function createGeminiDesktopBackend({
 
         while (true) {
           if (exit.signal.aborted) return;
+          followingUp = false;
           wake = new AbortController();
           if (signal?.aborted) {
             const abortRes = await runAbortOnce();
@@ -3032,6 +3103,9 @@ export function createGeminiDesktopBackend({
               (!pending.length || (Array.isArray(request) && request.length === pending[0].length &&
                 pending[0].every(path => request.includes(path)))));
             if (mayFollowup) {
+              // Until the next turn of this loop the conversation belongs to the follow-up.
+              followingUp = true;
+              patrol.interrupt();
               // Run unified session-state transition (budget resume, lease renewal, wake grace)
               // BEFORE any GUI rebind, untilFree sidebar read, delivery rotation, or follow-up send.
               const preFollowupSes = await syncSessionState({
@@ -3179,6 +3253,10 @@ export function createGeminiDesktopBackend({
                   return {status:'input_required', errorCode:'delivery-rotation-failed',
                     finalText:[partial,'无法登记下一轮交付，已保留当前结果，未发送补图。'].filter(Boolean).join('\n\n')};
                 }
+                // The next round reports for itself. An old progress.json would show again without its last message.
+                lastVisible = { at: 0, text: '' };
+                quietLine = false;
+                if (progressFromEvents) lastProgressMsg = '';
                 writeBrief(pending.slice(1));
                 if (!rotatedInPlace) {
                   renameSync(donePath, archivedDonePath);
@@ -3257,7 +3335,7 @@ export function createGeminiDesktopBackend({
                 journal.mark('running',{round});
                 markProgress();
                 resetIdleTracking();
-                onStatusLine('图片已补充，正在继续任务','running');
+                onStatusLine(lastVisible.text || '图片已补充，正在继续任务','running');
                 continue;
               }
             }
@@ -3321,7 +3399,7 @@ export function createGeminiDesktopBackend({
               if (!alert) {
                 const hasEvidence = typeof driver.getSidebarEvidence === 'function';
                 const sidebarRes = await runQueued(queueSignal => hasEvidence
-                  ? driver.getSidebarEvidence({ signal, queueSignal })
+                  ? driver.getSidebarEvidence({ signal, queueSignal, routine: true })
                   : driver.getSidebar({ signal, queueSignal }));
                 if (sidebarRes.skip || signal?.aborted || abortPromise || revision !== progressRevision || hasPendingDelivery()) continue;
                 deadAppProbes = 0;
@@ -3341,7 +3419,8 @@ export function createGeminiDesktopBackend({
               if (row?.status === 'In progress' && !waitingApproval) {
                 axFailures = 0;
                 resetIdleTracking();
-                onStatusLine('Gemini Desktop 正在执行任务…', 'running');
+                quietLine = true;
+                onStatusLine(quietStatusLine(lastVisible), 'running');
               } else if (waitingApproval && row?.status === 'Needs attention' && now - lastInspectAt < APPROVAL_INSPECT_MS) {
                 axFailures = 0;
                 resetIdleTracking();
@@ -3688,7 +3767,7 @@ export function createGeminiDesktopBackend({
           const cleaned = deferCleanup
             ? tempView.deferClose({ notBefore: Date.now() + RUN_LEASE_SECONDS * 1000 })
             : tempView.close();
-          if (!cleaned) onStatusLine('临时图片清理未完成，已保留登记记录。', 'running');
+          if (!cleaned && !keepSlotIsolated) onStatusLine('临时图片清理未完成，已保留登记记录。', 'running');
         }
         if (runToken && taskMdPath) {
           if (deferCleanup) {
@@ -3702,7 +3781,7 @@ export function createGeminiDesktopBackend({
         if (relay?.folder) {
           try {
             await relay.close(!identityPending && !keepSlotIsolated ? convId : '');
-          } catch { onStatusLine('中转图片未能确认清理，请检查专用目录','running'); }
+          } catch { if (!keepSlotIsolated) onStatusLine('中转图片未能确认清理，请检查专用目录','running'); }
         }
         if (!keepSlotIsolated || !slotAcquired) {
           liveRunSessions.delete(runId);

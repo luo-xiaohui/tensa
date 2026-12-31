@@ -1281,7 +1281,9 @@ export class AccountQuotaSync {
     }
     if (result?.ok && result.rateLimits) {
       const snap = this.guard.recordRateLimits(this.backend, result.rateLimits, {
-        source: 'codex-account-probe', accountFp: fp, nowMs: this.now()
+        source: 'codex-account-probe', accountFp: fp, nowMs: this.now(),
+        // An account that can no longer be read is not the one remembered from before.
+        accountVerified: Boolean(fp) || !this.guard.currentAccountFp(this.backend)
       });
       if (snap) {
         this.failures = 0;

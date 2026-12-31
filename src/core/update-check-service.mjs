@@ -503,7 +503,9 @@ export class UpdateCheckService {
         return this._buildPayload({ cached: true, notModified: true });
       }
 
-      const parsed = JSON.parse(res.bytes.toString('utf8'));
+      let parsed;
+      try { parsed = JSON.parse(res.bytes.toString('utf8')); }
+      catch { throw Object.assign(new Error('Manifest is not JSON'), { code: 'invalid-manifest' }); }
       const latest = validateUpdateManifest(parsed, {
         localOrigin: res.localOrigin,
         repo: this.repo,

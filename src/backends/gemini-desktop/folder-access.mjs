@@ -50,9 +50,10 @@ export function canViewInPlace(images, { cwd, folder }) {
   });
 }
 
+/** Isolated runs connect no folder. Their pictures travel as private copies of just the named files. */
 export function desktopRunSettings(settings, isolated) {
   return isolated === true ? { ...settings, folderAccess: 'off', folderAccessReadOnly: false,
-    visionAutoConnect: false, relayFolders: [], tempImageView: false } : settings;
+    visionAutoConnect: false, relayFolders: [] } : settings;
 }
 
 export function assertIsolatedWorkspace(cwd, home = homedir()) {

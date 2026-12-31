@@ -311,8 +311,8 @@ async function waitForHandshakeReceipt({ handshakeFile, runId, nonce, policyVers
     }
     const spawnErr = getSpawnError();
     if (spawnErr) throw spawnErr;
-    if (proc.exitCode !== null) {
-      throw Object.assign(new Error(`Claude exited (code=${proc.exitCode}) before SessionStart handshake completed.`), { code: 'handshake-failed' });
+    if (proc.exitCode !== null || proc.signalCode) {
+      throw Object.assign(new Error(`Claude exited (${proc.signalCode ? `signal=${proc.signalCode}` : `code=${proc.exitCode}`}) before SessionStart handshake completed.`), { code: 'handshake-failed' });
     }
     if (existsSync(handshakeFile)) {
       try {
@@ -1329,7 +1329,8 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
         if (signal?.aborted || userCancelled) {
           return { status: 'interrupted', finalText: pState.finalResultText || pState.lastAssistantText };
         }
-        if (pState.successfulToolCalls === 0 && pState.guardrailDeniedCalls > 0) {
+        const allDenied = () => {
+          if (pState.successfulToolCalls !== 0 || !(pState.guardrailDeniedCalls > 0)) return null;
           const targets = [...pState.deniedToolTargets].join('、');
           return {
             status: 'failed',
@@ -1337,7 +1338,7 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
             errorCode: 'guardrail-all-denied',
             errorMessage: `Claude 工具调用成功 0 次，守卫或权限拒绝 ${pState.guardrailDeniedCalls} 次（当前连续 ${pState.consecutiveGuardrailDenials} 次）。被拦目标：${targets}`
           };
-        }
+        };
         const terminal = pState.lastResultMsg;
         const terminalIsError = Boolean(terminal && (terminal.is_error === true || terminal.subtype !== 'success'));
         if (failure || outcome?.code !== 0 || terminalIsError) {
@@ -1375,6 +1376,9 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
               quotaInfo
             };
           }
+          // Sign-in, quota and timeouts have their own remedy. Only then do the refusals explain the failure.
+          const denied = !failure && allDenied();
+          if (denied) return denied;
           return {
             status: 'failed',
             finalText: pState.finalResultText || pState.lastAssistantText,
@@ -1382,6 +1386,8 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
             errorMessage
           };
         }
+        const denied = allDenied();
+        if (denied) return denied;
         if (!terminal) {
           return {
             status: 'failed',

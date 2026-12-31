@@ -526,7 +526,8 @@ export async function wait(orch, {
         initialStates.set(id, row.status);
         if (unsubscribe && !latestLines.has(id)) {
           const live = orch.eventBus.runItems.get(id)?.get('status_line')?.payload?.text;
-          report(id, live || row.statusLine);
+          // The stored line is corrected once a run has ended, the cached one is not.
+          report(id, (!TERMINAL_RUN_STATUSES.has(row.status) && live) || row.statusLine);
         }
       }
       if (orch.eventBus.holdRevision !== holdRevBefore) {

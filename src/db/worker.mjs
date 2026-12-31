@@ -18,7 +18,7 @@ import { CURRENT_SCHEMA_VERSION, PROMPT_FULL_MAX_CHARS, runMigrations } from './
 const ordinaryEvent = row => row.type !== 'compact_boundary' && !row.item_id.startsWith('compact_boundary:') && !isReservedSystemEvent({ id: row.item_id, type: row.type });
 const LIVE_RUN_STATUS_SQL = "'queued', 'starting', 'running', 'cancelling'";
 const ACTIVE_RUN_STATUS_SQL = `${LIVE_RUN_STATUS_SQL}, 'cancel_unconfirmed'`;
-const STALE_TERMINAL_STATUS_RE = /^(?:正在中止|正在停止|等待并发|正在启动)/;
+const STALE_TERMINAL_STATUS_RE = /^(?:正在中止|正在停止|等待并发|正在启动|Gemini 仍在运行)/;
 
 function storedPhase(phase, status) {
   return phase === 'compacting' ? statusPhaseForRunStatus(status, phase) : phase;
@@ -2858,7 +2858,8 @@ const handlers = {
           updated_at = excluded.updated_at
         WHERE excluded.owner_conv_id = wake_batches.owner_conv_id
           AND (excluded.generation > wake_batches.generation
-            OR (excluded.generation = wake_batches.generation AND excluded.run_ids_json = wake_batches.run_ids_json))
+            OR (excluded.generation = wake_batches.generation AND excluded.run_ids_json = wake_batches.run_ids_json
+              AND (wake_batches.state <> 'acked' OR excluded.state = 'acked')))
       `).run(
         batchId,
         generation,

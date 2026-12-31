@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { getPluginRoot } from '../../shared/constants.mjs';
 
 const POLL_MS = 1600;
+/** After this many readings that found another conversation on screen, only every fourth one is made. */
+const OFF_SCREEN_AFTER = 5, OFF_SCREEN_EVERY = 4;
 const READ_MS = 2500;
 const FINAL_READ_MS = 600;
 const DEFAULT_MAX_WAIT_MS = 1600;
@@ -213,9 +215,11 @@ export function createGeminiThinkingReader({
     signal,
     timeoutMs = READ_MS,
     autoExpand = false,
+    backgroundOnly = false,
     isFinal = false,
     runKey = '',
-    isGuiLocked = null
+    isGuiLocked = null,
+    onOffScreen = null
   }) => {
     if (platform !== 'darwin' || signal?.aborted || !existsSync(binary)) return null;
     const activeGate = gate !== undefined ? gate : (Number.isInteger(pid) && pid > 0 ? defaultAxReadGate : null);
@@ -229,6 +233,7 @@ export function createGeminiThinkingReader({
         const wantWindowId = Number.isSafeInteger(windowId) && windowId > 0 ? windowId : null;
         if (wantWindowId !== null) args.push('--window-id', String(wantWindowId));
         if (autoExpand) args.push('--auto-expand');
+        if (backgroundOnly) args.push('--background-only');
         const stdout = await execBinaryJson(binary, args, { signal, timeoutMs, execute });
         if (signal?.aborted) return null;
         const snapshot = JSON.parse(stdout);
@@ -239,6 +244,7 @@ export function createGeminiThinkingReader({
         if (snapshot?.ok === true) {
           activeGate?.recordSuccess(pid);
         }
+        if (snapshot?.ok === true && snapshot.reason === 'not-selected') onOffScreen?.();
         if (snapshot?.ok !== true || snapshot.matched !== true) return null;
         if (wantWindowId !== null) {
           if (snapshot.windowIdSupported === false || snapshot.windowNotFound === true) return null;
@@ -474,6 +480,7 @@ export class GeminiThinkingPoller {
     runKey = null,
     canRead,
     tryWithGuiLock = null,
+    paused = null,
     onSnapshot
   }) {
     this.reader = reader;
@@ -482,7 +489,9 @@ export class GeminiThinkingPoller {
     this.getPid = getPid;
     this.getWindowId = getWindowId;
     this.getConvId = getConvId;
-    this.isGuiLocked = isGuiLocked;
+    this.paused = paused;
+    this.isGuiLocked = isGuiLocked || paused ? () => Boolean(isGuiLocked?.() || paused?.()) : null;
+    this.misses = 0;
     this.runKey = runKey || `${shortTag}:${turn}`;
     this.canRead = canRead;
     this.tryWithGuiLock = tryWithGuiLock;
@@ -499,20 +508,27 @@ export class GeminiThinkingPoller {
 
   start() {
     if (this.timer || this.signal.aborted || !this.canRead()) return;
-    const poll = () => this.read(READ_MS, this.signal, { allowAutoExpand: true });
+    let beat = 0;
+    const poll = () => {
+      // Not on screen for a while: look less often, all tasks share one queue.
+      if (++beat % OFF_SCREEN_EVERY && this.misses >= OFF_SCREEN_AFTER) return;
+      return this.read(READ_MS, this.signal, { allowAutoExpand: true });
+    };
     this.timer = setInterval(poll, POLL_MS);
     this.timer.unref();
     void poll();
   }
 
   read(timeoutMs, signal, { allowAutoExpand = false, isFinal = false } = {}) {
-    if (this.inflight || signal.aborted || !this.canRead()) return;
+    if (this.inflight || signal.aborted || !this.canRead() || (!isFinal && this.paused?.())) return;
     let scheduleFollowUp = false;
     this.inflight = Promise.resolve().then(async () => {
       if (signal.aborted || !this.canRead()) return;
       const windowId = this.getWindowId?.();
       const convId = this.getConvId?.();
+      let offScreen = false;
       const read = autoExpand => this.reader({
+        onOffScreen: () => { offScreen = true; },
         shortTag: this.shortTag,
         ...(convId ? { convId } : {}),
         turn: this.turn,
@@ -528,7 +544,11 @@ export class GeminiThinkingPoller {
       const attempt = allowAutoExpand && !this.autoExpanded
         ? await this.tryWithGuiLock?.(() => read(true)) : null;
       const snapshot = attempt?.acquired ? attempt.value : await read(false);
-      if (!signal.aborted && this.canRead() && snapshot?.ok === true && snapshot.matched === true) {
+      const seen = snapshot?.ok === true && snapshot.matched === true;
+      // Only a clear answer counts. A busy or late reading says nothing about what is on screen.
+      if (seen) this.misses = 0;
+      else if (offScreen) this.misses++;
+      if (!signal.aborted && this.canRead() && seen) {
         if (snapshot.expanded || snapshot.autoExpanded || (Array.isArray(snapshot.steps) && snapshot.steps.length > 0)) {
           this.autoExpanded = true;
         }
@@ -549,6 +569,44 @@ export class GeminiThinkingPoller {
       }
     });
     return this.inflight;
+  }
+
+  /**
+   * Reads now, while a patrol keeps this conversation on screen under the interface lock.
+   * The steps are folded on every visit, and appear a moment after they are unfolded.
+   */
+  async look(stop) {
+    const signal = stop ? AbortSignal.any([this.signal, stop]) : this.signal;
+    if (signal.aborted) return;
+    const stopped = new Promise(done => signal.addEventListener('abort', done, { once: true }));
+    // Another read may still be waiting for its turn. Whoever needs the lock does not wait for that.
+    await Promise.race([this.inflight, stopped]);
+    if (!this.timer || this.inflight || signal.aborted) return;
+    // Counts as the read in progress, so no older one can finish after it.
+    this.inflight = this.readUnfolded(signal, stopped).catch(() => {}).finally(() => { this.inflight = null; });
+    await this.inflight;
+  }
+
+  async readUnfolded(signal, stopped) {
+    let autoExpand = true;
+    for (let attempt = 0; attempt < 4 && !signal.aborted && this.canRead(); attempt++) {
+      if (attempt) await Promise.race([new Promise(done => setTimeout(done, 300)), stopped]);
+      if (signal.aborted) return;
+      const windowId = this.getWindowId?.();
+      const convId = this.getConvId?.();
+      const snapshot = await this.reader({
+        shortTag: this.shortTag, ...(convId ? { convId } : {}), turn: this.turn, pid: this.getPid?.(),
+        ...(Number.isSafeInteger(windowId) && windowId > 0 ? { windowId } : {}),
+        timeoutMs: READ_MS, signal, autoExpand, backgroundOnly: true, runKey: `${this.runKey}:look`
+      });
+      if (signal.aborted || !this.canRead()) return;
+      if (snapshot?.autoExpanded) autoExpand = false;
+      if (snapshot?.ok === true && snapshot.matched === true && snapshot.steps?.length) {
+        this.misses = 0;
+        this.onSnapshot(snapshot);
+        return;
+      }
+    }
   }
 
   async captureFinal() {

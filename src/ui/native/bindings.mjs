@@ -540,7 +540,7 @@ export function createUiKit(bindings) {
     }
     static getDerivedStateFromError() { return { failed: true }; }
     static getDerivedStateFromProps(props, state) {
-      if (state.failed && props.text !== state.lastText) return { failed: false, lastText: props.text };
+      if (props.text !== state.lastText) return { failed: false, lastText: props.text };
       return null;
     }
     componentDidCatch() {}

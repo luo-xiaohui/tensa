@@ -274,15 +274,14 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   /** Coalesce pending changes into one delivery per animation frame. */
   function scheduleFlush() {
     if (disposed || frameId || frameTimer) return;
-    const run = () => {
-      frameId = 0;
-      deliver();
-    };
+    // Each clears only its own handle, so that deliver() cancels the other one.
+    const onFrame = () => { frameId = 0; deliver(); };
+    const onTimer = () => { frameTimer = null; deliver(); };
     if (typeof globalThis.requestAnimationFrame === 'function') {
-      try { frameId = globalThis.requestAnimationFrame(run) || 0; } catch { frameId = 0; }
-      frameTimer = setTimeout(run, FRAME_FALLBACK_MS);
+      try { frameId = globalThis.requestAnimationFrame(onFrame) || 0; } catch { frameId = 0; }
+      frameTimer = setTimeout(onTimer, FRAME_FALLBACK_MS);
     } else {
-      frameTimer = setTimeout(run, NO_RAF_FRAME_MS);
+      frameTimer = setTimeout(onTimer, NO_RAF_FRAME_MS);
     }
   }
 
@@ -947,7 +946,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     state.sessions = [...byId.values()];
   }
 
-  function terminalFields(status, row) {
+  /** `row` lends its wording, `current` is the row being changed. */
+  function terminalFields(status, row, current = row) {
     const latestStatusPhase = statusPhaseForRunStatus(status);
     const staleCancelling = /^(?:正在中止|正在停止)/.test(String(row?.latestStatusLine || ''));
     let latestStatusLine = row?.latestStatusPhase === latestStatusPhase && !staleCancelling ? (row.latestStatusLine || '') : '';
@@ -957,6 +957,10 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       ...(status === 'cancelled' && row.status !== 'archived' && {
         status, hasActiveRun: false,
         ...(row.latestExecutionPhase === 'verifying' && { latestExecutionPhase: 'finished', latestVerificationStatus: 'cancelled' })
+      }),
+      // Whether it still runs is known at once, not only with the next snapshot.
+      ...(!['cancelled', 'cancel_unconfirmed'].includes(status) && current?.status !== 'archived' && {
+        hasActiveRun: false, ...(['queued', 'starting', 'running', 'cancelling'].includes(current?.status) && { status: status === 'completed' ? 'idle' : status })
       }),
       latestRunStatus: status,
       latestStatusPhase,
@@ -992,7 +996,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       if (TERMINAL_RUN_STATUSES.has(resolved)) {
         rememberTerminalStatus(row.latestRunId, resolved);
         if (status !== resolved || row.latestStatusPhase !== statusPhaseForRunStatus(resolved)) {
-          nextRow = { ...row, ...terminalFields(resolved, resolved === 'cancelled' ? row : previous.get(row.latestRunId)) };
+          nextRow = { ...row, ...terminalFields(resolved, resolved === 'cancelled' ? row : previous.get(row.latestRunId), row) };
         }
       }
       if (nextRow?.latestRunId && isInboxRunning(nextRow)) {
@@ -1128,8 +1132,12 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       sessionRevision += 1;
       state.daemonReady = Boolean(msg.daemonReady);
       if (Array.isArray(msg.sessions)) applySessionRows(msg.sessions);
+      // Taken before a run ended, but arriving after it: the count is too high by that run.
+      const ended = (Array.isArray(msg.sessions) ? msg.sessions : []).filter(row => row?.origin !== 'host-native'
+        && !TERMINAL_RUN_STATUSES.has(row?.latestRunStatus) && isInboxRunning(row)
+        && ![undefined, 'cancel_unconfirmed'].includes(terminalStatuses.get(row.latestRunId))).length;
       state.activeRuns = msg.activeRuns != null
-        ? Number(msg.activeRuns || 0)
+        ? Math.max(0, Number(msg.activeRuns || 0) - ended)
         : countRunningSessions(state.sessions, { includeHostNative: false });
       // An explicit zero must also supersede the Web badge's last status.get fallback.
       const incomingHealth = msg.backendHealth && typeof msg.backendHealth === 'object' ? msg.backendHealth : null;

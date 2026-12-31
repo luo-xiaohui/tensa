@@ -123,6 +123,8 @@ const DEFAULT_PLATFORM_POLICY = Object.freeze({
     hostStrictSession: false,
     autoImages: true,
     structuredDelivery: true,
+    processPatrol: false,
+    processPatrolSec: 30,
     visionFolders: [],
     relayFolders: [],
     visionAutoConnect: true,
@@ -558,6 +560,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const [globalMaxText, setGlobalMaxText] = R.useState(null);
     const [agyMaxText, setAgyMaxText] = R.useState(null);
     const [geminiMaxText, setGeminiMaxText] = R.useState(null);
+    const [patrolSecText, setPatrolSecText] = R.useState(null);
     const [visionFolderInput, setVisionFolderInput] = R.useState('');
     const [visionFolderError, setVisionFolderError] = R.useState('');
     const [relayFolderInput, setRelayFolderInput] = R.useState('');
@@ -1075,6 +1078,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         setGlobalMaxText(null);
         setAgyMaxText(null);
         setGeminiMaxText(null);
+        setPatrolSecText(null);
         setCompactWindowText(null);
       }
     }, [liveSettings, dirty]);
@@ -1119,6 +1123,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       setGlobalMaxText(null);
       setAgyMaxText(null);
       setGeminiMaxText(null);
+      setPatrolSecText(null);
       setVisionFolderInput('');
       setVisionFolderError('');
       setRelayFolderInput('');
@@ -1434,6 +1439,10 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           agyCatalog.find(model => model?.id === agyPolicy.defaultModel)?.efforts?.length === 0) {
         ensurePlatformPolicy(next, 'agy').defaultEffort = '';
       }
+      if (patrolSecText !== null) {
+        ensurePlatformPolicy(next, 'gemini-desktop').processPatrolSec = clampIntDraft(patrolSecText, 10, 600,
+          Number(liveSettings?.platforms?.['gemini-desktop']?.processPatrolSec) || 30);
+      }
       if (geminiMaxText !== null) {
         const geminiPolicy = ensurePlatformPolicy(next, 'gemini-desktop');
         geminiPolicy.maxConcurrent = clampIntDraft(
@@ -1495,6 +1504,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       setGlobalMaxText(null);
       setAgyMaxText(null);
       setGeminiMaxText(null);
+      setPatrolSecText(null);
       setCompactWindowText(null);
       setSaving(true);
       setMsg(null);
@@ -1601,6 +1611,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const globalMaxStr = globalMaxText ?? String(g.maxConcurrent ?? 6);
     const agyMaxStr = agyMaxText ?? String(resolvePlatformPolicy(draft, 'agy').maxConcurrent ?? AGY_DEFAULT_CONCURRENCY);
     const geminiMaxStr = geminiMaxText ?? String(resolvePlatformPolicy(draft, 'gemini-desktop').maxConcurrent ?? 2);
+    const patrolSecStr = patrolSecText ?? String(resolvePlatformPolicy(draft, 'gemini-desktop').processPatrolSec ?? 30);
     const claudeCfg = resolvePlatformPolicy(draft, 'claude');
     const codexCfg = resolvePlatformPolicy(draft, 'codex');
     const tier = codexCfg.serviceTier || '';
@@ -2556,6 +2567,37 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   const clamped = clampIntDraft(geminiMaxStr, 1, 8, Number(liveSettings?.platforms?.['gemini-desktop']?.maxConcurrent) || 2);
                   setGeminiMaxText(null);
                   patchDraft(d => { ensurePlatformPolicy(d, 'gemini-desktop').maxConcurrent = clamped; });
+                }
+              })
+            }),
+            bk === 'gemini-desktop' && h(Row, {
+              label: '轮流查看并行任务的过程',
+              description: 'Gemini 只显示当前打开的对话。打开后，有两个以上任务同时运行时，Tensa 会在后台依次切到每个对话，把过程同步过来。派任务、等你授权或你正在用 Gemini 时不会切换。',
+              rightElement: h(UI.Switch, {
+                checked: p.processPatrol === true,
+                'aria-label': '轮流查看并行任务的过程',
+                'data-testid': 'agysub-gemini-process-patrol',
+                onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'gemini-desktop').processPatrol = Boolean(val); })
+              })
+            }),
+            bk === 'gemini-desktop' && p.processPatrol === true && h(Row, {
+              label: '每隔多少秒看一圈（10–600）',
+              rightElement: h('input', {
+                type: 'text',
+                inputMode: 'numeric',
+                className: 'asub-field asub-field-sm',
+                'aria-label': '轮流查看的间隔秒数',
+                'data-testid': 'agysub-gemini-process-patrol-sec',
+                value: patrolSecStr,
+                onChange: e => {
+                  setPatrolSecText(e.target.value);
+                  setDirty(true);
+                  setMsg(null);
+                },
+                onBlur: () => {
+                  const clamped = clampIntDraft(patrolSecStr, 10, 600, Number(liveSettings?.platforms?.['gemini-desktop']?.processPatrolSec) || 30);
+                  setPatrolSecText(null);
+                  patchDraft(d => { ensurePlatformPolicy(d, 'gemini-desktop').processPatrolSec = clamped; });
                 }
               })
             }),

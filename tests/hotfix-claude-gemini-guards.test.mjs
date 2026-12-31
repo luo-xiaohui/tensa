@@ -142,8 +142,8 @@ process.stdin.on('end', () => {
   const success = { type: 'result', subtype: 'success', is_error: false, result: 'fixture complete' };
   let launched = 0;
   let runtime;
-  const execute = ({ effectiveCwd = ordinary, permission = 'read-only', frames = [], worktreePath } = {}) => {
-    writeFileSync(framesPath, JSON.stringify([...frames, success]));
+  const execute = ({ effectiveCwd = ordinary, permission = 'read-only', frames = [], worktreePath, last = success } = {}) => {
+    writeFileSync(framesPath, JSON.stringify([...frames, last]));
     return backend.execute({
       runId: 'hotfix-run', sessionId: 'fixture', cwd: effectiveCwd, effectiveCwd, worktreePath, permission, prompt: 'fixture',
       registerAbortHandler() {}, async onBackendSessionId() {}, onStatusLine() {}, onEvent() {}, onUsage() {},
@@ -645,4 +645,25 @@ test('explicit archive releases an isolated Gemini session and preserves its out
   assert.equal(orchestrator.activeSessionRuns.has(sessionId), false);
   assert.equal(orchestrator.heldSlots, 0);
   assert.equal((await orchestrator.archiveSession({ sessionId, archived: false })).status, 'idle');
+});
+
+test('refused tools do not hide a usage limit or a sign-in that is needed', async t => {
+  const f = fakeClaude(t);
+  const frames = [toolUses(['a', 'src/a.mjs']), results(['a', 'agy-subagents guardrail blocked this path', true])];
+  const end = result => ({ type: 'result', subtype: 'success', is_error: true, result });
+  assert.equal((await f.execute({ frames, last: end("You've hit your limit · resets 3pm") })).errorCode, 'quota-exceeded');
+  assert.equal((await f.execute({ frames, last: end('Invalid API key · Please run /login') })).errorCode, 'claude-auth-required');
+  assert.equal((await f.execute({ frames, last: end('something else') })).errorCode, 'guardrail-all-denied');
+});
+
+test('a Claude killed before its handshake is noticed at once', async t => {
+  const f = claudeFixture(t);
+  const bin = join(f.root, 'killed-claude');
+  writeFileSync(bin, '#!/bin/sh\nkill -9 $$\n', { mode: 0o700 });
+  const backend = createClaudeBackend({ paths: f.paths, pluginRoot: f.pluginRoot, claudeBin: bin });
+  const started = Date.now();
+  await assert.rejects(backend.execute({ runId: 'killed', sessionId: 's', cwd: f.ordinary, effectiveCwd: f.ordinary, permission: 'read-only', prompt: 'x',
+    registerAbortHandler() {}, async onBackendSessionId() {}, onStatusLine() {}, onEvent() {}, onUsage() {}, modelWindows: { resolve: () => ({}) },
+    async onProcessLaunched() {} }), err => err.code !== 'handshake-timeout');
+  assert.ok(Date.now() - started < 15_000);
 });

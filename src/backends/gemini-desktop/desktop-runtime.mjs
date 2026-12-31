@@ -164,10 +164,17 @@ export class DesktopRuntime {
 
   _releaseGuiLock() {
     while (this._guiWaiters.length > 0) {
-      const next = this._guiWaiters.shift();
+      // A routine check never holds up a dispatch or a stop that came after it.
+      const first = this._guiWaiters.findIndex(waiter => !waiter.routine);
+      const [next] = this._guiWaiters.splice(Math.max(0, first), 1);
       if (next.grant()) return;
     }
     this._guiLocked = false;
+  }
+
+  /** Settles once nobody holds the interface lock or waits for it. Takes no place in the queue. */
+  async whenGuiFree(signal) {
+    while (!signal?.aborted && (this._guiLocked || this._guiWaiters.length)) await new Promise(done => setTimeout(done, 50));
   }
 
   // Opportunistic AX expansion must never join or jump the dispatch queue.
@@ -187,7 +194,7 @@ export class DesktopRuntime {
    * When an optional AbortSignal aborts while waiting, rejects promptly with AbortError
    * without invoking fn or disturbing the active operation.
    */
-  async withGuiLock(fn, signal = null, onStatus = null, onAdmit = null) {
+  async withGuiLock(fn, signal = null, onStatus = null, onAdmit = null, { routine = false } = {}) {
     if (signal?.aborted) {
       throw this._guiLockAbortError(signal);
     }
@@ -207,6 +214,7 @@ export class DesktopRuntime {
           notify('正在等待 Gemini 窗口空闲…');
         }, 900);
         const waiter = {
+          routine,
           grant: () => {
             if (settled) return false;
             settled = true;
@@ -230,6 +238,8 @@ export class DesktopRuntime {
           reject(this._guiLockAbortError(signal));
         };
         this._guiWaiters.push(waiter);
+        // Whoever holds the lock only to look may give way, except to a routine check that can wait those few seconds.
+        if (!routine) try { this.onGuiWaiter?.(); } catch {}
         signal?.addEventListener('abort', onAbort, { once: true });
         if (signal?.aborted) onAbort();
       });

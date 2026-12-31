@@ -151,8 +151,10 @@ export async function resolveRequestIdentity(orch, operation, params = {}) {
         resolvedConvId = String(verifiedOwner.conversationId).trim();
       }
       if (rawKey) {
-        if (resolvedConvId) {
-          idempotencyKey = hashHostKey(['antigravity', resolvedConvId, rawKey]);
+        // Only what is stored counts: a one-time claim is gone when the same request comes again.
+        const storedConvId = String(sourceSession.conversationId || '').trim();
+        if (storedConvId) {
+          idempotencyKey = hashHostKey(['antigravity', storedConvId, rawKey]);
         } else {
           idempotencyKey = hashHostKey(['antigravity-session', sourceSession.sessionId, rawKey]);
         }

@@ -606,3 +606,32 @@ test('#16 CLI probes, known-old Claude blocked before execution even without a p
   version('agy v1.5.28');
   assert.equal((await agy.probe()).capabilities.acpProbe, false);
 });
+
+test('a steer that fell back to the queue can be repeated with the same key', async t => {
+  const { start, call, orch } = await fixture(t);
+  orch.settingsStore.update({ platforms: { codex: { experimentalAppServer: false } } }, orch.settingsStore.get().version);
+  const { sessionId, runId } = await start();
+  const args = { operation: 'steer', sessionId, prompt: 'change', expectedRunId: runId, idempotencyKey: 'same' };
+  assert.equal((await call('subagent_run', args)).mode, 'queued');
+  assert.equal((await call('subagent_run', args)).queued.deduplicated, true);
+  for (const other of [{ prompt: 'other' }, { expectedRunId: 'another-run' }, { fallback: 'reject' }])
+    await assert.rejects(call('subagent_run', { ...args, ...other }), { code: 'idempotency-conflict' });
+  assert.equal((await orch.getQueuedFollowUp({ sessionId })).queuedFollowUps.length, 1);
+});
+
+test('a run that ends while it is being replaced keeps its wakeup for the new instruction', async t => {
+  const { start, orch } = await fixture(t);
+  const { sessionId, runId } = await start();
+  const released = t.mock.method(orch, '_releaseWakeTransfer', () => {});
+  t.mock.method(orch, '_scheduleFollowUp', () => {});
+  const queued = { wakeHoldFromRunId: runId };
+  const entry = orch.activeRuns.get(runId);
+  entry.settling = true;
+  await orch._interruptSteer(sessionId, runId, queued, 'c');
+  assert.equal(released.mock.callCount(), 0);
+  entry.settling = false;
+  entry.executionPhase = 'verifying';
+  await orch._interruptSteer(sessionId, runId, queued, 'c');
+  assert.equal(released.mock.callCount(), 1);
+  delete entry.executionPhase;
+});

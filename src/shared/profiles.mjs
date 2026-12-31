@@ -196,6 +196,8 @@ export function createDefaultSettings() {
         useLegacyBridgeDir: false,
         autoImages: true,
         structuredDelivery: true,
+        processPatrol: false,
+        processPatrolSec: 30,
         visionFolders: [],
         relayFolders: [],
         visionAutoConnect: true,
@@ -449,8 +451,11 @@ export function validateSettings(candidate) {
         if (p.useLegacyBridgeDir !== undefined && typeof p.useLegacyBridgeDir !== 'boolean') {
           errors.push('platforms.gemini-desktop.useLegacyBridgeDir must be a boolean.');
         }
-        for (const key of ['autoImages','structuredDelivery']) {
+        for (const key of ['autoImages','structuredDelivery','processPatrol']) {
           if (p[key] !== undefined && typeof p[key] !== 'boolean') errors.push('Gemini Desktop ' + key + ' must be boolean.');
+        }
+        if (p.processPatrolSec !== undefined && (!Number.isInteger(p.processPatrolSec) || p.processPatrolSec < 10 || p.processPatrolSec > 600)) {
+          errors.push('platforms.gemini-desktop.processPatrolSec must be an integer between 10 and 600.');
         }
         const folders = p.visionFolders;
         if (folders !== undefined && (!Array.isArray(folders) || folders.length > 12 ||
@@ -954,7 +959,19 @@ export class SettingsStore {
         this._persist(this.current);
         return false;
       }
-    } catch {}
+    } catch (err) {
+      // Removed or no longer JSON. A file that only cannot be read right now is left alone.
+      if (this.diskSettingsJson && (err?.code === 'ENOENT' || err instanceof SyntaxError)) {
+        let restored = true;
+        try { this._persist(this.current); } catch { restored = false; }
+        this.tamperedAlert = {
+          detectedAt: new Date().toISOString(),
+          message: 'settings.json was removed or damaged outside daemon RPC; '
+            + (restored ? 'restored from memory.' : 'it could not be written again and memory-authoritative state is kept.')
+        };
+        return false;
+      }
+    }
     return true;
   }
 }

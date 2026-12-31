@@ -1627,6 +1627,10 @@ export class SubagentsDaemon {
         }
       }).catch(err => {
         process.stderr.write(`[tensad] takeover attempt failed: ${err?.message || err}\n`);
+        if (err?.code === 'schema-version-too-new') {
+          clearInterval(this.takeoverTimer);
+          this.takeoverTimer = null;
+        }
       });
     }, 1000);
     if (typeof this.takeoverTimer.unref === 'function') this.takeoverTimer.unref();

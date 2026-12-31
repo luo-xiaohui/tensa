@@ -11,6 +11,7 @@ struct Options {
     var timeoutMs = 2000
     var selectedConversation = false
     var autoExpand = false
+    var backgroundOnly = false
 
     init?(_ args: [String]) {
         var index = 0
@@ -23,6 +24,11 @@ struct Options {
             }
             if flag == "--auto-expand" {
                 autoExpand = true
+                index += 1
+                continue
+            }
+            if flag == "--background-only" {
+                backgroundOnly = true
                 index += 1
                 continue
             }
@@ -1113,6 +1119,7 @@ enum CLI {
             isSelected: { (session.attribute($0, kAXSelectedAttribute) as? Bool) == true },
             press: {
                 guard !session.breaker.tripped, prepareAX($0, until: deadline) else { return false }
+                if options.backgroundOnly, pids.contains(where: { NSRunningApplication(processIdentifier: $0)?.isActive != false }) { return false }
                 let err = AXUIElementPerformAction($0, kAXPressAction as CFString)
                 session.breaker.record(err)
                 return err == .success

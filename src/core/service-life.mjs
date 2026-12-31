@@ -24,11 +24,13 @@ export function watchIdle(d, idleMs) {
   let since = Date.now(), checking = false;
   const timer = setInterval(async () => {
     if (checking || !d.isOwner || d.stopping) return;
+    // The hand-over to a new version ends this service itself.
+    if (d.draining || d.upgradeInFlight) { since = Date.now(); return; }
     if (busy(d, {idle:true})) { since = Date.now(); return; }
     if (Date.now() - Math.max(since,d.lastActivity || 0) < idleMs) return;
     checking = true;
     try {
-      if (await canStop(d, {idle:true}) && !busy(d, {idle:true})) await d.stop();
+      if (await canStop(d, {idle:true}) && !busy(d, {idle:true}) && !d.draining && !d.upgradeInFlight) await d.stop();
       else since = Date.now();
     } catch { since = Date.now(); }
     finally { checking = false; }

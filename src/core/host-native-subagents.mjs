@@ -660,10 +660,9 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
 
   function listClearableIds({ ownerKey, hostKind, conversationId = '', unattributedOnly = false } = {}) {
     const conv = typeof conversationId === 'string' ? conversationId.trim() : '';
-    const rows = collectRows({
-      ownerKey: unattributedOnly || conv ? '' : ownerKey,
-      hostKind: unattributedOnly || conv ? 'antigravity' : hostKind
-    });
+    // Without a named host, a conversation is one of Antigravity's.
+    const rows = collectRows(unattributedOnly || conv
+      ? { hostKind: hostKind || ownerKey || 'antigravity' } : { ownerKey, hostKind });
     const ids = new Set();
     for (const row of rows) {
       if (row.status === 'archived' || isNativeActive(row)) continue;
@@ -779,6 +778,7 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
     session.turnCount = runs.length;
     // Moves with every append to the transcript, not only with the host's summary row
     session.detailRevision = `${session.detailRevision}|${parsed.stamp || '-'}`;
+    if (latest?.runId) session.latestRunId = latest.runId;
     if (latest?.statusLine) session.latestStatusLine = latest.statusLine;
     return { session, runs, runItems, events: parsed.raw };
   }

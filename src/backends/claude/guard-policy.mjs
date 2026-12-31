@@ -94,6 +94,11 @@ export function checkProtectedPath(targetPath, policy, { write = false, search =
       if (!touches([target], root)) continue;
       const path = process.platform === 'darwin' ? target.toLowerCase() : target;
       if (patterns.some(pattern => {
+        if (pattern.includes('/**/')) {
+          const [dir, name] = pattern.split('/**/');
+          const segments = path.split('/');
+          return segments.at(-1) === name && segments.slice(0, -1).includes(dir);
+        }
         const parts = pattern.split('/');
         const candidate = path.split('/').slice(-parts.length);
         // Gitignore wildcard rules include dotfiles, while matchesGlob skips leading dots.

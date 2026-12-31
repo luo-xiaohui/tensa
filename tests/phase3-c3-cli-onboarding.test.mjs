@@ -729,3 +729,20 @@ test('same-group duplicate user hooks preserve exact instance baseline across in
   assert.deepEqual(removed.settings, initial);
   assert.equal(removed.state, null);
 });
+
+test('an installation that lost its record can still be uninstalled', async t => {
+  const { home, cli, link, manifest, state, options, paths } = fixture(t);
+  clients(home);
+  await cli('install', '--auto');
+  const agents = join(home, 'Library/LaunchAgents');
+  options.ctl('bootout');
+  rmSync(manifest);
+  rmSync(join(paths.stateDir, 'service.json'), { force: true });
+  rmSync(agents, { recursive: true, force: true });
+  for (const dir of ['.claude', '.codex']) rmSync(join(home, dir), { recursive: true, force: true });
+  const result = await cli('uninstall');
+  assert.equal(result.exitCode, 0, JSON.stringify(result.data));
+  missing(link);
+  missing(state);
+
+});

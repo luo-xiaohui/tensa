@@ -551,7 +551,8 @@ export function buildRunSegments(events = [], opts = false) {
 
 const MAX_MD_LIST_DEPTH = 8;
 const MD_LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(\S.*)$/;
-const MD_FENCE_RE = /^\s*(`{3,}|~{3,})/;
+// Backticks later on the same line make it inline code, not a fence.
+const MD_FENCE_RE = /^\s*(`{3,}(?!.*`)|~{3,})/;
 const mdIndent = line => {
   let width = 0;
   for (const ch of line) {
@@ -857,7 +858,7 @@ export function createSharedWidgets(UI) {
         continue;
       }
       const trimmed = line.trim();
-      const fence = trimmed.match(/^(`{3,}|~{3,})([A-Za-z0-9_+#.-]*)/);
+      const fence = trimmed.match(/^(`{3,}(?!.*`)|~{3,})([A-Za-z0-9_+#.-]*)/);
       if (fence) {
         flushTextBlocks();
         inCode = true;

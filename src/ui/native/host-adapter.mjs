@@ -678,6 +678,9 @@ export function createHostAdapter(bindings) {
     return null;
   }
 
+  /** Cheap, layout-free sign that something was mounted inside the pane. */
+  const auxShape = el => el.getElementsByTagName?.('*').length ?? 0;
+
   function chromeStillValid(cache, auxSplit) {
     if (!cache || cache.dirty || cache.split !== auxSplit || auxSplit.isConnected === false) return false;
     if (nativeAuxChild(auxSplit) !== cache.nativeAux) return false;
@@ -685,6 +688,8 @@ export function createHostAdapter(bindings) {
     if (tabBar && (tabBar.isConnected === false || (auxBody && tabBar.nextElementSibling !== auxBody))) return false;
     if (tabStrip && tabStrip.isConnected === false) return false;
     if (auxBody && auxBody.isConnected === false) return false;
+    // The host may fill an open pane later without resizing it.
+    if (cache.nativeAux && (!tabBar || !auxBody) && auxShape(cache.nativeAux) !== cache.shape) return false;
     return true;
   }
 
@@ -693,7 +698,8 @@ export function createHostAdapter(bindings) {
     if (chromeStillValid(chromeCache, auxSplit)) return chromeCache.chrome;
     const chrome = findNativeAuxPaneChrome(auxSplit);
     const cacheable = observeChrome(auxSplit, chrome.nativeAux);
-    chromeCache = { split: auxSplit, nativeAux: chrome.nativeAux, chrome, dirty: !cacheable };
+    chromeCache = { split: auxSplit, nativeAux: chrome.nativeAux, chrome, dirty: !cacheable,
+      shape: chrome.nativeAux ? auxShape(chrome.nativeAux) : 0 };
     return chrome;
   }
 

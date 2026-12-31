@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,7 @@ import {
   APPROVAL_AX_RECHECK_MS, AX_RECHECK_MS, approvalClearedByInspect, axRecheckIntervalMs,
   buildTaskBrief, createGeminiDesktopBackend
 } from '../src/backends/gemini-desktop/index.mjs';
+import { canonicalPayloadForHmac } from '../src/backends/gemini-desktop/mac-agent-client.mjs';
 import { parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
@@ -144,7 +146,7 @@ async function approvalFixture(t, sidebar, inspect, desktopNotificationsManaged 
       for (let i = 0; i < 6; i++) await flush();
     }
   };
-  return { result, statuses, notices, calls, advance, progress, setLocked: v => { locked = v; } };
+  return { root, result, statuses, notices, calls, advance, progress, setLocked: v => { locked = v; } };
 }
 
 const lastPhase = statuses => statuses.at(-1)?.[1];
@@ -305,6 +307,24 @@ test('a changed tool replaces the old wait, identical cards do not spam the stat
   await fx.advance(6_000);
   assert.equal(fx.notices.length, 2);
   assert.match(fx.statuses.at(-1)[0], /run_shell/);
+});
+
+test('a progress report does not count as an answer to a waiting approval, a tool does', async t => {
+  const row = { convId: 'conv-own', status: 'Needs attention' };
+  const fx = await approvalFixture(t, () => [row], () => ({ ok: true, parsed: { popupCount: 1, action: 'fs edit' } }));
+  await fx.advance(21_000);
+  assert.equal(lastPhase(fx.statuses), 'waiting_approval');
+  const log = fields => {
+    const event = { run_id: 'run-appr', status: 'ok', ...fields };
+    const mac = createHmac('sha256', 'sec').update(canonicalPayloadForHmac(event)).digest('hex');
+    appendFileSync(join(fx.root, 'mac-events.jsonl'), JSON.stringify({ ...event, mac }) + '\n');
+  };
+  for (const phase of ['start', 'end']) log({ call_id: 'p' + phase, tool: 'subagent_progress', phase });
+  await fx.advance(1_500);
+  assert.equal(lastPhase(fx.statuses), 'waiting_approval');
+  log({ call_id: 'read', tool: 'fs_read', phase: 'end' });
+  await fx.advance(1_500);
+  assert.equal(lastPhase(fx.statuses), 'running');
 });
 
 test('empty or invalid inspections cannot dismiss a real approval', async t => {

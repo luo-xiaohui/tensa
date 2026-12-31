@@ -4,7 +4,7 @@ import { inferModelFamily, validateHandoffOperation } from '../shared/handoff-co
 import { normalizeVerifyCommands, validateVerificationOperation } from '../shared/verification-contract.mjs';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { pickBackend } from '../shared/backend-fallback.mjs';
+import { FALLBACK_BACKEND_ORDER, pickBackend } from '../shared/backend-fallback.mjs';
 import { BACKENDS } from '../shared/constants.mjs';
 import { isAgyConcreteModel } from '../backends/agy/index.mjs';
 import {
@@ -129,6 +129,7 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
     const choice = pickBackend({
       saved: backend, platforms: settings.platforms, requireKnownEnabled: true,
       availableBackends: orch.backends, isQuotaLimited: cooling,
+      ...(params.worktree === true && { order: FALLBACK_BACKEND_ORDER.filter(key => key !== 'gemini-desktop') }),
       probes: limited ? { ...probes, [backend]: { available: false } } : probes
     });
     if (choice.fallback) {

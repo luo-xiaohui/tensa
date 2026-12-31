@@ -585,7 +585,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     }, [visible, dialogOpen, selectedId, viewedEnd, selectedRow?.origin]);
     const runs = Array.isArray(detail?.runs) ? detail.runs : [];
     const latestRun = runs[runs.length - 1] || null;
-    const latestRunId = summaryRow?.latestRunId || latestRun?.runId || '';
+    // The list reads a host's own subagents without their turns.
+    const latestRunId = (summaryRow?.origin === 'host-native' && latestRun?.runId) || summaryRow?.latestRunId || latestRun?.runId || '';
     // A new run may already be in the list while the detail still ends with the one before it.
     const currentPermission = (latestRun?.runId === latestRunId && latestRun?.permission)
       || summaryRow?.permission || session?.permission || '';

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
-import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
+import { createGeminiDesktopBackend, quietStatusLine } from '../src/backends/gemini-desktop/index.mjs';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { desktopStop } from '../src/backends/gemini-desktop/cancellation-reconciler.mjs';
 import { kernelProcessInfo } from '../src/shared/peer-auth.mjs';
@@ -23,6 +23,7 @@ async function patrol(t, evidence, inspect = () => running) {
   const root = mkdtempSync(join(tmpdir(), 'gemini-patrol-'));
   const controller = new AbortController();
   const watching = Promise.withResolvers();
+  let outboxChanged;
   const statuses = [], calls = [], reads = [], replies = [], lockChecks = [];
   const backend = createGeminiDesktopBackend({
     paths: getDataPaths(root), budgetClock: { nowMono: () => Date.now() },
@@ -54,7 +55,8 @@ async function patrol(t, evidence, inspect = () => running) {
       async issueRun() { return { run_token: 'tok', run_secret: 'sec' }; },
       async revokeRun() { return { state: 'drained', still_alive: [], in_flight_calls: 0 }; }
     },
-    watchOutbox() {
+    watchOutbox(_, changed) {
+      outboxChanged = changed;
       watching.resolve();
       return Object.assign(new EventEmitter(), { close() {} });
     }
@@ -79,9 +81,42 @@ async function patrol(t, evidence, inspect = () => running) {
       await setImmediate();
     }
   };
-  return { statuses, calls, reads, replies, lockChecks, advance,
+  return { outboxChanged: (...args) => outboxChanged(...args), stop: () => controller.abort(), statuses, calls, reads, replies, lockChecks, advance,
     warnings: () => statuses.filter(([text]) => text.includes('AX 巡检连续失败')) };
 }
+
+test('a task Gemini still marks in progress says so instead of repeating a generic line', async t => {
+  const fx = await patrol(t, { ...complete, rows: [{ convId: 'own', status: 'In progress' }] });
+  await fx.advance(20_000);
+  assert.deepEqual(fx.statuses.at(-1), ['Gemini 仍在运行 · 过程暂不可见', 'running']);
+
+  const now = 10_000_000;
+  assert.equal(quietStatusLine({ at: now - 30_000, now }), 'Gemini 仍在运行 · 上次活动在不到 1 分钟前');
+  assert.equal(quietStatusLine({ at: now - 70_000, now }), 'Gemini 仍在运行 · 上次活动在 1 分钟前');
+  assert.equal(quietStatusLine({ at: now - 150_000, text: '已读完\n三个文件', now }), 'Gemini 仍在运行 · 2 分钟前：已读完 三个文件');
+  assert.equal(quietStatusLine({ at: now - 60_000, text: '长'.repeat(80), now }), `Gemini 仍在运行 · 1 分钟前：${'长'.repeat(60)}…`);
+});
+
+test('a report arriving while the task is being stopped does not bring back a running status', async t => {
+  const fx = await patrol(t, { ...complete, rows: [{ convId: 'own', status: 'In progress' }] });
+  const outbox = fx.replies[0].text.match(/(\/\S+)TASK\.md/)[1] + 'outbox';
+  writeFileSync(join(outbox, 'progress.json'), JSON.stringify({ message: '已读完入口' }));
+  fx.outboxChanged('change', 'progress.json');
+  await fx.advance(100);
+  assert.deepEqual(fx.statuses.at(-1), ['已读完入口', 'running']);
+  // Redacted before it is shortened, so no part of a key survives the cut.
+  writeFileSync(join(outbox, 'progress.json'), JSON.stringify({ message: '长'.repeat(45) + ' sk-' + 'a'.repeat(48) }));
+  fx.outboxChanged('change', 'progress.json');
+  await fx.advance(25_000);
+  assert.match(fx.statuses.at(-1)[0], /^Gemini 仍在运行 · /);
+  assert.doesNotMatch(fx.statuses.at(-1)[0], /aaaa/);
+  fx.stop();
+  const before = fx.statuses.length;
+  writeFileSync(join(outbox, 'progress.json'), JSON.stringify({ message: '停止之后才到' }));
+  fx.outboxChanged('change', 'progress.json');
+  await fx.advance(100);
+  assert.ok(!fx.statuses.slice(before).some(([text]) => text.includes('停止之后才到')));
+});
 
 test('bounded sidebar remains passive until 45s and spaces background inspections by 60s', async t => {
   const fx = await patrol(t, bounded);

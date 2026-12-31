@@ -399,6 +399,7 @@ export async function cleanupWorktree(orch, {
   [archiveReservation]: reserved = false,
   force = false,
   allowMissingOnly = false,
+  keepUnmergedBranch = false,
   expectedSnapshotHash = '',
   expectedCleanupHash = ''
 }, guard) {
@@ -436,6 +437,7 @@ export async function cleanupWorktree(orch, {
       beforeRemove: guard && (() => guard(session.worktree)),
       force,
       allowMissingOnly: Boolean(allowMissingOnly),
+      keepUnmergedBranch: keepUnmergedBranch === true,
       expectedSnapshotHash: typeof expectedSnapshotHash === 'string' ? expectedSnapshotHash : '',
       expectedCleanupHash: typeof expectedCleanupHash === 'string' ? expectedCleanupHash : '',
       assertSessionIdle
@@ -470,7 +472,9 @@ export async function dispatchWorktreeOperation(orch, params = {}) {
     } catch (err) {
       if (err.code !== 'worktree-missing') throw err;
       // The manager rechecks absence under the repo lock before pruning Git metadata.
-      return { operation: op, ...await orch.cleanupWorktree({ sessionId, force: false, allowMissingOnly: true }) };
+      // There is nothing left to review, so force only ends the record. Unmerged commits stay on their branch.
+      return { operation: op, ...await orch.cleanupWorktree({ sessionId, force: false, allowMissingOnly: true,
+        keepUnmergedBranch: params.force === true }) };
     }
     if (inspected.cleaned) {
       return { operation: op, sessionId, ok: true, cleaned: true, alreadyCleaned: true };

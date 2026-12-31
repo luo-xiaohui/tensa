@@ -834,6 +834,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   const ownsCli=()=>ownsCliLink(cliLink,tensaHome,pluginRoot);
   if(hookAction||(remove&&!lstatSync(manifest,{throwIfNoEntry:false})&&!previousPlugin)){
     const batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
+    let unlinked=false;
     if(hookAction!=='status'){
       planHooks(batch,backup,hookAction!=='install',flags.includes('--claude-stop-hook'));
       planState(batch,backup);
@@ -846,14 +847,14 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
             write(item.path,item.next);
             applied.push(item);
           }
-          if(remove&&ownsCli())unlinkSync(cliLink);
+          if(remove&&ownsCli()){unlinkSync(cliLink);unlinked=true;}
         }catch(error){
           for(const item of applied.reverse())if(read(item.path)===item.next)write(item.path,item.before);
           throw error;
         }
       }
     }
-    if(remove)return {installed:false,changes:batch.map(x=>x.path)};
+    if(remove)return {installed:false,changes:[...batch.map(x=>x.path),...(unlinked?[cliLink]:[])]};
     const status=hookAction==='status'?hookStatus(readHooks(),priorHook):
       {registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook};
     return {action:hookAction,enabled:status.registered,...status,dryRun,changes:batch.map(x=>x.path)};
@@ -1349,8 +1350,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       // unrelated edits, even if the upgraded file has not changed since.
       const edited=!!(kind && prev && (prev.edited || before===null || hash(before)!==prev.digest));
       if(retire && !edited) {
-        next=prev.original?read(prev.original):null;
-        if(prev.original && (next===null || hash(next)!==prev.originalHash))throw Error('Backup missing or changed');
+        // Nothing recorded and nothing on disk: a damaged installation still has to uninstall.
+        next=prev?.original?read(prev.original):null;
+        if(prev?.original && (next===null || hash(next)!==prev.originalHash))throw Error('Backup missing or changed');
       }
       const copy=join(backup,String(batch.length));
       if(!retire)files[path]={...info,edited,digest:hash(next),original:prev?prev.original:before===null?null:copy,originalHash:prev?prev.originalHash:hash(before||'')};

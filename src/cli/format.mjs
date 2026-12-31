@@ -360,7 +360,7 @@ function managedFileLines(report, p) {
 }
 
 export function formatUninstallResult(result = {}, opts = {}) {
-  if (result.installed === false && !result.changes) return 'Tensa 未安装，无需卸载。';
+  if (result.installed === false && !result.changes?.length) return 'Tensa 未安装，无需卸载。';
   const p = createPalette(opts);
   const kept = Array.isArray(result.kept) ? result.kept : [];
   return [

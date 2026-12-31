@@ -173,6 +173,7 @@ test('Antigravity native transcript supports multi-turn, full-log hydration, att
     assert.equal(d1.runs[0].prompt, '请检查界面截图与命令输出');
     assert.equal(d1.runs[0].finalText, fullReport, 'truncated send_message hydrated from transcript_full.jsonl');
     assert.equal(d1.runs[1].runId, `nativerun:${sid}~2`);
+    assert.equal(d1.session.latestRunId, d1.runs[1].runId);
     assert.equal(d1.runs[1].status, 'running');
     assert.match(d1.session.latestStatusLine || '', /检查/);
 

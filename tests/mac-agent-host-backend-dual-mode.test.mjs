@@ -269,7 +269,7 @@ test('GeminiDesktopBackend builtin mode: empty run_secret redaction safety, no d
   let subscriber = null;
   let capturedPrompt = '';
   let capturedTurnDir = '';
-  const emittedEvents = [];
+  const emittedEvents = [], statusLines = [];
 
   const hostController = {
     resolveStatus: async () => ({ ok: true, mode: 'builtin', configuredMode: 'builtin', port: 18923 }),
@@ -330,6 +330,14 @@ test('GeminiDesktopBackend builtin mode: empty run_secret redaction safety, no d
       error_summary: 'command failed with tok_builtin_secret_999 on line 7'
     });
 
+    // Two steps reported back to back: progress.json only ever holds the second one.
+    for (const [call_id, message, extra] of [['p0', '伪造的进度', { nonce_verified: false }], ['p-', '<redacted>'], ['p1', '已定位入口'], ['p2', '正在核对边界'],
+      ['p3', '<redacted>'], ['p4', '正在核对边界']]) {
+      // The file is not redacted, so it must stay unread once events carry the messages.
+      writeFileSync(join(outboxDir, 'progress.json'), JSON.stringify({ phase: 'running', message: `文件里的 tok_builtin_secret_999 ${call_id}` }));
+      subscriber.onVerifiedEvent({ phase: 'end', call_id, tool: 'subagent_progress', status: 'ok', nonce_verified: true, message, target_hint: 'progress.json', ...extra });
+    }
+
     // Simulate builtin subagent_complete writing RESULT.md + DONE.json and emitting receipt event
     const resultBody = '# Builtin Delivery Result\n';
     const donePayload = JSON.stringify({
@@ -379,7 +387,7 @@ test('GeminiDesktopBackend builtin mode: empty run_secret redaction safety, no d
     prompt: 'Run tests',
     settings,
     onEvent: (ev) => emittedEvents.push(ev),
-    onStatusLine: () => {},
+    onStatusLine: text => statusLines.push(text),
     onUsage: async () => {},
     onBackendSessionId: async () => {},
     registerAbortHandler: () => {}
@@ -403,6 +411,13 @@ test('GeminiDesktopBackend builtin mode: empty run_secret redaction safety, no d
   const originalLen = toolsForProfile('workspace-exec', { structuredDelivery: true }).length;
   issuedSpec.allowedTools.push('mutated_tool');
   assert.equal(toolsForProfile('workspace-exec', { structuredDelivery: true }).length, originalLen);
+
+  assert.deepEqual(emittedEvents.filter(e => e.payload?.milestone).map(e => [e.itemId, e.payload.text]),
+    [['gdprog:1', '已定位入口'], ['gdprog:2', '正在核对边界']]);
+  assert.equal(emittedEvents.some(e => e.payload?.name === 'subagent_progress'), false);
+  assert.doesNotMatch(JSON.stringify([emittedEvents, statusLines]), /tok_builtin_secret_999|文件里的/);
+  assert.ok(statusLines.includes('正在核对边界'));
+  assert.ok(!statusLines.slice(statusLines.indexOf('正在核对边界')).some(text => text.endsWith('正在执行任务…')), 'the generic line after dispatch does not replace a reported step');
 
   // D3 Fix 2: empty runSecret must NOT turn every character into <redacted>
   const toolErrUpdate = emittedEvents.find(e => e.type === 'tool_call_update' && e.payload?.name === 'run_shell');

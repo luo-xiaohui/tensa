@@ -243,7 +243,8 @@ export function findActiveLegacyWorktrees({ legacyDataDir = '', dbPath = '' } = 
   if (resolvedDbPath && existsSync(resolvedDbPath)) {
     let db = null;
     try {
-      db = new DatabaseSync(resolvedDbPath, { readOnly: true });
+      // The old service may still be writing.
+      db = new DatabaseSync(resolvedDbPath, { readOnly: true, timeout: 5000 });
       const hasTable = name => Boolean(
         db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
       );

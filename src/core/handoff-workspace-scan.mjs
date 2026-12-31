@@ -16,6 +16,7 @@ async function* walk(root, state, prefix = '') {
     const path = prefix + entry.name;
     if (entry.isDirectory()) yield* walk(root, state, path + '/');
     else if (entry.isFile()) yield path;
+    else state.partial = true; // Links are not followed, as in a Git workspace.
     if (state.entries < 0) return;
   }
 }
@@ -102,7 +103,10 @@ export async function captureSharedWorkspaceState(cwd, limits = {}) {
 
 export function diffSharedWorkspaceStates(before, after) {
   const changes = [];
-  const coverage = before.scope === after.scope && before.coverage === 'complete' && after.coverage === 'complete'
+  // `git init` during the run: the two sides were read differently and cannot be compared file by file.
+  if (before.scope !== after.scope) return { coverage: 'partial', headChanged: before.head !== after.head,
+    indexChanged: before.indexHash !== after.indexHash, changes };
+  const coverage = before.coverage === 'complete' && after.coverage === 'complete'
     ? 'complete' : 'partial';
   for (const path of [...new Set([...before.files.keys(), ...after.files.keys()])].sort()) {
     const a = before.files.get(path), b = after.files.get(path);

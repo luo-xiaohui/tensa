@@ -783,6 +783,95 @@ export function createNativeDriver(runtime, opts = {}) {
     return fn({ ...actual, exactStartUs: true });
   };
 
+  const onScreen = async signal => {
+    const snap = await snapshotUnlocked(await resolveWindow({ signal }), signal, { retry: false });
+    if (!snap?.ok) return { convId: '', approval: false };
+    return { convId: snap.selectedConvId || '', approval: snap.approvalPending === true || parseConversationState(snap.md).popupCount > 0 };
+  };
+
+  /** Switches to a conversation when needed and reads its state. The caller holds the interface lock. */
+  const inspectUnlocked = async (args, { once = false, stop = null } = {}) => {
+    const { convId, signal = null } = args;
+    const attempt = async win => {
+      let res;
+      try {
+        res = await run('inspect', {
+          ...windowTargetPayload(win),
+          maxElements: 2400,
+          convId,
+          expectedTitle: args.expectedTitle || '',
+          shortTag: args.shortTag || '',
+          taskRoot: args.taskRoot || '',
+          ...(args.tagOnly && { tagOnly: true }),
+          allowFocus: args.allowFocus ?? true,
+          onlyWhenBackground: args.onlyWhenBackground ?? true,
+          ...(args.refuseWhenActive && { refuseWhenActive: true })
+        }, { timeoutMs: 15_000, signal });
+      } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError') throw err;
+        const explicitSafe = err?.uiMutated === false && err?.fallbackSafe === true && err?.submissionUnconfirmed !== true;
+        res = {
+          ok: false,
+          code: err?.code || 'inspect-failed',
+          phase: err?.phase ?? 'before-send',
+          uiMutated: err?.uiMutated === true,
+          fallbackSafe: explicitSafe,
+          ...pickNativeMeta(err),
+          error: err?.message || String(err)
+        };
+      }
+      const inspectAcceptable = res?.ok === true
+        && !res.timedOut
+        && !res.ioError
+        && (
+          (res.complete !== false && !res.truncated)
+          || (res.truncated === true && res.controlsComplete === true)
+        );
+      if (inspectAcceptable) {
+        return {
+          res: {
+            ok: true,
+            parsed: parseConversationState(res.md),
+            folderDialog: parseFolderDialog(res.md),
+            approvalPending: res.approvalPending === true,
+            navigated: Boolean(res.navigated),
+            uiMutated: Boolean(res.uiMutated),
+            truncated: Boolean(res.truncated),
+            controlsComplete: res.controlsComplete === true,
+            backend: 'native'
+          }
+        };
+      }
+      const normalized = res?.ok === true
+        ? {
+            ...res,
+            ok: false,
+            code: 'tree-incomplete',
+            phase: res.phase || 'before-send',
+            uiMutated: Boolean(res.uiMutated),
+            fallbackSafe: res.uiMutated === true ? false : (res.fallbackSafe ?? true)
+          }
+        : (res && typeof res === 'object' ? res : { ok: false, code: 'inspect-failed', phase: 'before-send', uiMutated: false, fallbackSafe: false });
+      clearCachedWindowIfLost(normalized, win);
+      return {
+        res: {
+          ...normalized,
+          ok: false,
+          code: normalized.code || 'inspect-failed',
+          ...(normalized.uiMutated === true && { fallbackSafe: false }),
+          error: formatNativeError(normalized),
+          backend: 'native'
+        },
+        errRes: normalized
+      };
+    };
+    if (once) {
+      const win = await resolveWindow({ signal: stop });
+      return stop?.aborted ? { res: { ok: false, skipped: true } } : attempt(win);
+    }
+    return withFreshWindowRetry({ signal }, attempt, { allowReadOnlyImplicitZeroMutation: true });
+  };
+
   const snapshotUnlocked = async (win, signal, { retry = true, forWrite = false, sidebarEvidence = false } = {}) => {
     const delays = [250, 600];
     for (let attempt = 0; ; attempt++) {
@@ -1262,82 +1351,39 @@ export function createNativeDriver(runtime, opts = {}) {
     },
 
     async inspectConversation(args) {
-      const { convId, signal = null } = args;
       requireAvailable(args);
-      const outcome = await runtime.withGuiLock(async () => {
-        return withFreshWindowRetry({ signal }, async win => {
-          let res;
-          try {
-            res = await run('inspect', {
-              ...windowTargetPayload(win),
-              maxElements: 2400,
-              convId,
-              expectedTitle: args.expectedTitle || '',
-              shortTag: args.shortTag || '',
-              taskRoot: args.taskRoot || '',
-              ...(args.tagOnly && { tagOnly: true }),
-              allowFocus: args.allowFocus ?? true,
-              onlyWhenBackground: args.onlyWhenBackground ?? true
-            }, { timeoutMs: 15_000, signal });
-          } catch (err) {
-            if (signal?.aborted || err?.name === 'AbortError') throw err;
-            const explicitSafe = err?.uiMutated === false && err?.fallbackSafe === true && err?.submissionUnconfirmed !== true;
-            res = {
-              ok: false,
-              code: err?.code || 'inspect-failed',
-              phase: err?.phase ?? 'before-send',
-              uiMutated: err?.uiMutated === true,
-              fallbackSafe: explicitSafe,
-              ...pickNativeMeta(err),
-              error: err?.message || String(err)
-            };
-          }
-          const inspectAcceptable = res?.ok === true
-            && !res.timedOut
-            && !res.ioError
-            && (
-              (res.complete !== false && !res.truncated)
-              || (res.truncated === true && res.controlsComplete === true)
-            );
-          if (inspectAcceptable) {
-            return {
-              res: {
-                ok: true,
-                parsed: parseConversationState(res.md),
-                folderDialog: parseFolderDialog(res.md),
-                navigated: Boolean(res.navigated),
-                uiMutated: Boolean(res.uiMutated),
-                truncated: Boolean(res.truncated),
-                controlsComplete: res.controlsComplete === true,
-                backend: 'native'
-              }
-            };
-          }
-          const normalized = res?.ok === true
-            ? {
-                ...res,
-                ok: false,
-                code: 'tree-incomplete',
-                phase: res.phase || 'before-send',
-                uiMutated: Boolean(res.uiMutated),
-                fallbackSafe: res.uiMutated === true ? false : (res.fallbackSafe ?? true)
-              }
-            : (res && typeof res === 'object' ? res : { ok: false, code: 'inspect-failed', phase: 'before-send', uiMutated: false, fallbackSafe: false });
-          clearCachedWindowIfLost(normalized, win);
-          return {
-            res: {
-              ...normalized,
-              ok: false,
-              code: normalized.code || 'inspect-failed',
-              ...(normalized.uiMutated === true && { fallbackSafe: false }),
-              error: formatNativeError(normalized),
-              backend: 'native'
-            },
-            errRes: normalized
-          };
-        }, { allowReadOnlyImplicitZeroMutation: true });
-      }, args.queueSignal ?? signal ?? undefined);
+      const outcome = await runtime.withGuiLock(() => inspectUnlocked(args), args.queueSignal ?? args.signal ?? undefined);
       return outcome.res;
+    },
+
+    /**
+     * Shows a conversation for a moment and calls `look` while it is on screen. Never waits for the interface lock,
+     * never acts while the user is in Gemini or a question is open. When `signal` fires, a switch that has begun is still
+     * completed by the helper, which takes about a second, and nothing is read.
+     * With `from`, only when that conversation is still the one on screen.
+     */
+    async peekConversation({ from = '', ...args }, look = null) {
+      requireAvailable(args);
+      const attempt = await runtime.tryWithGuiLock(async () => {
+        if (from) {
+          const now = await onScreen(args.signal);
+          if (now.convId !== from || now.approval) return { ok: false, code: 'conversation-changed' };
+        }
+        if (args.signal?.aborted) return { ok: false, skipped: true };
+        const { res } = await inspectUnlocked({ ...args, signal: null, refuseWhenActive: true }, { once: true, stop: args.signal });
+        // Seen before anything is unfolded: the question stays on screen for the user.
+        if (res?.ok && (res.approvalPending || res.parsed?.popupCount > 0)) return { ...res, ok: false, code: 'approval-pending', own: true };
+        if (res?.ok && look && !args.signal?.aborted) await look(args.signal);
+        return res;
+      });
+      return attempt.acquired ? attempt.value : { ok: false, skipped: true };
+    },
+
+    /** The conversation on screen, or null when it cannot be told, a question is open or the lock is taken. */
+    async selectedConversation({ signal = null } = {}) {
+      requireAvailable({ signal });
+      const attempt = await runtime.tryWithGuiLock(() => onScreen(signal));
+      return attempt.acquired && attempt.value.convId && !attempt.value.approval ? attempt.value.convId : null;
     },
 
     async stopConversation(args) {
@@ -1547,7 +1593,7 @@ export function createNativeDriver(runtime, opts = {}) {
             }
           };
         }, { allowReadOnlyImplicitZeroMutation: true });
-      }, args.queueSignal ?? args.signal ?? undefined);
+      }, args.queueSignal ?? args.signal ?? undefined, null, null, { routine: args.routine === true });
       if (outcome?.res?.ok) return outcome.res;
       throw Object.assign(new Error(outcome?.res?.error || formatNativeError(outcome?.res)), {
         ok: false,

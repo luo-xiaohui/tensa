@@ -385,6 +385,16 @@ test('SettingsView renders usage on its own page, structured deep checks, stream
   // Dirty sticky bar remains visible when switching to diagnostics tab
   const autoImagesSwitch = findByTestId(tree, 'agysub-gemini-auto-images');
   autoImagesSwitch.props.onClick();
+  assert.equal(findByTestId(tree, 'agysub-gemini-process-patrol').props['aria-checked'], false, 'off until the user asks for it');
+  assert.equal(findByTestId(tree, 'agysub-gemini-process-patrol-sec'), null);
+  findByTestId(tree, 'agysub-gemini-process-patrol').props.onClick();
+  tree = expand(R.createElement(SettingsView, {}));
+  assert.equal(findByTestId(tree, 'agysub-gemini-process-patrol-sec').props.value, '30');
+  findByTestId(tree, 'agysub-gemini-process-patrol-sec').props.onChange({ target: { value: '5' } });
+  tree = expand(R.createElement(SettingsView, {}));
+  findByTestId(tree, 'agysub-gemini-process-patrol-sec').props.onBlur();
+  tree = expand(R.createElement(SettingsView, {}));
+  assert.equal(findByTestId(tree, 'agysub-gemini-process-patrol-sec').props.value, '10', 'kept within what the service accepts');
   tree = expand(R.createElement(SettingsView, {}));
   assert.ok(findByTestId(tree, 'agysub-settings-sticky-save'));
 

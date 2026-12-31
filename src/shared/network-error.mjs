@@ -363,7 +363,11 @@ export function classifyNetworkError(err, context = {}) {
     ) {
       return err;
     }
+    // Wording that was written for this very error stays, the generic one is made anew for the added context.
+    const generic = buildCopy(err);
     return new NetworkError({
+      ...(err.summary !== generic.summary && { summary: err.summary }),
+      ...(err.hint !== generic.hint && { hint: err.hint }),
       code: err.code,
       stage: mergedStage,
       targetHost: mergedHost,

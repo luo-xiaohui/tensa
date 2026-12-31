@@ -143,6 +143,10 @@ test('B1 compacting stays visible over a running trace and stale approval text',
     { itemId: 'usage_summary', payload: usage }];
   const run = { runId: 'run', status: 'running', backend: 'codex' };
   assert.equal(describeLiveStatus(run, [trace]).showLiveBanner, false);
+  // A finished step above must not hide that Gemini is still at work.
+  const quiet = describeLiveStatus({ isRunning: true, latestRun: { ...run, backend: 'gemini-desktop' }, session: { backend: 'gemini-desktop', status: 'running' },
+    latestEvents: [trace], currentEvents: [{ itemId: 'status_line', payload: { phase: 'running', text: 'Gemini 仍在运行 · 2 分钟前：已读完三个文件' } }] });
+  assert.deepEqual([quiet.showLiveBanner, quiet.liveTone, quiet.liveStatusLine], [true, undefined, 'Gemini 仍在运行 · 2 分钟前：已读完三个文件']);
   for (const result of [describeLiveStatus(run, events), describeLiveStatus({
     isRunning: true, latestRun: run, session, latestEvents: events, currentEvents: [events[2]]
   })]) {

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inflateSync } from 'node:zlib';
+import { formatCliError } from '../src/cli/errors.mjs';
 import { adopt, assertOwnedInstall, createStore, deploy, recover, rollback, runningAppVersion } from '../scripts/deploy-local.mjs';
 import {
   acceptInstalled, cleanHostEnv, createChallenge, digitsPng, installedStateDb, judge, runReader, waitForAcceptance
@@ -159,6 +160,23 @@ test('a busy service is waited for, both going forward and on the way back', asy
   assert.ok(!stuck.deps.store.read().pending);
 });
 
+test('the translated messages of the installer are understood too', async t => {
+  const said = code => Error(`node tensa.mjs 失败（退出码 1）。\n错误：${formatCliError({ code })}\n回滚结果：{"status":"rolled-back","restored":true}`);
+  const { deps, world } = await harness(t, { accept: () => ({ ok: false, timedOut: true, steps: [] }) });
+  const install = deps.install;
+  const refusals = [said('service-busy'), null, said('service-busy'), said('file-conflict'), null];
+  const forced = [];
+  deps.install = (path, { force } = {}) => {
+    const refusal = refusals.shift();
+    if (refusal) throw refusal;
+    forced.push(force);
+    install(path);
+  };
+  await assert.rejects(deploy(deps), err => err.code === 'acceptance-failed' && err.rolledBack === true);
+  assert.deepEqual(world.installs, ['new', 'old']);
+  assert.deepEqual(forced, [false, true]);
+});
+
 test('an interrupted or failed way back is finished by the next run', async t => {
   const { deps, world } = await harness(t, { accept: () => ({ ok: false, steps: [] }) });
   const install = deps.install;
@@ -284,28 +302,41 @@ test('acceptance judges recorded runs and never puts an answer in a prompt', asy
   t.after(() => { for (const dir of [workspace, pictures, connected]) rmSync(dir, { recursive: true, force: true }); });
   const { expected, tasks } = createChallenge(workspace, pictures, connected);
   assert.deepEqual([tasks.new.cwd, tasks.image.cwd, existsSync(join(pictures, 'digits.png'))], [workspace, pictures, true]);
+  assert.deepEqual([tasks.blind.cwd, tasks.blind.isolateMemory, tasks.blind.images, existsSync(join(pictures, 'blind.png'))], [pictures, true, ['blind.png'], true]);
   assert.equal(readFileSync(join(workspace, 'note.txt'), 'utf8').trim(), expected.new);
   assert.deepEqual([tasks.folder.cwd, tasks.folder.permission], [connected, 'workspace-write']);
   assert.equal(readFileSync(join(connected, 'note.txt'), 'utf8').trim(), expected.folder);
   assert.ok(!/\d{6}/.test(JSON.stringify(Object.values(tasks).map(x => x.prompt))));
 
   const run = (session_id, turn, has_images, status, final_text = '', error_code = null) =>
-    ({ run_id: `${session_id}${turn}`, session_id, turn, has_images, status, final_text, error_code, created_at: 0, ended_at: 1000 });
+    ({ run_id: `${session_id}${turn}`, permission: 'read-only', session_id, turn, has_images, status, final_text, error_code, created_at: 0, ended_at: 1000 });
   const first = run('A', 1, 0, 'completed', expected.new), resume = run('A', 2, 0, 'completed', `${expected.resume}\n`);
   const image = run('B', 1, 1, 'completed', expected.image), 
     folder = { ...run('F', 1, 0, 'completed', expected.folder), permission: 'workspace-write', cwd: '/h/me/dev/x', folder_access: '{"mode":"connected","folder":"/h/me"}' },
-    good = [first, resume, image, folder];
+    blind = { ...run('G', 1, 1, 'completed', expected.blind), isolated: 1, vision_mode: 'temp-view', folder_access: '{"mode":"host","reason":"disabled"}' },
+    good = [first, resume, image, folder, blind];
   const states = rows => judge(rows, expected).map(s => s.state);
-  assert.deepEqual(states([]), ['pending', 'pending', 'pending', 'pending']);
-  assert.deepEqual(states([run('A', 1, 0, 'running')]), ['pending', 'pending', 'pending', 'pending']);
-  assert.deepEqual(states(good), ['passed', 'passed', 'passed', 'passed']);
+  assert.deepEqual(states([]), ['pending', 'pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(states([run('A', 1, 0, 'running')]), ['pending', 'pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(states(good), ['passed', 'passed', 'passed', 'passed', 'passed']);
   // The right answer without the connection came through Tensa's own host.
   for (const folder_access of [null, '{"mode":"host"}', '{"mode":"connected","folder":"/h/me/other"}']) {
     assert.equal(judge([first, resume, image, { ...folder, folder_access }], expected)[3].errorCode, 'folder-not-connected');
   }
-  assert.deepEqual(states([folder]), ['pending', 'pending', 'pending', 'passed']);
+  assert.deepEqual(states([folder]), ['pending', 'pending', 'pending', 'passed', 'pending']);
   // A resume of another session proves nothing, and a corrected answer is not an answer.
-  assert.deepEqual(states([first, image, run('B', 2, 0, 'completed', expected.resume)]), ['passed', 'pending', 'passed', 'pending']);
+  assert.deepEqual(states([first, image, run('B', 2, 0, 'completed', expected.resume)]), ['passed', 'pending', 'passed', 'pending', 'pending']);
+  for (const wrong of [{ vision_mode: null }, { vision_mode: 'attachments' }, { vision_mode: 'in-place', folder_access: folder.folder_access },
+    { folder_access: folder.folder_access }, { folder_access: null }]) {
+    assert.equal(judge([first, resume, image, folder, { ...blind, ...wrong }], expected)[4].errorCode, 'not-private-copy');
+  }
+  // One run never counts for two tasks, not even one sent with the wrong permission.
+  for (const permission of ['workspace-write', 'workspace-exec', 'full-access']) for (const run of [blind, image]) {
+    assert.deepEqual(states([{ ...run, permission }]), Array(5).fill('pending'));
+  }
+  for (const permission of ['workspace-exec', 'full-access']) assert.deepEqual(states([{ ...first, permission }]), Array(5).fill('pending'));
+  // Neither picture task may stand in for the other.
+  assert.deepEqual(states([first, blind]), ['passed', 'pending', 'pending', 'pending', 'passed']);
   assert.equal(judge([first, run('A', 2, 0, 'completed', `${expected.resume}，改正为 222222`)], expected)[1].errorCode, 'wrong-answer');
   assert.equal(judge([first, resume, run('B', 1, 1, 'completed', '看不到')], expected)[2].errorCode, 'wrong-answer');
   assert.equal(judge([run('A', 1, 0, 'failed', '', 'new-chat-failed')], expected)[0].errorCode, 'new-chat-failed');
@@ -331,7 +362,7 @@ test('acceptance reads the installed database, survives a lock and keeps the fil
   const stateDb = join(dir, 'state.db');
   const db = new DatabaseSync(stateDb);
   t.after(() => db.close());
-  db.exec(`CREATE TABLE sessions (session_id TEXT, cwd TEXT, backend TEXT);
+  db.exec(`CREATE TABLE sessions (session_id TEXT, cwd TEXT, backend TEXT, start_fingerprint_json TEXT);
     CREATE TABLE runs (run_id TEXT, session_id TEXT, turn INTEGER, status TEXT, error_code TEXT, final_text TEXT, has_images INTEGER, created_at INTEGER, ended_at INTEGER, permission TEXT);
     CREATE TABLE events (run_id TEXT, updated_seq INTEGER, payload_json TEXT)`);
   const said = [];
@@ -340,9 +371,9 @@ test('acceptance reads the installed database, survives a lock and keeps the fil
     said.push(text);
     [workspace, pictures, connected] = workspace ? [workspace, pictures, connected] : text.split('\n').flatMap(line => /"cwd":"([^"]+)"/.exec(line)?.[1] ?? []);
     if (said.length === 1) {
-      db.prepare('INSERT INTO sessions VALUES (?,?,?)').run('A', workspace, 'gemini-desktop');
+      db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run('A', workspace, 'gemini-desktop', '{"memoryIsolated":true}');
       db.prepare('INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)').run('run_A', 'A', 1, 'running', null, '', 0, 1, null, 'read-only');
-      for (const [seq, payload] of ['{"folderAccess":{"mode":"host"}}', '{"folderAccess":{"mode":"connected","folder":"/h"}}', '{}'].entries()) {
+      for (const [seq, payload] of ['{"folderAccess":{"mode":"host"},"visionMode":"temp-view"}', '{"folderAccess":{"mode":"connected","folder":"/h"}}', '{}'].entries()) {
         db.prepare('INSERT INTO events VALUES (?,?,?)').run('run_A', seq, payload);
       }
     }
@@ -357,6 +388,7 @@ test('acceptance reads the installed database, survives a lock and keeps the fil
 
   const read = runReader(stateDb, [workspace, pictures], { timeout: 0 });
   assert.equal(read().length, 1);
+  assert.deepEqual([read()[0].isolated, read()[0].vision_mode], [1, 'temp-view']);
   assert.deepEqual([read()[0].cwd, JSON.parse(read()[0].folder_access)], [workspace, { mode: 'connected', folder: '/h' }]);
   db.exec('BEGIN EXCLUSIVE');
   assert.equal(read().length, 1);

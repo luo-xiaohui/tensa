@@ -1,7 +1,7 @@
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
 import { TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { boundEventPayload, exceedsEventObjectDepth, isToolEventType } from '../shared/event-bounds.mjs';
-import { redactObject, redactText } from '../shared/redact.mjs';
+import { redactObject, redactText, shellCredentialState } from '../shared/redact.mjs';
 
 const FLUSH_INTERVAL_MS = 75;
 // Running text/thinking streams rewrite the same row many times per second; persisting them once a
@@ -59,13 +59,14 @@ function hasPendingSecretPrefix(raw, from, b) {
  * 2. Redacting both sides independently inside +-REDACT_OVERLAP_CHARS matches redacting them together.
  * Private-key blocks are checked separately across the entire uncommitted tail in findOpenPrivateKey.
  */
-function isSafeRedactSplit(raw, from, b) {
+function isSafeRedactSplit(raw, from, b, context) {
   if (hasPendingSecretPrefix(raw, from, b)) return false;
   const lo = Math.max(from, b - REDACT_OVERLAP_CHARS);
   const hi = Math.min(raw.length, b + REDACT_OVERLAP_CHARS);
   const left = raw.slice(lo, b);
   const right = raw.slice(b, hi);
-  return redactText(left + right) === redactText(left) + redactText(right);
+  const before = contextAt(raw, from, context, lo);
+  return redactPart(before, left + right) === redactPart(before, left) + redactPart(contextAt(raw, from, context, b), right);
 }
 
 function findOpenPrivateKey(raw, from, to) {
@@ -82,16 +83,52 @@ function findOpenPrivateKey(raw, from, to) {
   return -1;
 }
 
+// Some secrets are only recognised together with what stands before them. When a text is committed in
+// parts, the next part is read as if one of these came first.
+const COMMAND = 'curl ';
+const HIDDEN = Symbol('rest of the line is hidden');
+const COOKIE_RE = /cookie:/i;
+/** A cookie header is kept back up to this length. A longer one is hidden to the end of its line. */
+const COOKIE_LINE_MAX = 16_384;
+
+const lineStartIn = (raw, from, at) => Math.max(from, raw.lastIndexOf('\n', at - 1) + 1);
+
+/** `context` belongs to `from`. */
+function shellState(raw, from, context, at) {
+  return shellCredentialState(raw.slice(from, at), context === COMMAND);
+}
+const contextAt = (raw, from, context, at) => (shellState(raw, from, context, at).auth ? COMMAND : '');
+
+/** Whether a cookie header on this line still goes on behind it. */
+function insideCookie(line) {
+  return COOKIE_RE.test(line) && !redactText(line + ' zq9zq9').includes('zq9zq9');
+}
+
+function redactPart(context, text) {
+  if (context !== HIDDEN) return context ? redactText(context + text).slice(context.length) : redactText(text);
+  const end = text.search(/[\r\n]/);
+  return end < 0 ? '' : redactText(text.slice(end));
+}
+
 /** Latest safe split in (from, limit], scanning a bounded window backwards; -1 when none is found yet. */
-function findCommitPoint(raw, from, limit) {
+function findCommitPoint(raw, from, limit, context) {
+  if (context === HIDDEN) {
+    const end = raw.indexOf('\n', from);
+    return end < 0 || end > limit ? limit : end > from ? end : -1;
+  }
   const open = findOpenPrivateKey(raw, from, limit);
   let b = Math.min(limit, open >= 0 ? open : limit);
   const floor = Math.max(from, b - 4096); // bounded backwards scan keeps each append O(chunk)
   let tries = 0;
   for (; b > floor && tries < 4; b--) {
     if (!isWhitespaceCode(raw.charCodeAt(b))) continue;
+    // Both stay whole. The loop goes on before them.
+    const lineStart = lineStartIn(raw, from, b);
+    if (b - lineStart <= COOKIE_LINE_MAX && COOKIE_RE.test(raw.slice(lineStart, b))) { b = lineStart; continue; }
+    const { open } = shellState(raw, from, context, b);
+    if (open >= 0) { b = from + open; continue; }
     tries++;
-    if (isSafeRedactSplit(raw, from, b)) return b;
+    if (isSafeRedactSplit(raw, from, b, context)) return b;
     b -= 32; // skip ahead to a different neighbourhood; the loop decrement adds one more
   }
   return -1;
@@ -103,13 +140,18 @@ function findCommitPoint(raw, from, limit) {
  * at least REDACT_OVERLAP_CHARS so chunk-straddling secrets are always seen whole.
  */
 function redactAppendedText(state, raw) {
-  const tail = redactText(raw.slice(state.commitRaw));
+  const tail = redactPart(state.context, raw.slice(state.commitRaw));
   const out = state.commitRedacted + tail;
   const limit = raw.length - REDACT_OVERLAP_CHARS;
   if (limit - state.commitRaw >= REDACT_OVERLAP_CHARS) {
-    const b = findCommitPoint(raw, state.commitRaw, limit);
+    const b = findCommitPoint(raw, state.commitRaw, limit, state.context);
     if (b > state.commitRaw) {
-      state.commitRedacted += redactText(raw.slice(state.commitRaw, b));
+      const start = lineStartIn(raw, state.commitRaw, b);
+      const cookie = state.context !== HIDDEN && insideCookie(raw.slice(start, b));
+      state.commitRedacted += redactPart(state.context, raw.slice(state.commitRaw, b));
+      if (cookie && !state.commitRedacted.endsWith('<redacted>')) state.commitRedacted += '<redacted>';
+      state.context = cookie ? HIDDEN : state.context === HIDDEN ? (raw[b] === '\n' ? '' : HIDDEN)
+        : contextAt(raw, state.commitRaw, state.context, b);
       state.commitRaw = b;
     }
   }
@@ -118,7 +160,7 @@ function redactAppendedText(state, raw) {
 }
 
 function freshRedactState(raw) {
-  const state = { raw: '', commitRaw: 0, commitRedacted: '' };
+  const state = { raw: '', commitRaw: 0, commitRedacted: '', context: '' };
   return { state, text: redactAppendedText(state, raw) };
 }
 
@@ -416,6 +458,11 @@ export class EventBus {
     const run = async () => {
       while (!isSatisfied()) {
         if (!hasUnflushedTarget()) return;
+        // The flush that just wrote a batch is about to end and takes nothing more.
+        if (this.flushing && !this.inFlightBatch) {
+          await this.flushing.catch(() => {});
+          if (isSatisfied()) return;
+        }
         const nextBatch = this._waitForNextBatch();
         if (!this.flushing) {
           void this.flush({ strict: false, drainAll: false });

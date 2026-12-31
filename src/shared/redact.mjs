@@ -240,8 +240,9 @@ function redactNamedValues(text) {
     const isCookie = /cookie$/i.test(name);
     if (isCookie && /^:[ \t]*$/.test(m[2])) {
       // An HTTP header holds several pairs, so hide the rest of the line.
-      const end = text.slice(at, at + 8192).search(/[\r\n"']/);
-      const line = end < 0 ? text.slice(at) : text.slice(at, at + end);
+      // A quote right after `=` belongs to the value, which may still be incomplete. Any other quote ends the header.
+      const [head] = /^(?:="[^"\r\n]*"?|[^\r\n"'])*/.exec(text.slice(at, at + 8192));
+      const line = head.length === 8192 ? /^[^\r\n]*/.exec(text.slice(at))[0] : head;
       if (!/^[^\s=;]+=/.test(line)) continue;
       out += text.slice(last, at) + '<redacted>';
       last = NAME_SEPARATOR_RE.lastIndex = at + line.length;
@@ -281,10 +282,13 @@ function argumentEnd(text, start) {
   return Math.min(i, text.length);
 }
 
-function redactShellCredentials(text) {
-  if (!/-u|--password/.test(text)) return text;
+/**
+ * `auth`: whether the text begins behind a command that takes credentials. `open` is where an option starts
+ * whose value may go on after the text, else -1. Between words `auth` is all the following text needs to know.
+ */
+function scanShellCredentials(text, auth = false) {
   const parts = [];
-  let auth = false, last = 0, i = 0;
+  let last = 0, i = 0, open = -1;
   while (i < text.length) {
     if (SHELL_BREAK.test(text[i])) { auth = false; i++; continue; }
     if (/\s/.test(text[i])) { i++; continue; }
@@ -308,13 +312,22 @@ function redactShellCredentials(text) {
       else break;
     }
     const end = argumentEnd(text, start);
+    if (end === text.length && (start >= end || argumentEnd(text + ' ', start) > end)) open = i;
     if (end > start && (!short || auth || text.slice(start, end).includes(':'))) {
       parts.push(text.slice(last, start), '<redacted>');
       last = end;
     }
     i = end;
   }
-  return last ? parts.join('') + text.slice(last) : text;
+  return { text: last ? parts.join('') + text.slice(last) : text, auth, open };
+}
+
+const redactShellCredentials = text => (/-u|--password/.test(text) ? scanShellCredentials(text).text : text);
+
+/** For redacting a stream in parts. */
+export function shellCredentialState(text, auth) {
+  const { auth: after, open } = scanShellCredentials(text, auth);
+  return { auth: after, open };
 }
 
 export function redactText(input) {

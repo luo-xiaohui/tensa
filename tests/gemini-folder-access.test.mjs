@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getDataPaths } from '../src/shared/constants.mjs';
@@ -348,7 +348,7 @@ async function turn(t, { memoryIsolated, unconfirmed, extra, failSend, permissio
     const delivery = args.resolveDelivery ? await args.resolveDelivery(folder) : { text: args.text, images: args.images };
     out = join(delivery.text.match(/\S+TASK\.md/)[0], '..', 'outbox');
     calls.push({ kind, folder, args, ...delivery, brief: readBrief() });
-    await during?.(cwd, calls.length);
+    await during?.(cwd, calls.length, calls);
     if (failSend) {
       throw Object.assign(new Error('paste failed'), failSend);
     }
@@ -791,6 +791,44 @@ test('isolated desktop overrides folder settings and restricts the issued lease 
   assert.equal(calls[0].args.connectFolders, undefined);
   assert.ok(!calls[0].args.visionFolder);
   assert.match(calls[0].brief, /^# 无记忆盲审/);
+});
+
+test('isolated pictures travel as private copies, never through the clipboard or a folder', { skip: process.platform !== 'darwin' }, async t => {
+  const seen = [];
+  const { result, calls, cwd } = await turn(t, { memoryIsolated: true, permission: 'read-only', images: ['shots/'], supplement: ['shots/8.png', 'shots/9.png'],
+    settings: { folderAccess: 'home', folderAccessReadOnly: true, visionAutoConnect: true, relayFolders: [tempDir(t)] },
+    during(_, __, calls) {
+      const brief = readFileSync(calls.at(-1).text.match(/\S+TASK\.md/)[0], 'utf8');
+      const copies = [...brief.matchAll(/"(\/private\/tmp\/[^"]+)"/g)].map(m => m[1]);
+      seen.push(copies.map(path => readFileSync(path)));
+    } });
+  assert.equal(result.finalText, 'verified');
+  assert.equal(calls.length, 2);
+  for (const [i, call] of calls.entries()) {
+    assert.deepEqual(call.images, [], 'nothing is left to paste');
+    assert.equal(call.args.connectFolders, undefined);
+    assert.ok(!call.args.visionFolder);
+    assert.match(call.brief, /^# 无记忆盲审/);
+    assert.match(call.brief, /本轮图片除外/);
+    assert.deepEqual(seen[i], (i ? [8, 9] : [0, 1, 2, 3, 4, 5, 6, 7]).map(n => readFileSync(join(cwd, 'shots', n + '.png'))));
+  }
+});
+
+test('an isolated run copies only the named picture and removes the copy afterwards', { skip: process.platform !== 'darwin' }, async t => {
+  let batch, files;
+  const { result } = await turn(t, { memoryIsolated: true, permission: 'read-only', images: ['shots/3.png'],
+    during(_, __, calls) {
+      const brief = readFileSync(calls.at(-1).text.match(/\S+TASK\.md/)[0], 'utf8');
+      const [copy, ...others] = [...brief.matchAll(/"(\/private\/tmp\/[^"]+)"/g)].map(m => m[1]);
+      assert.deepEqual(others, []);
+      // The run's own directory below /private/tmp, with everything in it.
+      batch = copy.split('/').slice(0, 4).join('/');
+      files = readdirSync(batch, { recursive: true, withFileTypes: true }).filter(f => !f.isDirectory()).map(f => join(f.parentPath, f.name));
+      assert.deepEqual(files, [copy]);
+    } });
+  assert.equal(result.finalText, 'verified');
+  assert.equal(files.length, 1);
+  assert.equal(existsSync(batch), false);
 });
 
 test('isolated text-only new and resumed turns require absence proof under the native lock', async () => {

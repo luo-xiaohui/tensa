@@ -307,7 +307,8 @@ export function gitExec(args, { cwd, env = {}, timeoutMs = 20_000, maxBuffer = 1
 }
 
 // A partially completed cleanup may already have removed the branch or either pin.
-export async function removeWorktreeRefs(cwd, branchName, force) {
+/** With `keepUnmerged`, a branch that holds commits nobody merged stays, and its name is returned. */
+export async function removeWorktreeRefs(cwd, branchName, force, { keepUnmerged = false } = {}) {
   // `agysub/` branches and refs were created before 1.0.1 and stay cleanable.
   const [, prefix, shortId] = /^(tensa|agysub)\/([A-Za-z0-9._-]+)$/.exec(branchName) || [];
   if (!shortId) return;
@@ -316,10 +317,18 @@ export async function removeWorktreeRefs(cwd, branchName, force) {
       if (err.code === 1) return false;
       throw err;
     });
-  if (branchExists) await gitExec(['branch', force ? '-D' : '-d', '--', branchName], { cwd });
+  let kept = '';
+  if (branchExists) {
+    try { await gitExec(['branch', force ? '-D' : '-d', '--', branchName], { cwd, env: { LC_ALL: 'C' } }); }
+    catch (err) {
+      if (force || !keepUnmerged || !/not fully merged/i.test(String(err?.stderr || err?.message))) throw err;
+      kept = branchName;
+    }
+  }
   for (const kind of ['sealed', 'init']) {
     await gitExec(['update-ref', '-d', `refs/${prefix}-${kind}/${shortId}`], { cwd });
   }
+  return kept;
 }
 
 async function* gitPathBatches(args, { cwd, env = {} } = {}) {
@@ -1978,6 +1987,7 @@ export class WorktreeManager {
   async cleanupWorktree(worktreeRecord, {
     force = false,
     allowMissingOnly = false,
+    keepUnmergedBranch = false,
     expectedSnapshotHash = '',
     expectedCleanupHash = '',
     assertSessionIdle = null,
@@ -2094,12 +2104,15 @@ export class WorktreeManager {
         throw err;
       }
 
-      await removeWorktreeRefs(sourceCwd, branchName, needsForceRemove);
+      const keptBranch = await (dirExists
+        ? removeWorktreeRefs(sourceCwd, branchName, needsForceRemove)
+        // Nothing was looked at, so commits made after an earlier merge must not go with the branch.
+        : removeWorktreeRefs(sourceCwd, branchName, false, { keepUnmerged: force || keepUnmergedBranch || prevStatus === 'applied' || prevStatus === 'merged' }));
       if (wtPath) {
         try { unlinkSync(this._dependencyManifestPath(wtPath)); } catch {}
       }
       return {
-        ok: true, cleaned: true, backupSnapshotHash: backupSnap?.snapshotHash || scanFailure?.snapshotHash || '',
+        ok: true, cleaned: true, ...(keptBranch && { keptBranch }), backupSnapshotHash: backupSnap?.snapshotHash || scanFailure?.snapshotHash || '',
         ...(scanFailure && { detail: { scanErrorCode: scanFailure.code } })
       };
     }));
@@ -2156,7 +2169,6 @@ export class WorktreeManager {
     await this._recoverHandoffOps(dbClient, active);
     this._pruneWorktreeOps({ removeTemps: true });
     const summary = [];
-    const seenRepos = new Set();
     const activePaths = [];
     for (const wt of active) {
       const exists = existsSync(wt.worktree_path);
@@ -2167,14 +2179,8 @@ export class WorktreeManager {
         exists,
         status: wt.status
       });
-      if (wt.source_cwd && existsSync(wt.source_cwd)) {
-        seenRepos.add(wt.source_cwd);
-      }
     }
     this._pruneDependencyManifests(activePaths);
-    for (const repoCwd of seenRepos) {
-      await gitExec(['worktree', 'prune'], { cwd: repoCwd }).catch(() => {});
-    }
     return summary;
   }
 }

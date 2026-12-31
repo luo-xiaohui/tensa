@@ -77,7 +77,8 @@ export class DbClient {
         this.worker = null;
         rejectReady(err);
         this._rejectPending(err);
-        this._scheduleRestart();
+        // A newer database stays newer. Trying again cannot help.
+        if (err.code !== 'schema-version-too-new') this._scheduleRestart();
       };
       worker.on('message', msg => {
         if (this.worker !== worker) return;
@@ -98,7 +99,8 @@ export class DbClient {
           req.reject(err);
         }
       });
-      worker.on('error', cause => lostWorker(workerExited(`DB worker failed: ${cause.message}`, cause)));
+      worker.on('error', cause => lostWorker(cause?.code === 'schema-version-too-new' ? cause
+        : workerExited(`DB worker failed: ${cause.message}`, cause)));
       worker.on('exit', code => lostWorker(workerExited(`DB worker exited (code=${code}).`)));
     });
   }

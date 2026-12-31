@@ -348,6 +348,16 @@ test('stored interrupted run with legacy cancelling status_line resolves to 已�
   const listed = await db.call('listSessions', { limit: 10 });
   assert.equal(run.statusLine, '已停止');
   assert.equal(listed.sessions[0].latestStatusLine, '已停止');
+
+  // A run that failed while Gemini was quiet must not keep saying that it is still running.
+  await db.call('acceptRun', {
+    session: { sessionId: 'gd_quiet', backend: 'gemini-desktop', model: 'neon', permission: 'read-only', cwd: dir, effectiveCwd: dir, title: '安静的任务' },
+    run: { runId: 'run_quiet', turn: 1, backend: 'gemini-desktop', permission: 'read-only', promptSummary: 'test' }
+  });
+  await db.call('upsertEventsBatch', { items: [{ runId: 'run_quiet', itemId: 'status_line', seq: 1, type: 'status_line', status: 'running',
+    payload: { text: 'Gemini 仍在运行 · 2 分钟前：已读完', phase: 'running' } }] });
+  await db.call('finalizeRun', { runId: 'run_quiet', sessionId: 'gd_quiet', status: 'failed', finalText: '' });
+  assert.equal((await db.call('getRun', { runId: 'run_quiet' })).statusLine, '');
 });
 
 test('Gemini picture and desktop failures provide plain Chinese instructions', () => {
