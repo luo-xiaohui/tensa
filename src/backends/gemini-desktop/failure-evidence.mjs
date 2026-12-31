@@ -13,7 +13,8 @@ const CATEGORIES = {
     'multiple-selected-buttons', 'no-effect', 'outline-button-disagreement', 'partial', 'paste-inserted-text', 'timed-out', 'tree-incomplete',
     'truncated', 'unresolved-outline-row', 'upload-late', 'window-changed', 'window-identity-mismatch'])
 };
-const FLAGS = ['uiMutated', 'textWritten', 'rollbackVerified', 'readComplete', 'stillUploading'];
+// The first four tell why a send that met a busy keyboard was or was not tried again.
+const FLAGS = ['uiMutated', 'navigationAttempted', 'menuClosed', 'inputBusyRetrySafe', 'textWritten', 'rollbackVerified', 'readComplete', 'stillUploading'];
 const COUNTS = ['pastedCount', 'attachmentCount', 'baselineAttachments', 'folderForegroundMs'];
 
 export function failureFields(source) {

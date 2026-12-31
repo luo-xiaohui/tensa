@@ -72,7 +72,7 @@ for (const method of ['dispatchNewTask', 'replyToConversation']) {
     assert.equal(result.sendState, 'not-sent');
     assert.equal(result.pressReported, null);
     assert.equal(result.error ?? result.message, failureHint('input-busy'));
-    assert.match(failureHint('input-busy'), /暂停键鼠操作 2–3 秒/);
+    assert.match(failureHint('input-busy'), /停下键鼠操作 2–3 秒/);
   });
 
   test(method + ' uses only the task signal once the lock is acquired', async () => {
@@ -141,7 +141,7 @@ test('user cancellation interrupts a long sleep immediately', async () => {
   assert.ok(performance.now() - start < 1000);
 });
 
-async function runTurn(t, mode, outcome) {
+async function runTurn(t, mode, outcome, { waitForInputPause, refusals = 1 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'input-backoff-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const album = mode === 'album', resume = mode === 'reply', turn = resume ? 2 : 1;
@@ -164,7 +164,7 @@ async function runTurn(t, mode, outcome) {
   };
   const send = async args => {
     sends.push({ text: args.text, images: args.images?.length, nonce: album ? nonce() : '' });
-    if (sends.length === 1 || outcome === 'exhaust') {
+    if (sends.length <= refusals || outcome === 'exhaust') {
       if (mode === 'new') throw Object.assign(Error('busy'), busy);
       return navigated;
     }
@@ -176,7 +176,7 @@ async function runTurn(t, mode, outcome) {
     budgetClock: { hardTimeoutMs: outcome === 'exhaust' ? 31_000 : 120_000 },
     driver: {
       dispatchNewTask: album ? async () => sent : send,
-      replyToConversation: send, getSidebar: async () => []
+      replyToConversation: send, getSidebar: async () => [], ...(waitForInputPause && { waitForInputPause })
     },
     adminClient: {
       paths: { eventsJsonl: join(root, 'log') },
@@ -248,4 +248,23 @@ test('a verified DONE.json wakes backoff and prevents another send', async t => 
   assert.equal(result.finalText, 'finished');
   assert.equal(sends.length, 1);
   assert.ok(metrics.inputBusyWaitMs < 1500);
+});
+
+test('a pause in typing is used at once, however often it is interrupted', async t => {
+  const asked = [];
+  const { result, sends, lines, metrics } = await runTurn(t, 'new', 'retry', { refusals: 3,
+    async waitForInputPause({ maxMs, signal }) { asked.push(maxMs); assert.ok(signal); return true; } });
+  assert.equal(result.status, 'completed', result.stack ?? JSON.stringify(result));
+  assert.equal(sends.length, 4);
+  assert.equal(asked.length, 3);
+  assert.ok(asked[0] <= 1500 && asked[2] <= 5500, String(asked));
+  assert.ok(metrics.inputBusyWaitMs < 3000, 'the plain schedule would take 12 seconds');
+  assert.match(lines[0], /键鼠活跃.*等你停手就继续/);
+  assert.equal(isGeminiNoiseStep(lines[0]), false);
+});
+
+test('a helper that cannot watch the input leaves the plain wait', async t => {
+  const { result, metrics } = await runTurn(t, 'new', 'retry', { waitForInputPause: async () => { throw Error('unknown command'); } });
+  assert.equal(result.status, 'completed', result.stack ?? JSON.stringify(result));
+  assert.ok(metrics.inputBusyWaitMs >= 1900);
 });

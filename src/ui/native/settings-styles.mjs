@@ -34,7 +34,7 @@ export const SETTINGS_STYLES = `
 .asub-tools-manual{min-width:0;border-radius:9px;border:1px solid var(--asub-hairline-soft,var(--asub-hairline));background:var(--asub-surface-1,var(--card))}
 .asub-tools-manual>summary{cursor:pointer;padding:9px 12px;border-radius:inherit;font-size:12px;font-weight:500;color:var(--foreground)}
 .asub-tools-manual>summary:hover{background:var(--asub-hover)}
-.asub-tools-manual>summary:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.asub-tools-manual>summary:focus-visible{outline:1.5px solid var(--asub-focus);outline-offset:2px}
 .asub-tools-manual>.asub-tools-guide{padding:4px 12px 12px}
 .asub-tools-lead{margin:0;color:var(--foreground);font-weight:500}
 .asub-tools-steps{list-style:none;margin:0;padding:0;display:grid;gap:12px}
@@ -73,7 +73,7 @@ ${P} .asub-pill-action{display:inline-flex;align-items:center;gap:6px;flex:none;
 ${P} .asub-pill-action:hover:not(:disabled){background:color-mix(in srgb,var(--foreground) 4%,var(--card,var(--background)))}
 ${P} .asub-brand-home{display:inline-flex;align-items:center;gap:8px;padding:3px 6px;margin:-3px -6px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer}
 ${P} .asub-brand-home:hover{background:var(--asub-hover)}
-${P} :is(.asub-pill-action,.asub-brand-home,.asub-settings-tabs button):focus-visible{outline:2px solid color-mix(in srgb,var(--primary) 55%,transparent);outline-offset:1px}
+${P} :is(.asub-pill-action,.asub-brand-home,.asub-settings-tabs button):focus-visible{outline:1.5px solid var(--asub-focus);outline-offset:1px}
 
 /* --- Cards and rows --- */
 ${P} .asub-settings-sec{gap:12px}
@@ -233,7 +233,7 @@ ${P} .asub-usage-kpi:disabled{opacity:1;cursor:default}
 ${P} .asub-usage-tabs button{flex:none;padding:8px 0 10px;border:0;background:transparent;color:var(--muted-foreground);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer}
 ${P} .asub-usage-tabs button:hover{color:var(--foreground)}
 ${P} .asub-usage-tabs button[aria-pressed=true]{color:var(--foreground);font-weight:600;box-shadow:inset 0 -2px 0 var(--foreground)}
-${P} :is(.asub-usage-kpi,.asub-usage-range-btn,.asub-usage-tabs button,.asub-usage-session-row):focus-visible{outline:2px solid color-mix(in srgb,var(--primary) 55%,transparent);outline-offset:-1px}
+${P} :is(.asub-usage-kpi,.asub-usage-range-btn,.asub-usage-tabs button,.asub-usage-session-row):focus-visible{outline:1.5px solid var(--asub-focus);outline-offset:-1px}
 .asub-usage-table{width:100%;border-collapse:collapse;font-size:13px}
 .asub-usage-table th{padding:2px 10px 9px;border-bottom:1px solid var(--asub-hairline-soft,var(--asub-hairline));font-size:12px;font-weight:400;text-align:left;white-space:nowrap;color:var(--muted-foreground)}
 .asub-usage-table td{padding:11px 10px;border-bottom:1px solid var(--asub-hairline-soft,var(--asub-hairline));white-space:nowrap;color:var(--foreground)}

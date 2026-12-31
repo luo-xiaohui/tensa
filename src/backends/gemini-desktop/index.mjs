@@ -2572,13 +2572,25 @@ export function createGeminiDesktopBackend({
         };
         // Only repeat the send transaction. The delivery number, relay fallback and
         // staged batch belong to the whole message, including all its attempts.
+        const watchesInput = typeof driver.waitForInputPause === 'function';
+        const waitForPause = async (ms, stop) => {
+          const until = performance.now() + ms;
+          await sleepAbortable(500, stop);
+          const quiet = await driver.waitForInputPause({ maxMs: Math.max(0, Math.round(until - performance.now())), signal: stop }).catch(() => null);
+          if (stop?.aborted) throw Object.assign(new Error('Cancelled'), { code: 'ABORT_ERR' });
+          // A helper that cannot tell leaves the plain wait.
+          if (quiet === null) await sleepAbortable(Math.max(0, until - performance.now()), stop);
+        };
         const submitPatiently = async (args, start, tag = turnTag) => {
           const probe = new AbortController();
           const waitSignal = AbortSignal.any([signal, probe.signal]);
           const remaining = budget.remainingHardBudgetMs();
           try {
             const result = await submitWithInputBackoff({
-              signal: waitSignal, sleep: sleepAbortable, metrics: journal.metrics,
+              signal: waitSignal, metrics: journal.metrics,
+              // Goes on as soon as the user pauses. Bursts of typing may then take more attempts within the same time.
+              ...(watchesInput && { maxRetries: 30 }),
+              sleep: watchesInput ? waitForPause : sleepAbortable,
               now: () => performance.now(),
               deadline: performance.now() + remaining - BUSY_RESERVE_MS,
               stopped: () => Boolean(abortPromise || (queuedProbe === probe && hasPendingDelivery())),
@@ -2591,7 +2603,8 @@ export function createGeminiDesktopBackend({
               onWait: (n, ms, max) => {
                 queuedProbe = probe;
                 ensureOutboxWatcher();
-                onStatusLine(`检测到键鼠活跃，已释放 Gemini 界面，等待输入间隙重试（${n}/${max}，${ms / 1000} 秒后）…`, 'retrying');
+                onStatusLine(watchesInput ? '检测到键鼠活跃，已释放 Gemini 界面，等你停手就继续…'
+                  : `检测到键鼠活跃，已释放 Gemini 界面，等待输入间隙重试（${n}/${max}，${ms / 1000} 秒后）…`, 'retrying');
                 if (hasPendingDelivery()) probe.abort();
               },
               onRetry: () => onStatusLine('正在重新检查 Gemini 窗口和输入框…', 'retrying')

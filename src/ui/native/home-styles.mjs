@@ -147,7 +147,7 @@ ${P} .asub-home-list button:hover{background:color-mix(in srgb,var(--foreground)
 .asub-home-list-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .asub-home-list-status{flex:none;font-size:12px;color:var(--asub-tone,var(--warning,#a4570f))}
 .asub-home-list-time{flex:none;min-width:62px;text-align:right;font-size:12px;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
-${P} :is(.asub-side-item,.asub-side-brand button,.asub-side-filter,.asub-pick-btn,.asub-home-send,.asub-home-list button,.asub-seg button):focus-visible{outline:2px solid color-mix(in srgb,var(--primary) 55%,transparent);outline-offset:1px}
+${P} :is(.asub-side-item,.asub-side-brand button,.asub-side-filter,.asub-pick-btn,.asub-home-send,.asub-home-list button,.asub-seg button):focus-visible{outline:1.5px solid var(--asub-focus);outline-offset:1px}
 @container asub-home (max-width:560px){
   .asub-home-head{gap:10px;margin-bottom:20px}
   ${P} .asub-home-head h1{font-size:15px}

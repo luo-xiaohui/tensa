@@ -2098,6 +2098,23 @@ func out(_ obj: [String: Any]) {
     try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
 }
 
+func inputActive(within seconds: TimeInterval) -> Bool {
+    [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].contains(where: {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < seconds
+    })
+}
+
+/// Waits without touching or reading Gemini, so that nothing is held up. Only the time since the last input is looked at.
+func inputPause(maxMs: Int, active: () -> Bool = { inputActive(within: 1) },
+                now: () -> Date = Date.init, sleep: (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) -> [String: Any] {
+    let end = now().addingTimeInterval(Double(min(max(maxMs, 0), 30_000)) / 1000)
+    while active() {
+        if now() >= end { return ["ok": true, "quiet": false] }
+        sleep(0.1)
+    }
+    return ["ok": true, "quiet": true]
+}
+
 // One instance per invocation, shared by navigation, model changes, writes and the entry-point catch.
 final class OperationContext {
     var connectorStage: String?
@@ -2177,6 +2194,12 @@ final class OperationContext {
 
     func finishFolderForeground() {
         _ = folderForegroundSampler.stopAndJoin()
+    }
+
+    /// Every new task switches its blank page to Task mode. Like the way there, that can simply be done again.
+    func markTaskSwitch() {
+        uiMutated = true
+        if media { navigationAttempted = true } else { nonNavigationMutation = true }
     }
 
     func inputBusyRetrySafe(_ fields: [String: Any]) -> Bool {
@@ -3174,15 +3197,10 @@ extension OperationContext {
     @discardableResult
     func waitForInputPause(maxWait: TimeInterval = 1.2) -> Bool {
         let end = min(deadline.addingTimeInterval(-12), Date().addingTimeInterval(maxWait))
-        func busyNow() -> Bool {
-            [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].contains(where: {
-                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.8
-            })
-        }
-        while Date() < end, busyNow() {
+        while Date() < end, inputActive(within: 0.8) {
             Thread.sleep(forTimeInterval: 0.1)
         }
-        return !busyNow()
+        return !inputActive(within: 0.8)
     }
 
     // Only cancel an unambiguous menu on this window. Absence requires a complete re-read.
@@ -3539,6 +3557,7 @@ extension OperationContext {
         }
         if !candidates.isEmpty && t.folder.count == 0 {
             let optional = a["connectFolders"] != nil
+            let mutatedBefore = nonNavigationMutation
             for attempt in 1... {
                 do {
                     folder = try connect(w, tree: &t, target: target, candidates: candidates, optional: optional)
@@ -3553,6 +3572,9 @@ extension OperationContext {
                     clearStrayBlank(w, tree: &t)
                     try checkEmpty(t, target: target, until: deadline)
                     guard t.folder.state == "absent" else { throw DriverError.code(code, message) }
+                    // The menu is closed, nothing was picked and the page is as it was.
+                    recordMedia(t)
+                    nonNavigationMutation = mutatedBefore
                 }
             }
             try checkEmpty(t, target: target, until: deadline)
@@ -4216,8 +4238,7 @@ extension OperationContext {
         guard let tb = t.first(isTaskModeButton), prepareAX(t.elements[tb], until: deadline) else {
             return failure("task-mode-missing", "Task mode button unavailable", fallbackAllowed: true)
         }
-        uiMutated = true
-        nonNavigationMutation = true
+        markTaskSwitch()
         guard press(t.elements[tb]) else { return failure("task-mode-missing", "Task button press failed") }
         guard poll(5.0, { end in
             t = w.read(until: end)
@@ -6136,6 +6157,21 @@ func selfTest() -> [String: Any] {
     }
     busyPrep.menuClosed = false
     check(!safeBusy(), "input-busy-open-menu")
+    var pauseClock = Date(timeIntervalSince1970: 0), typing = 5
+    func pause(_ maxMs: Int) -> Bool? {
+        inputPause(maxMs: maxMs, active: { typing -= 1; return typing >= 0 }, now: { pauseClock },
+                   sleep: { pauseClock = pauseClock.addingTimeInterval($0) })["quiet"] as? Bool
+    }
+    check(pause(10_000) == true && abs(pauseClock.timeIntervalSince1970 - 0.5) < 0.01, "input-pause-found")
+    typing = 1_000
+    check(pause(2_000) == false && abs(pauseClock.timeIntervalSince1970 - 2.5) < 0.15, "input-pause-timeout")
+    let taskPrep = OperationContext(command: "prepare")
+    taskPrep.readComplete = true
+    taskPrep.menuClosed = true
+    taskPrep.attachmentCount = 0
+    taskPrep.stillUploading = false
+    taskPrep.markTaskSwitch()
+    check(taskPrep.uiMutated && taskPrep.failure("input-busy", "test")["inputBusyRetrySafe"] as? Bool == true, "input-busy-task-switch")
     func menuActionBlocked(_ sample: [String: Any], expected: String) -> Bool {
         var actions = 0
         do {
@@ -6997,6 +7033,7 @@ if command == "keep-display-awake" {
 if command == "discover" { out(discover(OperationContext(command: command))); exit(0) }
 let input = command == "observe" ? Data((readLine() ?? "").utf8) : FileHandle.standardInput.readDataToEndOfFile()
 let a = ((try? JSONSerialization.jsonObject(with: input.isEmpty ? Data("{}".utf8) : input)) as? [String: Any]) ?? [:]
+if command == "input-pause" { out(inputPause(maxMs: a["maxMs"] as? Int ?? 0)); exit(0) }
 let ctx = OperationContext(command: command, durationMs: a["durationMs"] as? Int ?? 30_000, skipPrep: a["skipPrep"] as? Bool ?? false,
                            glance: a["refuseWhenActive"] as? Bool ?? false)
 let preUiFallbackCodes: Set<String> = [

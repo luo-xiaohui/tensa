@@ -348,6 +348,7 @@ export const RELEASE_STYLES = `
 .asub-release-beta-group[open]>.asub-release-group-head .asub-disclosure-chev{transform:rotate(90deg)}
 .asub-release-beta-list{margin-top:14px;padding-top:4px}
 .asub-release-list{list-style:none;margin:0;padding:0;display:grid;gap:18px}
+.asub-release-beta-list{margin-top:16px}
 .asub-release-item{min-width:0;overflow-wrap:anywhere}
 .asub-release-item+.asub-release-item{padding-top:18px;border-top:1px solid var(--asub-hairline-soft,var(--border))}
 .asub-release-item-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:2px 10px;min-width:0}

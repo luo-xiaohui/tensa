@@ -5,6 +5,10 @@ Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/histo
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-30
+
+Makes the work of parallel Gemini Desktop tasks visible, lets memory-isolated runs see their pictures, and fixes 33 smaller defects found by a module-by-module review.
+
 ### Added
 - **Steps of every parallel Gemini Desktop task**: Gemini draws only the conversation that is open, so background tasks showed no steps. The new setting **轮流查看并行任务的过程** (off by default) visits each running conversation in turn, every 10 to 600 seconds, and brings its list of steps into the timeline. It waits while a task is being dispatched, a question is open or the user is in Gemini, never queues for the interface lock, and returns to the conversation that was open before.
 - Each accepted `subagent_progress` message appears in the timeline on its own, straight from the built-in host, instead of only the last one left in `progress.json`.
@@ -13,6 +17,8 @@ Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/histo
 - While Gemini works without a visible step, the status line says so and names the last reported step (`Gemini 仍在运行 · 2 分钟前：…`) instead of repeating a generic text.
 
 ### Fixed
+- **Typing while a Gemini Desktop task is being sent**: when the user started to type just after the new chat had opened, the task failed after about a second with `input-busy`, although it said that it had waited several times. The switch to Task mode counted as a change that cannot be repeated. It now waits up to about a minute like any other send, also after a folder menu that the user closed by accident, and the message says what happened. While it waits, it goes on as soon as the user pauses for a second instead of looking at fixed times.
+- **Interface details**: row highlights in all but the last round had their rounded corners cut off, the first entry stuck to the heading of the unfolded beta history, the range switch on the usage page jumped sideways with every click, and the thick blue keyboard focus frame is now a thin grey one.
 - Late progress no longer replaces the status of a task that is being stopped.
 - **33 smaller defects from a module-by-module review**, among them: `tensa uninstall` claimed success when nothing was installed and could not clean up a damaged installation; credentials late on a very long line could stay readable while a reply streamed; a quoted cookie value was not hidden; a usage limit or sign-in error was reported as refused tools; a missing worktree with unmerged commits could not be closed (its branch is now kept); a finished task kept counting as running until the next refresh; removed or damaged settings were not restored.
 - **Memory-isolated Gemini Desktop runs with pictures**: `isolateMemory: true` switched off every picture route except clipboard paste, and every such run failed with `composer-cleanup-required` (`paste-unconfirmed`). Isolated runs now use the same private temporary copies as other runs, limited to the named pictures, and still connect no folder. The task brief names the copies as the only exception to host-only file access. `deploy:local` now checks an isolated picture task as a fifth live task.

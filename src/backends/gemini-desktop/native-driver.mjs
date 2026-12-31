@@ -1501,6 +1501,12 @@ export function createNativeDriver(runtime, opts = {}) {
       return outcome.res ?? { ok: false, code: 'gemini-window-not-found', error: '没有找到 Gemini 窗口。' };
     },
 
+    /** Settles as soon as the user has stopped typing and clicking for a second. Takes no lock and does not look at Gemini. */
+    async waitForInputPause({ maxMs, signal = null }) {
+      const res = await run('input-pause', { maxMs }, { timeoutMs: maxMs + 3000, signal });
+      return res?.ok === true && res.quiet === true;
+    },
+
     /** Whether that window is still open. Only looks. */
     async folderPanelOpen({ signal = null } = {}) {
       const outcome = await locked(signal, () => withFreshWindowRetry({ signal }, async win => {

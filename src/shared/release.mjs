@@ -1,8 +1,55 @@
-export const PLUGIN_VERSION = '1.3.3';
+export const PLUGIN_VERSION = '1.3.4';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.3.4",
+    "date": "2026-12-30",
+    "summary": "同时跑多个 Gemini 桌面端任务时，每个任务都能看到执行步骤；修好“记忆隔离＋带图”的任务，并修掉一轮逐模块检查查出的 33 处小问题。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "新增「轮流查看并行任务的过程」（Gemini 桌面端设置，默认关闭）：有两个以上任务在跑时，定时逐个切到各自的对话，把执行步骤读进时间线，看完切回原来打开的对话。间隔可设 10–600 秒。正在派发或停止任务、有授权框等你点、或你正在用 Gemini 时不会切换。"
+      },
+      {
+        "type": "improve",
+        "text": "Gemini 主动报告的每条进度都会单独显示在时间线里，不再只留最后一条；暂时看不到步骤时，状态行会写明仍在运行，以及上次活动是多久以前。"
+      },
+      {
+        "type": "fix",
+        "text": "修复 Gemini 桌面端刚打开新对话、你恰好开始打字时，任务一秒左右就放弃的问题；现在会让出界面，等你停手后自动重试。"
+      },
+      {
+        "type": "fix",
+        "text": "修复开启记忆隔离的 Gemini 桌面端任务只要带图就失败的问题，现在用只含指定图片的私有临时副本看图，仍不连接任何文件夹。"
+      },
+      {
+        "type": "fix",
+        "text": "回复边生成边显示时，很长的一行里靠后的密码、带引号的 Cookie 现在也会遮住。"
+      },
+      {
+        "type": "fix",
+        "text": "报错更准确：Claude 额度用完或需要登录，不再显示成工具全部被拦截；更新信息损坏不再说成网络故障；对其他目录或克隆仓库的 git 命令失败，不再误报当前目录不是仓库。"
+      },
+      {
+        "type": "fix",
+        "text": "独立工作区的文件夹丢失后也能清理，还没合并的提交会留在原分支上；启动时不再顺带清掉不属于 Tensa 的工作区登记。"
+      },
+      {
+        "type": "fix",
+        "text": "任务一结束就不再算作运行中；插入指令与上一轮结束恰好同时发生时，不会提前唤醒主对话；同一条插入指令重发时不再报冲突。"
+      },
+      {
+        "type": "fix",
+        "text": "界面细节：会话里除最后一轮外，悬停底色的圆角不再被切掉；展开历史 Beta 版本后，第一条不再贴着标题；用量页切换时间范围时整栏不再左右跳动；粗蓝色的键盘焦点框改成细灰线。"
+      },
+      {
+        "type": "fix",
+        "text": "设置文件被删除或损坏时会自动恢复；没有安装时执行卸载会如实提示，安装记录损坏时也能卸载干净。"
+      }
+    ]
+  },
   {
     "version": "1.3.3",
     "date": "2026-12-30",

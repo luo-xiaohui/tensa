@@ -222,8 +222,9 @@ export function createUsageInsightsPanel({ R, h, store }) {
         }),
         supported && h('button', {
           type: 'button', className: 'asub-btn asub-btn-ghost asub-btn-sm', 'data-testid': 'agysub-usage-refresh',
-          disabled: loading, onClick: () => { void load(days); }
-        }, loading ? '加载中…' : '刷新')
+          // The label keeps its width: the ranges beside it would jump with every click.
+          disabled: loading, 'aria-busy': loading || undefined, onClick: () => { void load(days); }
+        }, '刷新')
       ),
       !supported && h('div', { className: 'asub-usage-notice', 'data-testid': 'agysub-usage-unsupported' }, USAGE_UPGRADE_NOTICE),
       error && supported && h('div', { className: 'asub-usage-error', role: 'alert', 'data-testid': 'agysub-usage-error' }, error),

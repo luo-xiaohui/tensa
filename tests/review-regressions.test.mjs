@@ -3153,6 +3153,8 @@ test('R16. Batch B: streaming performance, no-flash reconnect, Worktree diff upg
     assert.equal(sameTurnProps(baseProps, { ...baseProps, promptState: { loading: false, prompt: 'full' } }), false, 'loaded full prompt invalidates turn memo');
 
     assert.match(NATIVE_STYLES, /\.asub-ws-turns>\.asub-ws-turn:not\(:last-child\)\{content-visibility:auto;contain-intrinsic-size:auto 180px\}/);
+    // Containment clips at the padding edge: rows that reach 8px outside need that room, or their corners are cut.
+    assert.match(NATIVE_STYLES, /\.asub-ws-turns>:is\(\.asub-turn,\.asub-ws-turn\)\{width:calc\(100% \+ 20px\);margin-inline:-10px;padding-inline:10px\}/);
     assert.match(NATIVE_STYLES, /\.asub-diff-file\{[^}]*content-visibility:auto;/);
     assert.match(NATIVE_STYLES, /\.asub-diff-file-head\{[^}]*position:sticky;top:0;/);
     assert.doesNotMatch(NATIVE_STYLES, /\.asub-diff-box\{[^}]*max-height:/, 'no nested vertical scrollbar max-height on .asub-diff-box');

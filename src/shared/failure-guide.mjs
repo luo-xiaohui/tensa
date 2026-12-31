@@ -59,7 +59,7 @@ const GUIDE = [
   ['gemini-not-on-chat-page', 'yours', USER, 'Gemini 没有停在聊天页面。', '在 Gemini 里回到聊天页面，再重试。'],
   ['screen-locked display-asleep', 'yours', USER, '电脑锁屏或显示器已息屏，操作不了 Gemini。', '解锁或点亮屏幕后重试。'],
   ['session-state-unknown', 'interface', RETRY, '暂时无法确认屏幕锁屏或息屏状态，已安全暂停操作。', '确认屏幕已解锁并点亮后重试。'],
-  ['input-busy', 'yours', WAIT, '已多次等待键鼠空闲，但你仍在持续输入；为免打扰当前操作，Tensa 放弃了本次打开文件夹菜单。', '暂停键鼠操作 2–3 秒后再点击重试。'],
+  ['input-busy', 'yours', WAIT, '你正在使用键盘或鼠标，Tensa 等过之后仍没有空隙；为免打扰你，这次没有打开 Gemini 的文件夹菜单。', '停下键鼠操作 2–3 秒，再点重试。'],
   ['folder-unavailable', 'interface', USER, 'Gemini 已列出这个文件夹，但暂时无法选择。', '确认文件夹仍可访问，等 Gemini 中的菜单项恢复可用后重试。'],
   ['folder-not-authorized', 'yours', USER, 'Gemini 还没有这个文件夹的权限。', '在设置的“可以访问的文件夹”里授权，再重试。'],
 

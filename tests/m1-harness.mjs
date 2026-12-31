@@ -28,7 +28,7 @@ export async function fixture(t, execute, backend = 'claude') {
   t.after(async () => {
     await orch.shutdown();
     await db.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const run = (verifyCommands, extra) => orch.run({ backend, cwd, prompt: 'build', permission: 'full-access', verifyCommands, ...extra });
   const finish = async ({ runId }) => {
