@@ -303,7 +303,7 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   const agyHealth = findByTestId(tree, 'agysub-health-agy');
   assert.match(textOf(agyHealth), /Antigravity CLI/);
   assert.match(textOf(agyHealth), /Antigravity 的命令行版本/);
-  assert.match(textOf(agyHealth), /请先安装并登录 agy/);
+  assert.match(textOf(agyHealth), /没有找到 Antigravity CLI，请先安装并登录/);
   assert.ok(findAll(agyHealth, n => String(n?.props?.className || '').includes('asub-backend-dot') && n?.props?.['data-backend'] === 'agy').length >= 1, 'agy health card should render unified emerald dot');
 
   const geminiHealth = findByTestId(tree, 'agysub-health-gemini-desktop');
@@ -570,9 +570,9 @@ test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked 
     key: 'gd-fullscreen', initialSessionId: 'gd_sess_1', mode: 'fullscreen'
   }));
   const archiveButton = (view, label) => findAll(view, n => n.props?.['aria-label'] === label)[0];
-  archiveButton(fullscreen(), '清理会话').props.onClick();
+  archiveButton(fullscreen(), '归档').props.onClick();
   assert.deepEqual(archiveCalls, []);
-  archiveButton(fullscreen(), '再次点击确认清理').props.onClick();
+  archiveButton(fullscreen(), '再次点击确认归档').props.onClick();
   assert.deepEqual(archiveCalls, [['sessions.archive', { sessionId: 'gd_sess_1', archived: true }]]);
 });
 

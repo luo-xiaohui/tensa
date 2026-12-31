@@ -153,7 +153,7 @@ test('stopping from the panel holds the queue, and still stops behind an older t
   let tries=0;
   const call=createPanelCall({getHostCapabilities:()=>({serverResources:{},serverTools:{}}),getHostContext:()=>({}),
     callServerTool:async()=>{tries++;throw Error('connection lost');}});
-  await assert.rejects(call('runs.abort',{runId:'r'}),/connection lost/);
+  await assert.rejects(call('runs.abort',{runId:'r'}),/连接已断开.*未自动重发/);
   assert.equal(tries,1,'only a refusal is sent again');
 });
 
@@ -259,4 +259,50 @@ test('a list asked for while the first read is under way comes with it, and a fa
   await new Promise(setImmediate);
   answer.reject(Error('lost'));
   assert.equal((await list).sessions[0].sessionId,'asked');
+});
+
+test('unavailableTool immediately prunes dedicated capabilities and notifies once without looping', async () => {
+  let changes = 0;
+  let statusReads = 0;
+  const app = {
+    getHostCapabilities: () => ({ serverResources: {}, serverTools: {} }),
+    getHostContext: () => ({}),
+    readServerResource: async ({ uri }) => {
+      const { method } = JSON.parse(Buffer.from(uri.split('/').pop(), 'base64url'));
+      if (method === 'panel.status') {
+        statusReads++;
+        return { contents: [{ text: JSON.stringify({ panelAction: true, supportedMethods: ['sessions.archive', 'runs.steer', 'backend.refreshQuota'] }) }] };
+      }
+      return { contents: [{ text: '{}' }] };
+    },
+    callServerTool: async ({ name }) => {
+      assert.equal(name, 'panel_action');
+      return { isError: true, content: [{ type: 'text', text: 'Unknown tool: panel_action' }] };
+    }
+  };
+  let refreshedStatus = null;
+  const call = createPanelCall(app, {
+    onCapabilitiesChanged() {
+      changes++;
+      void call('status.get').then(s => { refreshedStatus = s; });
+    }
+  });
+  const initial = await call('status.get');
+  assert.equal(initial.panelAction, true);
+  assert.ok(initial.supportedMethods.includes('sessions.archive'));
+  assert.ok(initial.supportedMethods.includes('runs.queue.promote'));
+
+  await assert.rejects(call('sessions.archive', { sessionId: 's1', archived: true }), /本机工作台/);
+  await new Promise(setImmediate);
+  assert.equal(changes, 1, 'onCapabilitiesChanged fires once on degradation');
+  assert.equal(statusReads, 2, 'status.get refreshes immediately without looping');
+  assert.equal(refreshedStatus?.panelAction, false);
+  assert.ok(!refreshedStatus?.supportedMethods.includes('sessions.archive'));
+  assert.ok(!refreshedStatus?.supportedMethods.includes('runs.queue.promote'));
+  assert.ok(refreshedStatus?.supportedMethods.includes('runs.steer'), 'follow-up tool fallback stays supported');
+
+  // Subsequent call to a pruned dedicated method rejects locally without calling server tool or looping
+  await assert.rejects(call('backend.refreshQuota', { backend: 'codex' }), /本机工作台/);
+  assert.equal(changes, 1);
+  assert.equal(statusReads, 2);
 });

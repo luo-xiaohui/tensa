@@ -1,4 +1,5 @@
-import { existsSync, readSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, readSync, writeSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDirectEntry } from './entry.mjs';
 import { getDataPaths } from '../shared/constants.mjs';
 import { readSubagentRecursionEnv } from '../shared/env.mjs';
@@ -54,6 +55,47 @@ export async function runClaudeHook(event, {
   }
 }
 
+const OFFLINE_MS = 120000; // An upgrade restarts the service. Installing one takes well under this.
+
+/**
+ * Runs in the background from the end of a turn until this conversation has results. Exit code 2 makes Claude Code
+ * start a turn with what is on stderr. Every other outcome is silent: the next message the user sends tells instead.
+ */
+export async function runClaudeRewake(event, {
+  env = process.env, paths = getDataPaths(), createClient = createDaemonClient,
+  output = text => writeSync(2, text), pause = delay, now = Date.now
+} = {}) {
+  const { session_id: conversationId, hook_event_name: name } = event ?? {};
+  if (name !== 'Stop' || typeof conversationId !== 'string' || Object.hasOwn(event, 'agent_id') ||
+      readSubagentRecursionEnv(env).isManagedChild) return 0;
+  let offlineSince = null, connected = false, since = 0;
+  for (;;) {
+    let client;
+    try {
+      client = createClient(paths, { autoActivate: false, handshakeTimeoutMs: 5000, role: 'claude-hook' });
+      const { capabilities } = await client.connect();
+      if (!capabilities?.claudeRewakeV1) return 0;
+      connected = true;
+      since = now();
+      const lease = await client.request('notifications.wait', { conversationId }, { timeout: null });
+      if (!lease?.leaseId || !lease.summary) return 0;
+      output(lease.summary + '\n');
+      const acked = client.request('notifications.ack', { conversationId, leaseId: lease.leaseId }).catch(() => {});
+      await Promise.race([acked, pause(2000, undefined, { ref: false })]);
+      return 2;
+    } catch (err) {
+      const lost = ['connection-lost', 'daemon-unavailable', 'daemon-stopping', 'ECONNRESET', 'EPIPE'].includes(err?.code);
+      // A service that keeps accepting and dropping us is as good as gone.
+      if (offlineSince === null || (since > offlineSince && now() - since > 10000)) offlineSince = now();
+      if (!connected || !lost || now() - offlineSince > OFFLINE_MS) return 0;
+    } finally { client?.close(); }
+    await pause(1000);
+  }
+}
+
 if (isDirectEntry(import.meta.url, 'claude-hook.mjs')) {
-  try { await runClaudeHook(input()); } catch {}
+  try {
+    if (process.env.TENSA_CLAUDE_REWAKE === '1') process.exitCode = await runClaudeRewake(JSON.parse(readFileSync(0, 'utf8'))); // Holds the whole last answer.
+    else await runClaudeHook(input());
+  } catch {}
 }

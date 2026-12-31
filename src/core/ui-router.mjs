@@ -1,9 +1,10 @@
+import { runParams, VALID_UI_HOST_KINDS } from './ui-run-params.mjs';
 import { MEMORY_SOURCE } from '../shared/memory-isolation.mjs';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { claudeWake, codexReminder } from './claude-wake.mjs';
+import { activateRunningGemini } from './gemini-activate.mjs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { suggestFolders } from '../backends/gemini-desktop/folder-authorization.mjs';
 import { OVERVIEW_LIMIT } from '../shared/overview.mjs';
 import { MODEL_CATALOG } from '../shared/profiles.mjs';
@@ -24,6 +25,25 @@ import { captureRunSnapshot } from './handoff-snapshot.mjs';
 import { ModelPricingService } from './model-pricing.mjs';
 import { UpdateCheckService } from './update-check-service.mjs';
 
+async function gitStatus(cwd) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return { isRepo: false };
+  try {
+    const { stdout } = await gitExec(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+      { cwd, timeoutMs: 3000 });
+    const records = stdout.split('\0');
+    let dirtyTracked = 0, untracked = 0;
+    for (let i = 0; i < records.length - 1; i++) {
+      const status = records[i].slice(0, 2);
+      if (status === '??') untracked++;
+      else dirtyTracked++;
+      if (/[RC]/.test(status)) i++; // Rename/copy records include a second path.
+    }
+    return { isRepo: true, dirtyTracked, untracked };
+  } catch {
+    return { isRepo: false };
+  }
+}
+
 // Review snapshots are transient and always use the directory recorded for the source session.
 async function reviewProjectState(orch, cwd, { shared = false, state } = {}) {
   try {
@@ -43,7 +63,7 @@ async function reviewProjectState(orch, cwd, { shared = false, state } = {}) {
   return { targetHead, targetRef, targetBranch, projectTree: project.treeHash, projectIndex: project.realIndexTree };
 }
 
-export const VALID_UI_HOST_KINDS = Object.freeze(['workbench', 'antigravity', 'claude', 'codex']);
+export { VALID_UI_HOST_KINDS };
 
 export const CONNECTOR_SETUP_METHODS = Object.freeze([
   'gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup'
@@ -53,6 +73,8 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'clipboard.copy',
   'nativeSubagents.report',
   'panel.preferences',
+  'templates.list', 'templates.save', 'templates.remove', 'templates.resolve',
+  'workspaces.gitStatus',
   'workspaces.recent',
   'workspaces.pickDirectory',
   'attention.activateTarget',
@@ -94,12 +116,17 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'backend.scheduleQuotaReminder',
   'backend.cancelQuotaReminder',
   'backend.refreshQuota',
+  'quota.awaitSwitch', 'quota.cancelAwaitSwitch',
   'gemini.space.status',
   'gemini.space.isolate',
   'gemini.space.recall',
   ...CONNECTOR_SETUP_METHODS,
   'gemini.authorizeFolder',
   'gemini.folderAuthorization',
+  'claude.wake.status',
+  'claude.wake.set',
+  'codex.remind.status',
+  'codex.remind.set',
   'slots.releaseIsolated',
   'daemon.restartIfIdle',
   'update.status',
@@ -115,7 +142,8 @@ export function spaceRpcTimeout(request) {
     ? Math.max(1000, Math.min(30_000, request.deadlineMs - Date.now())) : 30_000;
 }
 
-export const isMutation = method => method === 'codex.history.organize' || /^(sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|prepareConnector|cancelConnectorSetup|space\.(isolate|recall))|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
+const switchMethod = method => method === 'quota.awaitSwitch' || method === 'quota.cancelAwaitSwitch';
+export const isMutation = method => switchMethod(method) || method === 'codex.history.organize' || /^(templates\.(save|remove)|sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|prepareConnector|cancelConnectorSetup|space\.(isolate|recall))|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
 
 export function sanitizeConflict(conflict) {
   if (!conflict || typeof conflict !== 'object' || Array.isArray(conflict)) return null;
@@ -145,12 +173,6 @@ function ownerFilter(params) {
   return typeof params.ownerKey === 'string' ? { ownerKey: params.ownerKey } : {};
 }
 
-const FROM_UI_SYM = Symbol.for('tensa.fromUi');
-function markFromUi(obj) {
-  Object.defineProperty(obj, FROM_UI_SYM, { value: true, enumerable: false, configurable: true });
-  return obj;
-}
-
 async function inheritSource(db, host, input) {
   const sessionId = typeof input.retryOfSessionId === 'string' && input.retryOfSessionId.trim();
   if (!sessionId || input.sourceIntent !== 'inherit' || input.sessionId ||
@@ -174,32 +196,6 @@ async function inheritSource(db, host, input) {
   input.notifyOnComplete = ownerKey === '' && Boolean(conversationId.trim()) && input.notifyOnComplete === true;
 }
 
-function runParams(method, { hostKind, ownerKey, conversationId, trustedUiWake, ...params }) {
-  const resume = Boolean(String(params.sessionId || '').trim());
-  const retrySid = String(params.retryOfSessionId || '').trim();
-  const normalized = retrySid ? { ...params, retryOfSessionId: retrySid } : params;
-  const canWake = normalized.notifyOnComplete === true && (resume || Boolean(retrySid))
-    && (hostKind === undefined || hostKind === 'antigravity' || hostKind === 'workbench');
-  const wake = canWake ? { notifyOnComplete: true, noNativeWake: false, trustedUiWake: true }
-    : { notifyOnComplete: false, noNativeWake: true };
-  if (method === 'runs.fork') return markFromUi({ ...normalized, ...wake });
-  const request = { ...normalized, waitMs: 0, notifyOnComplete: false, noNativeWake: true };
-  if (resume) return markFromUi({ ...request, ...wake });
-  if (retrySid) {
-    // Let 2A/2C inherit verified ownerKey & conversationId from the source session instead of
-    // clearing conversationId or overwriting ownerKey for Codex/Claude.
-    return markFromUi({ ...request, ...wake });
-  }
-  if (hostKind === undefined) return markFromUi({ ...request, conversationId });
-  if (!VALID_UI_HOST_KINDS.includes(hostKind)) {
-    throw Object.assign(new Error('Invalid UI host kind.'), { code: 'invalid-host-kind' });
-  }
-  if (hostKind === 'antigravity') {
-    return markFromUi({ ...request, ownerKey: '', conversationId: typeof conversationId === 'string' ? conversationId : '' });
-  }
-  return markFromUi({ ...request, ownerKey: hostKind, noNativeWake: true, conversationId: '' });
-}
-
 // Called only after the source id has passed the host ownership checks.
 async function bindReviewModel(orch, request, sourceRunId) {
   if (!validManagedTarget(sourceRunId)) throw Object.assign(new Error('请重新选择复核来源。'), { code:'invalid-params' });
@@ -214,18 +210,6 @@ async function bindReviewModel(orch, request, sourceRunId) {
     throw Object.assign(new Error('请从最新轮次选择不同家族的复核型号。'), { code:'invalid-params' });
   }
   Object.defineProperty(request, REVIEW_MODEL, { value:Object.freeze({ expectedModel, sourceFamily }) });
-}
-
-// NSRunningApplication operates on an existing process handle. Even if it exits
-// during activation, macOS never receives a request to launch an application.
-export async function activateRunningGemini(execute = promisify(execFile)) {
-  const script = `ObjC.import('AppKit');
-    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.google.GeminiMacOS');
-    Number(apps.count) === 0 ? 'missing' : (apps.objectAtIndex(0).activateWithOptions(3) ? 'activated' : 'failed');`;
-  const { stdout } = await execute('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], { timeout: 5000 });
-  if (stdout.trim() === 'missing') return { ok: false, code: 'gemini-not-running', message: 'Gemini 未运行，请先手动打开。' };
-  if (stdout.trim() !== 'activated') return { ok: false, code: 'activation-failed', message: '未能激活 Gemini 窗口。' };
-  return { ok: true, mode: 'gemini-desktop' };
 }
 
 export class UiRpcRouter {
@@ -353,6 +337,9 @@ export class UiRpcRouter {
     const timing = isSpaceWrite(method) && Number.isFinite(deadlineMs) ? { deadlineMs } : undefined;
     let reply;
     try {
+      if (switchMethod(method) && (sess.isConsoleSession === false || (sess.hostKind ?? this.hostKind) !== 'workbench')) {
+        throw Object.assign(new Error('请在本机工作台执行此操作。'), { code: 'forbidden-method' });
+      }
       const history = method === 'codex.history.inspect' || method === 'codex.history.organize';
       if (history) {
         if (sess.isConsoleSession === false || !['workbench', 'antigravity', 'agy'].includes(sess.hostKind ?? this.hostKind)) {
@@ -365,14 +352,16 @@ export class UiRpcRouter {
         }
       }
       const connector = CONNECTOR_SETUP_METHODS.includes(method);
-      if (connector || method.startsWith('gemini.space.')) {
+      if (connector || method.startsWith('gemini.space.') || method.startsWith('claude.wake.') || method.startsWith('codex.remind.')) {
         const wrongHost = connector
           ? !['workbench', 'antigravity', 'agy'].includes(sess.hostKind ?? this.hostKind ?? 'antigravity')
           : sess.hostKind && sess.hostKind !== 'workbench';
         if (sess.isConsoleSession === false || wrongHost) {
           throw Object.assign(new Error('请在本机工作台执行此操作。'), { code: 'forbidden-method' });
         }
-        if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length) {
+        if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).some(key =>
+            !['claude.wake.set', 'codex.remind.set'].includes(method) || key !== 'enabled') ||
+            (method === 'codex.remind.set' && typeof params.enabled !== 'boolean')) {
           throw Object.assign(new Error('此操作无需额外参数。'), { code: 'invalid-params' });
         }
       }
@@ -415,11 +404,15 @@ export class UiRpcRouter {
             sess.includeArchived = !!params.includeArchived;
           }
         }
-        const scope = connector || history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
+        const scope = switchMethod(method) || method === 'status.get' || connector || history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
         reply = await this.remote('ui.rpc', {method, params, ...scope, ...timing});
         if (method === 'sessions.list') reply = this._withConversationTitles(reply);
         if (revision) reply.revision = revision;
         if (isMutation(method) || (method === 'nativeSubagents.report' && reply?.changed)) this.scheduleSnapshotPush();
+      } else if (switchMethod(method)) {
+        const queue = this.orchestrator.quotaSwitch;
+        if (!queue) throw new Error('当前守护进程未启用 Codex 额度同步。');
+        reply = method === 'quota.awaitSwitch' ? await queue.wait(params) : queue.cancel(params.runId);
       } else if (history) {
         const orch = this.orchestrator;
         reply = await orch.backends.codex.history(this.settingsStore.get(), params.action,
@@ -440,6 +433,16 @@ export class UiRpcRouter {
           summary = { modelCatalog, capabilities: await this.orchestrator.getBackendCapabilities?.(modelCatalog) };
         }
         reply = panelPreferences(this.settingsStore.get(), sess.hostKind || this.hostKind || 'antigravity', probes, summary);
+      } else if (method === 'templates.list') {
+        reply = { templates: this.orchestrator.templates.list() };
+      } else if (method === 'templates.save') {
+        reply = { template: this.orchestrator.templates.save(params) };
+      } else if (method === 'templates.remove') {
+        reply = { removed: this.orchestrator.templates.remove(params.id) };
+      } else if (method === 'templates.resolve') {
+        reply = this.orchestrator.templates.resolve(this.orchestrator, params);
+      } else if (method === 'workspaces.gitStatus') {
+        reply = await gitStatus(params.cwd);
       } else if (method === 'workspaces.pickDirectory') {
         reply = await this.pickDirectory(sess.signal);
       } else if (method === 'attention.activateTarget') {
@@ -626,6 +629,14 @@ export class UiRpcRouter {
         }
         if (scoped) input.hostKind = authenticatedHost === 'agy' ? 'antigravity' : authenticatedHost;
         const request = runParams(method, input);
+        if (input.instructions !== undefined || input.templateId !== undefined) {
+          if (method !== 'runs.start' || input.sessionId || input.template !== undefined ||
+              typeof input.instructions !== 'string' || input.instructions.length > 4000 ||
+              (input.templateId !== undefined && (typeof input.templateId !== 'string' ||
+                !/^(cross-review|tpl_[\w-]+)$/.test(input.templateId)))) {
+            throw Object.assign(new Error('请检查模板附加要求（最多 4000 字）。'), { code: 'invalid-params' });
+          }
+        }
         if (reviewed) {
           const pkg = await this.orchestrator.buildQuotaHandoffSummary({ runId: reviewed, mode: 'handoff' });
           const db = this.orchestrator.db ?? this.orchestrator._db;
@@ -736,6 +747,9 @@ export class UiRpcRouter {
         reply = { probes: await this.orchestrator.probeBackends({ force: params?.force === true }) };
       } else if (method === 'status.get') {
         reply = this.buildStatusPayload ? await this.buildStatusPayload() : { ok: true };
+        if (authenticatedHost === 'workbench' && this.orchestrator?.quotaSwitch) {
+          reply = { ...reply, quotaSwitches: this.orchestrator.quotaSwitch.snapshot() };
+        }
       } else if (method === 'usage.insights') {
         reply = this._getPricing().apply(await this.orchestrator.getUsageInsights({
           days: params?.days,
@@ -761,6 +775,10 @@ export class UiRpcRouter {
           ? this.orchestrator.clearBackendCooldown(typeof params.backend === 'string' ? params.backend.trim() : '')
           : { ok: true, cleared: false, backendHealth: {} };
         this.scheduleSnapshotPush();
+      } else if (method === 'codex.remind.status' || method === 'codex.remind.set') {
+        reply = await codexReminder(method === 'codex.remind.status' ? 'status' : params.enabled ? 'install' : 'uninstall');
+      } else if (method === 'claude.wake.status' || method === 'claude.wake.set') {
+        reply = await claudeWake(method === 'claude.wake.status' ? 'status' : params.enabled === true ? 'install' : 'uninstall');
       } else if (method.startsWith('gemini.space.')) {
         const backend = this.orchestrator?.backends?.['gemini-desktop'];
         const enabled = backend?.enabled !== false && this.settingsStore?.get?.()?.platforms?.['gemini-desktop']?.enabled !== false;
@@ -829,6 +847,10 @@ export class UiRpcRouter {
         });
       } else {
         throw new Error(`Unsupported RPC method: ${method}`);
+      }
+      // Session refreshes and preferences replace the UI's entire capability map.
+      if (this.serviceCapabilities && (method === 'status.get' || reply?.capabilities)) {
+        reply.capabilities = { ...reply.capabilities, ...this.serviceCapabilities };
       }
     } catch (err) {
       // backend.refreshQuota always answers in its own shape, even when the owner daemon is unreachable.

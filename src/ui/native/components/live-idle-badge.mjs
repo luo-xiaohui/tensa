@@ -12,17 +12,24 @@ export function sessionIdleMs(session, store) {
   return at > 0 ? Math.max(0, Date.now() - at) : null;
 }
 
+export function confirmedIdleBadge(session, store) {
+  if (store.quietCheckedAt && Date.now() - store.quietCheckedAt(session.latestRunId) > 100_000) return null;
+  return formatIdleBadge(sessionIdleMs(session, store), session.backend);
+}
+
 // Each running row owns its clock. A live event may reset the clock without changing the summary.
 export function createLiveIdleBadge({ UI, store }) {
   const { R, h } = UI;
   return function LiveIdleBadge({ session }) {
     const [, tick] = R.useState(0);
     R.useEffect(() => {
-      const timer = setInterval(() => tick(n => n + 1), 15_000);
+      const check = () => { if (sessionIdleMs(session, store) >= 80_000) store.confirmQuiet?.(session.latestRunId); };
+      check();
+      const timer = setInterval(() => { check(); tick(n => n + 1); }, 15_000);
       timer?.unref?.();
       return () => clearInterval(timer);
-    }, []);
-    const badge = formatIdleBadge(sessionIdleMs(session, store), session.backend);
+    }, [session.latestRunId, session.latestEventAt, session.updatedAt, session.latestStartedAt, session.nativeHost]);
+    const badge = confirmedIdleBadge(session, store);
     return badge && h('span', { className: 'asub-idle-pill', 'data-tone': badge.tone }, badge.text);
   };
 }

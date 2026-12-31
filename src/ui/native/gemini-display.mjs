@@ -31,7 +31,7 @@ export function isGeminiNoiseStep(text) {
   if (typeof text !== 'string') return true;
   const trimmed = text.trim();
   if (!trimmed) return true;
-  if (/^(?:检测到键鼠活跃|正在重新检查 Gemini 窗口和输入框)/.test(trimmed)) return false;
+  if (/^(?:检测到键鼠活跃|正在重新检查 Gemini 窗口和输入框|暂时未能完整读取 Gemini 界面)/.test(trimmed)) return false;
   if (PATH_OR_ERROR_RE.test(trimmed)) return false;
   return isPureToolName(trimmed) || EMPTY_TALK_RE.test(trimmed);
 }

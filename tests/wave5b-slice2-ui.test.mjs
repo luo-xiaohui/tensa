@@ -190,10 +190,10 @@ test('#19 security requests, invalid payloads, stale and non-question states sta
     [run, { errorCode: 'delivery-unknown' }], [run, { errorCode: 'invalid-blocker' }],
     [session, { latestStatusPhase: 'waiting_approval' }], [session, { hasActiveRun: true }],
     [session, { origin: 'host-native' }], [session, { worktreeStatus: 'cleaned' }],
-    [adapter, { readOnly: true }], [adapter, { embedded: true }]
+    [adapter, { readOnly: true }]
   ]) {
     Object.assign(obj, patch);
-    assert.equal(get('blocker-card'), null);
+    assert.equal(get('blocker-card'), null, JSON.stringify(patch));
     for (const k of Object.keys(patch)) delete obj[k];
   }
   const events = store.state.runEvents.get(run.runId);
@@ -407,9 +407,39 @@ test('#23 family selection uses configured AGY model, probes, cooldown expiry, t
   assert.equal(pick('unknown').targetBackend, '');
 });
 
-test('read-only, embedded, and host-native views expose no new actions', t => {
-  const { render, session, adapter, run } = setup(t);
+test('embedded questions require write support and exclude approvals, credentials and stale turns', t => {
+  const { get, store, adapter, run, session } = setup(t, { status: 'input_required' });
+  adapter.embedded = store.hostScoped = true;
+  assert.equal(get('blocker-card'), null);
+  store.state.status.supportedMethods.push('runs.start');
+  assert.ok(get('blocker-card'));
+  assert.equal(get('wake-parent-toggle'), null);
+  assert.equal(get('quota-clear'), null);
+  const question = store.state.runEvents.get(run.runId)[0];
+  for (const payload of [{ kind: 'approval', question: '继续？' }, { question: '请授权执行命令' },
+    { questions: [{ isSecret: true, question: '口令？' }] }]) {
+    question.payload = payload;
+    assert.equal(get('blocker-card'), null);
+  }
+  question.payload = event().payload;
+  session.latestRunId = 'different';
+  assert.equal(get('blocker-card'), null);
+});
+
+test('embedded context fallback binds both the summary and dispatch to the reviewed turn', async t => {
+  const { render, get, calls, store, adapter } = setup(t);
+  adapter.embedded = store.hostScoped = true;
+  store.state.status.supportedMethods.push('runs.start', 'handoff.start');
+  await open(render);
+  assert.deepEqual(calls[0], [method, 'a', 'context', 'run-a']);
+  await get(submit).props.onClick();
+  assert.equal(calls.at(-1)[1].handoffSourceRunId, 'run-a');
+});
+
+test('read-only, unsupported embedded, and host-native views expose no new actions', t => {
+  const { render, session, adapter, run, store } = setup(t);
   for (const [obj, key] of [[adapter, 'readOnly'], [adapter, 'embedded'], [session, 'origin']]) {
+    store.hostScoped = key === 'embedded';
     obj[key] = obj === session ? 'host-native' : true;
     for (const status of ['completed', 'input_required']) {
       run.status = session.status = status;

@@ -221,10 +221,15 @@ test('MCP and panel scope isolate workbench sessions, runs and recent directorie
     for (const method of ['subagent_run', 'subagent_fork', 'subagent_read', 'subagent_abort', 'subagent_wait']) {
       await assert.rejects(mcp(method, { ...forged, sessionId, runId, runIds: [runId] }), denied);
     }
-    for (const method of ['sessions.detail', 'runs.queue.get', 'worktree.inspect', 'runs.events', 'runs.prompt', 'runs.start', 'workspaces.recent']) {
+    for (const method of ['sessions.detail', 'runs.queue.get', 'worktree.inspect', 'runs.events', 'runs.prompt', 'runs.start']) {
       await assert.rejects(panel(method, { sessionId, runId }), denied);
     }
-    await assert.rejects(mcp('panel.read', { method: 'workspaces.recent' }), denied);
+    if (hostKind === 'antigravity') await assert.rejects(mcp('panel.read', { method: 'workspaces.recent' }), denied);
+    else {
+      const recent = await mcp('panel.read', { method: 'workspaces.recent', params: forged });
+      assert.equal(recent.params.ownerKey, peer.ownerKey);
+      assert.deepEqual((await db.call('listSessions', recent.params)).sessions, []);
+    }
     await assert.rejects(scopePanel(db, { hostKind, ownerKey: 'workbench' }, { method: 'sessions.list' }), denied);
   }
 });

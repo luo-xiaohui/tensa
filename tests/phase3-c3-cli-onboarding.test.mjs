@@ -3,6 +3,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync as spawnSyncRaw } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync,
@@ -48,7 +49,10 @@ function payload(version) {
       version, buildId: 'deadbeef', bridgeProtocol: 1, hostsysAbi: 1, minSchemaVersion: 8
     }) },
     { name: 'bin/tensa.mjs', executable: true, data: `#!/usr/bin/env node
-if (process.argv[2] === 'install') console.log('setup=' + process.argv.slice(2).join(' '));
+if (process.argv[2] === 'install') {
+  console.log('setup=' + process.argv.slice(2).join(' '));
+  process.exitCode = Number(process.env.SETUP_EXIT || 0);
+}
 else console.log(JSON.stringify({ version: '${version}', buildId: 'deadbeef' }));
 ` },
     ...['scripts/universal.mjs', 'dist/mcp-server.mjs', 'dist/db-worker.mjs', 'dist/mac-agent-bridge.mjs',
@@ -74,7 +78,8 @@ function fixture(t) {
   const options = {
     home, paths, env, platform: 'darwin', pluginRoot, probeAbi: () => 1,
     systemApplications: join(home, 'system-apps'),
-    detectBin: (name, opts) => detectToolBin(name, { ...opts, system: [], execPath: '' }),
+    detectBin: (name, opts) => detectToolBin(name, { ...opts, system: [], execPath: '',
+      path: opts.path.split(':').filter(dir => dir.startsWith(home + '/')).join(':') }),
     ctl(action) {
       if (action === 'print' && !loaded) throw Error('inactive');
       if (action === 'bootstrap') loaded = true;
@@ -82,7 +87,7 @@ function fixture(t) {
       return 'sleeping';
     }
   };
-  const deps = { home, env, platform: 'darwin', pluginRoot, dataPaths: paths,
+  const deps = { home, env, platform: 'darwin', pluginRoot, dataPaths: paths, execLaunchctl: options.ctl,
     manage: (args, { dryRun }) => manage(args, { ...options, dryRun }) };
   async function cli(...args) {
     const stdout = stream(), stderr = stream();
@@ -281,7 +286,9 @@ test('CLI errors hide stack by default and print redacted frames only to debug s
 });
 
 function archive(home, version, hook = true) {
-  const entries = payload(version).filter(item => hook || item.name !== 'dist/claude-hook.mjs');
+  const entries = payload(version).filter(item => hook || item.name !== 'dist/claude-hook.mjs')
+    .map(item => hook === 'wakes' && item.name === 'dist/claude-hook.mjs' ? { ...item, data: '// TENSA_CLAUDE_REWAKE' } : item);
+  if (hook === 'codex') entries.push({ name: 'dist/codex-hook.mjs', data: '// fixture' });
   if (process.platform === 'darwin') entries.push({ name: 'dist/peercred.node', executable: true,
     data: readFileSync(join(root, 'dist/peercred.node')) });
   const bytes = createUstarTarGz(entries);
@@ -516,6 +523,41 @@ test('real downgrade and rollback suspend and restore Stop and prompt hooks, inc
   assert.equal(read(settings), '{"keep":42}');
 });
 
+test('the hook that wakes leaves with a downgrade, comes back with the upgrade and yields to the blocking one', async t => {
+  const f = fixture(t);
+  const { cli, settings, state } = f;
+  const { options, upgrade } = releases(f);
+  await upgrade('1.3.4');
+  const { currentDir } = await upgrade('1.4.0', 'wakes');
+  f.options.pluginRoot = f.deps.pluginRoot = currentDir;
+  const original = '{"hooks":{"Stop":[{"hooks":[{"command":"mine"}]}]}}';
+  put(settings, original);
+  assert.equal((await cli('hook', 'install', '--claude')).data.wakes, true);
+  const active = read(settings);
+  assert.equal(JSON.parse(active).hooks.Stop[1].hooks[0].asyncRewake, true);
+  assert.deepEqual((await cli('hook', 'install', '--claude')).data.changes, []);
+  const stdout = stream();
+  await runCli(['hook', 'status', '--claude'], { ...f.deps, stdout, stderr: stream() });
+  assert.match(stdout.text, /已启用，子任务做完会自动叫醒主对话/);
+  assert.equal((await rollbackRelease(options)).version, '1.3.4');
+  assert.deepEqual(JSON.parse(read(settings)).hooks.Stop, [{ hooks: [{ command: 'mine' }] }]);
+  assert.ok(JSON.parse(read(settings)).hooks.UserPromptSubmit, 'the hint works there too');
+  assert.equal(JSON.parse(read(state)).claudeRewake, undefined);
+  const resume = () => manage(['--upgrade'], f.options);
+  await upgrade('1.4.0', 'wakes', { applyServiceUpgrade: async () => { await resume(); return true; } });
+  assert.deepEqual(JSON.parse(read(settings)).hooks.Stop, JSON.parse(active).hooks.Stop);
+  await rollbackRelease(options);
+  await cli('hook', 'install', '--claude', '--stop-hook');
+  // What 1.3.4 would leave behind: its own hook, and the note it does not know.
+  put(state, JSON.stringify({ ...JSON.parse(read(state)), claudeRewakeSuspended: true }));
+  await upgrade('1.4.0', 'wakes', { applyServiceUpgrade: async () => { await resume(); return true; } });
+  const stops = JSON.parse(read(settings)).hooks.Stop.flatMap(group => group.hooks);
+  assert.equal(stops.filter(hook => hook.asyncRewake).length, 0);
+  assert.equal(stops.length, 2);
+  await cli('hook', 'uninstall', '--claude');
+  assert.deepEqual(JSON.parse(read(settings)), JSON.parse(original));
+});
+
 test('reordered prompt and Stop hooks survive suspension, resume and uninstall with user order intact', async t => {
   const f = fixture(t);
   const { cli, settings, state } = f;
@@ -745,4 +787,340 @@ test('an installation that lost its record can still be uninstalled', async t =>
   missing(link);
   missing(state);
 
+});
+
+test('install and doctor use LaunchAgent PATH, discard identity and show only changed apps', async t => {
+  const { home, cli, deps, options, settings, pluginRoot } = fixture(t);
+  clients(home);
+  const shellBin = join(home, 'terminal');
+  options.env.PATH = shellBin;
+  options.env.TENSA_FIRST_SETUP = '1';
+  options.env.CODEX_HOME = '/private/shell-only';
+  put(join(shellBin, 'codex'), '#!/bin/sh\necho wrong > "$HOME/wrong"');
+  put(join(home, '.asdf/shims/codex'), `#!/bin/sh
+    [ -z "$CODEX_HOME" ] || exit 3
+    echo "$PATH" > "$HOME/seen-path"
+    echo "Not logged in" >&2; exit 1`);
+  put(join(home, '.claude/local/claude'), `#!/bin/sh
+    echo '{"loggedIn":true,"email":"discard@example.org","orgId":"discard-team"}'
+    echo 'discard-stderr' >&2`);
+  mkdirSync(join(home, 'Applications/Gemini.app'));
+  const output = async (...args) => {
+    const stdout = stream(), stderr = stream();
+    const { exitCode } = await runCli(args, { ...deps, stdout, stderr });
+    assert.equal(exitCode, 0, stderr.text);
+    assert.doesNotMatch(stdout.text + stderr.text, /discard-|discard@/);
+    return stdout.text;
+  };
+  const first = await output('install', '--auto');
+  assert.doesNotMatch(first, /建议执行 export PATH/);
+  delete options.env.TENSA_FIRST_SETUP;
+  assert.match(first, /重开.*Claude Code.*Codex.*Antigravity/);
+  assert.match(first, /系统设置.*隐私与安全性.*辅助功能.*node/);
+  assert.match(first, /tensa hook install --claude/);
+  assert.match(first, /下一步.*只读.*tensa open.*试跑/s);
+  missing(settings);
+  missing(join(home, 'wrong'));
+  const plist = read(join(home, 'Library/LaunchAgents/io.tensa.daemon.plist'));
+  assert.ok(plist.includes('<key>PATH</key><string>' + read(join(home, 'seen-path')).trim() + '</string>'));
+  const again = await cli('install', '--auto');
+  assert.deepEqual(again.data.restartApps, []);
+  assert.equal(again.data.geminiAccessibility, false);
+  const changed = await cli('install', '--claude-desktop');
+  assert.deepEqual(changed.data.restartApps, ['claude-desktop']);
+  const bundle = join(home, 'report.tar.gz');
+  const doc = await cli('doctor', '--strict', '--bundle', bundle);
+  assert.equal(doc.exitCode, 0, JSON.stringify(doc.data.problems));
+  assert.deepEqual(doc.data.loginChecks, again.data.loginChecks);
+  assert.equal(doc.data.loginChecks.claude.loggedIn, true);
+  assert.equal(doc.data.loginChecks.codex.loggedIn, false);
+  for (const text of [first, await output('doctor')]) {
+    assert.match(text, /Claude.*已登录/);
+    assert.match(text, /Codex.*未登录.*codex login/);
+    assert.match(text, /Gemini.*没有找到登录记录/);
+  }
+  assert.doesNotMatch(JSON.stringify(doc) + gunzipSync(readFileSync(bundle)).toString(), /discard-|discard@/);
+  put(join(pluginRoot, 'dist/gemini-native-driver'), '#!/bin/sh\nexit 0\n');
+  const host = await cli('install', '--gemini-host');
+  assert.equal(host.data.geminiAccessibility, true);
+  assert.equal((await cli('install', '--gemini-host')).data.geminiAccessibility, false);
+});
+
+test('dry-run skips login, a shell-only executable is unknown to the service', async t => {
+  const { home, cli, options } = fixture(t);
+  options.env.PATH = join(home, 'terminal');
+  put(join(home, 'terminal/claude'), '#!/bin/sh\necho called > "$HOME/called"');
+  assert.equal((await cli('install', '--auto', '--dry-run')).data.loginChecks, undefined);
+  const result = await cli('install', '--auto');
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.data.loginChecks, { claude: { loggedIn: null } });
+  missing(join(home, 'called'));
+  const agent = join(home, 'Library/LaunchAgents/io.tensa.daemon.plist');
+  const serviceBin = join(home, 'registered');
+  put(join(serviceBin, 'claude'), `#!/bin/sh
+    [ "$PATH" = "$HOME/registered" ] && echo '{"loggedIn":true}'`);
+  put(agent, read(agent).replace(/<key>PATH<\/key><string>[^<]*/, '<key>PATH</key><string>' + serviceBin));
+  assert.equal((await cli('doctor')).data.loginChecks.claude.loggedIn, true);
+  missing(join(home, 'called'));
+});
+
+function onlineInstaller(t) {
+  const { home } = fixture(t);
+  const base = 'http://localhost:8765';
+  const platform = 'darwin-' + process.arch;
+  const file = 'tensa-v1.2.0-' + platform + '.tar.gz';
+  const [, path, , sha256] = archive(home, '1.2.0');
+  put(join(home, file), readFileSync(path));
+  put(join(home, 'checksums.sha256'), sha256 + '  ' + file + '\n');
+  put(join(home, 'release-manifest.json'), JSON.stringify({ schemaVersion: 1, version: '1.2.0',
+    assets: { [platform]: { file, url: base + '/' + file, sha256 } } }));
+  put(join(home, 'fake/curl'), `#!/bin/sh
+    while [ "$2" != -o ]; do shift; done
+    cp "$HOME/\${1##*/}" "$3"`);
+  const run = (extra = {}, ...args) => spawnSync('/bin/sh', [join(root, 'install.sh'), ...args], {
+    env: { HOME: home, SHELL: '/bin/zsh', TENSA_RELEASE_BASE_URL: base, NODE_BIN: process.execPath,
+      PATH: join(home, 'fake') + ':/usr/bin:/bin:/usr/sbin:/sbin', ...extra }, encoding: 'utf8'
+  });
+  return { home, run, path, sha256 };
+}
+
+function verifyPathCommand(home, output, shell, file) {
+  const line = output.split('\n').find(line => line.includes('>>'));
+  const path = join(home, file);
+  missing(path);
+  put(path, '# existing configuration');
+  const run = spawnSync(shell, [...(shell === '/bin/zsh' ? ['-f'] : ['--noprofile', '--norc']), '-c', line + ' && command -v tensa'], {
+    env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8'
+  });
+  assert.equal(run.stdout.trim(), join(home, '.local/bin/tensa'), run.stderr);
+  assert.match(read(path), /^# existing configuration\nexport PATH="\$HOME\/\.local\/bin:\$PATH"\n$/);
+}
+
+test('install.sh defaults to setup only on first online install, handles no clients and preserves errors',
+  { skip: process.platform !== 'darwin' }, t => {
+    const connected = onlineInstaller(t).run();
+    assert.equal(connected.status, 0, connected.stderr);
+    assert.match(connected.stdout, /setup=install --auto/);
+    const { run, home } = onlineInstaller(t);
+    const first = run({ SETUP_EXIT: '64' });
+    assert.equal(first.status, 0, first.stderr);
+    assert.match(first.stdout, /setup=install --auto/);
+    assert.match(first.stdout, /下一步.*install --auto/s);
+    assert.match(first.stdout, />>.*\.zshrc/);
+    verifyPathCommand(home, first.stdout, '/bin/zsh', '.zshrc');
+    const repeat = run();
+    assert.equal(repeat.status, 0, repeat.stderr);
+    assert.doesNotMatch(repeat.stdout, /setup=/);
+    assert.equal(onlineInstaller(t).run({ SETUP_EXIT: '5' }).status, 5);
+  });
+
+test('install.sh leaves CI, skip-setup and offline installs alone and prints a shell-specific PATH command',
+  { skip: process.platform !== 'darwin' }, t => {
+    for (const mode of ['CI', 'skip', 'offline']) {
+      const { run, path, sha256, home } = onlineInstaller(t);
+      const args = mode === 'offline' ? ['--tarball', path, '--sha256', sha256] : mode === 'skip' ? ['--skip-setup'] : [];
+      const result = run(mode === 'CI' ? { CI: 'true', SHELL: '/bin/bash' } : { SHELL: '/opt/homebrew/bin/fish' }, ...args);
+      assert.equal(result.status, 0, result.stderr);
+      assert.doesNotMatch(result.stdout, /setup=/);
+      assert.match(result.stdout, mode === 'CI' ? />>.*\.bash_profile/ : /fish_add_path.*\.local\/bin/);
+      if (mode === 'CI') verifyPathCommand(home, result.stdout, '/bin/bash', '.bash_profile');
+      missing(join(home, '.config/fish/config.fish'));
+    }
+  });
+
+test('Codex hook is opt-in, synchronous, idempotent and preserves other hooks and Claude state', async t => {
+  const { home, pluginRoot, state, cli, deps } = fixture(t);
+  const path = join(home, '.codex/hooks.json');
+  const hook = (action, ...flags) => cli('hook', action, '--codex', ...flags);
+  assert.equal((await hook('status')).data.enabled, false);
+  for (const flag of ['--claude','--stop-hook']) assert.equal((await hook('install', flag)).exitCode, 2);
+  assert.equal((await hook('install')).data.code, 'build-missing');
+  put(join(pluginRoot, 'dist/codex-hook.mjs'), '// fixture');
+  await hook('install', '--dry-run');
+  missing(path);
+  missing(state);
+  const original = '{"description":"mine", "hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"command":"mine"}]}]}}';
+  put(path, original);
+  const stdout = stream();
+  await runCli(['hook','install','--codex'], { ...deps, stdout, stderr: stream() });
+  assert.match(stdout.text, /\/hooks.*信任/);
+  const doc = JSON.parse(read(path));
+  assert.deepEqual(doc.hooks.PostToolUse[0], JSON.parse(original).hooks.PostToolUse[0]);
+  const [item] = doc.hooks.PostToolUse[1].hooks;
+  assert.equal(item.timeout, 1);
+  assert.equal(item.type, 'command');
+  assert.ok(!item.async && !doc.hooks.Stop);
+  assert.match(item.command, /dist\/codex-hook\.mjs/);
+  assert.deepEqual((await hook('install')).data.changes, []);
+  assert.equal((await hook('status')).data.enabled, true);
+  await cli('hook', 'install', '--claude');
+  await hook('uninstall');
+  assert.equal(read(path), original);
+  assert.ok(JSON.parse(read(state)).claudeHook);
+  await hook('install');
+  doc.hooks.PostToolUse[1].hooks.push({ command: 'later' });
+  put(path, JSON.stringify(doc));
+  await cli('uninstall');
+  assert.deepEqual(JSON.parse(read(path)).hooks.PostToolUse[1].hooks, [{ command: 'later' }]);
+  missing(state);
+});
+
+test('Codex hook suspension and resume follow upgrades, rollback and failed activation', async t => {
+  const f = fixture(t);
+  const { cli, home, state } = f, { options, upgrade } = releases(f);
+  const path = join(home, '.codex/hooks.json');
+  await upgrade('1.1.1');
+  const { currentDir } = await upgrade('1.2.0', 'codex');
+  f.options.pluginRoot = f.deps.pluginRoot = currentDir;
+  put(path, '{"description":"keep"}');
+  assert.equal((await cli('hook', 'install', '--codex')).exitCode, 0);
+  const active = read(path), before = read(state);
+  await assert.rejects(rollbackRelease({ ...options, applyServiceUpgrade({ restoring }) {
+    if (!restoring) throw Error('failed start');
+  } }), /failed start/);
+  assert.equal(read(path), active);
+  assert.equal(read(state), before);
+  await rollbackRelease(options);
+  missing(state);
+  const pending = join(dirname(state), 'codex-hook-suspended-v1.json');
+  assert.ok(JSON.parse(read(pending)).codexHook.suspendedForRollback);
+  assert.deepEqual(JSON.parse(read(path)), { description: 'keep' });
+  await upgrade('1.2.0', 'codex');
+  missing(pending);
+  assert.equal(read(path), active);
+  assert.equal((await cli('hook','status','--codex')).data.enabled, true);
+  await cli('hook','uninstall','--codex');
+  assert.equal(read(path), '{"description":"keep"}');
+  missing(state);
+});
+
+test('Codex keeps the trusted hook position across reinstall and tracks the selected CODEX_HOME', async t => {
+  const { cli, options, home, pluginRoot } = fixture(t);
+  put(join(pluginRoot, 'dist/codex-hook.mjs'), '// fixture');
+  options.env.CODEX_HOME = join(home, 'my codex');
+  const path = join(options.env.CODEX_HOME, 'hooks.json');
+  const hook = action => cli('hook', action, '--codex');
+  assert.equal((await hook('install')).exitCode, 0);
+  missing(join(home, '.codex/hooks.json'));
+  const doc = JSON.parse(read(path));
+  const later = { hooks: [{ type: 'command', command: 'mine' }] };
+  doc.hooks.PostToolUse.push(later);
+  put(path, JSON.stringify(doc));
+  delete options.env.CODEX_HOME;
+  assert.equal((await hook('status')).data.enabled, true);
+  assert.equal((await hook('install')).exitCode, 0);
+  assert.deepEqual(JSON.parse(read(path)), doc);
+  await hook('uninstall');
+  assert.deepEqual(JSON.parse(read(path)).hooks.PostToolUse, [later]);
+});
+
+test('Codex full uninstall with client registration removes only the managed hook and keeps unrelated bytes', async t => {
+  const { cli, home, pluginRoot, state } = fixture(t);
+  const path = join(home, '.codex/hooks.json');
+  put(join(pluginRoot, 'dist/codex-hook.mjs'), '// fixture');
+  const original = '{"hooks":{"PostToolUse":[], "Stop":[{"hooks":[{"command":"keep"}]}]}}';
+  put(path, original);
+  assert.equal((await cli('install', '--codex')).exitCode, 0);
+  assert.equal(read(path), original);
+  assert.equal((await cli('hook', 'install', '--codex')).exitCode, 0);
+  assert.equal((await cli('uninstall')).exitCode, 0);
+  assert.equal(read(path), original);
+  missing(state);
+});
+
+test('review: malformed Claude Stop is a file conflict when installing rewake', () => {
+  assert.throws(() => mergeClaudeHooks({ hooks: { Stop: {} } }, { wakes: true }),
+    { code: 'file-conflict', message: 'Invalid Claude hooks' });
+});
+
+test('review: 1.3.4 planState cannot lose Codex-only suspension or obstruct rollback', async t => {
+  const f = fixture(t), { home, cli, state } = f;
+  const { options, upgrade } = releases(f);
+  await upgrade('1.3.4');
+  const { currentDir } = await upgrade('1.4.0', 'codex');
+  f.options.pluginRoot = f.deps.pluginRoot = currentDir;
+  const path = join(home, '.codex/hooks.json');
+  assert.equal((await cli('hook','install','--codex')).exitCode, 0);
+  const active = read(path), manifest = read(state);
+  function legacyManager() {
+    // v1.3.4 manager.planState deletes the file when it has no integration it knows.
+    if (existsSync(state)) {
+      const v1 = JSON.parse(read(state));
+      if (!v1.claudeHook && !v1.antigravity) rmSync(state);
+    }
+    return true;
+  }
+  await assert.rejects(rollbackRelease({ ...options, applyServiceUpgrade({ restoring }) {
+    if (!restoring) { legacyManager(); throw Error('old launch failed'); }
+  } }), err => err.rollback?.status === 'rolled-back');
+  assert.equal(read(state), manifest);
+  assert.equal(read(path), active);
+  await rollbackRelease({ ...options, applyServiceUpgrade: legacyManager });
+  missing(state);
+  await upgrade('1.4.0', 'codex');
+  assert.equal(read(path), active);
+  assert.equal(read(state), manifest);
+  await cli('hook', 'uninstall', '--codex');
+  missing(path);
+});
+
+test('review: restoring rewake is journaled once before activation and reversible after health failure', async t => {
+  const f = fixture(t), { cli, home, settings, state } = f;
+  const { options, upgrade } = releases(f);
+  await upgrade('1.3.4');
+  const { currentDir } = await upgrade('1.4.0', 'wakes');
+  f.options.pluginRoot = f.deps.pluginRoot = currentDir;
+  await cli('hook','install','--claude');
+  await rollbackRelease(options);
+  const original = read(settings), manifest = read(state);
+  let files;
+  await assert.rejects(upgrade('1.4.0', 'wakes', {
+    async applyServiceUpgrade({ restoring }) {
+      if (!restoring) {
+        files = JSON.parse(read(join(getTensaHomeDir(home), 'transaction.json'))).integrationFiles;
+        await manage(['--upgrade'], f.options);
+      }
+      return true;
+    },
+    verifyServiceHealth: ({ restoring }) => restoring
+  }), err => err.rollback?.status === 'rolled-back');
+  assert.equal(read(settings), original);
+  assert.equal(read(state), manifest);
+  for (const path of [settings, state]) {
+    assert.equal(files.filter(file => fs.realpathSync(file.path) === fs.realpathSync(path)).length, 1, path);
+  }
+  await upgrade('1.4.0', 'wakes');
+  assert.equal(JSON.parse(read(settings)).hooks.Stop.flatMap(g => g.hooks).filter(h => h.asyncRewake).length, 1);
+});
+
+test('review: legacy upgrader delegates suspended hooks to new manager, which extends the recovery journal', async t => {
+  const f = fixture(t);
+  const { cli, home, pluginRoot, state, settings, options } = f;
+  const journal = join(getTensaHomeDir(home), 'transaction.json');
+  put(join(pluginRoot, 'dist/claude-hook.mjs'), '// TENSA_CLAUDE_REWAKE');
+  await cli('hook', 'install', '--claude');
+  const original = JSON.parse(read(settings)), manifest = JSON.parse(read(state));
+  delete original.hooks.Stop;
+  delete manifest.claudeRewake;
+  manifest.claudeRewakeSuspended = true;
+  put(settings, JSON.stringify(original, null, 2) + '\n');
+  put(state, JSON.stringify(manifest, null, 2) + '\n');
+  const before = [read(settings), read(state)];
+  let snapshot;
+  await assert.rejects(manage(['--upgrade'], { ...options, transactional: true,
+    async beforeServiceStart() {
+      // The old updater publishes this phase immediately before the new service starts.
+      put(journal, JSON.stringify({ phase: 'db-applied', integrationFiles: [] }));
+    },
+    ctl(action) {
+      if (action === 'bootstrap') {
+        snapshot = JSON.parse(read(journal)).integrationFiles;
+        throw Error('simulated failure');
+      }
+      throw Error('inactive');
+    }
+  }), /simulated failure/);
+  assert.deepEqual([read(settings), read(state)], before);
+  assert.equal(snapshot.length, 2);
+  for (const item of snapshot) assert.equal(item.before, read(item.path));
 });

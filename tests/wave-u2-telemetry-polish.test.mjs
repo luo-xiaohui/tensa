@@ -95,7 +95,7 @@ test('Usage 切换会话榜仍显示订阅提示、筛选空态和峰值下方�
   const peak = parseFloat(findByTestId(render(Panel), 'agysub-usage-tip').props.style['--peak-height']);
   assert.ok(peak > 0 && peak < 30, String(peak));
   assert.match(NATIVE_STYLES, /asub-usage-tip\{line-height:16px;top:clamp\(5px,calc\(100% - var\(--peak-height\) \+ 5px\),calc\(100% - 116px\)\)/);
-  assert.match(NATIVE_STYLES, /asub-usage-kpi\[aria-pressed=true\]:enabled\{[^}]+box-shadow/);
+  assert.match(NATIVE_STYLES, /asub-usage-kpi\[aria-pressed=true\]\{background:var\(--card,var\(--background\)\);border-color:var\(--asub-border-strong\);box-shadow:none\}/);
 });
 
 test('排队编辑纵向排列输入框与右对齐操作', t => {
@@ -178,8 +178,8 @@ test('会话标题栏显示分叉和清理，停止未响应时仍需二次确�
   const button = label => findAll(render(SubagentWorkspaceView, { initialSessionId: 's' }),
     n => n.props['aria-label'] === label)[0];
   assert.match(button('分叉').props.title, /暂不支持分叉/);
-  button('清理会话').props.onClick();
-  assert.ok(button('再次点击确认清理'));
+  button('归档').props.onClick();
+  assert.ok(button('再次点击确认归档'));
 });
 
 test('状态、失败提示、结果和会话操作使用统一术语', () => {
@@ -190,7 +190,7 @@ test('状态、失败提示、结果和会话操作使用统一术语', () => {
   assert.match(failureHint('worker-reported-failure'), /子智能体/);
   const source = file => readFileSync(new URL('../src/ui/native/components/' + file + '.mjs', import.meta.url), 'utf8');
   const header = source('workspace-header');
-  for (const label of ['分叉', '清理会话', '并发名额状态', '正占用并发名额（需手动清理）']) assert.ok(header.includes(label));
+  for (const label of ['分叉', '归档', '并发名额状态', '正占用并发名额（需手动清理）']) assert.ok(header.includes(label));
   assert.doesNotMatch(header, /分支（Fork）|隔离槽位|归档会话/);
   const turn = source('workspace-turn');
   assert.match(turn, /本轮结果校验不完整，建议核对或重试/);
@@ -437,9 +437,9 @@ test('底部触发器、菜单外壳与交接按钮使用统一尺寸和键盘�
     const rule = NATIVE_STYLES.split(':is(#app,.asub-page,.asub-ws) ' + selector + '{')[1].split('}')[0];
     assert.doesNotMatch(rule, /box-shadow:none!important/);
     assert.match(rule, /box-sizing:border-box/);
-    assert.match(rule, /height:30px;padding:0 9px;border:0;border-radius:9px;.*font-size:12.5px;.*font-weight:500/);
+    assert.match(rule, /height:30px;padding:0 9px;border:0;border-radius:8px;.*font-size:13px;.*font-weight:500/);
   }
-  assert.match(NATIVE_STYLES, /\.asub-pick-menu,\.asub-composer-popover\{[^}]*border-radius:14px;[^}]*box-shadow:var\(--asub-float-outline,0 0 0 0 transparent\),/);
+  assert.match(NATIVE_STYLES, /\.asub-pick-menu,\.asub-composer-popover\{[^}]*border-radius:10px;[^}]*box-shadow:var\(--asub-float-outline,0 0 0 0 transparent\),/);
   assert.match(NATIVE_STYLES, /\.asub-tel-handoff:focus-visible\{[^}]*box-shadow:var\(--asub-ring\)/);
   assert.match(NATIVE_STYLES, /\.asub-pick-btn\):focus:not\(:focus-visible\)\{outline:none!important;box-shadow:none!important/);
   assert.match(NATIVE_STYLES, /:is\(#app,\.asub-page,\.asub-ws\) \.asub-composer-meta :is\(\.asub-perm-btn,\.asub-metric-btn,\.asub-pick-btn\):focus-visible\{[^}]*box-shadow:0 0 0 1\.5px/);
@@ -551,6 +551,6 @@ test('唤醒主对话按钮为 30x30 铃铛图标并位于右侧操作区，不�
   const toggleOff = findByTestId(offTree, 'agysub-wake-parent-toggle');
   assert.equal(toggleOff.props['aria-pressed'], false);
   assert.equal(toggleOff.props['aria-label'], '完成后唤醒主对话：已关闭');
-  assert.match(NATIVE_STYLES, /:is\(#app,\.asub-page,\.asub-ws\) \.asub-wake-parent\{[^}]*width:30px;height:30px;padding:0;border:0;border-radius:9px/);
-  assert.match(NATIVE_STYLES, /:is\(#app,\.asub-page,\.asub-ws\) \.asub-wake-parent\[aria-pressed=true\]\{color:var\(--primary\);background:color-mix\(in srgb,var\(--primary\) 11%,transparent\)\}/);
+  assert.match(NATIVE_STYLES, /:is\(#app,\.asub-page,\.asub-ws\) \.asub-wake-parent\{[^}]*width:30px;height:30px;padding:0;border:0;border-radius:8px/);
+  assert.match(NATIVE_STYLES, /:is\(#app,\.asub-page,\.asub-ws\) \.asub-wake-parent\[aria-pressed=true\]\{color:var\(--foreground\);background:var\(--asub-selected\)\}/);
 });

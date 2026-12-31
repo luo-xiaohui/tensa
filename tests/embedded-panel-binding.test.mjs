@@ -708,3 +708,138 @@ test('the panel broom on the attention group hides those sessions here until the
     assert.deepEqual(heads(tree), ['已结束 (2)']);
   } finally { unmount?.(); _resetEmbeddedSweepMemoryForTest(); }
 });
+
+test('compact-height rules override embedded bar and panel-head heights', () => {
+  const stylesCss = readFileSync(resolve(ROOT, 'src/ui/web/styles.css'), 'utf8');
+  const historyCss = readFileSync(resolve(ROOT, 'src/ui/web/history.css'), 'utf8');
+
+  const embeddedBarIdx = stylesCss.indexOf('#app .bar[data-embedded=true]{');
+  const compactEmbeddedBarRe = /#app\[data-compact-height="true"\]\s+\.bar\[data-embedded=true\]\{[^}]*min-height:\s*38px/;
+  const compactBarMatch = stylesCss.match(compactEmbeddedBarRe);
+  assert.ok(embeddedBarIdx >= 0 && compactBarMatch, 'compact-height rule for embedded .bar must exist');
+  assert.ok(compactBarMatch.index > embeddedBarIdx, 'compact-height rule must appear after base embedded .bar rule');
+
+  const panelHeadIdx = historyCss.indexOf('#app .asub-ws[data-panel-head]{');
+  const compactPanelHeadRe = /#app\[data-compact-height="true"\]\s+\.asub-ws\[data-panel-head\]\{[^}]*--asub-ws-head-h:\s*38px/;
+  const compactHeadMatch = historyCss.match(compactPanelHeadRe);
+  assert.ok(panelHeadIdx >= 0 && compactHeadMatch, 'compact-height rule for data-panel-head must exist');
+  assert.ok(compactHeadMatch.index > panelHeadIdx, 'compact-height rule must appear after base data-panel-head rule');
+});
+
+test('embedded Workbench resets detail and compose on host conversation switch (including to unbound) without disrupting initial bind or reconnect', async t => {
+  const { registerHooks } = await import('node:module');
+  const { createMiniReact, findAll } = await import('./gemini-settings-harness.mjs');
+  const { createRpcStore, useStoreSlices } = await import('../src/ui/native/rpc-store.mjs');
+
+  const replace = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+
+  const { R, expand, flushEffects } = createMiniReact();
+  const store = createRpcStore();
+  store.state.status = { supportedMethods: ['runs.start'] };
+  store.loadStatus = async () => store.state.status;
+  store.loadSettings = async () => ({});
+  t.after(() => store.dispose());
+
+  const storageData = new Map([
+    ['agysub:embedded-scope-v1', JSON.stringify({ 'claude:conv_b': 'all' })]
+  ]);
+  replace('localStorage', {
+    getItem: k => storageData.get(k) ?? null,
+    setItem: (k, v) => storageData.set(k, String(v)),
+    removeItem: k => storageData.delete(k)
+  });
+  replace('document', { getElementById: () => ({}), documentElement: { setAttribute() {} }, activeElement: null, querySelector: () => null });
+  replace('location', new URL('http://localhost/embed'));
+
+  let currentBinding = { hostKind: 'claude', hostConversationId: '', bound: false, ready: false };
+  const bindingListeners = new Set();
+  const emitBinding = next => {
+    currentBinding = next;
+    for (const fn of bindingListeners) fn(next);
+  };
+  let subCallbacks = null;
+  let rootTree = null;
+  const createElement = (type, ...args) => R.createElement(
+    typeof type === 'function' && type.name !== 'Workbench' ? type.name : type, ...args);
+  replace('__embSwitch', {
+    R, createElement, store,
+    render: tree => { rootTree = tree; },
+    slices: (react, s, keys) => useStoreSlices(react, s, keys),
+    getBinding: () => currentBinding,
+    subBinding: fn => { bindingListeners.add(fn); return () => bindingListeners.delete(fn); },
+    subscribe: cbs => { subCallbacks = cbs; return () => {}; }
+  });
+
+  const mocks = {
+    react: 'export default f.R; export const createElement=f.createElement;',
+    'react-dom/client': 'export const createRoot=()=>f;',
+    '../native/rpc-store.mjs': 'export const createRpcStore=()=>f.store, useStoreSlices=f.slices;',
+    './browser.mjs': 'export const embedded=true,connect=async()=>({ok:true}),currentId=()=>"",pickDirectory=null,subscribe=f.subscribe,send=async()=>({}),expand=async()=>{},openSettings=async()=>false,canOpenSettings=()=>false,subscribeHostBinding=f.subBinding,getHostBinding=f.getBinding,applyHostBindingHint=()=>{};'
+  };
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (!context.parentURL?.includes('/web/main.mjs?embSwitch=') || !Object.hasOwn(mocks, specifier)) return next(specifier, context);
+      return { url: 'data:text/javascript,' + encodeURIComponent('const f=globalThis.__embSwitch;' + mocks[specifier]), shortCircuit: true };
+    }
+  });
+  try { await import('../src/ui/web/main.mjs?embSwitch=' + Date.now()); }
+  finally { hooks.deregister(); }
+
+  const render = () => { const tree = expand(rootTree); flushEffects(); return expand(rootTree); };
+  const wsProps = () => findAll(render(), n => n.type === 'SubagentWorkspaceView')[0].props;
+  const dialogNode = () => findAll(render(), n => n.type === 'NewRunDialog')[0];
+
+  render();
+  subCallbacks.onListAccess(true);
+  // Open a session and start composing while binding is still initially empty
+  wsProps().onSelectionChange('s_init');
+  const navBtn = () => findAll(render(), n => n.type === 'button' && textOf(n) === '新建')[0];
+  navBtn().props.onClick();
+  const homeAfterCreate = wsProps().homeSignal;
+  assert.ok(wsProps().renderHome, 'creating should be open');
+
+  // 1) Initial empty -> conv_a must NOT jump away or close composer
+  emitBinding({ hostKind: 'claude', hostConversationId: 'conv_a', bound: true, ready: true });
+  assert.equal(wsProps().homeSignal, homeAfterCreate, 'initial bind must not bump homeSignal');
+  assert.ok(wsProps().renderHome, 'initial bind must not close composer');
+  assert.equal(wsProps().renderHome({}).props.draftKey, 'conv_a');
+
+  // 2) Same conversation reconnect must NOT jump away or close composer
+  emitBinding({ hostKind: 'claude', hostConversationId: 'conv_a', bound: true, ready: true });
+  assert.equal(wsProps().homeSignal, homeAfterCreate);
+  assert.ok(wsProps().renderHome);
+
+  // Select session s_a1 and open prepared dialog in conv_a
+  wsProps().onSelectionChange('s_a1');
+  wsProps().onOpenNewRunDraft({ prompt: 'from a', backend: 'codex' });
+  assert.equal(wsProps().initialSessionId, 's_a1');
+  assert.ok(dialogNode(), 'NewRunDialog should be open');
+
+  // 3) Switch conv_a -> conv_b (whose remembered scope is 'all') must clear selection, bump homeSignal, close composer & dialog
+  const beforeSwitchB = wsProps().homeSignal;
+  emitBinding({ hostKind: 'claude', hostConversationId: 'conv_b', bound: true, ready: true });
+  assert.equal(wsProps().initialSessionId, '');
+  assert.equal(wsProps().homeSignal, beforeSwitchB + 1);
+  assert.equal(wsProps().renderHome, null);
+  assert.equal(dialogNode(), undefined);
+
+  // 4) Switch conv_b -> unbound ('') must also clear selection, bump homeSignal, close composer
+  wsProps().onSelectionChange('s_b1');
+  navBtn().props.onClick();
+  const beforeSwitchEmpty = wsProps().homeSignal;
+  emitBinding({ hostKind: 'claude', hostConversationId: '', bound: false, ready: true });
+  assert.equal(wsProps().initialSessionId, '');
+  assert.equal(wsProps().homeSignal, beforeSwitchEmpty + 1);
+  assert.equal(wsProps().renderHome, null);
+
+  // 5) Switch unbound ('') -> conv_c (after already having had a bound conversation) must also reset cleanly
+  wsProps().onSelectionChange('s_u1');
+  const beforeSwitchC = wsProps().homeSignal;
+  emitBinding({ hostKind: 'claude', hostConversationId: 'conv_c', bound: true, ready: true });
+  assert.equal(wsProps().initialSessionId, '');
+  assert.equal(wsProps().homeSignal, beforeSwitchC + 1);
+});

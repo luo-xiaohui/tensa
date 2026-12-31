@@ -323,6 +323,10 @@ export class EventBus {
     });
   }
 
+  notifyQuotaSwitchChange() {
+    this._broadcast({ kind: 'quota_switch_changed' });
+  }
+
   notifyFollowUpChange(sessionId) {
     this._broadcast({ kind: 'follow_up_changed', sessionId });
   }

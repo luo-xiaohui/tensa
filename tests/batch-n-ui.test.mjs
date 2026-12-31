@@ -834,7 +834,7 @@ test('N4-A2: useArchivePreview passes hostKind and Overview/Workspace remove gra
   assert.match(wsSrc, /asub-archive-error/, 'workspace keeps red error banner for archive errors');
 });
 
-test('N4-B1: embedded web panel strips hostKind, hides + 新建 & hostKind selector, and skips workspaces.recent', async () => {
+test('N4-B1: embedded web panel strips hostKind, hides host selector and skips recent folders without that capability', async () => {
   const forwarded = [];
   const fakeApp = {
     getHostCapabilities: () => ({ serverResources: true, serverTools: true }),
@@ -851,8 +851,8 @@ test('N4-B1: embedded web panel strips hostKind, hides + 新建 & hostKind selec
   assert.equal('hostKind' in forwarded[0].args, false, 'panel-api must strip hostKind before forwarding runs.start');
 
   const mainSrc = readFileSync(join(REPO_ROOT, 'src/ui/web/main.mjs'), 'utf8');
-  assert.match(mainSrc, /renderHome:!embedded&&!adapter\.readOnly\?/, 'only the full workbench can start work');
-  assert.match(mainSrc, /!embedded&&newRun&&canList/, 'web main must not mount NewRunDialog when embedded');
+  assert.match(mainSrc, /renderHome:canStart&&\(!embedded\|\|creating\)\?/, 'panel creation requires a writable host');
+  assert.match(mainSrc, /newRun&&canList&&h\(NewRunDialog/, 'recovery drafts open the shared dialog');
 
   const rpcCalls = [];
   const h = createHookHarness({ runEffects: true });
@@ -864,7 +864,7 @@ test('N4-B1: embedded web panel strips hostKind, hides + 新建 & hostKind selec
   };
   const tree = expandTree(h.render(NewRunDialog, { open: true, embedded: true, store, onClose: () => {} }));
   assert.equal(findAllElements(tree, n => n.props?.['data-testid'] === 'agysub-new-run-host').length, 0, 'embedded NewRunDialog must hide hostKind selector');
-  assert.equal(rpcCalls.some(c => c.method === 'workspaces.recent'), false, 'embedded NewRunDialog must skip workspaces.recent');
+  assert.equal(rpcCalls.some(c => c.method === 'workspaces.recent'), false, 'unavailable recent folders are not requested');
 });
 
 test('N4-B2: NewRunDialog sync inflight lock, valid sessionId/runId receipt check, formatRunStartError & native createSubmission', async () => {

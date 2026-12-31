@@ -17,6 +17,7 @@ import {
   resolveStepDisplay,
   stripMarkdownInline,
   shortToolAction,
+  isPatchToolName,
   formatToolMetrics
 } from '../shared/status-meta.mjs';
 import { MODEL_CATALOG, formatModelLabel } from '../../shared/model-catalog.mjs';
@@ -422,17 +423,18 @@ export function toolIconName(name, toolKind = '') {
   if (toolKind && Object.hasOwn(ICON_BY_TOOL_KIND, toolKind)) return ICON_BY_TOOL_KIND[toolKind];
   const k = String(name || '').toLowerCase();
   if (/(?:^|[:/._-])job_(?:start|status|kill|list)\b/.test(k)) return 'terminal';
+  if (isPatchToolName(name)) return 'edit';
   if (/read|view|cat|file/.test(k)) return 'description';
   if (/grep|search|glob|find|list/.test(k)) return 'search';
   if (/web|fetch|url|http/.test(k)) return 'web';
-  if (/edit|write|patch|create|delete/.test(k)) return 'edit';
+  if (/edit|write|create|delete/.test(k)) return 'edit';
   if (/bash|shell|exec|cmd|run_command|terminal/.test(k)) return 'terminal';
   return 'build';
 }
 
 export function classifyToolKind(name) {
   const k = String(name || '').toLowerCase();
-  if (/edit|write|patch|create|delete/.test(k)) return 'edit';
+  if (/edit|write|create|delete/.test(k) || isPatchToolName(name)) return 'edit';
   if (/bash|shell|exec|cmd|run_command|terminal|(?:^|[:/._-])job_(?:start|status|kill|list)\b/.test(k)) return 'terminal';
   if (/web|fetch|url/.test(k)) return 'web';
   return 'explore';

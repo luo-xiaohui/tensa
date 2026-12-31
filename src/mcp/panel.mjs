@@ -17,7 +17,10 @@ export function extractHostContext(extra, env = process.env) {
     const conversationId = typeof value === 'string' ? value.trim() : '';
     if (!SAFE_CONV_ID_RE.test(conversationId)) continue;
     const callId = typeof meta?.callId === 'string' ? meta.callId.slice(0, 128) : '';
-    return { conversationId, source, ...(callId ? { callId } : {}) };
+    // Tells whether this Claude session has the hook that wakes it, see claude-notifications.mjs.
+    const claude = source === 'claude-env-session' && env.CLAUDE_CODE_ENTRYPOINT
+      ? { entrypoint: String(env.CLAUDE_CODE_ENTRYPOINT).slice(0, 32), startedAt: Math.round(performance.timeOrigin) } : {};
+    return { conversationId, source, ...claude, ...(callId ? { callId } : {}) };
   }
   return null;
 }
@@ -75,7 +78,7 @@ export function addToolIcons(server){
   });
 }
 
-export function registerPanel(server, client){
+export function registerPanel(server, client, canAct = () => false){
   const mimeType='text/html;profile=mcp-app';
   const info={title:'Tensa',description:'Tensa 的会话、运行进度与设置。',mimeType};
   // Every address, old ones included, answers with the installed panel.
@@ -91,7 +94,9 @@ export function registerPanel(server, client){
       if(typeof query!=='string'||query.length>8192||!/^[a-zA-Z0-9_-]+$/.test(query))throw Error('Invalid panel query');
       const {method,params}=JSON.parse(Buffer.from(query,'base64url').toString());
       const hostContext = extractHostContext(extra);
+      if (method === 'panel.preferences' && params?.host) params.host.act = canAct();
       const result = await client.call('panel.read', { method, params, ...(hostContext ? { _hostContext: hostContext } : {}) });
-      return {contents:[{uri:uri.href,mimeType:'application/json',text:JSON.stringify(result)}]};
+      const view = method === 'panel.status' ? { ...result, panelAction: canAct() } : result;
+      return {contents:[{uri:uri.href,mimeType:'application/json',text:JSON.stringify(view)}]};
     });
 }

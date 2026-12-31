@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { sessionOwnerKey } from './orchestrator-helpers.mjs';
 import { SCOPED_IDEMPOTENCY_KEY_SYM } from './host-scope.mjs';
 
+export const ORIGINAL_TASK = Symbol('originalTask');
 export const REVIEW_MODEL = Symbol('reviewModel');
 export const HANDOFF_LINEAGE = Symbol('handoffLineage');
 export const WORKBENCH_HANDOFF = Symbol('workbenchHandoff');

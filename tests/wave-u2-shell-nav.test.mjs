@@ -154,7 +154,7 @@ test('quota click overrides the last settings section only for explicit health n
   assert.equal(api.getSnapshot().fullPageTab, 'settings');
   api.openFullPage({ tab: 'workspace' });
   const { overview } = surfaces(t, [row('a')], api);
-  byClass(overview(), 'asub-daemon-chip-btn')[0].props.onClick();
+  byClass(overview(), 'asub-quota-cell')[0].props.onClick();
   assert.equal(settingsPage.id, 'health');
   assert.equal(api.getSnapshot().fullPageTab, 'settings');
   assert.equal(button(byId(render(), 'agysub-settings-index'), '运行状态').props['aria-current'], 'page');
@@ -184,6 +184,7 @@ test('Overview gives user actions room and names Gemini switching before click',
   ], { openInAuxPane: id => opened.push(id) });
   store.supportsMethod = () => true;
   store.activateApprovalTarget = async id => opened.push('switch:' + id);
+  store.quietCheckedAt = () => Date.now();
   const rows = byClass(overview(), 'asub-ov-row-wrap');
   const get = id => rows.find(r => textOf(byClass(r, 'asub-ov-row-title')) === id);
   for (const id of ['gem', 'codex', 'input']) {

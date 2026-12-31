@@ -154,7 +154,7 @@ test('UsageInsightsPanel wraps table in .asub-table-scroll, renders .asub-usage-
 
   const { R, expand, flushEffects } = createMiniReact();
   const payload = {
-    range: { days: 30, sinceMs: 1, untilMs: 2 },
+    range: { days: 30, sinceMs: new Date(2026, 10, 20).getTime(), untilMs: new Date(2026, 11, 19, 12).getTime() },
     totals: {
       runs: 2, sessions: 2, inputTokens: 1000, cacheReadTokens: 2000, cacheCreateTokens: 0,
       outputTokens: 500, thinkingTokens: 0, totalTokens: 3500, cacheHitRatio: 0.6667,
@@ -309,7 +309,7 @@ test('Web main.mjs & navigation.mjs use ARIA tablist, 内置连接, alert-banner
   assert.deepEqual(geminiPanelHealth({ available: false }), { ready: false, text: '不可用' });
   assert.deepEqual(geminiPanelHealth({ available: false, error: '离线' }), { ready: false, text: '不可用 · 离线' });
   assert.doesNotMatch(navSrc, /'!\s*不可用|`!\s*不可用/);
-  assert.match(navSrc, /asub-status-dot/);
+  assert.match(navSrc, /renderStatusMark/);
   assert.match(navSrc, /web-details-chevron/);
   assert.ok(typeof CopyableCommand === 'function');
   assert.ok(typeof PanelSettings === 'function');

@@ -4,9 +4,10 @@ import { MODEL_CATALOG } from '../../shared/model-catalog.mjs';
 import { pickBackend, backendFallbackNote } from '../../shared/backend-fallback.mjs';
 import { BACKEND_FULL_LABEL } from '../shared/status-meta.mjs';
 
+export { canAllowWebSearch, WEB_SEARCH_BACKENDS } from '../../shared/handoff-params.mjs';
+
 export const BACKEND_LABELS = BACKEND_FULL_LABEL;
 export const FORM_BACKENDS = Object.freeze(['claude','codex','agy','gemini-desktop']);
-export const WEB_SEARCH_BACKENDS = Object.freeze(['claude','codex','agy']);
 const LEVELS = ['read-only','workspace-write','workspace-exec','full-access'];
 export const PERMISSION_LABELS = Object.freeze({
   'read-only':'只读','workspace-write':'编辑','workspace-exec':'编辑与命令','full-access':'完全访问'
@@ -183,11 +184,6 @@ export function effortOptionsForModel(catalog, backend, modelId, fallbackModel =
   const target = (typeof modelId === 'string' ? modelId.trim() : '') || (typeof fallbackModel === 'string' ? fallbackModel.trim() : '');
   const matched = target ? list.find(m => m.id === target) : list[0];
   return matched?.efforts || [];
-}
-
-/** Whether web search opt-in is supported for the backend + permission pair. */
-export function canAllowWebSearch(backend, permission) {
-  return permission === 'read-only' && WEB_SEARCH_BACKENDS.includes(backend);
 }
 
 const TEMP_CWD_RE = /(?:^|[\\/])(?:\.tmp|tmp|temp|var[\\/]folders|private[\\/]tmp)(?:[\\/]|$)|worktree|-batch-[a-z0-9]/i;

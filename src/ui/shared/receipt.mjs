@@ -10,7 +10,11 @@ export const DEFINITIVE_REFUSALS = new Set([
   'host-scope-denied','queue-full','host-rate-limit','duplicate-dispatch',
   'invalid-params','invalid-prompt','invalid-cwd','cwd-required','invalid-permission',
   'backend-unavailable','backend-disabled','daemon-stopping','worktree-op-in-progress',
-  'invalid-fork-args','unsupported-permission','cwd-write-conflict','quota-retry-conflict'
+  'invalid-fork-args','unsupported-permission','cwd-write-conflict','quota-retry-conflict',
+  'dirty-source-requires-choice','verify-invalid-input',
+  'template-not-found','template-invalid','template-name-taken','template-limit',
+  'template-builtin','template-on-resume','template-locked','template-no-reviewer',
+  'template-family-unknown'
 ]);
 // The key itself is unusable; keeping it would block every manual retry.
 const POISONED = new Set(['idempotency-conflict']);

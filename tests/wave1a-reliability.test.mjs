@@ -1312,14 +1312,18 @@ test('Wave 1A-18 (P1-07A/B/C/D): real Workspace button click -> UiRpcRouter -> O
   assert.equal(dispatched.at(-1).forkFromBackendSessionId, parentWithImgDetail.session.backendSessionId);
   assert.equal(dispatched.at(-1).prompt, 'text-only fork task');
 
-  // 12) P1-07D: Embedded MCP Web panel hides quota-resume/clear buttons so bypassCooldown is never sent to subagent_run
+  // 12) P1-07D: The panel allows scoped resume and never offers global cooldown clearing
   const hEmb = makeHarness({
     session: truncDetail.session,
     runs: truncDetail.runs,
-    adapter: { embedded: true }
+    adapter: { embedded: true },
+    storeOverrides: { hostScoped: true, supportsMethod: name => name === 'quota.resume' }
   });
   assert.equal(hEmb.findAll(hEmb.tree, n => n.props?.['data-testid'] === 'agysub-quota-banner').length, 1);
-  assert.equal(hEmb.findAll(hEmb.tree, n => n.props?.['data-testid'] === 'agysub-quota-resume').length, 0);
+  assert.equal(hEmb.findAll(hEmb.tree, n => n.props?.['data-testid'] === 'agysub-quota-resume').length, 1);
+  const old = makeHarness({ session: truncDetail.session, runs: truncDetail.runs, adapter: { embedded: true },
+    storeOverrides: { hostScoped: true, supportsMethod: () => false } });
+  assert.equal(old.findAll(old.tree, n => n.props?.['data-testid'] === 'agysub-quota-resume').length, 0);
   assert.equal(hEmb.findAll(hEmb.tree, n => n.props?.['data-testid'] === 'agysub-quota-clear').length, 0);
 });
 

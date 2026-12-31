@@ -5,6 +5,45 @@ Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/histo
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-31
+
+The panels in Claude and Codex can now do what the workbench does, a paused task goes on after an account switch, and finished subagents can wake Claude or remind Codex. Includes the fixes of a full review by several agents.
+
+### Added
+- **The panel in Claude and Codex does what the workbench does.** Switching the account, going on with the other Gemini model, answering a question, steering, handing over, applying changes, new tasks with templates and the usage page all work there. Settings can be read; changing them stays in the workbench. This goes through a channel of its own (`panel_action`) that the host is asked to keep from the model; it only reaches sessions of that host and cannot change permissions.
+- **Codex hears about finished subagents while it works.** With `tensa hook install --codex` or the switch **工作中提醒 Codex** (off by default), a `PostToolUse` hook names the runs that are done, their status and how to fetch them. It never starts a turn, sends no results, stays silent in subagents and leaves other hooks alone. Codex asks once to trust it (`/hooks`).
+- **What is left of every account** as a thin bar with the reset time, in the overview, the panels and on the home page. The bar takes the colour of the backend under the pointer, the label opens above it at once, and a click opens that backend in the settings.
+- **The columns of the usage tables sort**, and the chart covers the whole range that was chosen.
+- **Gemini tries once more by itself** when it could not read the window before anything was typed or sent.
+- **Templates for giving out work.** The home page has a **模板** menu that saves the current backend, model, permission and an instruction, and fills them in again. `subagent_run` takes `template`, and `subagent_list` names the ones there are. **跨家审查** (`cross-review`) comes with Tensa: a read-only review by another model family than the main agent, with findings in a fixed form.
+- **Verify commands and uncommitted changes in the new task form.** Commands to run after the task can be entered there. With an isolated worktree on a dirty repository the form asks whether to take the uncommitted changes along.
+- **The first online install connects the apps it finds** and says at the end whether Claude and Codex are signed in, which apps to reopen and what to try first. Repeat installs, offline packages and CI behave as before.
+- **Claude goes on by itself when its subagents are done.** With `tensa hook install --claude` or the switch **做完后自动叫醒 Claude**, Claude can end its turn after it gave out work. Runs that finish close together start one new turn: at once when all are done or one failed, and at most a minute after the first while others still run. Results that were already read, runs Claude cancelled itself and quota pauses that were retried wake nobody. `subagent_run`, `subagent_fork` and `subagent_wait` report `wakeArmed: true` when this applies.
+- **A paused task goes on after an account switch.** The quota banner has a **去切号** button. For Codex, Claude and Antigravity CLI it opens CC Switch, for Gemini it brings the app to the front. It remembers this one task for two hours and continues it once the account has changed. Other paused tasks stay as they are. The new account must have quota left, except for Gemini, which does not tell. Gemini starts a new conversation, because the old one belongs to the old account. While a task waits like this, it does not wake the main conversation.
+- **The remaining quota of Claude and Antigravity CLI** is shown like that of Codex, with a button to ask again. It comes from their own free commands (`claude -p "/usage"`, `agy usage`), after each run and every 15 minutes while somebody looks.
+- **Neon and Helium have separate quotas.** Gemini Desktop limits each model on its own, but Tensa paused the whole backend. Now only the limited model is paused, Helium can still be used, and the banner offers **换 Helium 继续** in the same conversation.
+
+### Changed
+- **One quiet look for all pages.** A turning ring, a tick and an exclamation mark replace the coloured labels, selections are grey, and a used up quota is one line instead of two boxes.
+- Archiving is called the same everywhere and asks for a second click. The panels no longer offer it; the workbench does.
+- A lost connection shows once, in the top bar, and no longer pushes the list down. The title of a Codex thought is small text instead of a headline.
+
+### Fixed
+- **Switching the host conversation** left the panel on a session of the previous one and carried an unfinished task over. Drafts are now kept per conversation.
+- **A task could be given out twice** because a refresh of the templates during the request hid that it had been accepted.
+- **Two Gemini models in cooldown**: a success of one also cleared the other, and an estimated reset could replace an exact one.
+- **An upgrade that failed half way** could get stuck or leave a hook that 1.3.4 cannot remove. Waking Claude is now part of the same transaction.
+- A Gemini retry that ran out of time was reported as cancelled and lost the real reason.
+- The read-only settings in a panel could crash on an old quota reading. A failed save now shows next to the button.
+- **Gemini did the work but never delivered it.** The reminder now names the tools that can open the brief and hand in the result. A request to run on its remote computer is shown as such; tasks never need it.
+- **The quota of Codex stayed old** because the check gave up after eight seconds. It now has twenty, and older figures say how old they are.
+- **A busy task was called silent for minutes** in the workbench. The service is asked before anything says so.
+- **A busy Mac no longer looks signed out.** When `claude`, `codex` or `agy --version` did not answer within four seconds, the settings page called the backend unavailable and asked to sign in. It now keeps the last answer and says the Mac is busy. The session list says it is still loading instead of being empty.
+- With more than three finished runs, the hint on the next message listed three and marked all of them as told. It now marks only what it lists.
+- Results returned by `subagent_run` with `waitMs` no longer cause a hint.
+- The error for a protected Gemini Desktop directory no longer suggests a worktree, which that backend does not support.
+- `~/.claude/settings.json` may be a symlink.
+
 ## [1.3.4] - 2026-12-30
 
 Makes the work of parallel Gemini Desktop tasks visible, lets memory-isolated runs see their pictures, and fixes 33 smaller defects found by a module-by-module review.

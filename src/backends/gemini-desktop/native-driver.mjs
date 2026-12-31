@@ -272,6 +272,7 @@ const NATIVE_ERROR_META_KEYS = [
   'popoverDismissed',
   'modelSwitchAttempted',
   'navigationAttempted',
+  'navigationOnlyMutation',
   'inputBusyRetrySafe',
   'sendState',
   'pressReported',
@@ -607,6 +608,7 @@ export function createNativeDriver(runtime, opts = {}) {
       }
       if (disc?.ok === false && disc.code && disc.code !== 'gemini-not-running') {
         throw Object.assign(new Error(formatNativeError(disc)), {
+          ...pickNativeMeta(disc),
           ok: false,
           code: disc.code,
           phase: 'before-send',
@@ -755,16 +757,22 @@ export function createNativeDriver(runtime, opts = {}) {
     return allowReadOnlyImplicitZeroMutation && errRes.uiMutated == null;
   };
 
-  const withFreshWindowRetry = async (resolveArgs, fn, { allowReadOnlyImplicitZeroMutation = false } = {}) => {
+  const withFreshWindowRetry = async (resolveArgs, fn, { allowReadOnlyImplicitZeroMutation = false, checkHardBudget = null, isRetryAttempt = false } = {}) => {
     const usedCache = Boolean(runtime.cachedWindow?.pid && runtime.cachedWindow.windowId != null);
     // resolveWindow throws gemini-window-not-found before invoking any operation.
     const win = await resolveWindow(resolveArgs);
+    if (isRetryAttempt) {
+      const budgetRefusal = checkHardBudget?.();
+      if (budgetRefusal) return { res: budgetRefusal, errRes: budgetRefusal };
+    }
     const first = await fn(win);
     const errRes = first?.errRes ?? first?.res ?? null;
     if (usedCache && canFreshWindowRetry(errRes, allowReadOnlyImplicitZeroMutation)) {
       clearCachedWindowIfLost(errRes, win);
       const freshWin = await resolveWindow(resolveArgs).catch(ignoreSoftFailure);
       if (!freshWin) return first;
+      const budgetRefusal = checkHardBudget?.();
+      if (budgetRefusal) return { res: budgetRefusal, errRes: budgetRefusal };
       return fn(freshWin);
     }
     return first;
@@ -847,6 +855,7 @@ export function createNativeDriver(runtime, opts = {}) {
             ...res,
             ok: false,
             code: 'tree-incomplete',
+            reason: res.timedOut ? 'timed-out' : res.ioError ? 'ipc' : res.truncated ? 'truncated' : (res.reason || 'incomplete'),
             phase: res.phase || 'before-send',
             uiMutated: Boolean(res.uiMutated),
             fallbackSafe: res.uiMutated === true ? false : (res.fallbackSafe ?? true)
@@ -890,10 +899,11 @@ export function createNativeDriver(runtime, opts = {}) {
       if (snap?.code !== 'tree-incomplete' && (!snap?.ok || acceptable)) return snap;
       // A successful read-only snapshot has no mutation fields. Explicit failures must prove safety.
       const incomplete = {
-        ...snap, ok: false, code: 'tree-incomplete', phase: snap.phase ?? 'before-send',
+        ...snap, ok: false, code: 'tree-incomplete',
+        phase: snap.phase ?? (snap.ok === true ? 'before-send' : undefined),
         uiMutated: snap.uiMutated ?? (snap.ok === true ? false : undefined),
         fallbackSafe: snap.fallbackSafe ?? true,
-        reason: snap.timedOut ? 'timed-out' : snap.truncated ? 'truncated' : 'incomplete'
+        reason: snap.timedOut ? 'timed-out' : snap.ioError ? 'ipc' : snap.truncated ? 'truncated' : (snap.reason || 'incomplete')
       };
       if (!retry || !isZeroMutationFailure(incomplete) || attempt >= delays.length) {
         // Preserve partial reads for sidebar evidence only. Helper failures still propagate.
@@ -964,13 +974,15 @@ export function createNativeDriver(runtime, opts = {}) {
   /** Text send shared by new task / reply. Returns helper result or throws submissionUnconfirmed. */
   // Gemini puts a prompt back into the composer when it is stopped early. Only a text listed here may be cleared.
   const sentTexts = [];
-  const nativeSend = async (win, payload, st, signal, initialBeforeIds = [], checkBeforeFollowup) => {
+  const nativeSend = async (win, payload, st, signal, initialBeforeIds = [], checkBeforeFollowup, checkHardBudget) => {
     // Last cancellation & session-state checks before the helper starts: after this point the signal is ignored.
     if (signal?.aborted) throw abortError('Cancelled before Gemini native Send');
     const sessionRefusal = await checkSessionGate(signal);
     if (signal?.aborted) throw abortError('Cancelled before Gemini native Send');
     if (sessionRefusal) return sessionRefusal;
     checkBeforeFollowup?.();
+    const budgetRefusal = checkHardBudget?.();
+    if (budgetRefusal) return budgetRefusal;
     try {
       dispatchContext.getStore()?.verifyBeforeSend?.();
     } catch (err) {
@@ -1145,9 +1157,9 @@ export function createNativeDriver(runtime, opts = {}) {
         if (signal?.aborted) throw abortError('Cancelled before Gemini native dispatch');
         return withFreshWindowRetry({ launchIfMissing: true, autoLaunch, signal, onStatus }, async win => {
           const windowVersion = runtime.cachedWindowVersion;
-          const before = await snapshotUnlocked(win, signal, { forWrite: true });
+          const before = await snapshotUnlocked(win, signal, { forWrite: true, retry: false });
           if (!before?.ok) {
-            return { res: { ...before, error: formatNativeError(before) }, errRes: before };
+            return { res: { ...before, stage: 'prepare', error: formatNativeError(before) }, errRes: before };
           }
           const blocked = guardComposer(before);
           if (blocked) return { res: { ...blocked, stage: 'snapshot' } };
@@ -1157,7 +1169,7 @@ export function createNativeDriver(runtime, opts = {}) {
           const sent = await nativeSend(win, {
             mode: 'new', text, modelLabel, switchModel: true, expectAttachments: 0,
             ...(needFresh ? { forceNewChat: true, ...(freshReq.rolledBackConvId ? { detourConvId: freshReq.rolledBackConvId } : {}) } : {})
-          }, st, signal, initialBeforeIds, args.checkBeforeFollowup);
+          }, st, signal, initialBeforeIds, args.checkBeforeFollowup, args.checkHardBudget);
           if (!sent.ok) {
             return { res: { ...sent, error: formatNativeError(sent) }, errRes: sent };
           }
@@ -1235,7 +1247,7 @@ export function createNativeDriver(runtime, opts = {}) {
             runtime.cachedWindow = { ...win };
           }
           return { res: result() };
-        });
+        }, { checkHardBudget: args.checkHardBudget, isRetryAttempt: args.isRetryAttempt === true });
       };
       const outcome = await runNativeMediaTransaction({
         mode: 'new',
@@ -1333,7 +1345,7 @@ export function createNativeDriver(runtime, opts = {}) {
             switchModel: false,
             allowFocus: true,
             expectAttachments: 0
-          }, st, signal, [], args.checkBeforeFollowup);
+          }, st, signal, [], args.checkBeforeFollowup, args.checkHardBudget);
           if (!sent.ok) {
             return { res: { ...sent, ok: false, error: formatNativeError(sent), backend: 'native' }, errRes: sent };
           }
@@ -1345,7 +1357,7 @@ export function createNativeDriver(runtime, opts = {}) {
             backend: 'native'
           };
           return { res: st.confirmed };
-        });
+        }, { checkHardBudget: args.checkHardBudget, isRetryAttempt: args.isRetryAttempt === true });
       }, signal);
       return outcome.res;
     },

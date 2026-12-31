@@ -138,3 +138,78 @@ export async function submitWithInputBackoff({
     }
   }
 }
+
+const TRANSIENT_BEFORE_SEND_CODES = new Set([
+  'tree-incomplete', 'snapshot-failed', 'inspect-failed', 'pre-send-ax-error', 'context-unstable'
+]);
+const TRANSIENT_RETRY_DELAY_MS = 2000;
+
+/**
+ * A transient before-send interface-incomplete failure during `prepare` may be rescheduled once
+ * when the driver proves nothing was sent, written, pasted, or had its folder changed.
+ * Navigation-only mutation (`uiMutated: true`) is allowed ONLY when Swift explicitly emits
+ * `navigationOnlyMutation: true`; a missing field is treated as non-retryable.
+ */
+export function canRetryTransientBeforeSend(res) {
+  return Boolean(res) && res.ok === false && res.stage === 'prepare' && res.phase === 'before-send'
+    && TRANSIENT_BEFORE_SEND_CODES.has(res.code)
+    && stoppedBeforeSend(res) && !uncertainSubmission(res)
+    && res.pressReported == null && (res.sendState == null || res.sendState === 'not-sent')
+    && res.textWritten !== true && res.clickedStop !== true
+    && res.pasteAttempted !== true && !(res.pastedCount > 0)
+    && (res.pasteState == null || res.pasteState === 'not-pasted')
+    && res.folderMutationAttempted !== true && res.folderSelectionAttempted !== true
+    && res.folderConnected !== true && res.attachedInUi !== true && res.visionConnected !== true
+    && res.modelSwitchAttempted !== true && res.popoverDismissed !== false && res.menuClosed !== false
+    && ((res.uiMutated === false && (res.navigationAttempted === undefined || res.navigationAttempted === false))
+      || (res.uiMutated === true && res.navigationAttempted === true && res.navigationOnlyMutation === true));
+}
+
+export async function submitWithTransientRetry({
+  attempt, signal, stopped = () => false, deadline = Infinity, sleep = sleepAbortable, now = Date.now,
+  onWait = () => {}, onRetry = () => {}, delayMs = TRANSIENT_RETRY_DELAY_MS, maxRetries = 1, budget
+}) {
+  const cap = Math.min(1, Math.max(0, Number(maxRetries) || 0));
+  let last;
+  let thrown = false;
+  const finish = () => {
+    if (thrown) throw last;
+    return last;
+  };
+  for (let retry = 0; ; retry++) {
+    if (signal?.aborted || stopped()) return null;
+    let queueSignal = signal;
+    if (retry) {
+      const remaining = deadline - now();
+      if (!(remaining > 0)) return finish();
+      if (Number.isFinite(remaining)) {
+        const timeout = AbortSignal.timeout(Math.ceil(remaining));
+        queueSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      }
+      onRetry(retry);
+      if (signal?.aborted || stopped()) return null;
+    }
+    let result, failed = false;
+    try {
+      result = await attempt(queueSignal);
+    } catch (error) {
+      result = error;
+      failed = true;
+    }
+    if (retry && queueSignal?.aborted && !signal?.aborted && !stopped()) {
+      // The inner input backoff returns null when the outer queue deadline expires.
+      if (result === null || (!uncertainSubmission(result) &&
+          (result?.code === 'ABORT_ERR' || result?.name === 'AbortError') && stoppedBeforeSend(result))) return finish();
+    }
+    last = result;
+    thrown = failed;
+    const allowed = budget ? budget.remaining > 0 : retry < cap;
+    if (!allowed || retry >= cap || !canRetryTransientBeforeSend(last)) return finish();
+    if (signal?.aborted || stopped()) return null;
+    if (!(delayMs >= 0 && now() + delayMs < deadline)) return finish();
+    if (budget) budget.remaining -= 1;
+    onWait(retry + 1, delayMs, cap);
+    if (signal?.aborted || stopped()) return null;
+    await sleep(delayMs, signal);
+  }
+}

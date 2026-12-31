@@ -1,3 +1,4 @@
+import { coolsModel } from '../../../shared/gemini-models.mjs';
 import { QUOTA_PAUSE_CODES } from '../../../shared/status-phase.mjs';
 import { quoteForFollowUp, normalizeLineBreaks } from '../../../shared/handoff-contract.mjs';
 /**
@@ -35,6 +36,7 @@ import { reviewedHash } from './workspace-handoff.mjs';
 import { failureHint } from '../../../shared/failure-guide.mjs';
 import { useContextHandoff } from './context-handoff.mjs';
 import { createWorkspaceComposer } from './workspace-composer.mjs';
+import { renderStatusMark } from '../../shared/status-mark.mjs';
 
 export {
   buildRunDiagnostics, HISTORY_HOST_NAMES, HISTORY_OVERLAY_MAX, historyExecLabel, describeSessionOrigin,
@@ -79,7 +81,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
   }
 
   const { renderError, LiveElapsed, renderThinkingSeg, prepareTurns } = createTurnViews({ UI, Widgets, store });
-  const { renderHistoryToggle, renderSidebar, renderSessionLines } = createWorkspaceSidebar({ UI, store, adapter });
+  const { renderHistoryToggle, renderSidebar, renderSessionLines, cancelHoverPrefetch } = createWorkspaceSidebar({ UI, store, adapter });
   const { getSessionLabels, prepareHeader } = createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed });
   const { preparePopovers, getTurnPermission, renderComposer } = createWorkspaceComposer({
     UI, Widgets, store, adapter, LiveElapsed, renderError
@@ -170,7 +172,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     onSelectionChange,
     panelActions = [],
     searchOpen,
-    onSearchOpen
+    onSearchOpen,
+    onOpenHealth
   }) {
     const isDocked = mode === 'docked';
     const isEmbedded = Boolean(adapter?.embedded);
@@ -208,6 +211,17 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const [selectedId, setSelectedId] = R.useState(() => initialSessionId || '');
     const drawer = useHistoryDrawerState(R, { isDocked, containerWidth });
     const { sidebarOpen, setSidebarOpen, histOverlay } = drawer;
+    const [quotaNow, setQuotaNow] = R.useState(Date.now);
+    R.useEffect(() => {
+      if (!adapter?.embedded) return undefined;
+      const timer = setInterval(() => setQuotaNow(Date.now()), 60_000);
+      timer?.unref?.();
+      return () => clearInterval(timer);
+    }, []);
+    R.useEffect(() => cancelHoverPrefetch, []);
+    R.useEffect(() => {
+      if (isDocked || (!sidebarOpen && selectedId)) cancelHoverPrefetch();
+    }, [isDocked, sidebarOpen, selectedId]);
     const [draft, setDraft] = R.useState(() => (initialSessionId ? draftStore.get(initialSessionId).draft : ''));
     const [quotes, setQuotes] = R.useState(() => (initialSessionId ? draftStore.get(initialSessionId).quotes : []));
     const [selectionQuote, setSelectionQuote] = R.useState(null);
@@ -418,6 +432,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const [hostFilter, setHostFilter] = R.useState('');
     const [backendFilter, setBackendFilter] = R.useState('');
     const allSessions = store.state.sessions || [];
+    const listLoaded = store.state.sessionsLoaded !== false;
     const lastViewedMap = store.getLastViewed?.();
     const inboxRevision = store.getSliceVersion?.(['sessions']);
     const inbox = R.useMemo(() => ({ lastViewedMap, now: Date.now() }), [allSessions, lastViewedMap, inboxRevision]);
@@ -666,11 +681,17 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const supportsSteer = typeof store.supportsMethod === 'function' ? store.supportsMethod('runs.steer') : true;
     const view = { selectedId, session, latestRun, currentPermission, isDocked, isRunning, isReadOnlyNative, sending, composerDisabledReason };
     const supportsClearCooldown = typeof store.supportsMethod === 'function' ? store.supportsMethod('backend.clearCooldown') : true;
-    const sessionBackendHealth = session?.backend ? store.state.status?.backendHealth?.[session.backend] : null;
+    const backendHealth = session?.backend ? store.state.status?.backendHealth?.[session.backend] : null;
+    // The limit of another Gemini model does not concern this session.
+    const sessionBackendHealth = backendHealth?.state === 'cooldown' && !coolsModel(backendHealth, session.backend, session.model)
+      ? { ...backendHealth, state: 'ok' } : backendHealth;
     const [quotaWakeRunId, setQuotaWakeRunId] = R.useState('');
     const [quotaResume, setQuotaResume] = R.useState(null);
-    const failedResume = quotaResume?.sessionId === selectedId && quotaResume.runId === latestRun?.runId
-      && ['failed', 'auth_required'].includes(latestRun.status) && isAccountResumeError(latestRun) ? quotaResume : null;
+    const switches = store.state.status?.quotaSwitches;
+    const failedResume = latestRun && ['failed', 'auth_required'].includes(latestRun.status) && isAccountResumeError(latestRun)
+      ? (quotaResume?.sessionId === selectedId && quotaResume.runId === latestRun.runId ? quotaResume
+        : Object.values(switches || {}).find(row => row.targetRunId === latestRun.runId && row.sessionId === selectedId))
+      : null;
     const isSessionQuotaFailed = Boolean(failedResume || latestRun?.status === 'paused_quota'
       || QUOTA_PAUSE_CODES.includes(latestRun?.errorCode));
     const hostKind = session?.hostKind || summaryRow?.hostKind || 'antigravity';
@@ -683,7 +704,13 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const quota = getQuotaState({
       view, runs, supportsClearCooldown, sessionBackendHealth, isSessionQuotaFailed,
       sessions: allSessions, failedResume, supportsHandoffSummary: store.supportsMethod?.('sessions.handoffSummary') === true
+        && (!store.hostScoped || store.supportsMethod('handoff.start'))
     });
+    quota.hintId = drawer.histPanelIdRef.current + '-quota-hint';
+    if (['codex', 'claude', 'agy', 'gemini-desktop'].includes(session?.backend) && latestRun?.status === 'paused_quota' && latestRun.runId === latestRunId
+        && store.supportsMethod?.('quota.awaitSwitch') && store.supportsMethod?.('quota.cancelAwaitSwitch')) {
+      quota.accountSwitch = switches?.[latestRunId] || { state: 'idle' };
+    }
     const { nativeSid } = quota;
     const cleanRetry = !isRunning && latestRun?.runId === latestRunId && canCleanRetry({
       session, runs, latestRun, latestEvents, nativeSid, isSessionQuotaFailed, isCancelUnconfirmed
@@ -909,6 +936,12 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         && (explicitSlot ? answerVer === answerRevision.current : draftStore.getRev(selectedId) === revision);
       let frozen = frozenDispatch(selectedId, revision, explicitSlot);
       const skipSummary = direct || cleanRetry;
+      if (!skipSummary && adapter?.embedded && !store.supportsMethod?.('handoff.start')) {
+        sendingTransfer.current = false;
+        setSending(false);
+        setActionError({ message: '宿主未提供摘要交接，请打开工作台切换后端。' });
+        return false;
+      }
       let reading = !skipSummary && !frozen;
       try {
         const summary = reading ? await readSummary(sourceRun, 'handoff') : null;
@@ -1073,7 +1106,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           || queuedBySession.get(selectedId) !== localQueue) return;
       // Keep the legacy local queue parked even after the cooldown expires or a later turn succeeds.
       if (quota.isQuotaCooldown || effectiveStatus === 'paused_quota') {
-        setQueuedItem(selectedId, { ...localQueue, error: { code: 'paused_quota', message: '限额暂停，排队追问需手动重试。' } });
+        setQueuedItem(selectedId, { ...localQueue, error: { code: 'paused_quota', message: '额度用完，排队追问需手动重试。' } });
         return;
       }
       if (!isRunning && !detailRunning && latestRun && !sending && !composerDisabledReason) {
@@ -1134,7 +1167,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         let pending = steerCommands.current.get(key);
         if (!pending || pending.revision !== revision || pending.prompt !== finalPrompt
             || pending.wake !== wakeKey || pending.permission !== permKey) {
-          pending = { revision, prompt: finalPrompt, wake: wakeKey, permission: permKey, id: globalThis.crypto.randomUUID() };
+          pending = { revision, expectedRunId: latestRunId, prompt: finalPrompt, wake: wakeKey, permission: permKey, id: globalThis.crypto.randomUUID() };
           steerCommands.current.set(key, pending);
           if (steerCommands.current.size > SESSION_DRAFT_CACHE_MAX) {
             steerCommands.current.delete(steerCommands.current.keys().next().value);
@@ -1144,12 +1177,14 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           ...(promoteQueued ? queueTarget(item) : { sessionId: targetSessionId, prompt: finalPrompt }),
           ...(typeof store.supportsMethod === 'function' ? {
             notifyOnComplete: effectiveWakeParent,
+            ...(pending.expectedRunId && { expectedRunId: pending.expectedRunId }),
             commandId: pending.id
           } : {}),
           ...(passPermission ? { permission: passPermission } : {})
         });
         if (res?.mode === 'delivery-unknown' || res?.mode === 'rejected') {
           if (res.mode === 'rejected') steerCommands.current.delete(key);
+          store.scheduleDetailRefresh?.(targetSessionId);
           if (selectedIdRef.current === targetSessionId) {
             setActionError({ code: res.mode, message: res.mode === 'rejected'
               ? '插话被拒绝，草稿已保留。' : '插话投递待核实，已保留草稿，未自动重发。' });
@@ -1310,7 +1345,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
         void store.refreshSessions().catch(()=>{});
         void store.loadSessionDetail(selectedId).catch(()=>{});
       } catch (err) {
-        if (selectedIdRef.current === selectedId) setActionError(failAction(err, nextArchived ? '清理会话失败' : '恢复会话失败'));
+        if (selectedIdRef.current === selectedId) setActionError(failAction(err, nextArchived ? '归档会话失败' : '恢复会话失败'));
       } finally {
         archivingRef.current = false;
         setArchiving(false);
@@ -1319,7 +1354,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
 
     const usageSummary = useUsageSummary(R, { runs, liveUsage, session, summaryRow });
     const resumeCwd = session?.effectiveCwd || session?.cwd || '';
-    const unified = store.supportsMethod?.('runs.handoff') === true;
+    const unified = store.supportsMethod?.('runs.handoff') === true && (!store.hostScoped || store.supportsMethod('handoff.start'));
     const [transfer, setTransfer] = R.useState(null);
     const pendingTransfer = R.useRef(null);
     const sendingTransfer = R.useRef(false);
@@ -1334,7 +1369,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       selectSession, loadDetailSafe
     });
     const isLatestRun = latestRun && latestRun.runId === latestRunId;
-    const interactive = !isReadOnlyNative && !adapter?.readOnly && !adapter?.embedded;
+    const interactive = !isReadOnlyNative && !adapter?.readOnly && (!store.hostScoped || store.supportsMethod?.('runs.start'));
     const canAct = Boolean(interactive && isLatestRun && !isRunning && !detailRunning
       && !isInboxRunning(selectedRow) && !composerDisabledReason);
     const blocker = canAct ? getBlockerQuestion(latestRun, latestEvents, selectedRow) : null;
@@ -1456,8 +1491,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       }
     }
     const savedPermission = latestRun?.permission || session?.permission || 'read-only';
-    const recovery = canAct && !failedResume && !sending
+    const recoveryKind = canAct && !failedResume && !sending
       ? turnRecoveryKind(latestRun, savedPermission, Boolean(onOpenNewRunDraft)) : '';
+    const recovery = store.hostScoped && recoveryKind === 'elevate' ? 'retry' : recoveryKind;
     const pendingRecovery = R.useRef(null);
     R.useEffect(() => () => { pendingRecovery.current = null; }, [selectedId, latestRunId, recovery, dialogOpen, visible]);
 
@@ -1471,6 +1507,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       pendingRecovery.current = request;
       const current = () => pendingRecovery.current === request && selectedIdRef.current === selectedId;
       try {
+        let composition;
         let prompt = latestRun.prompt || latestRun.promptSummary;
         if (latestRun.requiresOriginal || latestRun.legacy || latestRun.truncated || /<redacted(?:-[^>]*)?>/i.test(prompt || ''))
           throw Error('原任务说明不完整或已脱敏，请手动填写完整指令。');
@@ -1479,7 +1516,8 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           if (!current()) return;
           if (result?.requiresOriginal) throw Error('原任务包含已脱敏的内容，请手动填写完整指令。');
           if (result?.truncated || result?.legacy) throw Error('仅保存了部分任务说明，请手动补充完整内容。');
-          prompt = result?.prompt;
+          composition = result?.composition;
+          prompt = composition?.prompt ?? result?.prompt;
         }
         if (!prompt?.trim()) throw Error('原任务说明为空，请手动填写。');
         setActionError(null);
@@ -1512,6 +1550,10 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
               backend: targetBackend, text: prompt, model: latestRun.model ?? session.model ?? '',
               effort: latestRun.effort ?? session.effort ?? '', isolated: Boolean(session.worktreePath)
             }, latestRun.cwd || resumeCwd, nextPermission, retryWakeParent),
+            ...(composition?.templateId && { activeTemplate: {
+              id: composition.templateId, instructions: composition.instructions,
+              isolateMemory: session.memoryIsolated
+            } }),
             linkConversation: Boolean(session.conversationId)
           });
         }
@@ -1617,9 +1659,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       fork: { forkDisabledReason, forkArmed, handleFork },
       archive: { archived, archiving, archiveArmed, archiveKey, isCancelUnconfirmed, setArmedAction, handleArchiveToggle }
     });
-    const composeHome = hasShell && !activeSelectedId;
+    const composeHome = !isDocked && typeof renderHome === 'function' && !activeSelectedId;
     // With nothing to list and no filter that could explain it, the first-run hints below are more useful.
-    const listHome = !isDocked && !hasShell && !activeSelectedId && Boolean(
+    const listHome = !isDocked && !composeHome && !hasShell && !activeSelectedId && Boolean(
       filteredSessions.length || recent.pending || search || searchOpen || backendFilter || hostFilter || showArchived);
     const home = composeHome || listHome;
     const goHome = () => {
@@ -1638,7 +1680,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const homeAttention = () => groupHistory(filteredSessions, sessionScoped, inbox, dismissed).attentionSessions.map(s => {
       const state = describeHistoryStatus(s);
       return { id: s.sessionId, backend: s.backend, title: s.title || s.role || s.sessionId,
-        status: state.label, tone: state.tone, time: fmtRelTime(s.updatedAt) };
+        status: state.label, tone: state.tone, time: fmtRelTime(s.updatedAt), mark: renderStatusMark(h, state) };
     });
     const renderArchiveError = () => clearError && h('div', { role: 'alert', className: 'asub-archive-error' }, clearError);
 
@@ -1681,11 +1723,11 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           'aria-hidden': true,
           onClick: () => closeHistory({ restoreFocus: true })
         }),
-        !isDocked && (sidebarOpen || listHome) && renderSidebar({
+        !isDocked && (!composeHome || hasShell) && (sidebarOpen || listHome) && renderSidebar({
           listHome, shell, filtersOpen, setFiltersOpen, drawer, closeHistory, selectedId, selectSession, setWtView, scroll, groups, keyboard, focusBody,
           filters: { backendFilter, setBackendFilter,
-            hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, searchHidden: searchOpen === false, onSearchOpen, showArchived, setShowArchived },
-          pages: { filteredSessions: embeddedSweepStats.visibleSessions, needPage, recent, archive },
+            hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, searchHidden: searchOpen === false, onSearchOpen, onOpenHealth, showArchived, setShowArchived },
+          pages: { filteredSessions: embeddedSweepStats.visibleSessions, needPage, recent, archive, listLoaded },
           archiveAction: { batch, clearing, sessionScoped, handleClearFinished, renderArchiveError },
           onDismissAttention: canDismissAttention ? handleDismissAttention : null,
           embeddedSweep: isEmbedded ? {
@@ -1694,12 +1736,13 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
             showAllHistory,
             onSweep: handleEmbeddedSweep,
             onToggleHistory: () => setShowAllHistory(v => !v)
-          } : null
+          } : null,
+          quotaNow
         }),
         composeHome && h('div', { className: 'asub-ws-main' }, renderHome({
           isHomeCurrent: () => !selectedIdRef.current,
           attention: homeAttention(), onOpenSession: selectSession, focusSignal: homeSignal + homeFocus,
-          firstRun: allSessions.length === 0 && !recent.pending && typeof onOpenNewRunDraft === 'function' && !adapter?.readOnly
+          firstRun: allSessions.length === 0 && listLoaded && !recent.pending && typeof onOpenNewRunDraft === 'function' && !adapter?.readOnly
             ? () => onOpenNewRunDraft(TRIAL_RUN) : null
         })),
         !home && (wideScreen || !wtView || !hasWorktree) && h('div', { className: 'asub-ws-main' },
@@ -1710,7 +1753,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
           },
             h('div', { ref: colRef, className: 'asub-ws-col' },
               !session
-                ? (isEmbedded && sessionScoped && filteredSessions.length === 0 && !recent.pending
+                ? (isEmbedded && sessionScoped && filteredSessions.length === 0 && listLoaded && !recent.pending
                     ? h('div', { className: 'asub-ws-empty', 'data-testid': 'agysub-embedded-empty' },
                         h('span', { className: 'asub-ws-empty-icon' }, h(UI.Icon, { name: 'subagents', size: 34 })),
                         h('div', { className: 'asub-ws-empty-title' }, '当前对话暂无子智能体'),
@@ -1723,7 +1766,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                         }, '查看全部')
                       )
                     : (() => {
-                        const hasNoHistory = allSessions.length === 0 && !recent.pending;
+                        const hasNoHistory = allSessions.length === 0 && listLoaded && !recent.pending;
                         const canTrialRun = hasNoHistory && typeof onOpenNewRunDraft === 'function' && !adapter?.readOnly && !isEmbedded;
                         const showNativeExample = !adapter?.web && typeof onOpenNewRunDraft !== 'function';
                         return h('div', { className: 'asub-ws-empty' },
@@ -1770,6 +1813,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                               role: 'alert',
                               'data-testid': 'agysub-ws-detail-error'
                             },
+                              renderStatusMark(h, 'err', { decorative: true }),
                               h('div', { className: 'asub-recoverable-copy' },
                                 h('strong', { className: 'asub-recoverable-title' }, card.title),
                                 h('div', { className: 'asub-recoverable-cause' }, card.cause),
@@ -1795,8 +1839,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                               h('div', { className: 'asub-ws-loading-bar', style: { width: '72%' } }),
                               h('div', { className: 'asub-ws-loading-bar', style: { width: '48%' } })
                             ),
-                    isWaitingApprovalLive && !adapter?.web && !isReadOnlyNative && session?.backend === 'gemini-desktop'
+                    isWaitingApprovalLive && !isReadOnlyNative && session?.backend === 'gemini-desktop'
                       && store.supportsMethod?.('attention.activateTarget') && h(UI.Button, {
+                        'data-testid': 'agysub-activate-gemini',
                         variant: 'ghost', size: 'sm',
                         onClick: async () => {
                           try {
@@ -1806,9 +1851,9 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
                             if (selectedIdRef.current === selectedId) setActionError(failAction(err, '未能激活 Gemini 窗口'));
                           }
                         }
-                      }, '前往 Gemini 审批'),
+                      }, '切到 Gemini 处理'),
                     showLiveBanner && h('div', { className: 'asub-live', 'data-tone': liveTone, role: 'status', 'aria-live': 'polite' },
-                      h('span', { className: 'asub-live-dot', 'aria-hidden': true }),
+                      renderStatusMark(h, liveTone === 'warn' || liveTone === 'err' ? liveTone : 'run', { decorative: true }),
                       h(LiveIdleBadge, { session: {
                         backend: session.backend, latestRunId, latestEventAt: selectedRow?.latestEventAt,
                         latestStartedAt: selectedRow?.latestStartedAt || latestRun?.startedAt, nativeHost: session.nativeHost

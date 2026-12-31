@@ -452,9 +452,9 @@ test('release-info layers Beta history in collapsible group, uses h2, v-prefix, 
   const busyNote = findByTestId(tree, 'agysub-update-busy-note');
   assert.ok(!textOf(busyNote).includes('! '));
 
-  // Styles use var(--asub-ctx-warn) instead of #b45309 and include :focus-visible
+  // Styles remove hardcoded #b45309, use --asub-scrim backdrop, and include :focus-visible
   assert.ok(!RELEASE_STYLES.includes('#b45309'));
-  assert.ok(RELEASE_STYLES.includes('var(--asub-ctx-warn'));
+  assert.ok(RELEASE_STYLES.includes('var(--asub-scrim'));
   assert.ok(RELEASE_STYLES.includes('.asub-release-update-btn:focus-visible'));
 });
 
@@ -473,7 +473,7 @@ test('styles.mjs defines unified Wave 1 tokens, reusable classes, focus rings, a
     '.asub-disclosure-summary',
     '.asub-check-grid',
     '.asub-check-row',
-    '.asub-status-dot',
+    '.asub-hist-mark',
     '.asub-host-card',
     '.asub-host-kpis',
     '.asub-host-kpi',

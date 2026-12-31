@@ -183,3 +183,98 @@ test('goHome and homeSignal notify the host once per cleared session, never on i
   assert.deepEqual(seen, ['s', '', 's', '']);
   unmount();
 });
+
+test('panel home uses host recent folders, hides ownership changes and submits a fresh task', async t => {
+  const {render,store,sent}=setup(t,{embedded:true});
+  store.hostScoped=true;
+  store.state.settings.hostKind='claude';
+  store.state.status={supportedMethods:['workspaces.recent','runs.start']};
+  render(); await tick(); render(); render();
+  assert.ok(!findByTestId(render(),'agysub-home-host'));
+  assert.match(textOf(render()),/归属 Claude/);
+  input(render()).props.onChange({target:{value:'check'}});
+  submit(render()); await tick();
+  assert.equal(sent[0].cwd,'/work/app');
+  assert.ok(!('hostKind' in sent[0]));
+});
+
+test('home composer isolates drafts by conversation key and adopts initial empty-to-bound draft', async t => {
+  const { render, unmount } = setup(t, { embedded: true });
+  render({ draftKey: '' }); await tick(); render({ draftKey: '' });
+  input(render({ draftKey: '' })).props.onChange({ target: { value: 'draft-first' } });
+  render({ draftKey: '' });
+
+  // First empty -> conv_a keeps the in-progress draft and adopts it under conv_a
+  assert.equal(input(render({ draftKey: 'conv_a' })).props.value, 'draft-first');
+
+  // Switching conv_a -> conv_b starts fresh without leaking conv_a draft
+  assert.equal(input(render({ draftKey: 'conv_b' })).props.value, '');
+  input(render({ draftKey: 'conv_b' })).props.onChange({ target: { value: 'draft-b' } });
+  render({ draftKey: 'conv_b' });
+
+  // Switching conv_b -> '' (no conversation) must not leak draft-first or draft-b
+  assert.equal(input(render({ draftKey: '' })).props.value, '');
+  input(render({ draftKey: '' })).props.onChange({ target: { value: 'draft-unbound' } });
+  render({ draftKey: '' });
+
+  // Switching back to conv_a restores conv_a's draft; conv_b still has its own
+  assert.equal(input(render({ draftKey: 'conv_a' })).props.value, 'draft-first');
+  assert.equal(input(render({ draftKey: 'conv_b' })).props.value, 'draft-b');
+  unmount();
+});
+
+test('template list refresh during in-flight submit does not swallow success or error, while unmount still guards state', async t => {
+  // Success path: capabilitiesRevalidating flips while submit is in flight
+  const okReply = Promise.withResolvers();
+  const a = setup(t, { submission: () => okReply.promise });
+  a.store.state.capabilities = { templatesV1: true };
+  a.store.request = async method => {
+    if (method === 'workspaces.recent') return { workspaces: [{ path: '/work/app', label: 'app' }] };
+    if (method === 'templates.list') return { templates: [] };
+    return {};
+  };
+  a.render(); await tick(); a.render();
+  input(a.render()).props.onChange({ target: { value: 'run with refresh' } });
+  submit(a.render());
+  a.store.state.capabilitiesRevalidating = true;
+  a.render();
+  a.store.state.capabilitiesRevalidating = false;
+  a.render();
+  okReply.resolve({ sessionId: 's_ok', runId: 'r_ok' });
+  await tick();
+  assert.deepEqual(a.opened, ['s_ok']);
+  assert.equal(input(a.render()).props.value, '');
+  a.unmount();
+
+  // Failure path: capabilitiesRevalidating flips while submit rejects
+  const errReply = Promise.withResolvers();
+  const b = setup(t, { submission: () => errReply.promise });
+  b.store.state.capabilities = { templatesV1: true };
+  b.store.request = async method => {
+    if (method === 'workspaces.recent') return { workspaces: [{ path: '/work/app', label: 'app' }] };
+    if (method === 'templates.list') return { templates: [] };
+    return {};
+  };
+  b.render(); await tick(); b.render();
+  input(b.render()).props.onChange({ target: { value: 'run will fail' } });
+  submit(b.render());
+  b.store.state.capabilitiesRevalidating = true;
+  b.render();
+  errReply.reject(new Error('派发被拒绝'));
+  await tick();
+  assert.match(textOf(b.render()), /派发被拒绝/);
+  b.unmount();
+
+  // Unmount path: unmounting while submit rejects must not write state or navigate
+  const lateErr = Promise.withResolvers();
+  let closedAfterUnmount = 0;
+  const c = setup(t, { submission: () => lateErr.promise, onClose: () => { closedAfterUnmount++; } });
+  c.render(); await tick(); c.render();
+  input(c.render()).props.onChange({ target: { value: 'will unmount' } });
+  submit(c.render());
+  c.unmount();
+  lateErr.reject(new Error('late failure'));
+  await tick();
+  assert.deepEqual(c.opened, []);
+  assert.equal(closedAfterUnmount, 0);
+});

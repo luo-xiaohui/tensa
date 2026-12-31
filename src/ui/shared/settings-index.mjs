@@ -18,6 +18,12 @@ export const settingsPage = {
   id: 'health',
   // A problem on the status page that the user has not looked at yet.
   attention: false,
+  // The backend whose card the status page scrolls to once.
+  backend: '',
+  openBackend(backend) {
+    this.backend = backend;
+    this.open('health');
+  },
   open(id) {
     if (!SETTINGS_PAGES.some(page => page.id === id) || id === this.id) return;
     this.id = id;

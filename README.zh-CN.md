@@ -4,7 +4,9 @@
 
 # Tensa
 
-让你正在用的编程代理，把活派给别家的代理。
+让 Claude 把活派给 Codex，做了什么都看得见。
+
+在 Claude Code、Codex、Antigravity 里都能用，可以派给 Claude、Codex、Gemini 和 Antigravity CLI。
 
 [English](README.md) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md) · [参与开发](CONTRIBUTING.md)
 
@@ -47,7 +49,9 @@ Gemini 的 macOS 应用没有给别的程序用的接口。Tensa 通过 macOS �
 - Gemini 正在回答别的问题时，续聊和补图最多等它两分钟，不会打断。
 - Gemini 更新以后，Tensa 会先看一眼输入框、模型按钮这些位置还认不认得，不认得就提醒你。
 
-有一点要先知道：Gemini 自带的文件工具既能读也能写，Tensa 拦不住。所以只读任务默认不让它碰文件夹，改用 Tensa 自己的只读工具。你可以在设置里放开，放开后 Tensa 会在任务结束时检查 Git 仓库有没有被改动。
+有两点要先知道。一是 Google 没有给这个应用提供自动操作的官方途径，通过辅助功能操作它可能不符合服务条款，用不用请自己看过条款再定。不用的话关掉这个后端就行，另外三个不受影响。
+
+二是 Gemini 自带的文件工具既能读也能写，Tensa 拦不住。所以只读任务默认不让它碰文件夹，改用 Tensa 自己的只读工具。你可以在设置里放开，放开后 Tensa 会在任务结束时检查 Git 仓库有没有被改动。
 
 ## 能接哪些应用
 
@@ -56,7 +60,7 @@ Gemini 的 macOS 应用没有给别的程序用的接口。Tensa 通过 macOS �
 | 主代理 | 界面 | 子代理做完以后 |
 | :--- | :--- | :--- |
 | Antigravity | 右侧概览里的列表，加一个完整页面 | 自动叫醒主对话 |
-| Claude Code、Claude 桌面应用 | 桌面应用里有可以展开的面板 | 主代理等结果，拿到后继续 |
+| Claude Code、Claude 桌面应用 | 桌面应用里有可以展开的面板 | 可以自动叫醒主对话（在设置里打开） |
 | Codex | 桌面应用里有面板 | 主代理等结果，拿到后继续 |
 | 浏览器工作台 | `tensa open` | 自己派、自己看 |
 
@@ -79,17 +83,23 @@ Gemini 的 macOS 应用没有给别的程序用的接口。Tensa 通过 macOS �
 curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh
 ```
 
-安装脚本会核对 SHA-256，把程序放进 `~/.local/share/tensa`，把 `tensa` 命令放进 `~/.local/bin`。如果终端找不到 `tensa`，在 `~/.zshrc` 里加一行：
+也可以直接把下面这句话贴给代理。
 
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-```
+> 请按 https://github.com/luo-xiaohui/tensa/blob/main/README.zh-CN.md#安装 的官方步骤安装 Tensa，运行 `tensa doctor`，告诉我要重开哪些应用、哪些应用需要我登录。
 
-运行 `tensa install --auto` 自动接入检测到的 Claude Code、Codex、Claude 桌面应用和 Antigravity。已下载安装脚本时，可用 `sh install.sh --auto` 一步完成安装和接入。重启对应应用后运行 `tensa doctor` 检查。
+脚本会核对 SHA-256，把程序放进 `~/.local/share/tensa`，把 `tensa` 命令放进 `~/.local/bin`。首次在线安装会自动接入检测到的 Claude Code、Codex、Claude 桌面应用和 Antigravity。看到 PATH 提示时，复制脚本为当前 shell 给出的命令执行即可。脚本会保留原有的 shell 配置。
+
+重开安装末尾列出的应用。运行 `tensa doctor` 检查登录情况，或运行 `tensa open` 点“试跑一次（只读）”。找不到可接入的应用时，安装也会成功。装好应用后运行 `tensa install --auto` 即可接入。
+
+重跑脚本、使用离线包或在 CI 中安装时，显式加 `--auto` 才会接入应用。只安装、不接入应用时运行 `curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh -s -- --skip-setup`。以前装过 Tensa 的，仍会按升级流程更新。
 
 手动选择时，在 `tensa install` 后组合使用 `--claude`、`--codex`、`--claude-desktop` 和 `--antigravity`。只用浏览器工作台时加 `--service-only`。如果 Antigravity 插件路径已被占用，先检查归属再决定是否移走。
 
-用 `tensa wait <runId...> --watch --json` 等待任务完成。Claude Code 任务通知默认关闭，运行 `tensa hook install --claude` 或 `tensa install --auto --claude-hook` 开启，运行 `tensa hook uninstall --claude` 关闭。
+**让 Claude 自己接着干。** 在设置里打开“做完后自动叫醒 Claude”，或者运行 `tensa hook install --claude`。之后 Claude 派完任务可以先停下，做完了会自动醒来继续，差不多同时完成的几个任务只叫醒一次。它会在 `~/.claude/settings.json` 里加两条钩子，运行 `tensa hook uninstall --claude` 就还原。`claude -p` 这种一次性运行结束就退出，叫不醒，仍会等结果。已经开着的对话要重新打开才生效。
+
+**工作中提醒 Codex。** 在“设置 → 默认策略”打开同名开关，或运行 `tensa hook install --codex`，首次在 Codex 里用 `/hooks` 确认信任。子任务做完后，Codex 下次用完工具时会收到任务编号、状态和取回方法。空闲时叫不醒，仍需用 `subagent_wait` 等结果。关掉开关或运行 `tensa hook uninstall --codex` 会从 `$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`）里去掉这条钩子。
+
+写脚本时，用 `tensa wait <runId...> --watch --json` 等待任务完成。
 
 ### 使用 Gemini 桌面应用
 
@@ -167,7 +177,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | :--- | :--- |
 | `install` | `--auto`, `--claude`, `--codex`, `--claude-desktop`, `--antigravity`, `--gemini-host`, `--no-gemini-host`, `--service-only`, `--claude-hook`, `--no-claude-hook`, `--claude-stop-hook`, `--force`, `--dry-run` |
 | `wait` | `<runId...>`, `--watch`, `--mode all/any`, `--timeout <ms>`, `--json` |
-| `hook` | `install / status / uninstall`, `--claude`, `--stop-hook`, `--dry-run` |
+| `hook` | `install / status / uninstall`, `--claude [--stop-hook]`, `--codex`, `--dry-run` |
 | `doctor` | `--strict`、`--gemini-host`、`--bundle [路径]`、`--json` |
 | `update-check` | `--force`、`--json` |
 | `upgrade` | `--version <版本\|latest>`，或 `--from <安装包> --sha256 <校验值>`；`--force`、`--dry-run` |

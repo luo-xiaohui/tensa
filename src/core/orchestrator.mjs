@@ -7,15 +7,18 @@ import { enterVerification, verifyAgentResult } from './verification-lifecycle.m
 import { computeVerificationFreshness, buildVerificationReview } from './verification-snapshot.mjs';
 import { resolveCodexTransport } from '../backends/codex/index.mjs';
 import { CODEX_AUTH_MESSAGE, redactCodexDiagnostic, redactText } from '../shared/redact.mjs';
+import { TemplateStore } from './templates.mjs';
 import { Admission } from './admission.mjs';
 import { lookupRunAfterAcceptError } from '../db/client.mjs';
 import { AccountQuotaSync, QuotaGuard, parseQuotaError } from './quota-guard.mjs';
 import { createGeminiAccountReader } from '../backends/gemini-desktop/account.mjs';
+import { createAgyAccountReader, createClaudeAccountReader } from './account-readers.mjs';
+import { quotaModel } from '../shared/gemini-models.mjs';
 import { codexAuthPath, createCodexAccountFingerprinter, watchCodexAuth } from '../backends/codex/account-fingerprint.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { CODEX_ACCOUNT_SYNC, LIMITS, TERMINAL_RUN_STATUSES, getDataPaths } from '../shared/constants.mjs';
+import { CLI_QUOTA_SYNC, CODEX_ACCOUNT_SYNC, LIMITS, TERMINAL_RUN_STATUSES, getDataPaths } from '../shared/constants.mjs';
 import { ModelWindowRegistry } from '../shared/context-window.mjs';
 import { kernelProcessInfo, readProcessStartTime } from '../shared/peer-auth.mjs';
 import { assertRunNotAborted, within } from '../shared/process-group.mjs';
@@ -23,8 +26,9 @@ import { assertWebSearchPolicy, resolveEffectivePermission } from '../shared/pro
 import { StorageCleanup } from './storage-cleanup.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import { makeId, sessionOwnerKey, newConversationId, releaseReservation, onRequestAccepted } from './orchestrator-helpers.mjs';
-import { assertLiveLaunchPolicy, prepareRun, prepareFork, verificationPlan, validateRoute } from './orchestrator-start.mjs';
-import { REVIEW_MODEL, HANDOFF_LINEAGE, REQUEST_IDENTITY_SYM } from './request-identity.mjs';
+import { geminiLimitText, assertLiveLaunchPolicy, prepareRun, prepareFork, verificationPlan, validateRoute } from './orchestrator-start.mjs';
+import { ORIGINAL_TASK, REVIEW_MODEL, HANDOFF_LINEAGE, REQUEST_IDENTITY_SYM } from './request-identity.mjs';
+import { CHECK_QUOTA_SWITCH, QuotaAwaitSwitch } from './quota-await-switch.mjs';
 import { resolveQuotaRetry } from './quota-retry.mjs';
 import * as slotOps from './orchestrator-slots.mjs';
 import * as queries from './orchestrator-queries.mjs';
@@ -35,13 +39,14 @@ import * as worktree from './orchestrator-worktree.mjs';
 // would delay callers waiting on a slot, a reservation or a steer barrier.
 export class Orchestrator {
   constructor({ db, eventBus, settingsStore, desktopNotifier = null, wakeupManager = null, backends = {}, paths = getDataPaths(), logger = null,
-    persistQuotaState = false, onQuotaStateChange = null, codexAccountSync, geminiAccount }) {
+    persistQuotaState = false, onQuotaStateChange = null, codexAccountSync, geminiAccount, accountReaders }) {
     this.db = db;
     this.eventBus = eventBus;
     this.settingsStore = settingsStore;
     this.desktopNotifier = desktopNotifier;
     this.wakeupManager = wakeupManager;
     this.paths = paths;
+    this.templates = new TemplateStore(paths.stateDir);
     this.backends = backends;
     this.logger = logger;
     this.quotaGuard = new QuotaGuard({
@@ -51,7 +56,7 @@ export class Orchestrator {
       onReminderFire: ({ backend }) => this.desktopNotifier?.notify({
         status: 'quota_reset_reminder', backend, sessionId: 'quota-reminder:' + backend, title: backend
       }),
-      accountBackends: ['codex']
+      accountBackends: ['codex', 'claude', 'agy']
     });
     this.modelWindows = new ModelWindowRegistry(paths.modelWindowsJson);
     this.worktrees = new WorktreeManager(paths);
@@ -119,6 +124,22 @@ export class Orchestrator {
     // Gemini reports no quota to sync, only which account is signed in.
     this.geminiAccount = geminiAccount === undefined
       ? (persistQuotaState && codexAccountSync === undefined ? createGeminiAccountReader() : null) : geminiAccount || null;
+    this.accountReaders = accountReaders ?? (persistQuotaState && codexAccountSync === undefined
+      ? { claude: createClaudeAccountReader(), agy: createAgyAccountReader() } : {});
+    this.quotaSyncs = this.codexQuotaSync ? { codex: this.codexQuotaSync } : {};
+    for (const [backend, reader] of this.codexQuotaSync ? Object.entries(this.accountReaders) : []) {
+      if (typeof this.backends[backend]?.readAccountLimits !== 'function') continue;
+      const enabled = () => this.settingsStore?.get?.()?.platforms?.[backend]?.enabled !== false;
+      const sync = this.quotaSyncs[backend] = new AccountQuotaSync({
+        guard: this.quotaGuard, backend, logger: this.logger, isEnabled: enabled, now: accountSync.now,
+        timing: { ...CLI_QUOTA_SYNC, ...accountSync.timing }, startupDelayMs: accountSync.startupDelayMs ?? CODEX_ACCOUNT_SYNC.STARTUP_PROBE_DELAY_MS,
+        readAccount: () => reader.read(),
+        probeLimits: opts => this.backends[backend].readAccountLimits(this.settingsStore?.get?.(), opts)
+      });
+      if (enabled()) sync.check({ force: true, reason: 'startup' });
+    }
+    this.quotaSwitch?.watch();
+    if (this.wakeupManager) this.wakeupManager.isAwaitingSwitch = id => this.quotaSwitch?.intents.has(id) === true;
   }
 
   _startIsolatedSlotReaper() { return slotOps._startIsolatedSlotReaper(this); }
@@ -136,7 +157,10 @@ export class Orchestrator {
         ? adapter.readAccountLimits(this.settingsStore?.get?.(), probeOpts)
         : { ok: false, code: 'not-supported' };
     });
+    this.quotaSwitch = new QuotaAwaitSwitch(this, opts);
     this.codexQuotaSync = new AccountQuotaSync({
+      onSynced: fp => this.quotaSwitch.synced(fp),
+      onProbeFailed: at => this.quotaSwitch.probeAgain(at),
       guard: this.quotaGuard,
       backend: 'codex',
       logger: this.logger,
@@ -149,7 +173,8 @@ export class Orchestrator {
       startupDelayMs: opts.startupDelayMs ?? CODEX_ACCOUNT_SYNC.STARTUP_PROBE_DELAY_MS
     });
     // Offline switches (made while the daemon was stopped) are detected against the persisted account.
-    this.codexQuotaSync.check({ force: true, reason: 'startup' });
+    const reading = this.codexQuotaSync.check({ force: true, reason: 'startup' });
+    if (this.quotaSwitch.intents.size) this.quotaSwitch.restore(reading);
     if (opts.watch !== false) {
       this.codexAuthWatch = watchCodexAuth({
         authPath, logger: this.logger, watchImpl: opts.watchImpl, debounceMs: opts.debounceMs,
@@ -166,8 +191,9 @@ export class Orchestrator {
 
   checkBackendAccount(backend, opts = {}) {
     if (backend === 'codex') return this.codexQuotaSync?.check(opts) ?? null;
-    if (backend !== 'gemini-desktop') return null;
-    const reading = this.geminiAccount?.read() ?? null;
+    const reading = (backend === 'gemini-desktop' ? this.geminiAccount : this.accountReaders?.[backend])?.read() ?? null;
+    // Once an account was known, an unreadable file means "unsure", and a limit must not be filed under that account.
+    if ((reading || this.quotaGuard.currentAccountFp(backend)) && this.quotaSyncs?.[backend]) return this.quotaSyncs[backend].check(opts);
     if (reading) this.quotaGuard.switchAccount(backend, reading.fp, { mode: reading.mode });
     return reading;
   }
@@ -251,6 +277,7 @@ export class Orchestrator {
     if ((payload.agentStatus ?? payload.status) === 'completed') {
       this.quotaGuard.recordSuccess(entry.backend, {
         startedAtMs: entry.startedAtMs,
+        model: entry.quotaModel,
         accountFp: entry.accountFp,
         accountVerified: entry.accountVerified
       });
@@ -259,6 +286,7 @@ export class Orchestrator {
       const rec = this.quotaGuard.recordHit(entry.backend, info.isQuota ? info : { isQuota: true, message: payload.errorMessage }, {
         runId,
         sessionId: entry.sessionId,
+        model: entry.quotaModel,
         accountFp: entry.accountFp,
         accountVerified: entry.accountVerified
       });
@@ -302,6 +330,7 @@ export class Orchestrator {
     if (stopQueue || payload.queuePaused) this.eventBus.notifyFollowUpChange(entry.sessionId);
     if (payload.status !== 'paused_quota') this._scheduleFollowUp(entry.sessionId);
     if (entry.backend === 'codex') this.codexQuotaSync?.onBackendIdle();
+    else void this.quotaSyncs?.[entry.backend]?.requestProbe({ reason: 'after-run' }).catch(() => {});
   }
 
   _requestCancellation(runId, entry) {
@@ -447,6 +476,7 @@ export class Orchestrator {
         continue;
       }
       if (qr.deduplicated) {
+        this.quotaSwitch?.cancel(qr.quotaRetry.sourceRunId);
         return qr.response;
       }
       const sourceRunId = qr.quotaRetry?.sourceRunId || '';
@@ -471,7 +501,10 @@ export class Orchestrator {
       };
       this.quotaRetriesInFlight.set(sourceRunId, lockEntry);
       try {
-        return await fn(qr.params, releaseLock);
+        if (params[CHECK_QUOTA_SWITCH]) qr.quotaRetry.requireLatestPaused = true;
+        const reply = await fn(qr.params, releaseLock);
+        if (!params[CHECK_QUOTA_SWITCH]) this.quotaSwitch?.cancel(sourceRunId);
+        return reply;
       } finally {
         releaseLock();
       }
@@ -501,7 +534,9 @@ export class Orchestrator {
       throw err;
     }
     const settings = this.settingsStore.get();
-    const prompt = typeof params.prompt === 'string' ? params.prompt.trim() : '';
+    const rawPrompt = typeof params.prompt === 'string' ? params.prompt : '';
+    // An expanded prompt can start with indentation or the separator itself.
+    const prompt = params[ORIGINAL_TASK] ? rawPrompt : rawPrompt.trim();
     if (!prompt) {
       const err = new Error('prompt must be a non-empty string.');
       err.code = 'invalid-prompt';
@@ -752,7 +787,7 @@ export class Orchestrator {
         }
 
         // Leave title empty on resume unless the caller explicitly overrides it.
-        const redactedPrompt = redactText(prompt);
+        const redactedPrompt = redactText(params[ORIGINAL_TASK] ?? prompt);
         const title = isResume
           ? (typeof params.title === 'string' ? params.title.trim() : '')
           : (params.title || params.role || redactedPrompt.slice(0, 80));
@@ -795,6 +830,10 @@ export class Orchestrator {
             turn: isResume ? existingSession.turnCount + 1 : 1,
             status: 'queued',
             promptSummary: redactedPrompt.slice(0, 500),
+            ...(params[ORIGINAL_TASK] && { separateSummary: true }),
+            ...(params.instructions !== undefined && { composition: {
+              templateId: params.templateId, instructions: params.instructions, prompt: params[ORIGINAL_TASK]
+            } }),
             promptFull: prompt,
             permission: permRes.effectivePermission,
             clampedFrom: permRes.clampedFrom,
@@ -851,6 +890,7 @@ export class Orchestrator {
           mcpProfile: startFingerprint.mcpProfile || 'minimal',
           settings
         };
+        params[CHECK_QUOTA_SWITCH]?.();
         return derivation ? this.db.call('acceptRun', payload) : this._acceptRun(payload);
       };
       if (derivation) {
@@ -866,7 +906,14 @@ export class Orchestrator {
           }
           throw error;
         }
-      } else accept = await acceptPrepared(worktreeRecord);
+      } else {
+        try { accept = await acceptPrepared(worktreeRecord); }
+        catch (error) {
+          // The user took the automatic start back while the worktree was being made.
+          if (params[CHECK_QUOTA_SWITCH] && worktreeRecord) await this.worktrees.cleanupWorktree(worktreeRecord, { force: true, skipHashCheck: true }).catch(() => {});
+          throw error;
+        }
+      }
 
       if (accept.deduplicated) {
         // Clean up speculative worktree if another concurrent request won the idempotencyKey
@@ -1024,6 +1071,7 @@ export class Orchestrator {
     let accept;
     try {
       Object.assign(forkFingerprint, resolveIsolation({ session: parent, source: params[MEMORY_SOURCE], fork: true, paths: [forkEffectiveCwd] }));
+      params[CHECK_QUOTA_SWITCH]?.();
       accept = await this._acceptRun({
         session: {
           sessionId: newSessionId,
@@ -1148,8 +1196,10 @@ export class Orchestrator {
       startedAtMs: 0,
       accountFp: '',
       accountVerified: true,
+      quotaModel: quotaModel(ctx.backend, ctx.model),
       status: 'queued'
     };
+    this.quotaSwitch?.clearSession(ctx.sessionId);
     this.activeSessionRuns.set(ctx.sessionId, ctx.runId);
     this.activeRuns.set(ctx.runId, runEntry);
     this.eventBus.notifyRunStatus(ctx.runId, 'queued', ctx.sessionId);
@@ -1168,7 +1218,7 @@ export class Orchestrator {
         }
         assertLiveLaunchPolicy(ctx, this.settingsStore.get());
         const assertNotQuotaBlocked = () => {
-          const activeCooldown = this.quotaGuard.getActive(ctx.backend);
+          const activeCooldown = this.quotaGuard.getActive(ctx.backend, Date.now(), runEntry.quotaModel);
           if (!activeCooldown) return;
           // Commit consumed the one-shot bypass. Every active cooldown now blocks,
           // including one restored by switching accounts while this run queued.
@@ -1179,7 +1229,8 @@ export class Orchestrator {
             resetLabel: activeCooldown.resetLabel
           });
           throw Object.assign(
-            new Error(`${ctx.backend} 已进入限额冷却（预计 ${activeCooldown.resetLabel} 恢复），排队任务已暂停，请切号后点击「已切号 · 恢复并重试」。`),
+            new Error(activeCooldown.model ? geminiLimitText(activeCooldown)
+              : `${ctx.backend} 已进入限额冷却（预计 ${activeCooldown.resetLabel} 恢复），排队任务已暂停，请切号后点击「已切号 · 恢复并重试」。`),
             {
               code: 'backend-quota-cooldown',
               retryAfterMs: activeCooldown.remainingMs,
@@ -1364,10 +1415,11 @@ export class Orchestrator {
           }
         });
         // Some transports only acknowledge the resume by returning the completed turn.
-        if (promoteRoute && !routeConfirmed && result?.status === 'completed') {
+        const newGeminiModel = ctx.isResume && ctx.backend === 'gemini-desktop' && runEntry.quotaModel;
+        if ((promoteRoute || newGeminiModel) && !routeConfirmed && result?.status === 'completed') {
           await this.db.call('updateSessionBackendId', {
             sessionId: ctx.sessionId, expectedRunId: ctx.runId, backendSessionId: ctx.backendSessionId,
-            model: ctx.model, effort: ctx.effort
+            model: ctx.model, effort: promoteRoute ? ctx.effort : undefined
           });
         }
       } catch (err) {
@@ -1493,6 +1545,7 @@ export class Orchestrator {
   async cleanupWorktree(params, guard = null) { verificationPlan('worktree_cleanup', params); return worktree.cleanupWorktree(this, params, guard); }
 
   async abort({ runId, statusMessage = '', pauseQueue = false }) {
+    this.quotaSwitch?.cancel(runId);
     const verifying = this.activeRuns.get(runId);
     if (pauseQueue && verifying?.executionPhase === 'verifying' && !verifying.settling) {
       verifying.status = 'cancelling';
@@ -1560,9 +1613,13 @@ export class Orchestrator {
     this.stopping = true;
     this.wakeupManager?.suppressAllForShutdown?.();
     await Promise.allSettled([...this.pendingDerivations.values()].map(p => p.done));
+    clearTimeout(this.quotaSwitch?.timer);
+    clearTimeout(this.quotaSwitch?.probeTimer);
+    clearTimeout(this.quotaSwitch?.watchTimer);
     this.quotaGuard.dispose();
     this.codexAuthWatch?.close();
     this.codexAuthWatch = null;
+    for (const sync of Object.values(this.quotaSyncs ?? {})) sync.dispose();
     this.codexQuotaSync?.dispose();
     if (this.isolatedSlotReaper) {
       clearInterval(this.isolatedSlotReaper);

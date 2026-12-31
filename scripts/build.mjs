@@ -312,6 +312,10 @@ const targets = [
     outfile: resolve(ROOT, 'dist/db-worker.mjs')
   },
   {
+    entry: resolve(ROOT, 'src/cli/codex-hook.mjs'),
+    outfile: resolve(ROOT, 'dist/codex-hook.mjs')
+  },
+  {
     entry: resolve(ROOT, 'src/cli/claude-hook.mjs'),
     outfile: resolve(ROOT, 'dist/claude-hook.mjs')
   },

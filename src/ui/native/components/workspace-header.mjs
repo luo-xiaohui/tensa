@@ -3,6 +3,7 @@ import {
 } from '../shared.mjs';
 import { buildRunDiagnostics, CONFIRM_WINDOW_MS, describeSessionOrigin } from './workspace-helpers.mjs';
 import { ownedWorktreeState } from './worktree-inspector.mjs';
+import { renderStatusMark } from '../../shared/status-mark.mjs';
 
 export function useDockedMenu(R, { moreOpen, setMoreOpen, setMoreArchiveArmed, moreBtnRef, moreRef }) {
   R.useEffect(() => {
@@ -70,9 +71,11 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
     const { session, latestRun, selectedId, isDocked, isReadOnlyNative, isRunning, sending } = view;
     const { stickRef, setStickToBottom, setUnseenCount } = scroll;
 
-    const cleanupLabel = archiving ? (archived ? '恢复会话中…' : '清理中…')
-      : archived ? '恢复会话' : archiveArmed ? '再次点击确认清理' : '清理会话';
+    const cleanupLabel = archiving ? (archived ? '恢复会话中…' : '归档中…')
+      : archived ? '恢复会话' : archiveArmed ? '再次点击确认归档' : '归档';
 
+    const canArchive = !isRunning && (!store.hostScoped || (!isReadOnlyNative && !isCancelUnconfirmed
+      && store.supportsMethod?.('sessions.archive')));
     const dockedMoreMenu = (isDocked || panel) && selectedId && h('div', { ref: moreRef, className: 'asub-more-wrap' },
       h('button', {
         ref: moreBtnRef,
@@ -134,7 +137,7 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
           h('span', { className: 'asub-more-item-label' }, forkArmed ? '再次点击确认分叉' : '分叉'),
           forkDisabledReason && h('span', { className: 'asub-more-item-sub' }, forkDisabledReason)
         ),
-        !adapter?.embedded && !isRunning && h('button', {
+        canArchive && h('button', {
           type: 'button',
           role: 'menuitem',
           className: 'asub-more-item asub-confirm-action',
@@ -154,10 +157,10 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
         },
           h('span', { className: 'asub-more-item-label' },
             archiving
-              ? (archived ? '恢复会话中…' : '清理中…')
+              ? (archived ? '恢复会话中…' : '归档中…')
               : moreArchiveArmed
-                ? (archived ? '再次点击确认恢复会话' : '再次点击确认清理')
-                : (archived ? '恢复会话' : '清理会话')
+                ? (archived ? '再次点击确认恢复会话' : '再次点击确认归档')
+                : (archived ? '恢复会话' : '归档')
           )
         ),
         panel?.actions.map(({ id, label, onClick }) => h('button', {
@@ -244,7 +247,9 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
             })),
         h('h2', { className: 'asub-ws-title', title: titleText }, titleText),
         isReadOnlyNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-ws-native-badge' }, '内置'),
-        session && h('span', { className: 'asub-pill asub-status-pill', 'data-tone': statusTone(effectiveStatus) }, stMeta.label)
+        session && h('span', { className: 'asub-pill asub-status-pill', 'data-tone': statusTone(effectiveStatus) },
+          renderStatusMark(h, { status: isRunning ? 'running' : effectiveStatus, tone: statusTone(effectiveStatus) }, { decorative: true }),
+          stMeta.label)
       ),
       showHeaderOrigin && h('div', { className: 'asub-ws-head-origin', 'data-testid': 'agysub-ws-head-origin' },
         h('span', { className: 'origin asub-hist-origin', title: headOrigin.label, 'aria-label': headOrigin.label },
@@ -279,9 +284,9 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
               }, h(UI.Icon, { name: 'fork_right', size: 14 }), h('span', { className: 'asub-fork-label' },
                 h('span', { className: 'is-full' }, forkArmed ? '再次点击沿用上下文分叉' : '分叉'),
                 forkArmed && h('span', { className: 'is-short' }, '确认分叉'))),
-              !adapter?.embedded && !isRunning && h(UI.Button, {
+              canArchive && h(UI.Button, {
                 variant: 'ghost',
-                size: 'icon',
+                size: archiveArmed && !archived ? 'sm' : 'icon',
                 className: 'asub-confirm-action',
                 'data-armed': archiveArmed ? 'true' : undefined,
                 disabled: Boolean(archiving),
@@ -289,14 +294,14 @@ export function createWorkspaceHeader({ UI, Widgets, store, adapter, LiveElapsed
                 'aria-label': cleanupLabel,
                 onClick: () => {
                   if (archiving) return;
-                  if (isCancelUnconfirmed && !archived && !archiveArmed) {
+                  if (!archived && !archiveArmed) {
                     setArmedAction({ key: archiveKey, until: Date.now() + CONFIRM_WINDOW_MS });
                     return;
                   }
                   setArmedAction(null);
                   void handleArchiveToggle();
                 }
-              }, h(UI.Icon, { name: archived ? 'unarchive' : 'archive', size: 15 }))
+              }, h(UI.Icon, { name: archived ? 'unarchive' : 'archive', size: 15 }), archiveArmed && !archived && '确认归档')
             ),
             selectedId && onToggleFullscreen && h('span', { className: 'asub-ws-head-sep', 'aria-hidden': true }),
             // Group 2: view controls (dock back). The history toggle lives at the fixed top-left instead.

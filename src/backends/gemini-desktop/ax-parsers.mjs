@@ -211,6 +211,9 @@ export const APPROVAL_CONTROL = /^\s*(?:-\s*)?\[(\d+)\]\s+AXButton\b(?![^\n]*\bi
 export const STOP_CONTROL = /^\s*(?:-\s*)?\[\d+\]\s+AXButton\b(?!.*id=sidebar\.)(?:[^\n]*\bid=stop_button\b|\s+\((?:Stop|Stop response|Stop generating|停止|停止回应|停止回复|停止回答|停止生成|停止响应)\)(?:\s|$|\[))/im;
 export const RETRY_BUTTON = /^\s*(?:-\s*)?\[(\d+)\]\s+AXButton\b(?!.*id=sidebar\.)\s+\((?:Try again|Retry|重试|再试一次|重新尝试)\)(?:\s|$|\[)/im;
 
+// Its own command tool asks for this. A task of ours never needs it, the brief says so.
+const REMOTE_REQUEST = /^\s*(?:-\s*)?\[\d+\]\s+AX(?:StaticText|Heading)\s+[("](?:(?:Let|Allow) Gemini (?:to )?run (?:this task|.{1,40}?) on a remote computer(?: with network access)?|(?:是否)?(?:让|允许)\s*Gemini\s*在.{0,12}远程(?:电脑|计算机)上[^?？]*)[?？][)"](?:\s+\[.*\])?\s*$/i;
+
 const CONNECTOR_REQUEST = /(?:允许\s*Gemini\s*使用|Allow Gemini to use|Let Gemini use)\s*[“"'‘]?([\w .-]{1,100}?)[”"'’]?\s*(?:吗)?[?？]/gi;
 export const INACTIVE_LINE = /(?:\bdisabled\b|\benabled\s*[=:]\s*(?:false|0)|已停用|不可用)/i;
 
@@ -260,9 +263,11 @@ export function parseConversationState(treeMarkdown) {
     if (ctl[i] && !ctl[i].live) break;
     if (ctl[i] && !ctl[i].persistent && allowButton === null) allowButton = ctl[i].index;
     path ??= lines[i].match(/(?:Path|路径)[:：]\s*(\/[^"\n]+?)["）)]?\s*$/)?.[1].trim() ?? null;
+    if (/\bAXGroup\b.*\bid=tool_approval\.card\b/.test(lines[i])) break;
     const req = [...lines[i].matchAll(APPROVAL_REQUEST)].map(m => m[1] || m[2])
       .concat([...lines[i].matchAll(CONNECTOR_REQUEST)].map(m => m[1]));
     if (req.length) { action = req.at(-1).trim(); break; }
+    if (REMOTE_REQUEST.test(lines[i])) { action = '改用远程电脑跑命令。这个任务用不到，建议拒绝'; break; }
   }
   const backup = lastActive >= 0 ? null : parseBackupQuestion(md);
   if (backup !== null) action = `备份不了${backup ? `“${backup}”` : '连接的文件夹'}，请选“继续”或“停止”`;

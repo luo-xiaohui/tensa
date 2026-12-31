@@ -9,6 +9,9 @@ import { formatDoctorResult } from '../src/cli/format.mjs';
 import {
   FAILURE_EVIDENCE, REFUSAL_CODES, explainFailure, failureEvidence, failureKind, isRefusalCode
 } from '../src/shared/failure-guide.mjs';
+import { failureFields } from '../src/backends/gemini-desktop/failure-evidence.mjs';
+import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 26);
@@ -150,4 +153,46 @@ test('Gemini warnings count affected runs and distinct unbound sessions outside 
   const old = recentOutcomes(path, { now });
   assert.equal(old.backends[gemini].completed, 3);
   assert.doesNotMatch(doctor(old), /未绑定|停止未确认|手动解除隔离/);
+});
+
+test('C6-1: tree-incomplete reasons survive failureFields -> explainFailure and native-driver normalization', async () => {
+  for (const reason of ['timed-out', 'truncated', 'ipc', 'incomplete']) {
+    const fields = failureFields({ code: 'tree-incomplete', stage: 'send', phase: 'before-send', reason });
+    assert.equal(fields.reason, reason, `failureFields must keep reason=${reason}`);
+    const explained = explainFailure(
+      { backend: gemini, status: 'failed', errorCode: 'tree-incomplete' },
+      evidence({ stage: 'send', phase: 'before-send', reason })
+    );
+    assert.equal(explained.reason, reason, `explainFailure must expose reason=${reason}`);
+  }
+
+  const runtime = new DesktopRuntime({ checkPreflight: async () => ({ checkedAt: Date.now() }) });
+  const driverDiscover = createNativeDriver(runtime, {
+    runHelper: async cmd => {
+      if (cmd === 'discover') return { ok: false, code: 'tree-incomplete', reason: 'timed-out', phase: 'before-send', uiMutated: false };
+      return { ok: false };
+    }
+  });
+  await assert.rejects(
+    () => driverDiscover.getSidebar(),
+    err => err?.code === 'tree-incomplete' && err?.reason === 'timed-out'
+  );
+
+  runtime.cachedWindow = { pid: 42, windowId: 7 };
+  const driverInspect = createNativeDriver(runtime, {
+    runHelper: async cmd => {
+      if (cmd === 'inspect') return { ok: true, complete: false, timedOut: true, uiMutated: false };
+      if (cmd === 'snapshot') return { ok: true, complete: false, ioError: true, uiMutated: false };
+      return { ok: false };
+    },
+    sleep: async () => {}
+  });
+  const insp = await driverInspect.inspectConversation({ convId: 'c1' });
+  assert.equal(insp.code, 'tree-incomplete');
+  assert.equal(insp.reason, 'timed-out');
+
+  await assert.rejects(
+    () => driverInspect.getSidebar(),
+    err => err?.code === 'tree-incomplete' && err?.reason === 'ipc'
+  );
 });

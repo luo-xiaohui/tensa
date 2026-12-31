@@ -221,20 +221,23 @@ export function explainFailure(run, events = null) {
   if (!run?.errorCode || !FAILED.has(run.status)) return null;
   const entry = lookup(run.errorCode, String(run.errorMessage || ''));
   const evidence = run.backend === 'gemini-desktop' ? failureEvidence(events) : null;
+  const modelLimit = run.backend === 'gemini-desktop' && entry?.kind === 'quota';
   const verifying = run.errorCode === 'sandbox-unavailable' || String(run.errorCode).startsWith('verify-');
   const sent = !verifying && !HANDOFF_ERROR_CODES.includes(run.errorCode) && run.backend === 'gemini-desktop' ? evidence?.sent || 'unknown' : undefined;
   const out = {
     code: run.errorCode,
     kind: entry?.kind || 'other',
     action: entry?.action || REPORT,
-    what: entry?.what || '',
-    next: entry?.next || DOCTOR,
-    ...(sent && events && { sent, sentText: evidence || sent !== 'unknown' ? SENT_TEXT[sent] : '没有记录消息是否发出。' }),
+    what: modelLimit ? '这个模型的额度用完了。' : entry?.what || '',
+    next: modelLimit ? 'Neon 和 Helium 的额度分开算，可以换另一个模型继续，或切换账号。' : entry?.next || DOCTOR,
+    ...(sent && events && !(modelLimit && sent === 'unknown') && { sent, sentText: evidence || sent !== 'unknown' ? SENT_TEXT[sent] : '没有记录消息是否发出。' }),
     ...(evidence?.causeCode && { causeCode: evidence.causeCode }),
+    ...(evidence?.reason && { reason: evidence.reason }),
     ...(evidence?.geminiVersion && { geminiVersion: evidence.geminiVersion })
   };
   // Sending twice is worse than asking, so an open question about Send outranks the usual advice.
-  if (sent === 'unknown') {
+  // A limit is certain. Going on sends the instruction again if this turn had not begun.
+  if (sent === 'unknown' && !modelLimit) {
     const known = out.action === USER ? out.next : '';
     out.action = USER;
     out.next = known.includes('Gemini 桌面端')

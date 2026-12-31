@@ -1,11 +1,13 @@
 #!/usr/bin/env node
+import { panelInput, verificationInput } from '../shared/panel-contract.mjs';
+import { assertTemplateOperation } from '../shared/template-contract.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { wrapUntrusted } from '../shared/untrusted.mjs';
 import { randomBytes } from 'node:crypto';
 import { HANDOFF_ERROR_CODES, validateHandoffOperation, toPublicHandoffPackage, maskHandoffPaths } from '../shared/handoff-contract.mjs';
 import { failureHint } from '../shared/failure-guide.mjs';
-import { normalizeVerifyCommands, validateVerificationOperation, toVerificationSummary, VERIFICATION_LIMITS as V } from '../shared/verification-contract.mjs';
+import { normalizeVerifyCommands, validateVerificationOperation, toVerificationSummary } from '../shared/verification-contract.mjs';
 import { redactText } from '../shared/redact.mjs';
 import { normalizeBlocker } from '../shared/blocker.mjs';
 import { DaemonUdsClient, publicVerificationPage } from '../shared/service-client.mjs';
@@ -186,6 +188,19 @@ function detectDirectHostKind() {
   }
 }
 
+/** Hosts that keep a tool with visibility ['app'] from the model without declaring MCP Apps, from the version it was seen in. */
+const HIDES_APP_TOOLS = { 'claude-code': [2, 1, 358], 'codex-mcp-client': [0, 180, 0] };
+
+function hidesAppTools(server) {
+  if (server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui']) return true;
+  const { name, version } = server.getClientVersion() ?? {};
+  const least = Object.hasOwn(HIDES_APP_TOOLS, name) ? HIDES_APP_TOOLS[name] : null;
+  const found = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')?.slice(1).map(Number);
+  if (!least || !found) return false;
+  const at = found.findIndex((part, i) => part !== least[i]);
+  return at < 0 || found[at] > least[at];
+}
+
 export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enableMcpApp = detectDirectHostKind() !== 'antigravity' } = {}) {
   const server = new McpServer({
     name: PLUGIN_ID,
@@ -196,7 +211,21 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     instructions: MCP_SERVER_INSTRUCTIONS
   });
 
-  if (enableMcpApp) registerPanel(server, udsClient);
+  if (enableMcpApp) {
+    let panelAction = false;
+    registerPanel(server, udsClient, () => panelAction);
+    server.server.oninitialized = () => {
+      if (panelAction || !hidesAppTools(server.server)) return;
+      server.registerTool('panel_action', {
+        _meta: { ui: { visibility: ['app'] } }, inputSchema: panelInput
+      }, async (args, extra) => {
+        try {
+          return jsonContent(await udsClient.call('panel.write', toolPayload(args, extra), { signal: extra?.signal }));
+        } catch (err) { return errorContent(err); }
+      });
+      panelAction = true;
+    };
+  }
   const panel = enableMcpApp ? createPanelAddress() : null;
   // 1. subagent_list
   const listTool = server.registerTool(
@@ -205,7 +234,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
       title: enableMcpApp ? TOOL_TITLES.subagent_list : '列出子智能体',
       ...(panel ? { _meta: { ui: { resourceUri: panel.current() } } } : {}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      description: 'List sessions and up to 20 pendingWorktrees for this host. Includes cursor pagination, filters, CJK search, turnCount, contextWindow.usedPercent, cache hit ratios, backendHealth (quota cooldowns), platformSummary (enabled/defaults/quotaTier/slots), capabilities, modelCatalog, wakeup capability, and optional probes. Run with limit:1, probe:true for pre-flight routing, check turnCount/usedPercent before resume, and inspect runs after outcome-unknown.',
+      description: 'List sessions, templates and up to 20 pendingWorktrees. Includes cursors, filters, CJK search, turnCount, contextWindow.usedPercent, cache hit ratios, backendHealth (quota cooldowns), platformSummary (enabled/defaults/quotaTier/slots), capabilities, modelCatalog, wakeup capability, and optional probes. Run with limit:1, probe:true for pre-flight routing, check turnCount/usedPercent before resume, and inspect runs after outcome-unknown.',
       inputSchema: z.object({
         conversationId: z.string().max(256).optional().describe('Filter sessions by their owning conversation ID.'),
         status: z.string().max(64).optional().describe('Filter by persisted session or latest run status.'),
@@ -247,8 +276,9 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     {
       title: TOOL_TITLES.subagent_run,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: 'Start, resume/enqueue/steer a subagent session, or run worktree_apply/worktree_cleanup on Claude, Codex, Gemini Desktop, or agy. Resume only for same-module follow-ups (re-read disk); omit sessionId (fresh) for blind review or cwd changes; Claude, Codex, and Gemini Desktop accept permission changes on resume while agy needs fresh. Require exact fixes on P0/P1; close worktree:true runs via worktree_apply (cleanupAfter:true) or worktree_cleanup. Supports images, worktree isolation, waitMs=0 async dispatch, and Antigravity native wakeup (wakeArmed: true -> end turn).',
+      description: 'Start, resume/enqueue/steer a subagent session, or run worktree_apply/worktree_cleanup on Claude, Codex, Gemini Desktop, or agy. Resume only for same-module follow-ups (re-read disk); omit sessionId (fresh) for blind review or cwd changes; Claude, Codex, and Gemini Desktop accept permission changes on resume while agy needs fresh. Require exact fixes on P0/P1; close worktree:true runs via worktree_apply (cleanupAfter:true) or worktree_cleanup. Supports images, worktree isolation, waitMs=0 async dispatch, and wakeups (wakeArmed: true -> start all tasks, finish your own work, then end your turn).',
       inputSchema: z.object({
+        template: z.string().min(1).optional().describe('Template id from subagent_list, e.g. cross-review. Fresh runs only.'),
         isolateMemory: z.boolean().optional().describe('Freeze memory isolation on fresh sessions. Blind paths force isolation. Omit to inherit on follow-up.'),
         operation: z.enum(['run', 'enqueue', 'enqueue_cancel', 'enqueue_resume', 'steer', 'worktree_apply', 'worktree_cleanup']).optional().describe('Default run. Enqueue/steer a follow-up with sessionId, take a queued one back with enqueue_cancel, continue a queue paused by the user with enqueue_resume, or apply/cleanup a completed session worktree with sessionId.'),
         queueItemId: z.string().min(1).max(128).optional().describe('For enqueue_cancel and enqueue_resume: queued.item.itemId from the enqueue result.'),
@@ -266,11 +296,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
         model: z.string().max(128).optional().describe('Model ID for a new session or a Claude/Codex resume or enqueue. See subagent_list modelCatalog.'),
         effort: z.string().max(32).optional().describe('Reasoning effort for the selected model. On Claude/Codex resume or enqueue omit to inherit, pass an empty string to clear.'),
         permission: z.enum(PERMISSION_LEVELS).optional().describe('Requested permission (subject to ceiling). Claude, Codex (except workspace-write), and Gemini Desktop support changing permission directly on resume; agy locks permission per session.'),
-        verifyCommands: z.array(z.object({
-          argv: z.array(z.string().min(1).max(V.maxArgChars)).min(1).max(V.maxArgvItems),
-          timeoutMs: z.number().int().min(V.minTimeoutMs).max(V.maxTimeoutMs).optional(),
-          label: z.string().max(V.maxLabelChars).optional()
-        }).strict()).min(1).max(V.maxCommands).optional().describe('Run only. Execute checks in order after agent completion in the effective workspace. Read results with section verify.'),
+        verifyCommands: verificationInput.describe('Run only. Execute checks in order after agent completion in the effective workspace. Read results with section verify.'),
         oneShot: z.boolean().optional().describe('Request a single-shot run on supporting backends.'),
         ephemeral: z.boolean().optional().describe('Disable backend session persistence on supporting backends.'),
         images: z.array(z.string().min(1).max(4096)).max(8).optional().describe('Image paths (png/jpg/jpeg/webp, max 8) inside the effective working directory. Codex attaches them natively; Gemini Desktop validates them (regular files, no symlink escape, invalid path fails the run) and attaches them to its message. For visual reviews pass images explicitly. Include the relevant files on the first call without asking the user to connect a folder. Gemini Desktop also accepts a designated relative subfolder ending in / (e.g. shots/) for all its visible top-level images, up to 32 in batches of 8 with automatic image delivery, no recursion. Only include files in scope.'),
@@ -298,6 +324,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
       }).strict()
     },
     async (args, extra) => {
+      try { assertTemplateOperation(args); } catch (err) { return errorContent(err); }
       const handoff = validateHandoffOperation(args);
       if (!handoff.ok) return errorContent(Object.assign(new Error(failureHint(handoff.errorCode)), { code: handoff.errorCode }));
       const operation = validateVerificationOperation(args);
@@ -357,7 +384,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     {
       title: TOOL_TITLES.subagent_wait,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      description: 'Wait for runIds and return cached worktree stats when available (mode "all" or "any") with a default 240000 ms blocking wait on Claude and Codex. Only Antigravity can arm a coalesced native wakeup (if wakeArmed: true, stop polling and end your turn). If supersededBy is present, check its runId before acting on an older result. On unresolved quota-exceeded/cooldown pause that backend and ask the user; after 2 unresolved fix rounds stop looping and switch strategy. For Gemini input_required with requested_images, check exact names against the original task before resuming the same session with images. Cancelling this tool only cancels waiting; underlying subagents keep running.',
+      description: 'Wait for runIds and return cached worktree stats when available (mode "all" or "any") with a default 240000 ms blocking wait on Claude and Codex. If wakeArmed: true, do not wait or poll: finish your own work and end your turn; results wake you. If supersededBy is present, check its runId before acting on an older result. On unresolved quota-exceeded/cooldown pause that backend and ask the user; after 2 unresolved fix rounds stop looping and switch strategy. For Gemini input_required with requested_images, check exact names against the original task before resuming the same session with images. Cancelling this tool only cancels waiting; underlying subagents keep running.',
       inputSchema: z.object({
         runIds: z.array(z.string().min(1).max(128)).min(1).max(LIMITS.MAX_WAIT_RUN_IDS).describe('Run IDs to wait for and collect.'),
         mode: z.enum(['all', 'any']).optional().describe('Return after all runs finish or after any run finishes. Defaults to all.'),
@@ -392,7 +419,7 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { enable
     {
       title: TOOL_TITLES.subagent_fork,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: 'Fork a completed, non-worktree Claude or Codex session into a new branch inheriting history, system instructions, and cwd (ideal for branching or escalating from read-only; start fresh for independent blind review or new worktrees). This call is asynchronous: omit waitMs and pass the returned runId to subagent_wait.',
+      description: 'Fork a completed, non-worktree Claude or Codex session into a new branch inheriting history, system instructions, and cwd (ideal for branching or escalating from read-only; start fresh for independent blind review or new worktrees). This call is asynchronous: omit waitMs and, unless wakeArmed is true, pass the returned runId to subagent_wait.',
       inputSchema: z.object({
         sessionId: z.string().min(1).max(128).describe('Completed Claude or Codex parent session to fork.'),
         prompt: z.string().min(1).max(200_000).describe('Task prompt for the first turn in the fork.'),

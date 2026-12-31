@@ -11,7 +11,7 @@ export const STATUS_META = Object.freeze({
   cancelling: { label: '中止中', cls: 'pill-warn' },
   completed: { label: '已完成', cls: 'pill-ok' },
   idle: { label: '就绪', cls: 'pill-ok' },
-  paused_quota: { label: '限额暂停', cls: 'pill-warn' },
+  paused_quota: { label: '额度用完', cls: 'pill-warn' },
   failed: { label: '失败', cls: 'pill-err' },
   cancelled: { label: '已取消', cls: 'pill-warn' },
   interrupted: { label: '已中止', cls: 'pill-warn' },
@@ -271,8 +271,21 @@ const SHORT_TOOL_ACTIONS = Object.freeze({
   task: '调用',
   subagent: '调用',
   skill: '调用',
-  tool: '调用'
+  tool: '调用',
+  gemini_desktop_dispatch: '派发',
+  gemini_desktop_resume: '续聊'
 });
+
+export function isPatchToolName(name) {
+  const raw = String(name || '').trim();
+  if (!raw) return false;
+  const tokens = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some(tok => tok.toLowerCase() === 'patch');
+}
 
 export function shortToolAction(name) {
   const raw = String(name || '').trim();
@@ -289,7 +302,7 @@ export function shortToolAction(name) {
   if (tail && Object.hasOwn(SHORT_TOOL_ACTIONS, tail)) return SHORT_TOOL_ACTIONS[tail];
   if (/web_?search|web_?fetch|search_web|read_url|fetch|http|url|\bweb\b/.test(tail)) return '联网';
   if (/write|create/.test(tail)) return '写入';
-  if (/edit|patch|replace/.test(tail)) return '编辑';
+  if (/edit|replace/.test(tail) || isPatchToolName(raw)) return '编辑';
   if (/grep|glob|search|find/.test(tail)) return '搜索';
   if (/^ls$|list|dir/.test(tail)) return '列出';
   if (/read|view|cat/.test(tail)) return '读取';

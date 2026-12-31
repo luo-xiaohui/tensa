@@ -1153,7 +1153,7 @@ test('R8. Claude stream accuracy (message_delta live tok/s, real generation wind
   ]);
   const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store: wsStore, adapter: { currentConversationId: () => 'conv_D' } });
   const docked = { initialSessionId: 'd_wt', conversationId: 'conv_D', mode: 'docked', nativeTab: true, onClose() {}, onToggleFullscreen() {} };
-  const DOCKED_FORBIDDEN = ['从当前会话创建独立分支', '从当前会话创建独立分叉', '复制当前上下文开一个新会话，原会话不受影响', '清理会话', '归档会话', '恢复会话', '取消归档', '切换会话列表侧栏', '展开为全屏工作台'];
+  const DOCKED_FORBIDDEN = ['从当前会话创建独立分支', '从当前会话创建独立分叉', '复制当前上下文开一个新会话，原会话不受影响', '归档', '归档', '恢复会话', '取消归档', '切换会话列表侧栏', '展开为全屏工作台'];
   harness.reset();
   let ws = harness.render(SubagentWorkspaceView, docked);
   const header = findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-header')[0];
@@ -1190,7 +1190,7 @@ test('R8. Claude stream accuracy (message_delta live tok/s, real generation wind
   // Fullscreen keeps the full action set: Fork / Archive / 收回到侧栏 / session drawer toggle + open drawer
   harness.reset();
   ws = harness.render(SubagentWorkspaceView, { ...docked, mode: 'fullscreen', nativeTab: false });
-  for (const title of ['带独立工作区的会话暂不支持分叉', '清理会话', '切换会话列表侧栏']) {
+  for (const title of ['带独立工作区的会话暂不支持分叉', '归档', '切换会话列表侧栏']) {
     assert.equal(findAll(ws, n => n.props?.title === title).length, 1, `fullscreen keeps "${title}"`);
   }
   assert.equal(findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-dock').length, 1);
@@ -2655,9 +2655,11 @@ test('R15. Batch A: Native UI v7 visual craft, auxByConv isolation & micro-inter
     assert.equal(NATIVE_STYLES.includes('prefers-color-scheme: dark'), false, 'must not unconditionally trigger dark rules from OS prefers-color-scheme');
     assert.match(NATIVE_STYLES, /\.asub-prompt-clamped\{[^}]*#000 55%,transparent 98%/);
     assert.equal(NATIVE_STYLES.includes('var(--foreground) 50%,transparent 98%'), false);
-    const okDotMatch = NATIVE_STYLES.match(/\.asub-health-status\[data-tone=ok\]::before\{[^}]*\}/);
-    assert.ok(okDotMatch, 'static ok health dot rule exists');
-    assert.equal(okDotMatch[0].includes('asub-breathe'), false, 'ok health dot must not permanently breathe');
+    const healthStatusMatch = NATIVE_STYLES.match(/\.asub-health-status\{[^}]*\}/);
+    assert.ok(healthStatusMatch, 'health status rule exists');
+    assert.equal(healthStatusMatch[0].includes('asub-breathe'), false, 'ok health status must not permanently breathe');
+    assert.equal(NATIVE_STYLES.includes('.asub-health-status[data-tone=ok]::before'), false, 'health status uses thin-line mark instead of breathing dot');
+    assert.equal(NATIVE_STYLES.match(/\.asub-hist-mark\{[^}]*\}/)?.[0]?.includes('asub-breathe'), false, 'static status mark must not breathe');
     assert.match(NATIVE_STYLES, /interpolate-size:allow-keywords/);
     assert.match(NATIVE_STYLES, /\.asub-details::details-content\{[^}]*160ms ease-out/);
     assert.match(NATIVE_STYLES, /@media \(prefers-reduced-motion: reduce\)\{[\s\S]*\.asub-details::details-content\{transition:none!important\}/);
@@ -4328,7 +4330,7 @@ test('R19. Native UI v7 polish: minimalist composer, adaptive popovers, frameles
   assert.match(NATIVE_STYLES, /\.asub-ov-badge\[data-tone=active\]\{[^}]*background:transparent;border:0/);
   assert.doesNotMatch(NATIVE_STYLES, /\.asub-composer:focus-within\{[^}]*var\(--primary\)/);
   assert.match(NATIVE_STYLES, /\.asub-think-body\{[^}]*border-left:0;border-radius:0;background:transparent/);
-  assert.ok(NATIVE_STYLES.includes('.asub-think-body :where(strong,b,h1,h2,h3,h4,h5,h6){font-size:12.5px!important;line-height:1.58!important;font-weight:500!important'));
+  assert.ok(NATIVE_STYLES.includes('.asub-think-body :where(strong,b,h1,h2,h3,h4,h5,h6){font-size:13px!important;line-height:1.58!important;font-weight:500!important'));
 });
 
 test('R20. Native UI v7 refinement: trigger-anchored composer popovers, frameless status pill, inline tool SVGs & decluttered tool rows', () => {
@@ -4466,7 +4468,7 @@ test('R20. Native UI v7 refinement: trigger-anchored composer popovers, frameles
   assert.match(NATIVE_STYLES, /\.asub-pop-wrap\{position:relative;display:inline-flex;align-items:center/);
   assert.match(NATIVE_STYLES, /\.asub-composer-popover,[^{]+\{position:absolute;top:auto;bottom:calc\(100% \+ 6px\);left:0;z-index:80;overflow-y:auto/);
   assert.match(NATIVE_STYLES, /\.asub-tel-val\{[^}]*flex:0 0 auto;/);
-  assert.match(NATIVE_STYLES, /\.asub-status-pill,\.asub-status-pill\[data-tone=running\],\.asub-status-pill\[data-tone=ok\],\.asub-status-pill\[data-tone=warn\],\.asub-status-pill\[data-tone=err\],\.asub-status-pill\[data-tone=muted\]\{background:transparent!important;border:0!important;padding:0 2px;border-radius:0;height:auto\}/);
+  assert.match(NATIVE_STYLES, /\.asub-status-pill,\.asub-status-pill\[data-tone=running\],\.asub-status-pill\[data-tone=ok\],\.asub-status-pill\[data-tone=warn\],\.asub-status-pill\[data-tone=err\],\.asub-status-pill\[data-tone=muted\]\{background:transparent!important;border:0!important;padding:0 2px;border-radius:0;height:auto(?:;[^}]*)?\}/);
   assert.match(NATIVE_STYLES, /\.asub-group-list>\.asub-tool::before\{[^}]*width:5\.5px;height:5\.5px;/);
   assert.match(NATIVE_STYLES, /\.asub-tool-name\{[^}]*font-weight:500;/);
   assert.match(NATIVE_STYLES, /\.asub-tool-meta \.asub-pill\{[^}]*border:0;[^}]*background:transparent;/);

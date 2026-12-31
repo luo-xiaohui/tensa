@@ -71,8 +71,8 @@ test('settings confirmations leave by themselves while warnings and errors stay'
   assert.match(view, /msg && msg\.tone !== 'ok' && h\('div', \{ className: 'asub-alert'/);
 });
 
-test('status cards take their backend color on hover', () => {
-  assert.match(src('ui/native/settings-styles.mjs'), /\.asub-health-card\[data-clickable=true\]:hover\{border-color:color-mix\(in srgb,var\(--asub-brand/);
+test('status cards take the colour of their backend under the pointer', () => {
+  assert.match(src('ui/native/settings-styles.mjs'), /\.asub-health-card\[data-clickable=true\]:hover\{border-color:color-mix\(in srgb,var\(--asub-brand,[^}]+background:color-mix\(in srgb,var\(--asub-brand,/);
 });
 
 test('native scrollbars are never styled next to the ones Antigravity draws', () => {

@@ -11,7 +11,7 @@ export function renderHandoffDialog({ h, R }, {
   const panelId = mode === 'context' ? 'agysub-context-handoff-panel'
     : mode === 'quota' ? 'agysub-quota-handoff-panel' : 'agysub-workspace-handoff';
   const prefix = panelId.replace(/-panel$/, '');
-  const title = mode === 'quota' ? '跨号摘要续跑'
+  const title = mode === 'quota' ? '带摘要另开'
     : mode === 'context' || !turn ? '带摘要开新会话' : '第 ' + turn + ' 轮交接';
   const close = () => { if (!busy) cancel(); };
   const blocked = busy || disabled || !text?.trim();

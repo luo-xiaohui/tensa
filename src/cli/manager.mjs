@@ -1,9 +1,10 @@
 import { createServiceControl } from '../shared/service-control.mjs';
 import { detectToolBin } from '../shared/executable.mjs';
 import { CliError } from './errors.mjs';
-import { validateIntegrations, inspectPluginOwnership, changePluginLink, hookCommand, hookStatus, mergeClaudeHooks } from './integrations.mjs';
+import { validateIntegrations, inspectPluginOwnership, changePluginLink, hookCommand, hookStatus, mergeClaudeHooks, codexHookStatus, mergeCodexHook, suspendedCodexFile, suspendedCodexHook } from './integrations.mjs';
 import { openSync, closeSync, fchmodSync, fstatSync, fsyncSync, accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createDirectFetch } from '../shared/network-transport.mjs';
+import { checkLogins } from './login-check.mjs';
 import { recentOutcomes } from './failure-stats.mjs';
 import { GEMINI_VERSION_FILE, parseVersionCheck, versionCheckText } from '../shared/gemini-version.mjs';
 import { execFileSync, spawn } from 'node:child_process';
@@ -14,7 +15,7 @@ import { homedir } from 'node:os';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inspectCliPath, ownsCliLink, pendingDryRun, resolveInstallLayout } from './install-layout.mjs';
-import { replaceLink, syncDirectory } from './transaction.mjs';
+import { replaceLink, syncDirectory, writeTransaction } from './transaction.mjs';
 import { parse } from 'smol-toml';
 import {
   LEGACY_PLUGIN_ID,
@@ -131,13 +132,11 @@ function readOptionalJson(path){
 function hostMode(settings) {
   return settings?.platforms?.['gemini-desktop']?.hostMode ?? 'auto';
 }
-export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root,keepAlive}) {
-  const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+function serviceEnvironment({home,dataDir,existingPlist,settings}) {
   const env={HOME:home,PATH:[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':'),
     LANG:'en_US.UTF-8',TENSA_DATA_DIR:dataDir};
   const cfg=settings?.global?.serviceProxyEnv;
   const configuredProxy=cfg&&typeof cfg==='object'&&!Array.isArray(cfg)?cfg:null;
-  const resident=(keepAlive??(geminiHost||hostMode(settings)==='builtin')) ? '<true/>' : '<false/>';
   // The running service keeps its own rules. The shell only seeds a service that has none.
   const existingProxy=extractPlistEnv(existingPlist);
   const serviceHasProxy=PROXY_ENV_KEYS.some(k=>isSafeProxyEnv(k,existingProxy?.[k]));
@@ -146,6 +145,12 @@ export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='
     const v=proxySource?.[k];
     if(isSafeProxyEnv(k,v))env[k]=v;
   }
+  return env;
+}
+export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root,keepAlive}) {
+  const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  const resident=(keepAlive??(geminiHost||hostMode(settings)==='builtin')) ? '<true/>' : '<false/>';
+  const env=serviceEnvironment({home,dataDir,existingPlist,settings});
   return '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n'+
     '<key>Label</key><string>'+esc(label)+'</string>\n<key>ProgramArguments</key><array>'+
     [node,join(pluginRoot,'sidecars/core/main.mjs'),'--standalone'].map(v=>'<string>'+esc(v)+'</string>').join('')+
@@ -705,7 +710,7 @@ async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
 }
 
 export async function manage(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
-  pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,
+  pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,integrationsPlanned=false,
   drainTimeout=5000,readyTimeout=12000,bootstrapRetryDelayMs=400,getuid=process.getuid,
   probeAbi=probeHostsysAbi,systemApplications='/Applications',detectBin=detectToolBin,pidInfo=kernelProcessInfo,fetchImpl,
   legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined}={}) {
@@ -763,6 +768,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       version:process.version,
       platform,
       platformSupported:false,
+      loginChecks:{},
       supportedScope:capabilities.supportedScope,
       message:UNSUPPORTED_PLATFORM_MESSAGE,
       installed:false,
@@ -779,7 +785,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     };
   }
   const statePath=join(paths.stateDir,'install-integrations-v1.json');
-  const settingsPath=join(home,'.claude/settings.json');
+  // As with the other client files, a symlink stays and the file it points to is edited.
+  let settingsPath=join(home,'.claude/settings.json');
+  try{settingsPath=realpathSync(settingsPath);}catch{}
   const pluginLink=join(home,'.gemini/config/plugins/tensa');
   let oldState=null, state={version:1}, stateError;
   try{
@@ -791,41 +799,68 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(action!=='--doctor')throw stateError;
     state={version:1};
   }
-  const priorHook=state.claudeHook;
+  const priorHook=state.claudeHook, priorRewake=state.claudeRewake;
+  const suspendedPath=join(paths.stateDir,suspendedCodexFile);
+  const suspended=read(suspendedPath);
+  const priorCodex=state.codexHook??suspendedCodexHook(suspended);
+  const codexHome=priorCodex?.codexHome??resolve(env.CODEX_HOME||join(home,'.codex'));
+  let codexPath=join(codexHome,'hooks.json');
+  try{codexPath=realpathSync(codexPath);}catch{}
+  const codexStatus=()=>codexHookStatus(parseClientConfig(read(codexPath,true),false,'codexHook',codexPath),priorCodex);
   const previousPlugin=state.antigravity;
   const readHooks=()=>parseClientConfig(read(settingsPath,true),false,'claudeHook',settingsPath);
-  function planHooks(batch,backup,remove,stopHook){
+  function planHooks(batch,backup,remove,stopHook,wakes=!stopHook){
     if(remove&&!priorHook)return;
     if(!remove&&!isReadableFile(join(pluginRoot,'dist/claude-hook.mjs')))
       throw new CliError('build-missing','Missing dist/claude-hook.mjs',{path:join(pluginRoot,'dist/claude-hook.mjs')});
     const before=decodeConfig(read(settingsPath,true),'claudeHook',settingsPath);
     const doc=parseClientConfig(before,false,'claudeHook',settingsPath);
     const command=hookCommand(node,pluginRoot);
-    const merged=mergeClaudeHooks(doc,{prior:priorHook,command,stopHook,remove});
+    const merged=mergeClaudeHooks(doc,{prior:priorHook,priorRewake,command,stopHook,wakes,remove});
+    if(merged.rewake)state.claudeRewake=merged.rewake;else delete state.claudeRewake;
+    delete state.claudeRewakeSuspended;
+    planHookFile(batch,backup,{key:'claudeHook',path:settingsPath,backupName:'claude-settings',before,doc,merged,status:hookStatus});
+  }
+  function planCodexHook(batch,backup,remove){
+    if(remove&&!priorCodex)return;
+    if(suspended!==null){
+      if(state.codexHook)throw new CliError('file-conflict','Conflicting Codex hook records');
+      state.codexHook=priorCodex;
+      batch.push({path:suspendedPath,before:suspended,next:null,copy:join(backup,'codex-suspended')});
+    }
+    const script=join(pluginRoot,'dist/codex-hook.mjs');
+    if(!remove&&!isReadableFile(script))throw new CliError('build-missing','Missing dist/codex-hook.mjs',{path:script});
+    const before=decodeConfig(read(codexPath,true),'codexHook',codexPath);
+    const doc=parseClientConfig(before,false,'codexHook',codexPath);
+    const merged=mergeCodexHook(doc,{prior:priorCodex,command:hookCommand(node,pluginRoot,'codex'),codexHome,remove});
+    planHookFile(batch,backup,{key:'codexHook',path:codexPath,backupName:'codex-hooks',before,doc,merged,status:codexHookStatus});
+  }
+  function planHookFile(batch,backup,{key,path,backupName,before,doc,merged,status}){
+    const prior=state[key];
     let next=isDeepStrictEqual(doc,merged.settings)?before:json(merged.settings);
     // Restore byte-for-byte only if no unrelated edits have occurred.
-    const unchanged=priorHook&&priorHook.digest===hash(before??'');
-    const copy=join(backup,'claude-settings');
-    if(remove){
+    const unchanged=prior&&prior.digest===hash(before??'');
+    const copy=join(backup,backupName);
+    if(!merged.state){
       if(unchanged){
-        if(priorHook.original===null&&before!==null&&isDeepStrictEqual(merged.settings,{})&&
-           (priorHook.suspendedForRollback||hookStatus(doc,priorHook).registered))next=null;
-        if(priorHook.original){
-          if(!/^install-[a-f0-9-]+$/.test(priorHook.original))throw Error('Invalid hook backup');
-          next=read(join(paths.backupsDir,priorHook.original,'claude-settings'));
-          if(next===null||hash(next)!==priorHook.originalHash)throw Error('Backup missing or changed');
+        if(prior.original===null&&before!==null&&isDeepStrictEqual(merged.settings,{})&&
+           (prior.suspendedForRollback||status(doc,prior).registered))next=null;
+        if(prior.original){
+          if(!/^install-[a-f0-9-]+$/.test(prior.original))throw Error('Invalid hook backup');
+          next=read(join(paths.backupsDir,prior.original,backupName));
+          if(next===null||hash(next)!==prior.originalHash)throw Error('Backup missing or changed');
         }
       }
-      delete state.claudeHook;
+      delete state[key];
     }else{
-      state.claudeHook={...merged.state,...(!priorHook?{
+      state[key]={...merged.state,...(!prior?{
         original:before===null?null:basename(backup),originalHash:hash(before??''),digest:hash(next)
-      }:unchanged?{original:priorHook.original,originalHash:priorHook.originalHash,digest:hash(next)}:{})};
+      }:unchanged?{original:prior.original,originalHash:prior.originalHash,digest:hash(next)}:{})};
     }
-    if(before!==next)batch.push({path:settingsPath,before,next,copy});
+    if(before!==next)batch.push({path,before,next,copy});
   }
   function planState(batch,backup){
-    const next=state.claudeHook||state.antigravity?json(state):null;
+    const next=state.claudeHook||state.codexHook||state.antigravity?json(state):null;
     if(next!==oldState)batch.push({path:statePath,before:oldState,next,copy:join(backup,'integrations')});
   }
   const remove=action==='--uninstall';
@@ -835,8 +870,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   if(hookAction||(remove&&!lstatSync(manifest,{throwIfNoEntry:false})&&!previousPlugin)){
     const batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
     let unlinked=false;
+    const codex=flags.includes('--codex');
     if(hookAction!=='status'){
-      planHooks(batch,backup,hookAction!=='install',flags.includes('--claude-stop-hook'));
+      if(!codex||remove)planHooks(batch,backup,hookAction!=='install',flags.includes('--claude-stop-hook'));
+      if(codex||remove)planCodexHook(batch,backup,hookAction!=='install');
       planState(batch,backup);
       if(!dryRun){
         const applied=[];
@@ -855,8 +892,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       }
     }
     if(remove)return {installed:false,changes:[...batch.map(x=>x.path),...(unlinked?[cliLink]:[])]};
-    const status=hookAction==='status'?hookStatus(readHooks(),priorHook):
-      {registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook};
+    const status=codex?(hookAction==='status'?codexStatus():{registered:!!state.codexHook}):
+      hookAction==='status'?hookStatus(readHooks(),priorHook,priorRewake):
+      {registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook,wakes:!!state.claudeRewake};
     return {action:hookAction,enabled:status.registered,...status,dryRun,changes:batch.map(x=>x.path)};
   }
   let savedSettings=readOptionalJson(paths.settingsJson);
@@ -982,9 +1020,14 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   const validPlugin=['created','borrowed'].includes(plugin.ownership);
   report.configs.antigravity={exists:plugin.ownership!=='missing',registered:validPlugin,...plugin};
   try{
-    report.configs.claudeHook={exists:existsSync(settingsPath),...hookStatus(readHooks(),priorHook)};
+    report.configs.claudeHook={exists:existsSync(settingsPath),...hookStatus(readHooks(),priorHook,priorRewake)};
   }catch(error){
     report.configs.claudeHook={exists:true,registered:false,corrupted:true,error:error.message};
+  }
+  try{
+    report.configs.codexHook={exists:existsSync(codexPath),...codexStatus()};
+  }catch(error){
+    report.configs.codexHook={exists:true,registered:false,corrupted:true,error:error.message};
   }
   const {detectedClients,candidates,recommendedCommands}=detectClientCandidates({paths:report.paths,configs:report.configs});
   const selected=auto?detectedClients:clientFlags.map(f=>f.slice(2));
@@ -995,9 +1038,22 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   };
   refreshClients();
   if(auto)report.detectedClients=detectedClients;
+  async function addLoginChecks(plist){
+    const registered=extractPlistEnv(plist);
+    const serviceEnv=registered.PATH ? {...registered,HOME:home} :
+      serviceEnvironment({home,dataDir:paths.root,settings:savedSettings});
+    const serviceNode=report.executables?.find(x=>x.source==='LaunchAgent'&&x.role==='node'&&x.ok);
+    let execPath=process.execPath;
+    if(serviceNode)try{execPath=realpathSync(serviceNode.path);}catch{}
+    report.loginChecks=await checkLogins({
+      env:serviceEnv,settings:savedSettings,paths:report.paths,clients:report.clients,configs:report.configs,
+      geminiHost:resident,detectBin,execPath
+    });
+  }
   const selectionRequired=(auto&&!selected.length)||((action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&
     selected.length===0&&!geminiHost&&!serviceOnly);
   if(selectionRequired){
+    if(!dryRun)await addLoginChecks(old?read(agent):'');
     return {
       ...report,
       selectionRequired:true,
@@ -1049,6 +1105,12 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     const missingExecs=report.executables.filter(x=>!x.ok);
     report.problems=missingExecs.map(x=>`${x.source}: ${x.role} ${x.path} is missing or not executable. Run --upgrade to re-register the current Node and plugin paths.`);
     report.warnings=[...l3.warnings];
+    if(priorCodex&&!priorCodex.suspendedForRollback){
+      if(!isReadableFile(join(pluginRoot,'dist/codex-hook.mjs')))
+        report.problems.push('缺少 dist/codex-hook.mjs，请重新安装完整发布包。');
+      if(!report.configs.codexHook.registered)
+        report.problems.push('Codex 钩子配置异常，请运行 tensa hook status --codex');
+    }
     if(priorHook&&!priorHook.suspendedForRollback&&!isReadableFile(join(pluginRoot,'dist/claude-hook.mjs')))
       report.problems.push('缺少 dist/claude-hook.mjs，请重新安装完整发布包。');
     const host=report.macAgentHost=await diagnoseHost({config,agent,pluginRoot,platform,mode,probe:geminiHost,probeAbi});
@@ -1058,7 +1120,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }
     if(stateError)report.problems.push('扩展安装清单损坏，请检查 '+statePath);
     if(wantPlugin&&!validPlugin)report.problems.push('Antigravity 插件缺失或冲突，请检查 '+pluginLink);
-    if(priorHook&&!priorHook.suspendedForRollback&&(!report.configs.claudeHook.registered||priorHook.stopHook!==report.configs.claudeHook.stopHook))
+    if(priorHook&&!priorHook.suspendedForRollback&&(!report.configs.claudeHook.registered||priorHook.stopHook!==report.configs.claudeHook.stopHook||
+        !!priorRewake!==report.configs.claudeHook.wakes))
       report.problems.push('Claude Hook 配置异常，请运行 tensa hook status --claude');
     if(manifestError){
       report.manifestError=manifestError;
@@ -1125,6 +1188,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       const strictFail=requiredCheckFailed||report.problems.length>0||report.missing.length>0||report.modified.length>0||!serviceOk;
       report.exitCode=strictFail?1:0;
     }
+    await addLoginChecks(existingPlistText);
     return report;
   }
   if(action==='--open'||action==='--settings'||action==='--open-session'){
@@ -1157,8 +1221,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   }
   let stoppedLegacyService=false;
   let wasLegacyResident=false;
+  let nextPlist;
   try{
-    return await applyChanges();
+    await applyChanges();
   }catch(error){
     // Never restart the legacy writer alongside a replacement we failed to unload.
     if(error.rollback?.status==='blocked')throw error;
@@ -1191,6 +1256,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }
     throw error;
   }
+
+  // Informational checks run outside the installation and its rollback.
+  if(action==='--install'&&!dryRun)await addLoginChecks(nextPlist);
+  return report;
 
   async function applyChanges(){
     if(!dryRun&&needsMigration){
@@ -1274,12 +1343,21 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         report.configs.antigravity={...state.antigravity,exists:true,registered:true};
       }
     }
-    const resumeHook=action==='--upgrade'&&priorHook?.suspendedForRollback&&isReadableFile(join(pluginRoot,'dist/claude-hook.mjs'));
+    // Current releases reconcile hooks in planIntegrations. Legacy upgraders call this manager instead.
+    const resume=action==='--upgrade'&&!integrationsPlanned;
+    const resumeHook=resume&&(priorHook?.suspendedForRollback||(priorHook&&state.claudeRewakeSuspended))&&isReadableFile(join(pluginRoot,'dist/claude-hook.mjs'));
     if(enableHook||disableHook||resumeHook||(remove&&priorHook)){
-      planHooks(batch,backup,remove||disableHook,resumeHook?priorHook.stopHook:flags.includes('--claude-stop-hook'));
-      report.configs.claudeHook={registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook};
+      if(resumeHook)planHooks(batch,backup,false,priorHook.stopHook,!priorHook.stopHook&&!!(priorRewake||state.claudeRewakeSuspended));
+      else planHooks(batch,backup,remove||disableHook,flags.includes('--claude-stop-hook'));
+      report.configs.claudeHook={registered:!!state.claudeHook,stopHook:!!state.claudeHook?.stopHook,wakes:!!state.claudeRewake};
     }
-    planState(batch,backup);
+    const resumeCodex=resume&&priorCodex?.suspendedForRollback&&isReadableFile(join(pluginRoot,'dist/codex-hook.mjs'));
+    if((remove&&priorCodex)||resumeCodex){
+      planCodexHook(batch,backup,remove);
+      report.configs.codexHook={registered:!!state.codexHook};
+    }
+    if(!integrationsPlanned)planState(batch,backup);
+    const legacyHooks=transactional&&(resumeHook||resumeCodex)?batch.slice():[];
     if(pluginChange?.next&&!batch.some(item=>item.path===statePath))
       batch.push({path:statePath,before:oldState,copy:join(backup,'integrations')});
     const [bridgePath]=config.args, [endpointDir]=config.readOnlyPaths;
@@ -1363,7 +1441,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if (!remove && skillClients.length && (!universalSkillText || !universalSkillText.trim())) {
       throw Error(`Missing or empty universal skill source: ${skillSource}`);
     }
-    stage(agent,servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,keepAlive:resident,pluginRoot}));
+    nextPlist=servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,keepAlive:resident,pluginRoot});
+    stage(agent,nextPlist);
     if(deploy){
       checkBridgeDirs();
       stage(bridgePath,remove?null:readFileSync(join(pluginRoot,'dist/mac-agent-bridge.mjs'),'utf8'));
@@ -1423,7 +1502,13 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(!remove&&legacyAgent&&existsSync(legacyAgent))report.changes.push(legacyAgent);
     if(hasUnmanagedLegacySubagentsApp)report.changes.push(legacySubagentsApp);
     if(cliNeedsLink||(remove&&ownsCli()))report.changes.push(cliLink);
-    if(dryRun)return report;
+    if(dryRun)return;
+    if(action==='--install'){
+      report.restartApps=clients.filter(c=>report.changes.includes(configs[c]));
+      if(report.changes.includes(settingsPath)&&!report.restartApps.includes('claude'))report.restartApps.push('claude');
+      if(pluginChange)report.restartApps.push('antigravity');
+      report.geminiAccessibility=Boolean((resident&&!wasResident)||(!old&&(report.paths.Gemini||report.paths.geminiLauncher)));
+    }
     const hasTransition=typeof beforeServiceStart==='function';
     const reload=transactional||hasTransition||remove||hotUpgrade||batch.some(x=>x.path===agent);
     const buildId=!remove&&(verifyActiveUpgrade||resident)?(readOptionalJson(join(pluginRoot,'dist/build-manifest.json'))?.buildId??null):null;
@@ -1498,8 +1583,17 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
           batch.find(item=>item.path===statePath).next=json(state);
         }
       }
-      for(const item of batch)if(!retiredAppFiles.has(item.path))applyItem(item);
+      for(const item of batch)if(!retiredAppFiles.has(item.path)&&!legacyHooks.includes(item))applyItem(item);
       if(hasTransition)await beforeServiceStart();
+      if(legacyHooks.length){
+        // The legacy updater just wrote db-applied. Journal our additions after that write, before changing any hook.
+        const tx=JSON.parse(read(join(tensaHome,'transaction.json')));
+        if(tx?.phase!=='db-applied')throw Error('Missing upgrade journal for hook restoration');
+        tx.integrationFiles??=[];
+        for(const {path,before,next} of legacyHooks)tx.integrationFiles.push({path,before,next});
+        writeTransaction(tensaHome,tx);
+        for(const item of legacyHooks)applyItem(item);
+      }
       fence?.close(); fence=null;
       if(!remove&&(!report.serviceLoaded||reload)){
         await bootstrap(unloaded);
@@ -1569,7 +1663,6 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       }
       if(overrideManaged&&batch.some(item=>item.before!==null))report.backupDir=backup;
       report.installed=!remove;report.serviceLoaded=!remove;
-      return report;
     }catch(e){
       const failures=[];
       if(linked){

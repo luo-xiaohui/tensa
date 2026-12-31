@@ -33,7 +33,7 @@ Tensa 安装脚本（macOS 版本化目录布局）
   --tarball <path>      离线安装本地发版压缩包（必须同时提供 --sha256）
   --sha256 <hex>        发版包 SHA-256 校验值（64 位十六进制）
   --repo <owner/repo>   GitHub 仓库（默认 luo-xiaohui/tensa）
-  --auto                安装完成后自动接入检测到的客户端
+  --auto                安装完成后接入检测到的客户端（首次在线安装默认启用，CI 除外）
   --skip-setup          仅完成版本落盘、软链与冒烟，不打印交互引导（已有托管服务时仍走事务升级）
   -h, --help            显示此帮助信息
 EOF
@@ -304,6 +304,14 @@ NODE
   EXISTING_CURRENT="$INSTALL_BASE/current"
   LAUNCH_AGENT_NEW="$HOME/Library/LaunchAgents/io.tensa.daemon.plist"
   LAUNCH_AGENT_OLD="$HOME/Library/LaunchAgents/local.agy-subagents.plist"
+  # Decide before the bootstrap creates current. An existing service can also
+  # belong to a development checkout or a pre-versioned installation.
+  FIRST_SETUP=0
+  if [ -z "$TARBALL" ] && [ -z "${CI:-}" ] && [ "$SKIP_SETUP" -eq 0 ] && [ "$AUTO" -eq 0 ] &&
+     [ ! -e "$EXISTING_CURRENT" ] && [ ! -L "$EXISTING_CURRENT" ] &&
+     [ ! -f "$LAUNCH_AGENT_NEW" ] && [ ! -f "$LAUNCH_AGENT_OLD" ]; then
+    FIRST_SETUP=1
+  fi
   if [ -x "$EXISTING_CURRENT/bin/tensa.mjs" ] && { [ -f "$LAUNCH_AGENT_NEW" ] || [ -f "$LAUNCH_AGENT_OLD" ]; }; then
     # Older transaction engines replace any symlink, including user installations.
     PLUGIN_LINK="$HOME/.gemini/config/plugins/tensa"
@@ -739,19 +747,48 @@ NODE
     info "CLI 软链已就绪: ${CLI_LINK} -> ${CURRENT_LINK}/bin/tensa.mjs"
   fi
 
-  if [ "$PATH_CONFIGURED" != "1" ] || [ -n "$SHADOWED_BY" ]; then
-    warn "请将以下行添加到 ~/.zshrc 并重新打开终端以确保优先命中 Tensa CLI:"
-    printf '  export PATH="$HOME/.local/bin:$PATH"\n'
-  fi
-
-  if [ "$AUTO" -eq 1 ]; then
-    "$NODE_EXE" "$CURRENT_LINK/bin/tensa.mjs" install --auto
+  SETUP_RC=0
+  if [ "$FIRST_SETUP" -eq 1 ]; then
+    TENSA_FIRST_SETUP=1 "$NODE_EXE" "$CURRENT_LINK/bin/tensa.mjs" install --auto || {
+      SETUP_RC=$?
+      # 64 is the CLI's "no client selected" result. The verified CLI is installed.
+      if [ "$SETUP_RC" -eq 64 ]; then
+        SETUP_RC=0
+        info "下一步：安装 Claude Code、Codex、Claude 桌面应用或 Antigravity 后，运行 $CMD_HINT install --auto"
+        info "只用工作台可以运行 $CMD_HINT install --service-only"
+      fi
+    }
+  elif [ "$AUTO" -eq 1 ]; then
+    "$NODE_EXE" "$CURRENT_LINK/bin/tensa.mjs" install --auto || SETUP_RC=$?
   elif [ "$SKIP_SETUP" -eq 0 ]; then
     info "下一步建议："
     printf '  1. 注册服务与客户端：  %s install --auto\n' "$CMD_HINT"
     printf '  2. 仅启动后台守护进程：%s install --service-only\n' "$CMD_HINT"
     printf '  3. 运行环境自检：      %s doctor\n' "$CMD_HINT"
   fi
+
+  if [ "$CLI_LINKED" = "1" ] && { [ "$PATH_CONFIGURED" != "1" ] || [ -n "$SHADOWED_BY" ]; }; then
+    warn "请复制以下命令，让当前和新开的终端都能找到 tensa（先做这步，再运行上面的 tensa 命令）"
+    USER_SHELL="${SHELL:-/bin/zsh}"
+    case "${USER_SHELL##*/}" in
+      fish) printf '%s\n' '  fish_add_path --move "$HOME/.local/bin"' ;;
+      *)
+        case "${USER_SHELL##*/}" in
+          zsh) RC=.zshrc ;;
+          bash)
+            # A new .bash_profile would hide an existing .profile.
+            RC=.bash_profile
+            for f in .bash_profile .bash_login .profile; do
+              if [ -f "$HOME/$f" ]; then RC=$f; break; fi
+            done ;;
+          *) RC=.profile ;;
+        esac
+        PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+        printf '%s\n' "  printf '\n%s\n' '$PATH_LINE' >> ~/$RC && $PATH_LINE"
+        ;;
+    esac
+  fi
+  return "$SETUP_RC"
 }
 
 main "$@"

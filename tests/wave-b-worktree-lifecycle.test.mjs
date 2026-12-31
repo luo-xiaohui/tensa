@@ -436,6 +436,11 @@ test('who brought the changes in is kept, and a merge can be viewed after its wo
   const hand = await get('hand');
   assert.deepEqual([hand.worktreeLanding.mode, hand.worktreeLanding.by, hand.worktreeLanding.commit], ['apply', 'user', '']);
   assert.equal(hand.worktreeReview.files, 1, 'the review stays beside it');
+  await db.call('updateWorktree', { sessionId: 'hand', status: 'applied', landing: { ...hand.worktreeLanding, by: 'panel' } });
+  const { landingSentence } = await import('../src/ui/native/components/worktree-inspector.mjs');
+  const panelLanding = (await get('hand')).worktreeLanding;
+  assert.equal(panelLanding?.by, 'panel');
+  assert.match(landingSentence(panelLanding, 'Codex'), /侧栏/);
   // The next turn makes new changes that nobody has brought in yet.
   await db.call('acceptRun', { session: { backend: 'codex', sessionId: 'hand', cwd: repo, permission: 'workspace-exec' },
     run: { runId: 'run_hand2', status: 'running', permission: 'workspace-exec' }, isResume: true });

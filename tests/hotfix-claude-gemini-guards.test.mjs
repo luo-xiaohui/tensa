@@ -618,6 +618,8 @@ test('explicit archive releases an isolated Gemini session and preserves its out
 
   const raw = new DatabaseSync(paths.stateDb);
   try {
+    // The worker may still be flushing events. Match its bounded SQLite busy timeout.
+    raw.exec('PRAGMA busy_timeout = 5000');
     const setRunStatus = raw.prepare('UPDATE runs SET status = ? WHERE run_id = ?');
     for (const status of ['queued', 'starting', 'running', 'cancelling']) {
       setRunStatus.run(status, runId);

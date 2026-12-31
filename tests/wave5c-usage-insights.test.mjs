@@ -463,6 +463,10 @@ test('usage chart keeps empty days, stacks backends in a fixed order and switche
   assert.equal(long[0].from, '2026-08-31', 'weeks start on Monday');
   assert.equal(long.flatMap(b => b.cells).length, 2, 'no record is lost when days merge');
   assert.equal(usageBuckets([], until).length, 0);
+  assert.equal(usageBuckets([{ day: 'invalid' }, ...cells], until).length, 4);
+  const weeks = usageBuckets(cells, '2026-12-21', 45, '2026-09-23');
+  assert.equal(weeks.length, 14);
+  assert.equal(weeks[0].from, '2026-09-21');
 });
 
 test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports range/refresh/navigation, and preserves existing anchors', async t => {
@@ -476,7 +480,7 @@ test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports ra
   const navigated = [];
 
   const mockPayload = {
-    range: { days: 30, sinceMs: 1, untilMs: 2 },
+    range: { days: 30, fromDay: '2026-11-20', untilDay: '2026-12-19', sinceMs: new Date(2026, 10, 20).getTime(), untilMs: new Date(2026, 11, 20, 1).getTime() },
     totals: {
       runs: 3, sessions: 2, inputTokens: 3000, cacheReadTokens: 5000, cacheCreateTokens: 500,
       outputTokens: 1500, thinkingTokens: 0, totalTokens: 10000, cacheHitRatio: 0.5882,
@@ -530,6 +534,10 @@ test('SettingsView lazy-loads UsageInsightsPanel only on usage mode, supports ra
     assert.ok(findByTestId(tree, 'agysub-usage-' + id), id);
   assert.match(fullText, /每天的 Token/);
 
+  const columns = findAll(tree, n => n.props?.className === 'asub-usage-bar-col');
+  assert.equal(columns.length, 30);
+  assert.match(columns.at(-1).props['aria-label'], /^12-19/);
+
   // The picked metric is the one the chart draws
   const queries = () => rpcCalls.filter(([m]) => m === USAGE_INSIGHTS_METHOD).length;
   const before = queries();
@@ -574,5 +582,45 @@ test('UI redlines: zero innerHTML, dangerouslySetInnerHTML, window.confirm, back
   for (const rel of files) {
     const content = readFileSync(join(process.cwd(), rel), 'utf8');
     assert.equal(forbidden.test(content), false, `Forbidden pattern found in ${rel}`);
+  }
+});
+
+test('a sorted column keeps what is not reported at the end, and a chosen range shows every day', async () => {
+  const { sortRows, usageBuckets } = await import('../src/ui/shared/usage-insights-model.mjs');
+  const rows = [{ id: 'a', cost: 2 }, { id: 'b', cost: null }, { id: 'c', cost: 5 }];
+  const ids = descending => sortRows(rows, r => r.cost, descending).map(r => r.id).join('');
+  assert.equal(ids(true), 'cab');
+  assert.equal(ids(false), 'acb');
+  const until = new Date(2026, 11, 31, 12).getTime();
+  const cells = [{ day: '2026-12-30' }];
+  assert.equal(usageBuckets(cells, until).length, 2);
+  assert.equal(usageBuckets(cells, until, 45, until - 6 * 86_400_000).length, 7);
+});
+
+test('worker starts at local midnight six calendar days ago and returns inclusive dates', async t => {
+  const { db } = await setupFixture(t);
+  const start = new Date();
+  start.setDate(start.getDate() - 6);
+  start.setHours(0, 0, 0, 0);
+  for (const offset of [-1, 0]) await seedSessionAndRun(db, {
+    sessionId: 's' + offset, runId: 'r' + offset, usage: { inputTokens: 10, updatedAt: start.getTime() + offset }
+  });
+  const { range, cells } = await db.call('getUsageInsights', { days: 7 });
+  assert.equal(range.sinceMs, start.getTime());
+  assert.equal(range.fromDay, cells[0].day);
+  assert.equal(range.untilDay, new Date(range.untilMs).toLocaleDateString('sv-SE'));
+  assert.equal(cells.length, 1);
+});
+
+test('chart uses inclusive service dates across month and daylight saving changes', t => {
+  const old = process.env.TZ;
+  t.after(() => { if (old == null) delete process.env.TZ; else process.env.TZ = old; });
+  process.env.TZ = 'America/New_York';
+  for (const [from, until] of [['2026-02-24', '2026-03-02'], ['2026-03-03', '2026-03-09'], ['2026-10-27', '2026-11-02']]) {
+    const bars = usageBuckets([{ day: until }, { day: '2026-01-01' }], until, 45, from);
+    assert.equal(bars.length, 7);
+    assert.equal(bars[0].from, from);
+    assert.equal(bars.at(-1).to, until);
+    assert.equal(bars.flatMap(b => b.cells).length, 1);
   }
 });

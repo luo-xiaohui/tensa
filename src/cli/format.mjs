@@ -78,13 +78,34 @@ function formatScope(scope = NON_MAC_SUPPORTED_SCOPE) {
   return scope.map(name => labels[name] || name).join('、');
 }
 
+const APP_NAMES = { claude: 'Claude Code', codex: 'Codex', 'claude-desktop': 'Claude 桌面应用', antigravity: 'Antigravity' };
+
+function loginLines(checks, p) {
+  if (!checks || !Object.keys(checks).length) return [];
+  const lines = ['', p.bold('登录检查')];
+  for (const backend of ['claude', 'codex']) {
+    const check = checks[backend];
+    if (!check) continue;
+    const status = check.loggedIn === true ? p.green('已登录') :
+      check.loggedIn === false ? p.yellow('未登录') + '，运行 ' + p.cyan(check.fix) : '说不准';
+    lines.push(`  ${APP_NAMES[backend]}  ${status}`);
+  }
+  if (checks.agy) lines.push('  Antigravity CLI  首次派活时会检查');
+  const gemini = checks['gemini-desktop'];
+  if (gemini) lines.push('  Gemini  ' + (gemini.hasLoginRecord ? '本机有登录记录' : '没有找到登录记录'));
+  return lines;
+}
+
 export function formatInstallResult(result = {}, opts = {}) {
   if (result.ok === false) return formatFailure(result);
   const p = createPalette(opts);
   const lines = [];
 
-  lines.push(...pathLines(result));
+  const firstSetup = opts.env?.TENSA_FIRST_SETUP === '1';
+  if (!firstSetup) lines.push(...pathLines(result));
   if (result.selectionRequired) {
+    if (firstSetup && !result.detectedClients?.length)
+      return ['没有检测到可自动接入的应用。', ...loginLines(result.loginChecks, p)].join('\n');
     if (result.installHint) lines.push(result.installHint);
     lines.push(p.yellow(p.bold('Tensa 首次安装需要选择至少一个客户端')));
     if (result.message) lines.push(`  ${result.message}`);
@@ -98,6 +119,7 @@ export function formatInstallResult(result = {}, opts = {}) {
       lines.push(p.bold('推荐命令:'));
       for (const cmd of cmds) lines.push(`  ${p.cyan(cmd)}`);
     }
+    lines.push(...loginLines(result.loginChecks, p));
     return lines.join('\n');
   }
 
@@ -134,8 +156,6 @@ export function formatInstallResult(result = {}, opts = {}) {
     }
   }
 
-  if ((clients.includes('claude') || result.detectedClients?.length) && !result.configs?.claudeHook?.registered)
-    lines.push('  可选任务通知  tensa hook install --claude');
   const warnings = Array.isArray(result.warnings) ? result.warnings : [];
   if (warnings.length) {
     lines.push('');
@@ -144,6 +164,23 @@ export function formatInstallResult(result = {}, opts = {}) {
   }
 
   lines.push(...formatAccessibilityWarningBlock(result.accessibilityWarning, p));
+  lines.push(...loginLines(result.loginChecks, p));
+  if (!result.dryRun) {
+    lines.push('');
+    if (result.geminiAccessibility)
+      lines.push('  首次派活给 Gemini 后，在“系统设置 → 隐私与安全性 → 辅助功能”中允许 node（路径见 tensa doctor）。');
+    if (clients.includes('codex') && !result.configs?.codexHook?.registered)
+      lines.push('  工作中提醒 Codex（可选）  tensa hook install --codex');
+    if (clients.includes('claude') && !result.configs?.claudeHook?.registered)
+      lines.push('  任务做完自动叫醒 Claude（可选）  tensa hook install --claude');
+    if (result.restartApps?.length)
+      lines.push('  配置已更新，请重开 ' + result.restartApps.map(app => APP_NAMES[app]).join('、'));
+    if (lines.at(-1)) lines.push('');
+    lines.push(p.bold('下一步'));
+    if (clients.length)
+      lines.push('  在应用里贴这句话：“请用 Tensa 派一个只读任务，列出当前目录的顶层文件，用三句话介绍这个项目。”');
+    lines.push('  ' + (clients.length ? '或' : '') + '运行 ' + p.cyan('tensa open') + '，点“试跑一次（只读）”。');
+  }
   return lines.join('\n');
 }
 
@@ -213,11 +250,11 @@ export function formatDoctorResult(report = {}, opts = {}) {
   for (const [name, path] of Object.entries(report.paths || {})) {
     if (path && !tools.includes(name)) lines.push(`  ${name}  ${short(path)}`);
   }
-  for (const name of ['claude','codex','claude-desktop','antigravity','claudeHook']) {
+  for (const name of ['claude','codex','claude-desktop','antigravity','claudeHook','codexHook']) {
     const info = report.configs?.[name];
     const status = info?.corrupted ? '[INVALID]' : info?.ownership === 'conflict' ? '[CONFLICT]' :
       info?.registered ? '[OK] 已接入' : '[OFF] 未接入';
-    lines.push(`  ${name}  ${status}${info?.ownership ? ' ' + info.ownership : ''}${info?.stopHook ? ' Stop' : ''}`);
+    lines.push(`  ${name}  ${status}${info?.ownership ? ' ' + info.ownership : ''}${info?.wakes ? '，任务做完会叫醒主对话' : info?.stopHook ? '，主对话停下前先取回结果' : ''}`);
   }
 
   const host = report.macAgentHost, helper = report.nativeHelper;
@@ -265,6 +302,7 @@ export function formatDoctorResult(report = {}, opts = {}) {
   }
 
   lines.push(...formatAccessibilityWarningBlock(report.accessibilityWarning, p));
+  lines.push(...loginLines(report.loginChecks, p));
   return lines.map(short).join('\n');
 }
 
@@ -471,7 +509,7 @@ export function formatHelp(opts = {}) {
     `  ${p.cyan('install')}       [--auto | --claude --codex --claude-desktop --antigravity | --service-only] [--gemini-host | --no-gemini-host]`,
     '                [--claude-hook | --no-claude-hook] [--claude-stop-hook] [--force] [--dry-run] [--json] [--debug]',
     `  ${p.cyan('wait')}          <runId...> [--watch] [--mode all|any] [--timeout ms] [--json]`,
-    `  ${p.cyan('hook')}          <install|status|uninstall> --claude [--stop-hook] [--dry-run] [--json]`,
+    `  ${p.cyan('hook')}          <install|status|uninstall> (--claude [--stop-hook] | --codex) [--dry-run] [--json]`,
     `  ${p.cyan('update-check')}  [--force] [--json]`,
     `  ${p.cyan('upgrade')}       [--force] [--version <ver|latest>] [--from <tarball>] [--sha256 <hex>] [--gemini-host] [--dry-run] [--json]`,
     `                ${p.dim('(无参时原地重注册当前目录；加 --version latest 在线拉取最新版)')}`,

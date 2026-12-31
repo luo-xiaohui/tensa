@@ -1,3 +1,4 @@
+import { parseAgyUsage } from '../usage-limits.mjs';
 import { asExecutableCommand, resolveToolCommand } from '../base.mjs';
 import { parseSemver, meetsMinVersion } from '../../shared/semver.mjs';
 import { probeAcp, executeAcp } from './acp.mjs';
@@ -609,10 +610,10 @@ function terminalOutcome(result, stderr, finalText, { openTools = [], waitingToo
 export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPluginRoot(), agyBin, acpReplayFactory, modelsWaitMs = PROBE_TIMEOUT_MS } = {}) {
   const findBin = (settings, configured = settings?.platforms?.agy?.bin) =>
     agyBin?.command ? asExecutableCommand(agyBin) : resolveAgyCommand(agyBin ?? configured ?? '');
-  const runQuery = ({ command, prefixArgs }, args, settings, timeout = PROBE_TIMEOUT_MS) =>
+  const runQuery = ({ command, prefixArgs }, args, settings, timeout = PROBE_TIMEOUT_MS, signal = undefined) =>
     execFileAsync(command, [...prefixArgs, ...args], {
       cwd: homedir(), env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy')), encoding: 'utf8',
-      timeout, killSignal: 'SIGKILL', maxBuffer: 512 * 1024
+      timeout, killSignal: 'SIGKILL', maxBuffer: 512 * 1024, ...(signal && { signal })
     });
   let modelsCache, acpCache;
   let snapshot;
@@ -645,7 +646,20 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         }
         return { ...base, acp: await acpCache.promise };
       } catch (err) {
-        return { available: false, bin, error: redactText(err.message) };
+        return { available: false, bin, ...(err.killed && { timedOut: true }), error: redactText(err.message) };
+      }
+    },
+
+    /** Free: `agy usage` starts no turn. It takes about eight seconds. */
+    async readAccountLimits(settings, { signal = null } = {}) {
+      const executable = findBin(settings);
+      if (!executable?.command) return { ok: false, code: 'not-supported' };
+      try {
+        const { stdout } = await runQuery(executable, ['usage', '--json'], settings, MODELS_TIMEOUT_MS, signal);
+        const rateLimits = parseAgyUsage(stdout, settings?.platforms?.agy?.defaultModel);
+        return rateLimits ? { ok: true, rateLimits } : { ok: false, code: 'invalid-response' };
+      } catch (err) {
+        return { ok: false, code: err?.killed ? 'probe-timeout' : 'probe-failed' };
       }
     },
 

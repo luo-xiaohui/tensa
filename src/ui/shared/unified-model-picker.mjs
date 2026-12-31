@@ -17,12 +17,14 @@ export function createUnifiedModelPicker({ UI, Widgets }) {
     : h('span', { className: 'asub-backend-dot', 'data-backend': backend, 'aria-hidden': true });
 
   /** A pill that opens a menu. The menu opens downward and scrolls if it has to; it only flips up when there is little room below. */
-  function Picker({ workspace, disabled, label, ariaLabel, title, icon, tone, width = 260, testId, content }) {
+  function Picker({ onClose, triggerRef, workspace, disabled, label, ariaLabel, title, icon, tone, width = 260, testId, content }) {
     const [open, setOpen] = R.useState(false);
     R.useEffect(() => { if (disabled && open) setOpen(false); }, [disabled, open]);
     const wrap = R.useRef(null);
     const menu = R.useRef(null);
-    const trigger = R.useRef(null);
+    const fallback = R.useRef(null);
+    const trigger = triggerRef || fallback;
+    R.useEffect(() => { if (!open) onClose?.(); }, [open]);
     const close = (focus = true) => { setOpen(false); if (focus) trigger.current?.focus?.({ preventScroll: true }); };
     (R.useLayoutEffect || R.useEffect)(() => {
       if (!open) return undefined;
@@ -98,7 +100,7 @@ export function createUnifiedModelPicker({ UI, Widgets }) {
         chosen, effectiveEffort && ' · ' + effortShort(effectiveEffort)) : [shortBackend(backend) || '选择后端', chosen, effectiveEffort && effortShort(effectiveEffort)].filter(Boolean).join(' · ')
     }, close => h(R.Fragment, null,
       segmented('后端', choices.map(c => ({
-        key: c.key, label: shortBackend(c.key), icon: mark(c.key, 13), disabled: !c.enabled,
+        key: c.key, label: shortBackend(c.key), icon: mark(c.key, 13), disabled: form.lockBackend || !c.enabled,
         title: c.enabled ? c.label : `${c.label}（已停用，可在设置里启用）`
       })), backend, key => form.chooseBackend(key)),
       (traffic.tone !== 'ok' || traffic.detail) && h('p', { className: 'asub-pick-status', 'data-tone': traffic.tone },
@@ -149,7 +151,7 @@ export function workspaceRoute(state, session, selection, update, canResume, per
   const patch = fields => update({ ...selection, backend, model, effort, ...fields });
   const form = {
     backend, profile, modelOptions, choices: backendChoices(settings), disabled,
-    traffic: describeBackendTrafficLight({ backend, profile: settings?.platforms?.[backend] || {}, status, probes }),
+    traffic: describeBackendTrafficLight({ backend, model, profile: settings?.platforms?.[backend] || {}, status, probes }),
     modelSelect: model, customModel: model, isCustomModel: Boolean(selection?.custom || (model && !entry)),
     defaultModelText: profile.model || '默认模型', effectiveEffort: effort, effortOptions,
     chooseBackend(key) {

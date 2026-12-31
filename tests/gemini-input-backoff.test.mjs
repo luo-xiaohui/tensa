@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { canRetryInputBusy, submitWithInputBackoff } from '../src/backends/gemini-desktop/busy-wait.mjs';
+import {
+  canRetryInputBusy,
+  canRetryTransientBeforeSend,
+  submitWithInputBackoff,
+  submitWithTransientRetry
+} from '../src/backends/gemini-desktop/busy-wait.mjs';
 import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import { createGeminiDesktopBackend } from '../src/backends/gemini-desktop/index.mjs';
 import { createNativeDriver, isZeroMutationFailure } from '../src/backends/gemini-desktop/native-driver.mjs';
@@ -257,7 +262,8 @@ test('a pause in typing is used at once, however often it is interrupted', async
   assert.equal(result.status, 'completed', result.stack ?? JSON.stringify(result));
   assert.equal(sends.length, 4);
   assert.equal(asked.length, 3);
-  assert.ok(asked[0] <= 1500 && asked[2] <= 5500, String(asked));
+  // A timer may fire a millisecond early, which leaves that much more to wait.
+  assert.ok(asked[0] <= 1550 && asked[2] <= 5550, String(asked));
   assert.ok(metrics.inputBusyWaitMs < 3000, 'the plain schedule would take 12 seconds');
   assert.match(lines[0], /键鼠活跃.*等你停手就继续/);
   assert.equal(isGeminiNoiseStep(lines[0]), false);
@@ -267,4 +273,419 @@ test('a helper that cannot watch the input leaves the plain wait', async t => {
   const { result, metrics } = await runTurn(t, 'new', 'retry', { waitForInputPause: async () => { throw Error('unknown command'); } });
   assert.equal(result.status, 'completed', result.stack ?? JSON.stringify(result));
   assert.ok(metrics.inputBusyWaitMs >= 1900);
+});
+
+test('C6-2: canRetryTransientBeforeSend allows only prepare-stage interface-incomplete failures with explicit navigationOnlyMutation', () => {
+  const base = {
+    ok: false, code: 'tree-incomplete', stage: 'prepare', phase: 'before-send', submitted: false,
+    uiMutated: false, navigationAttempted: false, navigationOnlyMutation: false, textWritten: false,
+    pasteAttempted: false, pastedCount: 0, folderMutationAttempted: false, folderSelectionAttempted: false
+  };
+  for (const code of [
+    'tree-incomplete', 'snapshot-failed', 'inspect-failed', 'pre-send-ax-error', 'context-unstable'
+  ]) {
+    assert.equal(canRetryTransientBeforeSend({ ...base, code }), true, code);
+  }
+  // Navigation-only mutation is safe to retry ONLY when Swift explicitly emits navigationOnlyMutation: true
+  assert.equal(canRetryTransientBeforeSend({ ...base, uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true }), true);
+  // Blocked cases
+  for (const bad of [
+    { ok: true },
+    { stage: 'send' },
+    { stage: undefined },
+    { stage: 'snapshot' },
+    { code: 'composer-not-mounted' },
+    { code: 'no-textarea' },
+    { code: 'new-chat-failed' },
+    { code: 'no-new-chat' },
+    { code: 'task-mode-missing' },
+    { code: 'folder-connect-failed' },
+    { code: 'folder-menu-missing' },
+    { code: 'draft-present' },
+    { code: 'folder-present' },
+    { code: 'approval-pending' },
+    { code: 'selection-unconfirmed' },
+    { code: 'send-not-ready' },
+    { code: 'input-busy' },
+    { code: 'conversation-busy' },
+    { phase: 'after-send', submitted: undefined },
+    { submitted: true },
+    { submissionUnconfirmed: true },
+    { sendState: 'unknown' },
+    { textWritten: true },
+    { pasteAttempted: true },
+    { pastedCount: 1 },
+    { pasteState: 'pasted' },
+    { folderMutationAttempted: true },
+    { folderSelectionAttempted: true },
+    { folderConnected: true },
+    { uiMutated: true, navigationAttempted: false, navigationOnlyMutation: true },
+    { uiMutated: true, navigationAttempted: true, navigationOnlyMutation: false },
+    { uiMutated: true, navigationAttempted: true, navigationOnlyMutation: undefined },
+    { uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true, modelSwitchAttempted: true },
+    { uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true, menuClosed: false },
+    { uiMutated: undefined }
+  ]) {
+    assert.equal(canRetryTransientBeforeSend({ ...base, ...bad }), false, JSON.stringify(bad));
+  }
+});
+
+test('C6-2: submitWithTransientRetry retries at most once outside the GUI lock, honors abort, and never retries unsafe failures', async () => {
+  const runtime = new DesktopRuntime({ checkPreflight: async () => ({ checkedAt: Date.now() }) });
+  const navTreeIncomplete = {
+    ok: false, code: 'tree-incomplete', reason: 'timed-out', stage: 'prepare', phase: 'before-send', submitted: false,
+    uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true, textWritten: false, pasteAttempted: false,
+    folderMutationAttempted: false, folderSelectionAttempted: false
+  };
+
+  // 1. Retries once after releasing GUI lock and succeeds
+  const order = [];
+  const delays = [];
+  let calls = 0;
+  const okRes = await submitWithTransientRetry({
+    attempt: () => runtime.withGuiLock(async () => {
+      calls++;
+      order.push(`attempt-${calls}`);
+      return calls === 1 ? navTreeIncomplete : sent;
+    }),
+    sleep: async ms => {
+      delays.push(ms);
+      assert.equal(runtime.isGuiLocked(), false, 'must release GUI lock during wait');
+      await runtime.withGuiLock(() => order.push('other-task'));
+    }
+  });
+  assert.equal(okRes, sent);
+  assert.deepEqual(order, ['attempt-1', 'other-task', 'attempt-2']);
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] >= 1500 && delays[0] <= 2500, `delay ${delays[0]} must be 1500..2500ms`);
+
+  // 2. Hard cap of 1 retry even if second attempt also fails
+  let count2 = 0;
+  const failRes = await submitWithTransientRetry({
+    attempt: async () => { count2++; return navTreeIncomplete; },
+    sleep: async () => {}
+  });
+  assert.equal(count2, 2);
+  assert.equal(failRes, navTreeIncomplete);
+
+  // 3. User cancellation during wait stops immediately without retrying
+  const ac = new AbortController();
+  let count3 = 0;
+  await assert.rejects(
+    submitWithTransientRetry({
+      signal: ac.signal,
+      attempt: async () => { count3++; return navTreeIncomplete; },
+      onWait: () => setTimeout(() => ac.abort(), 10)
+    }),
+    { code: 'ABORT_ERR' }
+  );
+  assert.equal(count3, 1);
+
+  // 4. Unsafe failure (send stage, missing navigationOnlyMutation, textWritten, or non-navigation uiMutated) never retries
+  for (const unsafe of [
+    { ...navTreeIncomplete, stage: 'send' },
+    { ...navTreeIncomplete, navigationOnlyMutation: undefined },
+    { ...navTreeIncomplete, navigationOnlyMutation: false },
+    { ...navTreeIncomplete, textWritten: true },
+    { ...navTreeIncomplete, navigationAttempted: false }
+  ]) {
+    let count4 = 0;
+    const res = await submitWithTransientRetry({
+      attempt: async () => { count4++; return unsafe; },
+      onWait: assert.fail
+    });
+    assert.equal(count4, 1);
+    assert.equal(res, unsafe);
+  }
+});
+
+test('C6-2 & C6-3: backend auto-retries prepare-stage navigation-only tree-incomplete once, never retries send-stage, and checks hard budget before send', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'transient-retry-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const navIncomplete = {
+    ok: false, code: 'tree-incomplete', reason: 'timed-out', stage: 'prepare', phase: 'before-send',
+    submitted: false, uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true, textWritten: false,
+    pasteAttempted: false, folderMutationAttempted: false, folderSelectionAttempted: false
+  };
+
+  // Scenario A: reply hits prepare-stage tree-incomplete once, retries once with convId intact and succeeds
+  let outA, wakeA;
+  const sendsA = [];
+  const backendA = createGeminiDesktopBackend({
+    paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    budgetClock: { hardTimeoutMs: 120_000 },
+    driver: {
+      dispatchNewTask: async () => sent,
+      replyToConversation: async args => {
+        sendsA.push({ convId: args.convId, text: args.text });
+        if (sendsA.length === 1) return navIncomplete;
+        const nonce = readFileSync(join(outA, '..', 'TASK.md'), 'utf8').match(/Handoff Nonce\*\*: `([^`]+)`/)[1];
+        writeFileSync(join(outA, 'RESULT.md'), 'retried ok');
+        writeFileSync(join(outA, 'DONE.json'), JSON.stringify({ task_id: 'gd-a', turn: 2, handoff_nonce: nonce, status: 'completed' }));
+        wakeA('change', 'DONE.json');
+        return sent;
+      },
+      getSidebar: async () => []
+    },
+    adminClient: {
+      paths: { eventsJsonl: join(root, 'log-a') },
+      issueRun: async () => ({ run_token: 'tok', run_secret: 'sec', receipt_bound: false }),
+      revokeRun: async () => ({ state: 'drained', still_alive: [], in_flight_calls: 0 })
+    },
+    watchOutbox(dir, cb) { outA = dir; wakeA = cb; return Object.assign(new EventEmitter(), { close() {} }); }
+  });
+  const resA = await backendA.execute({
+    sessionId: 'gd-a', runId: 'run-a', turn: 2, isResume: true, backendSessionId: 'target',
+    prompt: 'continue', permission: 'read-only', model: 'neon', effectiveCwd: root, images: [],
+    settings: { platforms: { 'gemini-desktop': { folderAccess: 'off' } } },
+    registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {},
+    onEvent() {}, onStatusLine() {}
+  });
+  assert.equal(resA.status, 'completed');
+  assert.equal(resA.finalText, 'retried ok');
+  assert.equal(sendsA.length, 2);
+  assert.equal(sendsA[1].convId, 'target');
+
+  // Scenario B: new task fails twice -> stops after 1 retry, emits dispatch error without '(failed)' and with toolKind:'other'
+  const eventsB = [];
+  let sendsB = 0;
+  const backendB = createGeminiDesktopBackend({
+    paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    budgetClock: { hardTimeoutMs: 120_000 },
+    driver: {
+      dispatchNewTask: async () => { sendsB++; throw Object.assign(Error('tree incomplete'), navIncomplete); },
+      replyToConversation: async () => sent,
+      getSidebar: async () => []
+    },
+    adminClient: {
+      paths: { eventsJsonl: join(root, 'log-b') },
+      issueRun: async () => ({ run_token: 'tok', run_secret: 'sec', receipt_bound: false }),
+      revokeRun: async () => ({ state: 'drained', still_alive: [], in_flight_calls: 0 })
+    },
+    watchOutbox() { return Object.assign(new EventEmitter(), { close() {} }); }
+  });
+  await assert.rejects(
+    () => backendB.execute({
+      sessionId: 'gd-b', runId: 'run-b', turn: 1, isResume: false, backendSessionId: '',
+      prompt: 'new task', permission: 'read-only', model: 'neon', effectiveCwd: root, images: [],
+      settings: { platforms: { 'gemini-desktop': { folderAccess: 'off' } } },
+      registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {},
+      onEvent: ev => eventsB.push(ev), onStatusLine() {}
+    }),
+    { code: 'tree-incomplete' }
+  );
+  assert.equal(sendsB, 2, 'must retry at most once');
+  const dispatchErr = eventsB.find(e => e.type === 'tool_call_update' && e.itemId === 'dispatch:1');
+  assert.ok(dispatchErr, 'must emit dispatch tool_call_update on error');
+  assert.equal(dispatchErr.payload.toolKind, 'other');
+  assert.equal(dispatchErr.payload.actionLabel, '派发任务');
+  assert.notEqual(dispatchErr.payload.target, '(failed)');
+  assert.equal(dispatchErr.payload.target, 'tree-incomplete');
+  assert.equal(failureEvidence(eventsB)?.reason, 'timed-out');
+
+  // Scenario C: send-stage failure is NEVER retried even when code is tree-incomplete
+  let sendsC = 0;
+  const backendC = createGeminiDesktopBackend({
+    paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    budgetClock: { hardTimeoutMs: 120_000 },
+    driver: {
+      dispatchNewTask: async () => { sendsC++; throw Object.assign(Error('send stage fail'), { ...navIncomplete, stage: 'send' }); },
+      replyToConversation: async () => sent,
+      getSidebar: async () => []
+    },
+    adminClient: {
+      paths: { eventsJsonl: join(root, 'log-c') },
+      issueRun: async () => ({ run_token: 'tok', run_secret: 'sec', receipt_bound: false }),
+      revokeRun: async () => ({ state: 'drained', still_alive: [], in_flight_calls: 0 })
+    },
+    watchOutbox() { return Object.assign(new EventEmitter(), { close() {} }); }
+  });
+  await assert.rejects(
+    () => backendC.execute({
+      sessionId: 'gd-c', runId: 'run-c', turn: 1, isResume: false, backendSessionId: '',
+      prompt: 'new task', permission: 'read-only', model: 'neon', effectiveCwd: root, images: [],
+      settings: { platforms: { 'gemini-desktop': { folderAccess: 'off' } } },
+      registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {},
+      onEvent() {}, onStatusLine() {}
+    }),
+    { code: 'tree-incomplete' }
+  );
+  assert.equal(sendsC, 1, 'send-stage failure must never be retried');
+
+  // Scenario D: backend passes checkHardBudget to driver, which refuses when remaining hard budget is insufficient
+  let sawBudgetCheck = false;
+  let budgetNow = 0;
+  const backendD = createGeminiDesktopBackend({
+    paths: getDataPaths(root), thinkingReader: null, isScreenLocked: async () => false, notify() {},
+    budgetClock: { hardTimeoutMs: 60_000, nowMono: () => budgetNow },
+    driver: {
+      dispatchNewTask: async args => {
+        sawBudgetCheck = typeof args.checkHardBudget === 'function';
+        assert.equal(sawBudgetCheck, true, 'backend must pass checkHardBudget to driver');
+        // Advance clock so remaining hard budget is below BUSY_RESERVE_MS (30_000ms)
+        budgetNow = 40_000;
+        const refusal = args.checkHardBudget();
+        assert.equal(refusal?.code, 'gemini-hard-timeout');
+        assert.equal(refusal?.submitted, false);
+        throw Object.assign(new Error(refusal.error || 'hard timeout'), refusal);
+      },
+      replyToConversation: async () => sent,
+      getSidebar: async () => []
+    },
+    adminClient: {
+      paths: { eventsJsonl: join(root, 'log-d') },
+      issueRun: async () => ({ run_token: 'tok', run_secret: 'sec', receipt_bound: false }),
+      revokeRun: async () => ({ state: 'drained', still_alive: [], in_flight_calls: 0 })
+    },
+    watchOutbox() { return Object.assign(new EventEmitter(), { close() {} }); }
+  });
+  await assert.rejects(
+    () => backendD.execute({
+      sessionId: 'gd-d', runId: 'run-d', turn: 1, isResume: false, backendSessionId: '',
+      prompt: 'new task', permission: 'read-only', model: 'neon', effectiveCwd: root, images: [],
+      settings: { platforms: { 'gemini-desktop': { folderAccess: 'off' } } },
+      registerAbortHandler() {}, async onBackendSessionId() {}, async onUsage() {},
+      onEvent() {}, onStatusLine() {}
+    }),
+    { code: 'gemini-hard-timeout' }
+  );
+  assert.equal(sawBudgetCheck, true);
+});
+
+test('C6-2 rework: pre-send snapshotUnlocked does not retry inside GUI lock and nativeSend checks hard budget before send', async () => {
+  const runtime = new DesktopRuntime({ checkPreflight: async () => ({ checkedAt: Date.now() }) });
+  const win = { pid: 101, windowId: 202, bundleId: 'com.google.gemini', startUs: 12345 };
+  runtime.cachedWindow = { ...win };
+
+  // 1. dispatchNewTask pre-send snapshot must pass retry: false (single snapshot call inside lock, no in-lock backoff)
+  const calls1 = [];
+  const driver1 = createNativeDriver(runtime, {
+    runHelper: async (cmd) => {
+      calls1.push(cmd);
+      if (cmd === 'snapshot') {
+        return { ok: false, code: 'tree-incomplete', reason: 'timed-out', phase: 'before-send', submitted: false, uiMutated: false };
+      }
+      throw new Error(`unexpected helper cmd: ${cmd}`);
+    }
+  });
+  await assert.rejects(
+    () => driver1.dispatchNewTask({ text: 'hello' }),
+    err => err.code === 'tree-incomplete' && err.stage === 'prepare'
+  );
+  assert.deepEqual(calls1, ['snapshot'], 'pre-send snapshot must not retry inside GUI lock');
+
+  // 2. Hard timeout budget check right before starting send stops immediately without invoking helper send
+  const calls2 = [];
+  const driver2 = createNativeDriver(runtime, {
+    runHelper: async (cmd) => {
+      calls2.push(cmd);
+      if (cmd === 'snapshot') {
+        return { ok: true, md: '', selectedConvId: '', approvalPending: false, draftLength: 0, folders: 0 };
+      }
+      if (cmd === 'send') {
+        throw new Error('send must NOT be invoked when hard budget is exhausted');
+      }
+      return { ok: true };
+    }
+  });
+  const refusal = { ok: false, code: 'gemini-hard-timeout', phase: 'before-send', submitted: false, uiMutated: false, fallbackSafe: false, error: 'hard budget exhausted' };
+  let checkCount = 0;
+  await assert.rejects(
+    () => driver2.dispatchNewTask({
+      text: 'hello',
+      checkHardBudget: () => {
+        checkCount++;
+        return refusal;
+      }
+    }),
+    err => err.code === 'gemini-hard-timeout'
+  );
+  assert.ok(checkCount >= 1, 'checkHardBudget must be called before send');
+  assert.deepEqual(calls2, ['snapshot'], 'helper send must not be called when hard budget is insufficient');
+
+  // 3. Hard timeout budget check after re-acquiring window on fresh-window retry stops before retrying operation
+  const calls3 = [];
+  let discoverCount = 0;
+  let budgetChecks3 = 0;
+  const runtime3 = new DesktopRuntime({ checkPreflight: async () => ({ checkedAt: Date.now() }) });
+  runtime3.cachedWindow = { ...win };
+  const driver3 = createNativeDriver(runtime3, {
+    runHelper: async (cmd) => {
+      calls3.push(cmd);
+      if (cmd === 'snapshot') {
+        return { ok: false, code: 'window-lost', phase: 'before-send', submitted: false, uiMutated: false };
+      }
+      if (cmd === 'discover') {
+        discoverCount++;
+        return {
+          ok: true,
+          discoveryComplete: true,
+          appCount: 1,
+          candidates: [{ ...win, windowId: 303, hasComposer: true, hasSidebar: true, minimized: false, subrole: 'AXStandardWindow', width: 1000, height: 800 }]
+        };
+      }
+      throw new Error(`unexpected helper cmd: ${cmd}`);
+    }
+  });
+  await assert.rejects(
+    () => driver3.dispatchNewTask({
+      text: 'hello',
+      checkHardBudget: () => {
+        budgetChecks3++;
+        // Allow initial attempt, refuse after fresh window re-acquisition
+        return discoverCount > 0 ? refusal : null;
+      }
+    }),
+    err => err.code === 'gemini-hard-timeout'
+  );
+  assert.equal(discoverCount, 1);
+  assert.deepEqual(calls3, ['snapshot', 'discover'], 'must stop right after window re-acquire when hard budget is exhausted');
+});
+
+test('transient prepare must preserve missing and conflicting driver evidence', async () => {
+  for (const [command, fields] of [
+    ['snapshot', { uiMutated: false }],
+    ['prepare', {}],
+    ['prepare', { phase: 'before-send' }],
+    ['prepare', { uiMutated: false, phase: 'after-send', submitted: false }],
+    ['prepare', { phase: 'before-send', navigationAttempted: true, navigationOnlyMutation: true }],
+    ['prepare', { phase: 'before-send', uiMutated: false, clickedStop: true }]
+  ]) {
+    const runtime = new DesktopRuntime({ checkPreflight: async () => ({ checkedAt: Date.now() }) });
+    runtime.cachedWindow = { pid: 101, windowId: 202, bundleId: 'com.google.gemini', startUs: 12345 };
+    const calls = [];
+    const driver = createNativeDriver(runtime, { runHelper: async cmd => {
+      calls.push(cmd);
+      return { ok: false, code: 'tree-incomplete', ...fields };
+    } });
+    await assert.rejects(submitWithTransientRetry({
+      attempt: () => driver.dispatchNewTask({ text: 'hello', memoryIsolated: command === 'prepare' }), sleep: async () => {}
+    }), { code: 'tree-incomplete' });
+    assert.deepEqual(calls, [command]);
+  }
+});
+
+test('review: transient retry keeps original failure on inner queue timeout but respects cancellation', async t => {
+  const failure = { ...busy, code: 'tree-incomplete' };
+  const timeout = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => timeout.signal);
+  const run = (cancel, throws) => {
+    const user = new AbortController();
+    let count = 0;
+    return submitWithTransientRetry({
+      now: () => 0, deadline: 3000, sleep: async () => {}, signal: user.signal,
+      attempt: signal => {
+        if (++count === 1) {
+          if (throws) throw failure;
+          return failure;
+        }
+        timeout.abort();
+        if (cancel) user.abort();
+        return submitWithInputBackoff({ signal, attempt: assert.fail });
+      }
+    });
+  };
+  assert.equal(await run(true, false), null);
+  assert.equal(await run(false, false), failure);
+  await assert.rejects(run(false, true), error => error === failure);
 });

@@ -1,6 +1,6 @@
 # Tensa External Subagent Routing Rules
 
-Use `tensa_core` (`subagent_*`) for external delegation (Claude Code, OpenAI Codex, Gemini Desktop, Antigravity CLI).
+Delegate via `tensa_core` (`subagent_*`) (Claude Code, OpenAI Codex, Gemini Desktop, Antigravity CLI).
 
 | Need | Action |
 | :--- | :--- |
@@ -25,7 +25,7 @@ Use `tensa_core` (`subagent_*`) for external delegation (Claude Code, OpenAI Cod
 ## Quick Schemas (`ServerName: "tensa_core"`)
 
 - `subagent_list`: `{ conversationId?, status?, backend?: "claude"|"codex"|"gemini-desktop"|"agy", query?, cursor?, limit?: 1..100, probe?: boolean }`
-- `subagent_run`: `{ prompt?, operation?: "run"|"enqueue"|"enqueue_cancel"|"enqueue_resume"|"steer"|"worktree_apply"|"worktree_cleanup", queueItemId?, expectedRevision?, expectedRunId?, fallback?: "queue"|"reject"|"interrupt", backend?, sessionId?, cwd?, role?, title?, systemPrompt?, conversationId?, model?, effort?, permission?: "read-only"|"workspace-write"|"workspace-exec"|"full-access", oneShot?, ephemeral?, images?, worktree?, worktreeFromSessionId?, worktreeFromRunId?, worktreeBase?: "head"|"snapshot", includeUntracked?, worktreeMode?: "apply"|"merge", expectedSnapshotHash?, expectedCleanupHash?, expectedTargetHead?, expectedTargetRef?, allowDirtyNonOverlapping?, commitMessage?, cleanupAfter?, force?, idempotencyKey?, cacheTtl?: "native-1h"|"5m", mcpProfile?: "minimal"|"custom", allowWebSearch?: boolean, isolateMemory?: boolean, verifyCommands?, notifyOnComplete?, waitMs?, maxChars? }`
+- `subagent_run`: `{ prompt?, template?, operation?: "run"|"enqueue"|"enqueue_cancel"|"enqueue_resume"|"steer"|"worktree_apply"|"worktree_cleanup", queueItemId?, expectedRevision?, expectedRunId?, fallback?: "queue"|"reject"|"interrupt", backend?, sessionId?, cwd?, role?, title?, systemPrompt?, conversationId?, model?, effort?, permission?: "read-only"|"workspace-write"|"workspace-exec"|"full-access", oneShot?, ephemeral?, images?, worktree?, worktreeFromSessionId?, worktreeFromRunId?, worktreeBase?: "head"|"snapshot", includeUntracked?, worktreeMode?: "apply"|"merge", expectedSnapshotHash?, expectedCleanupHash?, expectedTargetHead?, expectedTargetRef?, allowDirtyNonOverlapping?, commitMessage?, cleanupAfter?, force?, idempotencyKey?, cacheTtl?: "native-1h"|"5m", mcpProfile?: "minimal"|"custom", allowWebSearch?: boolean, isolateMemory?: boolean, verifyCommands?, notifyOnComplete?, waitMs?, maxChars? }`
   - `enqueue`/`steer` require owned `sessionId` + `prompt`; `steer` defaults to non-interrupting `fallback: "queue"` (only `"interrupt"` aborts); `expectedRunId` guards the run (`run-mismatch`). By `queueItemId` (`queued.item`): `enqueue_cancel` takes one back, `enqueue_resume` resumes.
   - `worktree_apply`/`worktree_cleanup` require owned `sessionId` (no `prompt`); pass `cleanupAfter: true` or call `worktree_cleanup` after integrating.
 - `subagent_wait`: `{ runIds: string[], mode?: "all"|"any", waitMs?, maxChars?, notifyOnComplete? }`

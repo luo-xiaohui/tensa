@@ -87,7 +87,7 @@ function parseCommandArgs(command, rawArgs) {
     case 'hook':
       if (rawArgs.includes('--help') || rawArgs.includes('-h')) return { ok: true, help: true, opts };
       opts.action = rawArgs.shift();
-      for (const flag of ['--claude', '--stop-hook', '--dry-run']) boolFlags.add(flag);
+      for (const flag of ['--claude', '--codex', '--stop-hook', '--dry-run']) boolFlags.add(flag);
       break;
     case 'install':
       for (const flag of ['--auto','--antigravity','--force','--claude-hook','--claude-stop-hook','--no-claude-hook']) boolFlags.add(flag);
@@ -164,8 +164,8 @@ function parseCommandArgs(command, rawArgs) {
     return { ok: false, error: `Unknown or invalid argument for "${command}": ${token}` };
   }
 
-  if (command === 'hook' && (!['install','status','uninstall'].includes(opts.action) || !opts.claude)) {
-    return { ok: false, error: '请运行 tensa hook <install|status|uninstall> --claude。' };
+  if (command === 'hook' && (!['install','status','uninstall'].includes(opts.action) || Boolean(opts.claude) === Boolean(opts.codex) || (opts.codex && opts['stop-hook']))) {
+    return { ok: false, error: '请运行 tensa hook <install|status|uninstall> --claude 或 --codex。' };
   }
   if (command === 'install') {
     const explicit = ['claude','codex','claude-desktop','antigravity','gemini-host'].some(k => opts[k]);
@@ -399,10 +399,13 @@ export async function runCli(argv = [], deps = {}) {
   try {
     switch (command) {
       case 'hook': {
-        const result = await manage(['--hook-' + opts.action, ...(opts['stop-hook'] ? ['--claude-stop-hook'] : [])], manageOpts);
+        const result = await manage(['--hook-' + opts.action, ...(opts.codex ? ['--codex'] : []), ...(opts['stop-hook'] ? ['--claude-stop-hook'] : [])], manageOpts);
         if (asJson) emitJson(result);
-        else writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') +
-          `Claude Hook ${result.enabled ? '已启用' : '未启用'}，Stop ${result.stopHook ? '已启用' : '未启用'}`);
+        else if (opts.codex) writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') + (result.enabled
+          ? '工作中提醒 Codex 已安装。首次请在 Codex 的 /hooks 中确认信任。Codex 空闲时无法叫醒它。'
+          : '工作中提醒 Codex 未启用。'));
+        else writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') + (!result.enabled ? 'Claude 任务提醒：未启用'
+            : 'Claude 任务提醒：已启用，' + (result.wakes ? '子任务做完会自动叫醒主对话' : result.stopHook ? '主对话停下前会先取回结果' : '下次说话时提醒')));
         return { exitCode: result.exitCode ?? 0, data: result };
       }
       case 'install': {

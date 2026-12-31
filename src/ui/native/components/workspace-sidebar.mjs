@@ -1,12 +1,14 @@
 import { renderSideBrand } from '../../shared/settings-index.mjs';
+import { renderQuotaStrip } from './quota-strip.mjs';
 import { isPlainEscape } from '../../web/dispatch-form.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
-import { createLiveIdleBadge, sessionIdleMs } from './live-idle-badge.mjs';
+import { renderStatusMark } from '../../shared/status-mark.mjs';
+import { createLiveIdleBadge, confirmedIdleBadge } from './live-idle-badge.mjs';
 import { STATUS_META, fmtRelTime, formatModelLabel, isClearableSession, isWaitingApproval } from '../shared.mjs';
 import {
   HISTORY_HOST_NAMES, HISTORY_OVERLAY_MAX, describeSessionOrigin, describeHistoryStatus
 } from './workspace-helpers.mjs';
-import { formatIdleBadge, isInboxRunning } from '../../shared/attention-inbox.mjs';
+import { isInboxRunning } from '../../shared/attention-inbox.mjs';
 
 let historyPanelSeq = 0;
 
@@ -246,10 +248,12 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
     const running = isInboxRunning(s);
     return h('div', { className: 'asub-ov-row-copy asub-hist-copy' },
       // Line 1: title owns the full row width.
-      h(heading ? 'h2' : 'span', { className: 'asub-ov-row-title' }, s.title || s.role || s.sessionId),
+      h('span', { className: 'asub-hist-top' },
+        h(heading ? 'h2' : 'span', { className: 'asub-ov-row-title' }, s.title || s.role || s.sessionId),
+        renderStatusMark(h, status)),
       // [executor dot] Host → Executor · model ……… status
       h('span', { className: 'asub-hist-meta', 'aria-hidden': heading ? undefined : true },
-        h('span', { className: 'asub-backend-dot', 'aria-hidden': true, 'data-backend': s.backend, 'data-running': running ? 'true' : undefined }),
+        h('span', { className: 'asub-backend-dot', 'aria-hidden': true, 'data-backend': s.backend }),
         h('span', { className: 'asub-hist-origin' },
           origin.showHost && h('span', { className: 'asub-hist-host' }, origin.host),
           origin.showHost && h('span', { className: 'asub-hist-arrow' }, '→'),
@@ -263,8 +267,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-hist-native-badge' }, '内置'),
         modelText && h('span', { className: 'asub-hist-model' }, modelText),
         running && h(LiveIdleBadge, { session: s }),
-        status.label && h('span', { className: 'asub-hist-status', 'data-tone': status.tone || undefined }, status.label),
-        (adapter?.embedded || timed) && !running && h('span', { className: 'asub-hist-time' }, fmtRelTime(s.updatedAt))
+        !running && h('span', { className: 'asub-hist-time' }, fmtRelTime(s.updatedAt))
       )
     );
   }
@@ -334,18 +337,19 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
   function renderSidebar({
     listHome = false, shell = null, filtersOpen = false, setFiltersOpen, drawer, closeHistory, selectedId, selectSession, setWtView, scroll, keyboard, focusBody,
     filters: { backendFilter, setBackendFilter,
-      hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, searchHidden, onSearchOpen, showArchived, setShowArchived },
-    pages: { filteredSessions, needPage, recent, archive },
+      hostFilter, setHostFilter, setScopeMode, searchInputRef, search, setSearch, searchHidden, onSearchOpen, onOpenHealth, showArchived, setShowArchived },
+    pages: { filteredSessions, needPage, recent, archive, listLoaded = true },
     groups: { clearableCount, dismissible = [] },
     onDismissAttention,
     archiveAction: { batch, clearing, sessionScoped, handleClearFinished, renderArchiveError },
-    embeddedSweep
+    embeddedSweep,
+    quotaNow
   }) {
     const { histSideRef, histPanelIdRef, histOverlay } = drawer;
     const histPanelId = histPanelIdRef.current;
     const { stickRef, setStickToBottom, setUnseenCount } = scroll;
     const clearArmed = batch.count>0;
-    const archiveScope = sessionScoped ? '当前对话' : '全部对话';
+    const archiveScope = sessionScoped ? '当前对话' : store.hostScoped ? '本宿主全部对话' : '全部对话';
 
     const { sections, ids, activeId, activeRef, setKbdActiveId, kbdNav, setKbdNav } = keyboard;
     const listId = histPanelId + '-results';
@@ -449,7 +453,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       const status = describeHistoryStatus(s);
       const cacheStr = s.cacheHitRatio != null ? `缓存命中 ${Math.round(s.cacheHitRatio * 100)}%` : '';
       const running = isInboxRunning(s);
-      const idleBadge = running ? formatIdleBadge(sessionIdleMs(s, store), s.backend) : null;
+      const idleBadge = running ? confirmedIdleBadge(s, store) : null;
       const prefetchNow = () => {
         cancelHoverPrefetch();
         if (!store.state.details.has(s.sessionId) && !store.isDetailLoading?.(s.sessionId)) {
@@ -502,7 +506,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         ...Object.entries({ '': '全部', ...hostNames }).map(([id, name]) =>
           h('button', { type: 'button', key: id, className: 'asub-scope-btn',
             'aria-pressed': hostFilter === id, onClick: () => { setHostFilter(id); setScopeMode('all'); } }, name)));
-    const backendFilterBar = () => !adapter?.embedded && h(HistoryFilters, {
+    const backendFilterBar = () => h(HistoryFilters, {
         listId, backendFilter, setBackendFilter, count: filteredSessions.length
       });
     const historyFooter = () => h('div', { className: 'asub-hist-footer', 'data-testid': 'agysub-hist-footer' },
@@ -514,7 +518,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
             setShowArchived(next);
           }
         }, showArchived ? '隐藏已归档会话' : '显示已归档会话'),
-        !adapter?.embedded && !search && !backendFilter && clearableCount > 0 && h('button', {
+        (!store.hostScoped || (store.supportsMethod?.('sessions.previewArchive') && store.supportsMethod?.('sessions.clearFinished'))) && !search && !backendFilter && clearableCount > 0 && h('button', {
           type: 'button',
           className: 'asub-ws-side-clear',
           'data-testid': 'agysub-ws-clear',
@@ -523,10 +527,10 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
           title: clearArmed
             ? (hostFilter
                 ? `再次点击确认归档 ${hostNames[hostFilter] || hostFilter} ${batch.count} 条已结束会话（可恢复）`
-                : `再次点击确认归档全部 ${batch.count} 条已结束会话（可恢复）`)
+                : `再次点击确认归档${archiveScope} ${batch.count} 条已结束会话（可恢复）`)
             : '归档'+archiveScope+'已结束的会话，保留运行、排队及未清理工作树的会话',
           onClick: () => { void handleClearFinished(); }
-        }, clearing ? '核对中…' : clearArmed ? (hostFilter ? `确认归档 ${hostNames[hostFilter] || hostFilter} ${batch.count} 条` : `确认归档全部 ${batch.count} 条`) : '归档已结束')
+        }, clearing ? '核对中…' : clearArmed ? (hostFilter ? `确认归档 ${hostNames[hostFilter] || hostFilter} ${batch.count} 条` : `确认归档${store.hostScoped ? archiveScope : '全部'} ${batch.count} 条`) : '归档已结束')
       );
     const filtering = Boolean(hostFilter || backendFilter || showArchived);
     const renderShellTop = () => h(UI.R.Fragment, null,
@@ -546,7 +550,8 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
     const renderShellFoot = () => (shell.onSettings || shell.status) && h('div', { className: 'asub-side-foot' },
       shell.onSettings && h('button', { type: 'button', className: 'asub-side-item', onClick: shell.onSettings }, lineIcon(h, 'gear', 17), '设置'),
       shell.status && h('span', { className: 'asub-side-status', role: 'status', title: shell.status.text, 'data-online': shell.status.ok ? 'true' : 'false' },
-        shell.status.ok ? '' : shell.status.text));
+        shell.status.ok ? '' : shell.status.text,
+        !shell.status.ok && renderStatusMark(h, shell.status.text.startsWith('正在') ? 'run' : 'warn', { decorative: true })));
 
     return h('aside', {
       ref: histSideRef,
@@ -557,7 +562,6 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       'data-kbd-nav': kbdNav ? 'true' : undefined,
       'aria-label': '会话记录'
     },
-      !shell?.status && store.state.reconnecting && h('div', { role: 'status', className:'asub-scope' }, '正在重新连接后台…'),
       shell ? renderShellTop() : hostFilterBar(),
       h('div', { className: 'asub-search', hidden: searchHidden || undefined },
         h(UI.Icon, { name: 'search', size: 14, className: 'asub-search-ico' }),
@@ -581,7 +585,8 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
           'aria-expanded': filtersOpen, 'data-active': filtering ? 'true' : undefined, onClick: () => setFiltersOpen(v => !v)
         }, lineIcon(h, 'filter', 16))
       ),
-      shell ? renderFilterPanel() : backendFilterBar(),
+      shell ? renderFilterPanel() : (!searchHidden || backendFilter) && backendFilterBar(),
+      adapter?.embedded && searchHidden && renderQuotaStrip(h, { backendHealth: store.state.status?.quotaOverview, displayMode: store.state.settings?.global?.quotaDisplayMode || store.state.status?.quotaDisplayMode, now: quotaNow, onOpen: onOpenHealth }),
       h('div', { className: 'asub-hist-scroll' },
         h('div', { id: listId, role: 'listbox', 'aria-label': '会话搜索结果', className: 'asub-hist-results' },
           ...sections.map(renderGroup),
@@ -593,15 +598,16 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
         needPage && !allSwept && renderMore(recent, '会话'),
         showArchived && renderMore(archive, '归档'),
         !recent.pending && !archive.pending && !(needPage && recent.error) && !(showArchived && archive.error) && filteredSessions.length === 0 && h('div', { style: { padding: '16px 8px', fontSize: 12, color: 'var(--muted-foreground)', textAlign: 'center' } },
-          search ? '没有匹配的会话' : allSwept ? '没有新的会话' : '还没有会话')
+          !listLoaded ? '正在读取会话…' : search ? '没有匹配的会话' : allSwept ? '没有新的会话' : '还没有会话')
       ),
       shell?.onDock && h('button', {
         type: 'button', className: 'asub-side-item', 'data-testid': 'agysub-page-dock',
         title: '收回到当前对话的右侧侧栏', onClick: shell.onDock
       }, h(UI.Icon, { name: 'close_fullscreen', size: 17 }), '收回到侧栏'),
-      shell ? renderShellFoot() : historyFooter()
+      // Archiving lives in the workbench's filters; a sidebar stays a plain list.
+      shell ? renderShellFoot() : !adapter?.embedded && historyFooter()
     );
   }
 
-  return { renderHistoryToggle, renderSidebar, renderSessionLines };
+  return { renderHistoryToggle, renderSidebar, renderSessionLines, cancelHoverPrefetch };
 }

@@ -293,6 +293,10 @@ export async function runNativeMediaTransaction({
     }
 
     usedWindow = win;
+    if (args.isRetryAttempt === true) {
+      const budgetRefusal = args.checkHardBudget?.();
+      if (budgetRefusal) return { res: budgetRefusal };
+    }
     let windowVersion = runtime.cachedWindowVersion;
     if ((visionFolder || keepFolder) && !connectFolder) {
       return { res: { ok: false, code: 'folder-mismatch', phase: 'before-send', submitted: false,
@@ -343,6 +347,8 @@ export async function runNativeMediaTransaction({
         if (fresh) {
           win = usedWindow = fresh;
           windowVersion = runtime.cachedWindowVersion;
+          const budgetRefusal = args.checkHardBudget?.();
+          if (budgetRefusal) return sessionRefusal(budgetRefusal);
           const beforeRetry = await checkSessionGate?.(signal);
           if (beforeRetry) return sessionRefusal(beforeRetry);
           prep = await prepare();
@@ -472,8 +478,9 @@ export async function runNativeMediaTransaction({
           ok: false,
           code: prep?.code || 'prepare-failed',
           // Never manufacture the explicit before-send or untouched proof for a retry.
-          phase: prep?.code === 'input-busy' ? prep.phase : prep?.phase || 'before-send',
-          uiMutated: prep?.code === 'input-busy' ? prep.uiMutated : tx.uiMutated,
+          phase: prep?.phase,
+          uiMutated: tx.uiMutated || prep?.uiMutated,
+          navigationOnlyMutation: prep?.uiMutated === true && prep.navigationOnlyMutation === true,
           fallbackSafe: isZeroMutationTx(tx) && isZeroMutationFailure(prep),
           error: formatNativeError(prep),
           backend: 'native'
@@ -673,7 +680,7 @@ export async function runNativeMediaTransaction({
     tx.lastPasteEvidence = null;
     initialBeforeIds = extractSidebarIds(prep?.sidebarBefore);
     const sent = await nativeSend(win, sendPayload, st, signal, initialBeforeIds,
-      args.checkBeforeFollowup);
+      args.checkBeforeFollowup, args.checkHardBudget);
     absorbTxState(tx, sent);
 
     if (!sent?.ok) {

@@ -1,6 +1,7 @@
+import { intactQuotaPrompt, quotaHandoffRequest, quotaResumeMode, quotaResumeRequest } from '../../../shared/quota-resume.mjs';
 import { QUOTA_PAUSE_CODES } from '../../../shared/status-phase.mjs';
 import { failureEvidence } from '../../../shared/failure-guide.mjs';
-import { handoffParams } from './handoff-params.mjs';
+import { otherGeminiModel } from '../../../shared/gemini-models.mjs';
 import { BACKEND_LABEL } from '../shared.mjs';
 import { sendWithReceipt } from '../../shared/receipt.mjs';
 
@@ -29,29 +30,7 @@ export function getQuotaState({
     && (sessionBackendHealth?.state === 'cooldown' || isSessionQuotaFailed)
   );
   const quotaResetLabel = sessionBackendHealth?.resetLabel || '';
-  const nativeSid = session?.backendSessionId || '';
-  const sessionFp = session?.startFingerprint || {};
-  const wasBlockedBeforeStart = latestRun?.errorCode === 'backend-quota-cooldown';
-  const isEphemeralSession = Boolean(sessionFp.ephemeral);
-  const legacyClaudeTurn1Unestablished = Boolean(
-    session?.backend === 'claude'
-    && !sessionFp.backendIdDeferred
-    && runs.length <= 1
-    && (
-      wasBlockedBeforeStart
-      || (
-        !(Number(latestRun?.usage?.inputTokens || 0) > 0)
-        && !(Number(latestRun?.usage?.outputTokens || 0) > 0)
-        && !(Number(latestRun?.usage?.cacheReadTokens || 0) > 0)
-        && !(Number(latestRun?.toolCount || 0) > 0)
-      )
-    )
-  );
-  const canResumeAfterQuota = Boolean(
-    !isEphemeralSession
-    && (!['claude', 'codex', 'agy', 'gemini-desktop'].includes(session?.backend) || nativeSid)
-    && !legacyClaudeTurn1Unestablished
-  );
+  const { nativeSid, sessionFp, wasBlockedBeforeStart, canResumeAfterQuota } = quotaResumeMode(session, latestRun, runs.length);
   const isQuotaPausedRow = s => s.status === 'paused_quota' || s.latestRunStatus === 'paused_quota'
     || ((s.status === 'failed' || s.latestRunStatus === 'failed')
       && QUOTA_PAUSE_CODES.includes(s.latestErrorCode || s.errorCode));
@@ -89,7 +68,7 @@ export function useQuotaRecovery(R, {
   const busy = R.useRef(false);
   const retryLockKey = quota.failedResume?.sourceRunId || latestRun?.runId || latestRunId || selectedId || '';
   const quotaRetryBusy = Boolean(retryLockKey && typeof store.isQuotaRetryBusy === 'function' && store.isQuotaRetryBusy(retryLockKey));
-  const eligible = !adapter?.embedded && !adapter?.readOnly && quota.isQuotaCooldown
+  const eligible = !adapter?.readOnly && quota.isQuotaCooldown
     && isSessionQuotaFailed && canResumeAfterQuota && quota.supportsHandoffSummary
     && Boolean(latestRunId && latestRunId === latestRun?.runId);
   const activeDraft = eligible && draft?.sessionId === selectedId && draft.runId === latestRunId ? draft : null;
@@ -97,11 +76,12 @@ export function useQuotaRecovery(R, {
 
   async function resumeAfterQuota(action = 'resume') {
     const clearOnly = action === 'clear';
+    const switchAction = action === 'switch' || action === 'cancelSwitch';
     const preview = action === 'preview';
     const submit = action === 'submit';
     const targetSessionId = selectedId;
-    if (!session || !targetSessionId || sending || busy.current || view.isRunning || adapter?.embedded || adapter?.readOnly
-        || selectedIdRef.current !== targetSessionId || (!clearOnly && composerDisabledReason)) return;
+    if (!session || !targetSessionId || sending || busy.current || view.isRunning || adapter?.readOnly
+        || selectedIdRef.current !== targetSessionId || (!clearOnly && action !== 'cancelSwitch' && composerDisabledReason)) return;
     if ((preview || submit) && !eligible) return;
     if (submit && !activeDraft?.text.trim()) return;
     if (!clearOnly && !isSessionQuotaFailed) return;
@@ -110,7 +90,9 @@ export function useQuotaRecovery(R, {
     // Freeze the exact cooldown snapshot visible at click time BEFORE any async prompt lookup.
     // Only send bypassCooldown when a cooldown was actually visible at click time; if the backend
     // was already 'ok', omit bypassCooldown so any brand-new cooldown arriving mid-click is respected.
-    const clickedInCooldown = sessionBackendHealth?.state === 'cooldown';
+    // The other model has a quota of its own, so its start bypasses nothing.
+    const otherModel = action === 'model' ? otherGeminiModel(session.model) : '';
+    const clickedInCooldown = !otherModel && sessionBackendHealth?.state === 'cooldown';
     const clickedCooldownHitAt = clickedInCooldown ? Number(sessionBackendHealth?.hitAt || 0) : 0;
     const clickedCooldownRunId = clickedInCooldown ? String(sessionBackendHealth?.lastRunId || '') : '';
     const bypassSnapshotFields = clickedInCooldown
@@ -130,7 +112,9 @@ export function useQuotaRecovery(R, {
     setActionError(null);
     try {
       if (preview) {
-        const summary = await store.loadHandoffSummary(targetSessionId);
+        const summary = store.hostScoped
+          ? await store.loadHandoffSummary(targetSessionId, 'quota', latestRunId)
+          : await store.loadHandoffSummary(targetSessionId);
         if (selectedIdRef.current !== targetSessionId) return;
         if (typeof summary?.summaryPrompt !== 'string' || (summary.sessionId && summary.sessionId !== targetSessionId)
             || (summary.backend && summary.backend !== session.backend)) {
@@ -156,6 +140,15 @@ export function useQuotaRecovery(R, {
       const savedPerm = latestRun?.permission || session?.permission || '';
       const pendingPerm = pendingPermBySession[targetSessionId] || '';
       const passPermission = pendingPerm && pendingPerm !== savedPerm ? pendingPerm : '';
+      if (switchAction) {
+        const method = action === 'switch' ? 'quota.awaitSwitch' : 'quota.cancelAwaitSwitch';
+        await store.request(method, {
+          runId: latestRun.runId, sessionId: targetSessionId,
+          ...(action === 'switch' && { permission: passPermission, notifyOnComplete: effectiveWakeParent })
+        });
+        await store.loadStatus?.().catch(() => {});
+        return;
+      }
       const fp = session.startFingerprint || {};
       const needsOriginalPrompt = !canResumeAfterQuota || wasBlockedBeforeStart;
       const runHadImages = Boolean(
@@ -176,69 +169,32 @@ export function useQuotaRecovery(R, {
         } catch {
           throw new Error('读取原始任务失败，已停止自动重派并保留草稿。');
         }
-        if (pRes?.legacy) {
-          throw new Error('历史记录仅存任务摘要，已停止自动重派并保留草稿，请从原宿主重新派发完整任务。');
-        }
-        if (pRes?.truncated) {
-          throw new Error('原始任务已被截断，已停止自动重派并保留草稿，请从原宿主重新派发完整任务。');
-        }
-        if (pRes?.requiresOriginal) {
-          throw new Error('原任务包含已脱敏的敏感内容，已停止自动重派，请使用跨号摘要续跑或从原宿主重新派发');
-        }
-        const full = String(pRes?.prompt || '').trim();
-        if (!full) {
-          throw new Error('原始任务内容为空，已停止自动重派。');
-        }
-        return full;
+        const full = intactQuotaPrompt(pRes);
+        return pRes.composition?.prompt ?? full;
       };
 
       let rpcMethod = 'runs.start';
       let startParams;
       let isReceipt;
       if (submit) {
-        startParams = handoffParams(session, activeDraft, resumeCwd, passPermission || savedPerm);
-        startParams.retryMode = 'handoff';
-        startParams.quotaOriginRunId = quota.failedResume?.sourceRunId || latestRun?.runId || latestRunId;
+        ({ params: startParams } = quotaHandoffRequest(session, latestRun, {
+          ...activeDraft, resumeCwd, permission: passPermission || savedPerm, notifyOnComplete: effectiveWakeParent,
+          originRunId: quota.failedResume?.sourceRunId || latestRun?.runId || latestRunId
+        }));
+        if (store.hostScoped) startParams.handoffSourceRunId = latestRunId;
         isReceipt = res => Boolean((res?.deduplicated && res?.sessionId) || (res?.runId && res.sessionId && res.sessionId !== targetSessionId));
-      } else if (canResumeAfterQuota) {
-        const resumePrompt = needsOriginalPrompt ? await loadIntactOriginalPrompt() : '继续';
-        startParams = {
-          sessionId: targetSessionId,
-          prompt: resumePrompt,
-          ...(passPermission ? { permission: passPermission } : {})
-        };
-        isReceipt = res => Boolean((res?.deduplicated && res?.sessionId) || (res?.runId && res.sessionId === targetSessionId));
-      } else if (fp.forkedFrom) {
-        // Fork Turn-1 failed before backend created the forked session: replay via runs.fork so parent context is preserved.
-        const originalPrompt = await loadIntactOriginalPrompt();
-        rpcMethod = 'runs.fork';
-        startParams = {
-          sessionId: fp.forkedFrom,
-          prompt: originalPrompt,
-          permission: passPermission || savedPerm || fp.permission || undefined,
-          role: session.role || undefined,
-          title: session.title || undefined,
-          allowWebSearch: Boolean(fp.allowWebSearch)
-        };
-        isReceipt = res => Boolean((res?.deduplicated && res?.sessionId) || (res?.runId && res?.sessionId));
+      } else if (store.hostScoped) {
+        rpcMethod = otherModel ? 'quota.resumeOtherModel' : 'quota.resume';
+        startParams = { sessionId: targetSessionId, runId: latestRun.runId, permission: passPermission || undefined };
+        isReceipt = res => Boolean(res?.runId && res.sessionId);
       } else {
-        // Turn-1 hit quota (or was blocked pre-start) before backend established a live session:
-        // re-dispatch cleanly as a fresh session preserving original host ownership, prompt, and execution config.
-        const originalPrompt = await loadIntactOriginalPrompt();
-        const hasWorktreeConfig = Boolean(session.worktreePath || fp.worktreePath);
-        startParams = {
-          ...handoffParams(session, { text: originalPrompt, isolated: hasWorktreeConfig }, resumeCwd, passPermission || savedPerm),
-          ephemeral: fp.ephemeral ? true : undefined,
-          oneShot: fp.oneShot ? true : undefined
-        };
-        isReceipt = res => Boolean((res?.deduplicated && res?.sessionId) || (res?.runId && res?.sessionId));
+        ({ method: rpcMethod, params: startParams } = quotaResumeRequest(session, latestRun, {
+          canResumeAfterQuota, resumeCwd, permission: passPermission, model: otherModel, notifyOnComplete: effectiveWakeParent,
+          originalPrompt: needsOriginalPrompt ? await loadIntactOriginalPrompt() : undefined
+        }));
+        isReceipt = res => Boolean((res?.deduplicated && res.sessionId)
+          || (res?.runId && res.sessionId && (!canResumeAfterQuota || res.sessionId === targetSessionId)));
       }
-
-      // Quota retry resolves external attribution from the verified retry run.
-      if (startParams.hostKind !== 'antigravity') delete startParams.conversationId;
-      startParams.notifyOnComplete = effectiveWakeParent;
-      startParams.retryOfRunId = quota.failedResume?.sourceRunId || latestRun.runId;
-      if (submit || !canResumeAfterQuota) startParams.retryOfSessionId = targetSessionId;
 
       // Bind receipt digest to stable task params + retryOfRunId; attach transient cooldown bypass snapshot
       // only at transport time so a lost-receipt retry after cooldown clears reuses the exact idempotencyKey.
@@ -248,7 +204,8 @@ export function useQuotaRecovery(R, {
         startParams,
         ({ idempotencyKey }) => store.request(rpcMethod, {
           ...startParams,
-          ...(submit ? activeDraft.bypassSnapshotFields : bypassSnapshotFields),
+          ...(submit ? activeDraft.bypassSnapshotFields : store.hostScoped
+            ? { hitAt: clickedCooldownHitAt || undefined } : bypassSnapshotFields),
           idempotencyKey
         }),
         isReceipt
@@ -291,9 +248,10 @@ export function useQuotaRecovery(R, {
       void store.loadStatus?.().catch(() => {});
     } catch (err) {
       if (selectedIdRef.current === targetSessionId) {
-        const error = failAction(err, preview ? '加载交接草稿失败' : '恢复续跑失败');
+        const error = failAction(err, preview ? '加载交接草稿失败' : switchAction ? '操作失败，请再试一次' : '恢复续跑失败');
+        if (switchAction) void store.loadStatus?.().catch(() => {});
         if (eligible && action === 'resume' && isAccountResumeError(err)) {
-          error.message += ' 当前账号可能无法访问原会话，请使用「跨号摘要续跑」审阅草稿后继续。';
+          error.message += ' 当前账号可能无法访问原会话，请使用「带摘要另开」审阅草稿后继续。';
         }
         if (submit && quota.failedResume && effectiveWakeParent && err?.code === 'invalid-retry-source') {
           error.message += ' 原会话已有新的失败轮次。请关闭「唤醒主对话」后重新确认交接草稿。';

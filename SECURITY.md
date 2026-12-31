@@ -4,9 +4,10 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.1.x` | Yes |
-| `1.0.x` | No — please upgrade to `1.1.x` |
-| `< 1.0.0` (pre-OSS beta) | No — please upgrade to `1.1.x` |
+| Latest release | Yes |
+| Anything older | No — please run `tensa upgrade --version latest` |
+
+Fixes ship in a new release. Older minor versions get no backports.
 
 ## Security Model & Boundaries
 
@@ -18,7 +19,8 @@ Tensa is designed as a **local-first** orchestrator with defense-in-depth across
    - **OpenAI Codex**: Native Codex sandbox.
    - **Antigravity CLI (`agy`)**: Per-run CLI sandbox and permission tier policy.
    - **Gemini Desktop**: Soft prompt/token policy + built-in Node.js 24 MCP host (`hostsysAbi=1` `openat`/`linkat`/`unlinkat` symlink-safe filesystem ops, strict sensitive-path denylist, and optional `launchGuards`).
-3. **Untrusted Output Envelopes**: All subagent outputs, diffs, status lines, and error strings returned through MCP are wrapped in per-call cryptographic nonce delimiters to reduce prompt-injection risk; orchestrating hosts must treat all enveloped payloads strictly as untrusted data rather than instructions.
+3. **Optional Claude Hooks**: `tensa hook install --claude` adds two commands to `~/.claude/settings.json`. They only connect to the local socket and may ask for one thing: which runs of their own conversation have finished. They pass Claude run IDs and states, never output.
+4. **Untrusted Output Envelopes**: All subagent outputs, diffs, status lines, and error strings returned through MCP are wrapped in per-call cryptographic nonce delimiters to reduce prompt-injection risk; orchestrating hosts must treat all enveloped payloads strictly as untrusted data rather than instructions.
 4. **Release Supply Chain**: Prebuilt tarballs are verified by single-read SHA-256 against `release-manifest.json` and `checksums.sha256`, inspected for ustar safety (no symlinks, special devices, setuid/setgid bits, or path collisions), unpacked into immutable read-only version directories, and activated through a 5-phase recoverable transaction.
 5. **Diagnostic Privacy**: `tensa doctor --bundle` creates a `0600` pure-JS `ustar` archive with zeroed `uid`/`gid` and empty `uname`/`gname`, structurally redacts NDJSON logs, HTTP `Authorization`/`Cookie`/`Set-Cookie` headers, bearer/API tokens, PEM blocks, emails, and home/worktree paths, and excludes `state.db`, prompts, code, blobs, worktrees, and salts. Because recent daemon log lines may still include non-secret error messages, please inspect the bundle before sharing it publicly.
 

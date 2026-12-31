@@ -15,6 +15,13 @@ export const BACKEND_DISPLAY_LABELS = Object.freeze({
   agy: 'Antigravity CLI'
 });
 
+export function freshProbes(cache) {
+  const failed = Object.values(cache?.value || {}).some(p =>
+    p?.available === false && p.implemented !== false && p.disabled !== true);
+  const age = Date.now() - cache?.ts;
+  return age >= 0 && age < (failed ? 10_000 : 60_000) ? cache.value : null;
+}
+
 function hasBackend(collection, key) {
   if (!collection) return true;
   if (collection instanceof Set) return collection.has(key);

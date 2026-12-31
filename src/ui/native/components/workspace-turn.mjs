@@ -2,6 +2,8 @@ import { createVerificationResult } from './verification-result.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
 import { createFolderAuthorize, shortFolder } from './folder-authorize.mjs';
 import { formatRelativeTarget } from '../gemini-display.mjs';
+import { splitThinkingTitles } from '../activity-trace.mjs';
+import { renderStatusMark } from '../../shared/status-mark.mjs';
 import {
   STATUS_META, stripMarkdownInline, isRunningStatus, statusTone, fmtDuration, formatToolDuration,
   toolIconName, shortToolAction, formatToolMetrics, formatToolGroupTitle,
@@ -109,9 +111,15 @@ export function createTurnViews({ UI, Widgets, store }) {
     const detailText = verificationError ? '' : errObj.message && errObj.code && errObj.message === errObj.code
       ? `错误码：${errObj.code}`
       : errObj.message;
+    // The composer below says what to do about it. Here only a line where the turn stopped.
+    if (quotaPaused || errObj.code === 'paused_quota') return h('details', { className: 'asub-quota-end' },
+      h('summary', null, h('i', { className: 'asub-alert-mark', 'aria-hidden': true }), h('span', { role: 'status' }, '额度用完，停在这里')),
+      detailText && h('p', null, detailText));
     // A new run would repeat work Gemini may already be doing.
     const buttons = mayHaveSent && recovery !== 'reply' ? ['fill'] : recovery === 'retry' ? ['fill', 'reopen'] : [recovery];
-    return h('div', { className: 'asub-alert', 'data-tone': quotaPaused || errObj.code === 'paused_quota' || /-auth-required$/.test(errObj.code || '') || recovery === 'reply' ? 'warn' : 'err' },
+    const tone = quotaPaused || errObj.code === 'paused_quota' || /-auth-required$/.test(errObj.code || '') || recovery === 'reply' ? 'warn' : 'err';
+    return h('div', { className: 'asub-alert', 'data-tone': tone },
+      renderStatusMark(h, tone, { decorative: true }),
       h('div', { className: 'asub-alert-body' },
         h('div', { role: 'alert' }, hint || errObj.message,
           failureGuidance && h('div', { className: 'asub-error-next', 'data-testid': 'agysub-failure-next' }, failureGuidance),
@@ -202,7 +210,7 @@ export function createTurnViews({ UI, Widgets, store }) {
         meta.length > 0 && h('div', { className: 'asub-tool-structured' },
           ...meta.map(([label, value]) => h('span', { key: label, className: 'asub-chip' }, `${label} ${value}`))
         ),
-        disp.diagnostic && h('div', { className: 'asub-alert', 'data-tone': 'warn', style: { padding: '5px 8px', fontSize: 11.5 } }, disp.diagnostic),
+        disp.diagnostic && h('div', { className: 'asub-alert', 'data-tone': 'warn', style: { padding: '5px 8px', fontSize: 12 } }, renderStatusMark(h, 'warn', { decorative: true }), h('span', null, disp.diagnostic)),
         input && h('div', null,
           h('div', { className: 'asub-form-label', style: { marginBottom: 3 } }, '参数 / 输入'),
           h('div', { className: 'asub-pre-wrap' },
@@ -401,7 +409,7 @@ export function createTurnViews({ UI, Widgets, store }) {
         ...meta.map(([label, value]) => h('span', { key: label, className: 'asub-chip' }, `${label} ${value}`)),
         ...attachments.map((att, idx) => h('span', { key: `att-${idx}`, className: 'asub-chip' }, `附件 ${att}`))
       ),
-      disp.diagnostic && h('div', { className: 'asub-alert', 'data-tone': 'warn', style: { padding: '5px 8px', fontSize: 11.5 } }, disp.diagnostic),
+      disp.diagnostic && h('div', { className: 'asub-alert', 'data-tone': 'warn', style: { padding: '5px 8px', fontSize: 12 } }, renderStatusMark(h, 'warn', { decorative: true }), h('span', null, disp.diagnostic)),
       input && h('div', null,
         h('div', { className: 'asub-form-label', style: { marginBottom: 3 } }, p.argsTruncated ? '参数 / 输入（已截断）' : '参数 / 输入'),
         h('div', { className: 'asub-pre-wrap' },
@@ -604,6 +612,7 @@ export function createTurnViews({ UI, Widgets, store }) {
               const isLong = !seg.isRunning && !entry.isActive && (charCount > 400 || lineCount > 6);
               const thinkExpanded = Boolean(expandedThinking?.[thinkKey]);
               const clamped = isLong && !thinkExpanded;
+              const { titles, body } = splitThinkingTitles(entry.text);
               const isFinalActive = Boolean(seg.isRunning) && (Boolean(entry.isActive) || idx === visibleEntries.length - 1);
               return h('div', {
                 key: entry.key,
@@ -612,9 +621,8 @@ export function createTurnViews({ UI, Widgets, store }) {
                 'data-clamped': clamped ? 'true' : undefined
               },
                 h('div', { className: 'asub-trace-thinking-body' },
-                  h(MarkdownBlock, {
-                    text: String(entry.text || '').replace(/(\*\*[^\n]+\*\*)\n(?=\*\*[^\n]+\*\*)/g, '$1\n\n')
-                  })
+                  ...titles.map((title, i) => h('div', { key: `title-${i}`, className: 'asub-trace-thinking-title' }, title)),
+                  body && h(MarkdownBlock, { text: body })
                 ),
                 isLong && h('button', {
                   type: 'button',
@@ -736,7 +744,8 @@ export function createTurnViews({ UI, Widgets, store }) {
           'data-testid': 'agysub-turn-perm',
           title: `本轮权限：${permissionBadge(run.permission)}`
         }, permissionBadge(run.permission)),
-        h('span', { className: 'asub-turn-state', 'data-tone': statusTone(run.status) }, stMeta.label),
+        // The header already has the turning ring.
+        h('span', { className: 'asub-turn-state', 'data-tone': statusTone(run.status) }, stMeta !== STATUS_META.running && renderStatusMark(h, { status: run.status, tone: statusTone(run.status) }, { decorative: true }), stMeta.label),
         turnDur && h('span', { className: 'asub-turn-dur' }, turnDur),
         h('span', { className: 'asub-turn-rule', 'aria-hidden': true }),
         h('div', { className: 'asub-turn-actions' },
@@ -755,6 +764,9 @@ export function createTurnViews({ UI, Widgets, store }) {
       ),
       events?.some(ev => ev.type === 'delivery_warning' && ev.payload?.code === 'incomplete-write-proof') &&
         h('div', { role: 'status', className: 'asub-setting-helper' }, '本轮结果校验不完整，建议核对或重试'),
+      events?.some(ev => ev.payload?.folderAccess?.reason === 'memory-isolated') &&
+        h('div', { role: 'status', className: 'asub-setting-helper', 'data-testid': 'agysub-memory-isolated-folder' },
+          '已开启记忆隔离：本轮未连接本地文件夹，改用本机工具访问工作区（避免暴露主目录及客户端记忆）。'),
       isLatest && store.supportsMethod?.('gemini.authorizeFolder') === true && events?.filter(ev => ev.payload?.folderAccess?.reason === 'not-authorized'
         && ev.payload.folderAccess.suggest?.length).slice(0, 1).map(ev => {
         const [first, own] = ev.payload.folderAccess.suggest;

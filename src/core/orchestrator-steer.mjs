@@ -1,3 +1,4 @@
+import { composeTask, expandTemplate } from './templates.mjs';
 import { QUOTA_PAUSE_CODES } from '../shared/status-phase.mjs';
 import { MEMORY_SOURCE, hasBlindPath, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { verificationPlan, validateRoute } from './orchestrator-start.mjs';
@@ -17,7 +18,7 @@ function idempotencyConflict() {
 function digestFields(operation, params, legacy = false) {
   const common = {
     sessionId: String(params.sessionId || '').trim(),
-    prompt: String(params.prompt || '').trim(),
+    prompt: params.instructions !== undefined || params.template !== undefined ? params.prompt : String(params.prompt || '').trim(),
     role: params.role || '',
     title: params.title || '',
     conversationId: params.conversationId || '',
@@ -31,19 +32,22 @@ function digestFields(operation, params, legacy = false) {
     ...(params.autoPath && { autoPath: true }),
     allowWebSearch: params.allowWebSearch === true
   };
+  const hasDefaults = common.sessionId || params.template !== undefined;
   const runOnly = operation === 'run' ? {
     ...(!common.sessionId && params.ownerKey ? { ownerKey: params.ownerKey } : {}),
     ...(params.verifyCommands !== undefined && { verifyCommands: verificationPlan(operation, params).digestPayload }),
+    ...(params.template !== undefined && { template: params.template }),
+    ...(params.instructions !== undefined && { instructions: params.instructions, templateId: params.templateId }),
     backend: params.backend || '',
     cwd: params.cwd ? resolve(String(params.cwd).trim()) : '',
-    ...(common.sessionId && params.model === '' && { clearModel: true }),
-    ...(common.sessionId && params.effort === '' && { clearEffort: true }),
+    ...(hasDefaults && params.model === '' && { clearModel: true }),
+    ...(hasDefaults && params.effort === '' && { clearEffort: true }),
     model: params.model || '',
     effort: params.effort || '',
     oneShot: Boolean(params.oneShot),
     ephemeral: Boolean(params.ephemeral),
     images: Array.isArray(params.images) ? params.images.map(path => String(path).trim()) : [],
-    worktree: Boolean(params.worktree),
+    worktree: params.template !== undefined ? params.worktree : Boolean(params.worktree),
     ...(params.worktreeFromSessionId !== undefined && {
       worktreeFromSessionId: params.worktreeFromSessionId,
       worktreeFromRunId: params.worktreeFromRunId,
@@ -187,8 +191,19 @@ export async function _idempotent(orch, operation, params, execute) {
   if (isHeadlessUnit && rawKey && identity && !identity.ownerKey && !identity.verifiedOwner?.verified && identity.idempotencyKey !== rawKey) {
     identity = { ...identity, idempotencyKey: rawKey, params: { ...identity.params, idempotencyKey: rawKey } };
   }
-  const resolvedParams = identity.params;
+  // Ownership matches the incoming task. Only a new launch needs a live template:
+  // an accepted request can outlive both the template and its selected reviewer.
+  let resolvedParams = composeTask(identity.params);
+  let templateError;
+  if (resolvedParams.template !== undefined) {
+    try { resolvedParams = expandTemplate(orch, resolvedParams); }
+    catch (err) {
+      if (!identity.idempotencyKey) throw err;
+      templateError = err;
+    }
+  }
   const launch = async (key, digest, onAccepted = null) => {
+    if (templateError) throw templateError;
     const release = await orch._reserve(operation, resolvedParams);
     try {
       return await execute(key, digest, {
@@ -216,8 +231,9 @@ export async function _idempotent(orch, operation, params, execute) {
   const cwd = String(resolvedParams.cwd ?? '').trim();
   const autoPath = hasBlindPath(session || source, resolvedParams.cwd, cwd, cwd && resolve(cwd));
   const expected = resolveIsolation({ session, source, autoPath, fork: operation === 'fork',
-    isolateMemory: resolvedParams.isolateMemory });
-  const digestParams = { ...resolvedParams, autoPath,
+    isolateMemory: identity.params.template === 'cross-review' || resolvedParams.isolateMemory });
+  // Hash the caller's template id and explicit overrides, independent of mutable defaults.
+  const digestParams = { ...identity.params, autoPath,
     allowWebSearch: resolvedParams.allowWebSearch ?? Boolean(session?.startFingerprint?.allowWebSearch) };
   const replay = response => {
     // A generated worktree may have forced isolation only after the digest was taken.

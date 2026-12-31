@@ -453,7 +453,7 @@ test('8 probe: success, single flight, -32601 degrade, timeout backoff and API-k
   assert.equal(health.quota.source, 'codex-account-probe');
   assert.equal(health.quota.windows[0].usedPercent, 42);
   assert.equal(health.quotaSync.state, 'synced');
-  assert.equal(f.probes[0].timeoutMs, 8000);
+  assert.equal(f.probes[0].timeoutMs, 20_000);
 
   // Same account: auto ≥60s, manual ≥10s (forced) or ≥60s after a success.
   assert.equal((await f.sync.requestProbe()).throttled, true);
@@ -874,8 +874,8 @@ test('backend.refreshQuota is a UI-only mutation that returns the public account
   assert.deepEqual(Object.keys(health.quotaSync).sort(), ['errorCode', 'lastProbeAt', 'state']);
 
   assert.equal((await router.invoke({ method: 'backend.refreshQuota', params: { backend: 'codex' } })).throttled, true);
-  assert.deepEqual(await router.invoke({ method: 'backend.refreshQuota', params: { backend: 'claude' } }),
-    { ok: false, code: 'unsupported-backend', error: '仅 Codex 支持主动刷新额度。' });
+  assert.deepEqual(await router.invoke({ method: 'backend.refreshQuota', params: { backend: 'gemini-desktop' } }),
+    { ok: false, code: 'unsupported-backend', error: '这个后端没有可以查询剩余额度的途径。' });
 
   const disabled = new Orchestrator({ paths: getDataPaths(join(root, 'data2')), eventBus: { async flush() {} }, backends: {}, codexAccountSync: false });
   t.after(() => disabled.shutdown());
@@ -1311,4 +1311,83 @@ test('P1-8 refreshQuota returns a real timeout with the public snapshot and pres
   assert.equal(throttled.throttled, true);
   t.mock.method(f.orch.codexQuotaSync, 'requestProbe', async () => ({ ok: false }));
   assert.equal((await request()).code, 'quota-probe-failed');
+});
+
+for (const shelf of [false, true]) {
+  const backend = 'gemini-desktop', a = 'a'.repeat(16), b = 'b'.repeat(16);
+  test('review: success releases only that model and keeps the remaining reminder, shelf=' + shelf, t => {
+    const guard = new QuotaGuard(), now = Date.now();
+    t.after(() => guard.dispose());
+    guard.switchAccount(backend, a);
+    for (const [model, ms] of [['neon', 60000], ['helium', 120000]]) {
+      guard.recordHit(backend, { isQuota: true, resetAtMs: now + ms }, { nowMs: now, model });
+    }
+    guard.scheduleReminder(backend);
+    if (shelf) guard.switchAccount(backend, b);
+    const success = startedAtMs => guard.recordSuccess(backend, { startedAtMs, model: 'neon', accountFp: a });
+    assert.equal(success(now), false);
+    assert.equal(success(now + 1), true);
+    if (shelf) guard.switchAccount(backend, a);
+    assert.equal(guard.getActive(backend, now, 'neon'), null);
+    const left = guard.getActive(backend, now);
+    assert.equal(left?.model, 'helium');
+    assert.equal(left.remindAtMs, now + 120000);
+    assert.equal(guard.recordSuccess(backend, { startedAtMs: now + 2, model: 'helium' }), true);
+    assert.equal(guard.getActive(backend), null);
+  });
+
+  test('review: model estimates survive restart and never shorten an exact deadline, shelf=' + shelf, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'quota-models-')), now = Date.now();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const statePath = join(dir, 'quota.json');
+    let guard = new QuotaGuard({ statePath });
+    guard.switchAccount(backend, a);
+    if (shelf) guard.switchAccount(backend, b);
+    const hitModel = (model, ms, estimated) => guard.recordHit(backend,
+      { isQuota: true, resetAtMs: now + ms, estimated }, { accountFp: a, model });
+    hitModel('neon', 120000, false);
+    hitModel('helium', 60000, true);
+    const disk = JSON.parse(readFileSync(statePath));
+    const rec = shelf ? disk.accountShelf[backend][a].cooldown : disk.cooldowns[backend];
+    assert.equal(rec.resetAtMs, now + 60000);
+    assert.equal(rec.estimated, true);
+    assert.equal(rec.until.neon, now + 120000);
+    guard = new QuotaGuard({ statePath });
+    hitModel('neon', 30000, true);
+    if (shelf) guard.switchAccount(backend, a);
+    const active = model => guard.getActive(backend, now, model);
+    assert.equal(active('neon').resetAtMs, now + 120000);
+    assert.equal(active('neon').estimated, false);
+    assert.equal(active('helium').estimated, true);
+    assert.equal(active('').estimated, true);
+    assert.equal(guard.getActive(backend, now + 62000).estimated, false);
+    delete rec.estimatedByModel;
+    rec.estimated = false;
+    writeFileSync(statePath, JSON.stringify(disk));
+    guard = new QuotaGuard({ statePath });
+    if (shelf) guard.switchAccount(backend, a);
+    assert.equal(active('neon').estimated, false);
+  });
+}
+
+for (const backend of ['claude', 'agy', 'codex']) test('review: quota probe identifies ' + backend, async t => {
+  const guard = new QuotaGuard();
+  const sync = new AccountQuotaSync({ backend, guard, readAccount: () => ({ state: 'known', fp: 'a'.repeat(16) }),
+    probeLimits: async () => ({ ok: true, rateLimits: { primary: { usedPercent: 10 } } }) });
+  t.after(() => sync.dispose());
+  assert.equal((await sync.requestProbe()).state, 'synced');
+  assert.equal(guard.getSnapshot([backend])[backend].quota.source, backend + '-account-probe');
+  sync.cleanupPending = () => true;
+  await assert.rejects(sync.cancelProbeForRun(), { code: 'probe-cleanup-unconfirmed', message: new RegExp(backend, 'i') });
+});
+
+test('review: an earlier exact reset does not prevent revising another model’s estimate', () => {
+  const guard = new QuotaGuard(), backend = 'gemini-desktop', now = Date.now();
+  const hit = (model, ms, estimated) => guard.recordHit(backend,
+    { isQuota: true, resetAtMs: now + ms, estimated }, { model, nowMs: now });
+  hit('neon', 60000, false);
+  hit('helium', 120000, true);
+  hit('helium', 90000, true);
+  assert.equal(guard.getActive(backend, now, 'helium').resetAtMs, now + 90000);
+  assert.equal(guard.getActive(backend, now).estimated, false);
 });

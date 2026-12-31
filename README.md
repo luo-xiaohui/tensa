@@ -4,7 +4,9 @@
 
 # Tensa
 
-Let the coding agent you already use hand work to agents from other vendors.
+Let Claude hand work to Codex, and see everything it does.
+
+Works from Claude Code, Codex and Antigravity, with Claude, Codex, Gemini and Antigravity CLI as helpers.
 
 [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
@@ -49,7 +51,9 @@ Gemini for macOS has no interface for other programs. Tensa operates it in the b
 - If Gemini is busy with another answer, follow-ups and extra pictures wait up to two minutes. They never interrupt it.
 - After Gemini updates, Tensa checks that it still recognizes the input box, the model button and so on, and warns you if it does not.
 
-One thing to know first: Gemini's own file tools can write as well as read, and Tensa cannot stop them. Read-only tasks therefore get no folder by default and use Tensa's read-only tools. You can allow folders for them in the settings. Tensa then checks after each task whether the Git repository was changed.
+Two things to know first. Google offers no official way to automate this app, so operating it through Accessibility may not be covered by its terms of service. Read them and decide for yourself. You can leave this backend off, the other three do not need it.
+
+Also, Gemini's own file tools can write as well as read, and Tensa cannot stop them. Read-only tasks therefore get no folder by default and use Tensa's read-only tools. You can allow folders for them in the settings. Tensa then checks after each task whether the Git repository was changed.
 
 ## Supported apps
 
@@ -58,7 +62,7 @@ Where you give out work:
 | Main agent | Interface | When a subagent finishes |
 | :--- | :--- | :--- |
 | Antigravity | A list in the overview on the right, and a full page | Wakes the conversation |
-| Claude Code, Claude desktop app | A panel in the desktop app that can be expanded | The agent waits and then continues |
+| Claude Code, Claude desktop app | A panel in the desktop app that can be expanded | Can wake the conversation (switch it on in the settings) |
 | Codex | A panel in the desktop app | The agent waits and then continues |
 | Browser workbench | `tensa open` | You give out the work and read the result |
 
@@ -81,17 +85,23 @@ You need macOS 14 or later (Apple silicon or Intel), Node.js 24.2 or later, and 
 curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh
 ```
 
-The script verifies SHA-256 checksums, installs into `~/.local/share/tensa` and puts the `tensa` command in `~/.local/bin`. If your shell cannot find `tensa`, add this to `~/.zshrc`:
+You can also paste this request into your agent.
 
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-```
+> Install Tensa using the official instructions at https://github.com/luo-xiaohui/tensa#install, run `tensa doctor`, and tell me which apps to reopen and which apps I need to sign in to.
 
-Run `tensa install --auto` to connect detected Claude Code, Codex, Claude Desktop and Antigravity clients. For one-step setup with a downloaded installer, run `sh install.sh --auto`. Restart connected apps and run `tensa doctor`.
+The script verifies SHA-256 checksums, installs into `~/.local/share/tensa` and puts `tensa` in `~/.local/bin`. On the first online install it connects the Claude Code, Codex, Claude Desktop and Antigravity clients it detects. If needed, copy the PATH command it prints for your shell. The installer leaves your shell configuration untouched.
+
+Reopen the apps listed at the end. Run `tensa doctor` to check logins or `tensa open` and click “试跑一次（只读）” for a read-only trial. If no client is found, installation still succeeds. Install a client and run `tensa install --auto` to connect it.
+
+Repeat installs, offline packages and CI require an explicit `--auto` to connect clients. To install without connecting any client, run `curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh -s -- --skip-setup`. An existing Tensa installation is still upgraded as usual.
 
 To select clients yourself, combine `--claude`, `--codex`, `--claude-desktop` and `--antigravity` with `tensa install`. Use `--service-only` for the browser workbench alone. If the Antigravity plugin path is occupied, inspect it before moving any files.
 
-Wait for tasks with `tensa wait <runId...> --watch --json`. Optional Claude Code notifications are off by default. Enable them with `tensa hook install --claude` or `tensa install --auto --claude-hook`. Remove them with `tensa hook uninstall --claude`.
+**Let Claude continue by itself.** Run `tensa hook install --claude`, or use the switch “做完后自动叫醒 Claude” (wake Claude when done) in the settings. Claude can then end its turn after it gave out work. When the tasks are done, it wakes up and goes on. Tasks that finish close together wake it once. This adds two hooks to `~/.claude/settings.json`; `tensa hook uninstall --claude` takes them out again. One-shot runs (`claude -p`) end before anything could wake them, so they keep waiting for results. Conversations that were already open pick it up after they are reopened.
+
+**Notify Codex while it works.** Turn on “工作中提醒 Codex” under Settings → Default policies or run `tensa hook install --codex`. Review and trust the command in Codex with `/hooks`. After the next tool call, Codex receives the finished run IDs, statuses and retrieval instructions. Idle conversations still need `subagent_wait`. Run `tensa hook uninstall --codex` to remove the entry from `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`).
+
+In scripts, wait with `tensa wait <runId...> --watch --json`.
 
 ### Gemini desktop app
 
@@ -169,7 +179,7 @@ The backends enforce these limits in different ways. Claude and Codex run in an 
 | :--- | :--- |
 | `install` | `--auto`, `--claude`, `--codex`, `--claude-desktop`, `--antigravity`, `--gemini-host`, `--no-gemini-host`, `--service-only`, `--claude-hook`, `--no-claude-hook`, `--claude-stop-hook`, `--force`, `--dry-run` |
 | `wait` | `<runId...>`, `--watch`, `--mode all/any`, `--timeout <ms>`, `--json` |
-| `hook` | `install / status / uninstall`, `--claude`, `--stop-hook`, `--dry-run` |
+| `hook` | `install / status / uninstall`, `--claude [--stop-hook]`, `--codex`, `--dry-run` |
 | `doctor` | `--strict`, `--gemini-host`, `--bundle [path]`, `--json` |
 | `update-check` | `--force`, `--json` |
 | `upgrade` | `--version <version\|latest>`, or `--from <tarball> --sha256 <hash>`; `--force`, `--dry-run` |

@@ -1,6 +1,7 @@
 import React,{createElement as h} from 'react';
 import {hasGeminiTechnicalText} from '../shared/diagnostics-model.mjs';
 import {renderReleaseInfo} from '../shared/release-info.mjs';
+import {renderStatusMark} from '../shared/status-mark.mjs';
 import {settingsDestination} from './panel-api.mjs';
 import {formatModelLabel} from '../native/shared.mjs';
 import {effortLabel} from '../../shared/model-catalog.mjs';
@@ -149,7 +150,7 @@ export function PanelSettings({send,openSettings,mark}){
       h('i',{className:'asub-backend-dot','data-backend':id,'aria-hidden':true}),
       h('strong',null,label),
       h('span',{className:'pref-state','data-ready':health?.ready},!p.enabled?'已停用':health&&h(React.Fragment,null,
-        h('i',{className:'asub-status-dot','data-tone':health.ready?'ok':'warn','aria-hidden':true}),health.text)),
+        renderStatusMark(h,health.ready?'ok':'warn',{decorative:true}),health.text)),
       p.enabled&&h('small',null,[model,p.defaultEffort&&effortLabel(p.defaultEffort),permLabel(p.defaultPermission),
         p.permissionCeiling!==g.permissionCeiling&&`上限 ${permLabel(p.permissionCeiling)}`].filter(Boolean).map((part,i)=>h('span',{key:i},part))));
   };

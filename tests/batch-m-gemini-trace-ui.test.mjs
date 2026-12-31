@@ -453,3 +453,11 @@ test('M2-6: Static UI redlines (no unsafe DOM APIs, no new backdrop-filter, over
   assert.doesNotMatch(NATIVE_STYLES, /\.asub-trace-body\{[^}]*(?:max-height|overflow-y:auto)/, '.asub-trace-body must not create a nested scroll box');
   assert.match(NATIVE_STYLES, /\.asub-ws-scroll\{[^}]*overscroll-behavior:contain/);
 });
+
+test('a thought that is only a bold title stays small text, and a title keeps its body', async () => {
+  const { splitThinkingTitles } = await import('../src/ui/native/activity-trace.mjs');
+  assert.deepEqual(splitThinkingTitles('**Restoring timing**'), { titles: ['Restoring timing'], body: '' });
+  assert.deepEqual(splitThinkingTitles('**One**\n**Two**\n\nWhy it **matters**.'), { titles: ['One', 'Two'], body: 'Why it **matters**.' });
+  assert.deepEqual(splitThinkingTitles('Look at **a** and **b**'), { titles: [], body: 'Look at **a** and **b**' });
+  assert.deepEqual(splitThinkingTitles('**a** and **b**'), { titles: [], body: '**a** and **b**' });
+});

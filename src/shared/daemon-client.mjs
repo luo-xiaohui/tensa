@@ -2,12 +2,16 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createUdsTransport } from './transports/uds.mjs';
 
-export function scopeDigest(conversationId) {
-  return createHash('sha256').update('claude\0' + conversationId).digest('hex').slice(0, 24);
+export function scopeDigest(conversationId, ownerKey = 'claude') {
+  return createHash('sha256').update(ownerKey + '\0' + conversationId).digest('hex').slice(0, 24);
+}
+
+export function notificationHintPath(paths, conversationId, ownerKey) {
+  return join(paths.runtimeDir, ownerKey + '-notify-' + scopeDigest(conversationId, ownerKey) + '.hint');
 }
 
 export function claudeHintPath(paths, conversationId) {
-  return join(paths.runtimeDir, 'claude-notify-' + scopeDigest(conversationId) + '.hint');
+  return notificationHintPath(paths, conversationId, 'claude');
 }
 
 export function createDaemonClient(paths, options = {}) {

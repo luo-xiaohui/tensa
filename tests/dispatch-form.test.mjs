@@ -91,14 +91,15 @@ test('Tab and Shift+Tab wrap inside the dialog; Escape ignores IME, modifiers an
   assert.equal(isPlainEscape(null), false);
 });
 
-test('web form keeps receipt field names, retries and no create in embedded mode', () => {
+test('web form keeps receipt field names, retries and capability-gated creation in embedded mode', () => {
   const mainSrc = readFileSync(new URL('../src/ui/web/main.mjs', import.meta.url), 'utf8');
   const dialogSrc = readFileSync(new URL('../src/ui/shared/new-run-dialog.mjs', import.meta.url), 'utf8');
   for (const name of ['backend', 'hostKind', 'cwd', 'permission', 'prompt']) {
     assert.match(dialogSrc, new RegExp(`name:\\s*'${name}'`));
   }
-  assert.match(mainSrc, /!embedded&&newRun/);
-  assert.match(mainSrc, /renderHome:!embedded&&!adapter\.readOnly\?/);
+  assert.match(mainSrc, /newRun&&canList&&h\(NewRunDialog/);
+  assert.match(mainSrc, /canStart=canList&&!adapter\.readOnly/);
+  assert.match(mainSrc, /renderHome:canStart&&\(!embedded\|\|creating\)\?/);
   assert.match(mainSrc, /恢复填写/);
   assert.match(dialogSrc, /hasPendingReceipt/);
   assert.doesNotMatch(mainSrc, /\['read-only','workspace-write','workspace-exec'\]/);

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { DesktopRuntime, dispatchContext } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { submitWithTransientRetry } from '../src/backends/gemini-desktop/busy-wait.mjs';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { pickNewConversation } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 import { probeLauncherGuards } from '../src/backends/gemini-desktop/desktop-preflight.mjs';
@@ -33,7 +34,9 @@ test('P0-1 native snapshot retries only safe reads and preserves the final reaso
     await assert.rejects(driver.dispatchNewTask({ text: 'test' }), {
       code: 'tree-incomplete', reason, message: /辅助功能树/, uiMutated: false
     });
-    assert.deepEqual(waits, [250, 600]);
+    assert.deepEqual(waits, [], 'pre-send must release the GUI lock immediately');
+    await assert.rejects(driver.getSidebar(), { code: 'tree-incomplete' });
+    assert.deepEqual(waits, [250, 600], 'read-only sidebar still retries');
   }
   let calls = 0;
   const driver = createNativeDriver(runtime(), {
@@ -44,21 +47,30 @@ test('P0-1 native snapshot retries only safe reads and preserves the final reaso
 });
 
 test('P0-1 transient snapshot recovers before one Send and cancellation interrupts backoff', async () => {
-  const calls = [];
-  const driver = createNativeDriver(runtime(), {
+  const calls = [], rt = runtime();
+  const driver = createNativeDriver(rt, {
     identityTimeoutMs: 0, sleep: async () => {},
     runHelper: async cmd => {
       calls.push(cmd);
       return calls.length === 1 ? safe : cmd === 'send' ? sent : snapshot;
     }
   });
-  assert.ok((await driver.dispatchNewTask({ text: 'test' })).submitted);
+  const waits = [];
+  const result = await submitWithTransientRetry({
+    attempt: () => driver.dispatchNewTask({ text: 'test' }),
+    sleep: async ms => { assert.equal(rt.isGuiLocked(), false); waits.push(ms); }
+  });
+  assert.equal(waits.length, 1);
+  assert.ok(waits[0] >= 1500 && waits[0] <= 2500);
+  assert.ok(result.submitted);
   assert.deepEqual(calls, ['snapshot', 'snapshot', 'send']);
   const ac = new AbortController();
   const cancelled = createNativeDriver(runtime(), {
     runHelper: async () => { setImmediate(() => ac.abort()); return safe; }
   });
-  await assert.rejects(cancelled.dispatchNewTask({ text: 'test', signal: ac.signal }), { code: 'ABORT_ERR' });
+  await assert.rejects(submitWithTransientRetry({
+    attempt: () => cancelled.dispatchNewTask({ text: 'test', signal: ac.signal }), signal: ac.signal
+  }), { code: 'ABORT_ERR' });
 });
 
 test('P0-4 lost relay preparation receipt locks the slot without replay', async () => {

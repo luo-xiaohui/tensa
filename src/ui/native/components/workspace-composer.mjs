@@ -1,4 +1,6 @@
+import { geminiModel, geminiModelLabel, otherGeminiModel } from '../../../shared/gemini-models.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
+import { renderStatusMark } from '../../shared/status-mark.mjs';
 import { createUnifiedModelPicker } from '../../shared/unified-model-picker.mjs';
 import { createBlockerQuestionCard } from './blocker-question-card.mjs';
 import { resizeDraft } from './workspace-helpers.mjs';
@@ -183,14 +185,39 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
       nativeSid, sessionFp, wasBlockedBeforeStart, canResumeAfterQuota
     } = quota;
 
-    function quotaMessage() {
-      if (quota.failedResume && handoff) return '原会话恢复失败，当前账号可能无法访问原会话。请使用「跨号摘要续跑」审阅草稿后继续。';
+    const accountSwitch = quota.accountSwitch;
+    const full = accountSwitch?.state === 'full';
+    const waiting = full || accountSwitch?.state === 'waiting';
+    const accepted = accountSwitch?.state === 'accepted';
+    const gemini = session?.backend === 'gemini-desktop';
+    const limitedModel = gemini && sessionBackendHealth?.state === 'cooldown' ? geminiModelLabel(sessionBackendHealth.model) : '';
+    const canResume = !store.hostScoped || store.supportsMethod?.('quota.resume');
+    const otherModel = isSessionQuotaFailed && (!store.hostScoped || store.supportsMethod?.('quota.resumeOtherModel')) && geminiModel(session?.model) && sessionBackendHealth?.model === geminiModel(session.model)
+      ? otherGeminiModel(session.model) : '';
+    const switchDisabled = sending || quotaRetryBusy || Boolean(composerDisabledReason);
+
+    /** What happened and what comes next, each in a few words. */
+    function quotaText() {
       const name = BACKEND_LABEL[session.backend] || session.backend;
-      const reset = quotaResetLabel ? `（预计 ${quotaResetLabel} 恢复）` : '';
-      if (adapter?.embedded) return `${name} 已触发限额暂停${reset}，请在本机工作台切号并恢复`;
-      return isSessionQuotaFailed
-        ? `${name} 已触发限额暂停${reset}，等你切号或手动续跑`
-        : `${name} 当前处于限额冷却中${reset}，切换账号后可解除冷却`;
+      const reset = quotaResetLabel ? `${quotaResetLabel} 恢复` : '';
+      if (full) return ['换到的账号也没有额度', '再换一个'];
+      if (waiting) return ['等你切号', '切好后自动继续'];
+      if (accepted) return ['切号后已自动继续', ''];
+      if (accountSwitch?.error) return ['自动继续失败', accountSwitch.error];
+      if (quota.failedResume && handoff) return ['当前账号打不开原会话', '用「带摘要另开」接着做'];
+      if (limitedModel) return [`${limitedModel} 额度用完`, [reset, `${geminiModelLabel(otherGeminiModel(limitedModel))} 还能用`].filter(Boolean).join('，')];
+      return [`${name} 额度用完`, [reset, !canResume && '到工作台切号后继续'].filter(Boolean).join('，')];
+    }
+    const hint = [!waiting && !accepted && quota.otherPausedCount > 0 && `另有 ${quota.otherPausedCount} 个 ${BACKEND_LABEL[session.backend] || session.backend} 会话也停着。`,
+      !waiting && !accepted && isSessionQuotaFailed && !quota.failedResume && showWakeParent && effectiveWakeParent
+        && '30 秒内切号并继续不会打扰主对话，做完会自动唤醒它。'].filter(Boolean).join('');
+    const hintId = hint ? quota.hintId : undefined;
+    function quotaLine() {
+      const [title, next] = quotaText();
+      return h('span', { className: 'asub-quota-text', title: hint || undefined },
+        hint && h('span', { id: hintId, style: { position: 'absolute', clipPath: 'inset(50%)', width: 1, height: 1 } }, hint),
+        waiting && !full ? h(Widgets.StatusIcon, { status: 'running', size: 13 }) : !accepted && h('i', { className: 'asub-alert-mark', 'aria-hidden': true }),
+        h('b', null, title), next && h('span', null, next));
     }
 
     function renderQueueItem(item, index) {
@@ -235,7 +262,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           item.modelChange && [item.modelChange.model, item.modelChange.effort].filter(Boolean).join(' · ') + ' · ',
           daemonQueue ? item.text : `${failed ? '追问待重试' : '已排队追问'}：${item.text}`),
         !isReadOnlyNative && !adapter?.readOnly && h(R.Fragment, null,
-          !editing && !item.modelChange && isRunning && supportsSteer && nativeSid && daemonQueue && !failed
+          !editing && !item.modelChange && isRunning && supportsSteer && (!store.hostScoped || store.supportsMethod?.('runs.queue.promote')) && nativeSid && daemonQueue && !failed
             && typeof store.steerFollowUp === 'function' && action('steer', '立即切入', () => steerPrompt(item), '立即切入', Boolean(composerDisabledReason)),
           !editing && failed && !unknown && (daemonQueue || !adapter?.embedded) && action('retry', daemonQueue ? retryLabel : '重试发送', () => daemonQueue
             ? retryFollowUp(item) : sendPrompt(item.text, { targetSessionId: selectedId, queued: item }),
@@ -312,6 +339,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           sessionId: selectedId, runId: latestRunId, blocker, sending, sendPrompt, fill: fillReply, onChange: onAnswerChange
         }),
         wsNotice && h('div', { className: 'asub-alert', 'data-tone': 'ok', style: { padding: '6px 10px' } },
+          renderStatusMark(h, 'ok', { decorative: true }),
           h('span', null, wsNotice),
           h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': '关闭提示', onClick: dismissNotice }, h(UI.Icon, { name: 'close', size: 12 }))
         ),
@@ -329,54 +357,66 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         })(),
         isQuotaCooldown && !adapter?.readOnly && (quota.isCompletedHistory
           ? h('div', {
-              className: 'asub-quota-subtle',
+              className: 'asub-quota-banner',
               'data-testid': 'agysub-quota-subtle',
               role: 'status'
             },
-              h('span', { className: 'asub-queued-text' }, quotaMessage()),
-              !adapter?.embedded && sessionBackendHealth?.state === 'cooldown' && supportsClearCooldown && h(UI.Button, {
+              quotaLine(),
+              sessionBackendHealth?.state === 'cooldown' && supportsClearCooldown && h(UI.Button, {
                 variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-clear',
                 disabled: sending,
                 onClick: () => { void resumeAfterQuota('clear'); }
               }, '解除冷却')
             )
           : h('div', {
-          className: 'asub-alert asub-queued-prompt asub-quota-banner',
-          'data-tone': 'warn',
+          className: 'asub-quota-banner',
           'data-testid': 'agysub-quota-banner',
           role: 'status'
         },
-          h('span', { className: 'asub-queued-text' },
-            quotaMessage(),
-            quota.otherPausedCount > 0 && `（同后端另有 ${quota.otherPausedCount} 个挂起会话）`,
-            isSessionQuotaFailed && !quota.failedResume && showWakeParent && effectiveWakeParent
-              && '。30 秒内切号并点「继续」不会打扰主对话。续跑完成后会自动唤醒原主对话，无需手动通知。'),
-          !adapter?.embedded && h(QuotaReminder, {
+          quotaLine(),
+          h('span', { className: 'asub-quota-actions' },
+          otherModel && !waiting && !accepted && !handoff?.draft && h(UI.Button, {
+            variant: 'secondary', size: 'sm', 'data-testid': 'agysub-quota-model',
+            disabled: switchDisabled, onClick: () => resumeAfterQuota('model')
+          }, `换 ${geminiModelLabel(otherModel)} 继续`),
+          accountSwitch && !accepted && !handoff?.draft && (!waiting || full) && h(UI.Button, {
+            variant: otherModel ? 'ghost' : 'secondary', size: 'sm', 'data-testid': 'agysub-quota-switch', 'aria-describedby': hintId,
+            disabled: switchDisabled, onClick: () => resumeAfterQuota('switch')
+          }, full ? '再去切号' : '去切号'),
+          waiting && h(UI.Button, {
+            variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-cancel-switch',
+            disabled: sending || quotaRetryBusy, onClick: () => resumeAfterQuota('cancelSwitch')
+          }, '撤销'),
+          accepted && h(UI.Button, {
+            variant: 'secondary', size: 'sm', onClick: () => selectSession(accountSwitch.targetSessionId)
+          }, '查看续跑任务'),
+          !waiting && !accepted && h(QuotaReminder, {
             key: selectedId, backend: session.backend, health: sessionBackendHealth, disabled: sending,
             onMessage: ({ tone, text }) => {
               if (tone === 'err') setActionError({ message: text });
               else setWsNotice(text);
             }
           }),
-          handoff && !handoff.draft && h(UI.Button, {
+          (!waiting || full) && !accepted && handoff && !handoff.draft && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-handoff',
             disabled: sending || quotaRetryBusy || Boolean(composerDisabledReason), onClick: handoff.open
-          }, '跨号摘要续跑'),
-          !quota.failedResume && !handoff?.draft && !adapter?.embedded && isSessionQuotaFailed && h(UI.Button, {
-            variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-resume',
+          }, '带摘要另开'),
+          // Another Gemini account cannot open this conversation, so there is nothing to resume while this one is limited.
+          !(gemini && sessionBackendHealth?.state === 'cooldown') && !full && !accepted && !quota.failedResume && !handoff?.draft && canResume && isSessionQuotaFailed && h(UI.Button, {
+            variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-resume', 'aria-describedby': hintId,
             disabled: sending || quotaRetryBusy || Boolean(composerDisabledReason),
             title: canResumeAfterQuota
               ? (wasBlockedBeforeStart ? '解除该后端限额冷却并重发该轮原始指令' : '解除该后端限额冷却并立即续跑当前会话')
               : (sessionFp.forkedFrom ? '首轮分叉尚未建立后端会话，将以原父会话上下文重新创建分叉' : '首轮尚未建立后端会话，将以原任务与当前配置重新派发'),
             onClick: () => resumeAfterQuota()
-          }, canResumeAfterQuota
+          }, gemini ? '继续' : accountSwitch ? '已切号，继续' : canResumeAfterQuota
             ? (wasBlockedBeforeStart ? '已切号 · 重发原指令' : '已切号，继续')
             : (sessionFp.forkedFrom ? '已切号 · 重新创建分叉' : '已切号 · 以原任务重派')),
-          !handoff?.draft && !adapter?.embedded && sessionBackendHealth?.state === 'cooldown' && supportsClearCooldown && h(UI.Button, {
+          !accountSwitch && !handoff?.draft && sessionBackendHealth?.state === 'cooldown' && supportsClearCooldown && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-clear',
             disabled: sending,
             onClick: () => { void resumeAfterQuota('clear'); }
-          }, '解除冷却')
+          }, '解除冷却'))
         )),
         !modal && contextPanel,
         queueItems.length > 0 && h('div', { className: 'asub-queue-list', 'aria-label': '排队追问' },

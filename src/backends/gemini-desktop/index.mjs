@@ -25,7 +25,7 @@ import {
 } from './session-guard.mjs';
 import { createVisionManifest } from './vision-manifest.mjs';
 import { FAILURE_EVIDENCE, failureHint } from '../../shared/failure-guide.mjs';
-import { BUSY_RESERVE_MS, BUSY_WAIT_MS, isInventoryRefusal, sendWhenFree, submitWithInputBackoff, untilFree } from './busy-wait.mjs';
+import { BUSY_RESERVE_MS, BUSY_WAIT_MS, isInventoryRefusal, sendWhenFree, submitWithInputBackoff, submitWithTransientRetry, untilFree } from './busy-wait.mjs';
 import { GEMINI_VERSION_FILE, versionCheckText } from '../../shared/gemini-version.mjs';
 import { createVersionCheck } from './version-check.mjs';
 import { failureFields, messageState, stoppedBeforeSend } from './failure-evidence.mjs';
@@ -696,7 +696,7 @@ export function buildTaskBrief({
   const folderHint = visionFolder && permission !== 'read-only'
     ? JSON.stringify(relative(realpathSync(cwd), visionFolder) || '.') : '';
   const toolRoutingRules = native ? [
-    `- **命令与交付**：命令、测试、Git、进度和最终交付只通过 \`${connectorRef}\` 完成。可用工具：${taskTools}。不要使用 Gemini 自带的命令工具、其他扩展或 Computer Use，除非任务明确要求操作界面。`,
+    `- **命令与交付**：命令、测试、Git、进度和最终交付只通过 \`${connectorRef}\` 完成。可用工具：${taskTools}。不要使用 Gemini 自带的命令工具、远程电脑、其他扩展或 Computer Use，除非任务明确要求操作界面。等待后台命令用 \`job_status\`，有命令没跑完或还没交付时不要结束回合。`,
     '- **Approvals stay human**: Native approval prompts and tool permissions apply unchanged. Never click, accept, or auto-approve a prompt yourself, and never work around a denied or pending approval.'
   ] : [
     ...(tempPaths ? [
@@ -1000,10 +1000,12 @@ export function buildIdleDeliveryNudgeText({
   turn,
   nonce,
   recheck = null,
-  structuredDelivery = false
+  structuredDelivery = false,
+  hostConnectorId = DEFAULT_HOST_CONNECTOR_ID
 }) {
+  // The brief lies in ~/Library, which Gemini's own file tools and its remote computer cannot open.
   const parts = structuredDelivery ? [
-    `请重新读取 ${taskMdPath}，仅按当前交付协议补交结果，不要重新执行任务。若已成功交付请停止。`
+    `请用 @${hostConnectorId} 的 fs_read 重新读取 ${taskMdPath}（自带文件工具和远程电脑都打不开它），再调用 @${hostConnectorId} 的 subagent_complete 补交结果，只在对话里回复不算交付。仅补交，不要重新执行任务。若已成功交付请停止。`
   ] : [
     `请检查任务是否已完成；若已完成，请按任务书 ${taskMdPath} 协议将完整总结写入 ${resultPath}，并原子写入 ${donePath}（包含 task_id: "${sessionId}"、turn: ${turn}、handoff_nonce: "${nonce}"、status: "completed"）。`
   ];
@@ -1595,7 +1597,7 @@ export function createGeminiDesktopBackend({
       if (blockedRoot) {
         throw Object.assign(
           new Error(
-            `Gemini Desktop working directory "${effectiveCwd}" is inside protected path "${blockedRoot}" that @mac-agent-host refuses to access. Use a non-protected workspace directory or pass worktree: true.`
+            `Gemini Desktop working directory "${effectiveCwd}" is inside protected path "${blockedRoot}" that @mac-agent-host refuses to access. Use a non-protected workspace directory.`
           ),
           { code: 'cwd-blocked-by-guardrail' }
         );
@@ -1616,7 +1618,8 @@ export function createGeminiDesktopBackend({
         isAbsolute(p) && !p.endsWith('/') ? relative(effectiveCwd,p) : p)}) : null;
       let imageAttachments = resolveGeminiImages(manifest ? manifest.batches[0] : images, effectiveCwd, { allowHostMedia: !isolated });
 
-      const gdCfg = desktopRunSettings(settings?.platforms?.['gemini-desktop'] || {}, isolated);
+      const rawGdCfg = settings?.platforms?.['gemini-desktop'] || {};
+      const gdCfg = desktopRunSettings(rawGdCfg, isolated);
       const maxConcurrent = Math.max(1, Number(gdCfg.maxConcurrent) || LIMITS.GEMINI_DEFAULT_CONCURRENCY);
       const runAutoLaunch = gdCfg.autoLaunch !== false;
 
@@ -1887,7 +1890,10 @@ export function createGeminiDesktopBackend({
         const route = access.mode === 'off'
           ? chooseVisionRoute({cwd: effectiveCwd, settings: imageFolders, images, prompt, permission}) : {};
         let fileAccess = 'host', workspaceFolder = '', viewInPlace = false;
-        let hostReason = access.mode === 'connect' ? 'unchecked' : access.reason;
+        const rawFolderAccess = rawGdCfg.folderAccess ?? 'off';
+        let hostReason = access.mode === 'connect'
+          ? 'unchecked'
+          : (isolated && rawFolderAccess !== 'off' ? 'memory-isolated' : access.reason);
         // Gemini's own tools can write, so a read-only turn is checked afterwards.
         if (permission === 'read-only' && access.mode !== 'off') workspaceBefore = snapshotWorkspace(effectiveCwd);
         if (route.snapshots) imageAttachments = resolveGeminiImages(route.snapshots, effectiveCwd);
@@ -2272,11 +2278,18 @@ export function createGeminiDesktopBackend({
 
         const dispatchItemId = `dispatch:${turn}`;
         const dispatchToolName = isResume ? 'gemini_desktop_resume' : 'gemini_desktop_dispatch';
+        const dispatchActionLabel = isResume ? '续聊派发' : '派发任务';
         onEvent({
           itemId: dispatchItemId,
           type: 'tool_call',
           status: 'running',
-          payload: { toolId: dispatchItemId, name: dispatchToolName, target: resolveModelUiLabel(model) || model }
+          payload: {
+            toolId: dispatchItemId,
+            name: dispatchToolName,
+            toolKind: 'other',
+            actionLabel: dispatchActionLabel,
+            target: resolveModelUiLabel(model) || model
+          }
         });
 
         let dispatchSettled = false;
@@ -2287,7 +2300,13 @@ export function createGeminiDesktopBackend({
             itemId: dispatchItemId,
             type: 'tool_call_update',
             status,
-            payload: { toolId: dispatchItemId, name: dispatchToolName, ...extraPayload }
+            payload: {
+              toolId: dispatchItemId,
+              name: dispatchToolName,
+              toolKind: 'other',
+              actionLabel: dispatchActionLabel,
+              ...extraPayload
+            }
           });
         };
 
@@ -2581,30 +2600,66 @@ export function createGeminiDesktopBackend({
           // A helper that cannot tell leaves the plain wait.
           if (quiet === null) await sleepAbortable(Math.max(0, until - performance.now()), stop);
         };
+        const transientRetryBudget = { remaining: 1 };
         const submitPatiently = async (args, start, tag = turnTag) => {
           const probe = new AbortController();
           const waitSignal = AbortSignal.any([signal, probe.signal]);
           const remaining = budget.remainingHardBudgetMs();
+          const hardDeadline = performance.now() + remaining - BUSY_RESERVE_MS;
+          const stoppedCheck = () => Boolean(abortPromise || (queuedProbe === probe && hasPendingDelivery()));
+          let attemptCount = 0;
+          const checkHardBudget = () => {
+            if (budget.remainingHardBudgetMs() <= BUSY_RESERVE_MS) {
+              return {
+                ok: false,
+                code: 'gemini-hard-timeout',
+                phase: 'before-send',
+                submitted: false,
+                uiMutated: false,
+                fallbackSafe: false,
+                error: '剩余硬超时预算不足，已停止发送。'
+              };
+            }
+            return null;
+          };
           try {
-            const result = await submitWithInputBackoff({
-              signal: waitSignal, metrics: journal.metrics,
-              // Goes on as soon as the user pauses. Bursts of typing may then take more attempts within the same time.
-              ...(watchesInput && { maxRetries: 30 }),
-              sleep: watchesInput ? waitForPause : sleepAbortable,
+            const result = await submitWithTransientRetry({
+              signal: waitSignal,
+              budget: transientRetryBudget,
+              sleep: sleepAbortable,
               now: () => performance.now(),
-              deadline: performance.now() + remaining - BUSY_RESERVE_MS,
-              stopped: () => Boolean(abortPromise || (queuedProbe === probe && hasPendingDelivery())),
-              attempt: queueSignal => {
-                // sendWhenFree can reuse these args after a conversation-busy receipt.
-                args.queueSignal = queueSignal;
-                if (queuedProbe === probe) args.checkBeforeFollowup = checkBeforeFollowup;
-                return submit(start, tag);
-              },
-              onWait: (n, ms, max) => {
+              deadline: hardDeadline,
+              stopped: stoppedCheck,
+              attempt: outerQueueSignal => submitWithInputBackoff({
+                signal: outerQueueSignal || waitSignal, metrics: journal.metrics,
+                // Goes on as soon as the user pauses. Bursts of typing may then take more attempts within the same time.
+                ...(watchesInput && { maxRetries: 30 }),
+                sleep: watchesInput ? waitForPause : sleepAbortable,
+                now: () => performance.now(),
+                deadline: hardDeadline,
+                stopped: stoppedCheck,
+                attempt: queueSignal => {
+                  // sendWhenFree can reuse these args after a conversation-busy receipt.
+                  args.queueSignal = queueSignal;
+                  args.checkHardBudget = checkHardBudget;
+                  args.isRetryAttempt = attemptCount > 0;
+                  attemptCount++;
+                  if (queuedProbe === probe) args.checkBeforeFollowup = checkBeforeFollowup;
+                  return submit(start, tag);
+                },
+                onWait: (n, ms, max) => {
+                  queuedProbe = probe;
+                  ensureOutboxWatcher();
+                  onStatusLine(watchesInput ? '检测到键鼠活跃，已释放 Gemini 界面，等你停手就继续…'
+                    : `检测到键鼠活跃，已释放 Gemini 界面，等待输入间隙重试（${n}/${max}，${ms / 1000} 秒后）…`, 'retrying');
+                  if (hasPendingDelivery()) probe.abort();
+                },
+                onRetry: () => onStatusLine('正在重新检查 Gemini 窗口和输入框…', 'retrying')
+              }),
+              onWait: () => {
                 queuedProbe = probe;
                 ensureOutboxWatcher();
-                onStatusLine(watchesInput ? '检测到键鼠活跃，已释放 Gemini 界面，等你停手就继续…'
-                  : `检测到键鼠活跃，已释放 Gemini 界面，等待输入间隙重试（${n}/${max}，${ms / 1000} 秒后）…`, 'retrying');
+                onStatusLine('暂时未能完整读取 Gemini 界面，已释放窗口，稍后自动重试一次…', 'retrying');
                 if (hasPendingDelivery()) probe.abort();
               },
               onRetry: () => onStatusLine('正在重新检查 Gemini 窗口和输入框…', 'retrying')
@@ -2756,7 +2811,7 @@ export function createGeminiDesktopBackend({
           }
           const folderAccess = noteFolderAccess();
           settleDispatch('error', {
-            target: convId || '(failed)', failure, folderAccess,
+            target: convId || err?.code || '发送失败', failure, folderAccess,
             error: errorMessage,
             isError: true
           });
@@ -3553,7 +3608,7 @@ export function createGeminiDesktopBackend({
                         sessionId,
                         turn,
                         nonce: activeNonce,
-                        recheck, structuredDelivery
+                        recheck, structuredDelivery, hostConnectorId: resolveConnectorId(settings)
                       });
                       try {
                         const followup = await runQueued(queueSignal => automaticReply({

@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { redactCodexDiagnostic, redactText } from '../shared/redact.mjs';
-import { CODEX_ACCOUNT_SYNC, QUOTA_SYNC_STATES } from '../shared/constants.mjs';
+import { quotaModel } from '../shared/gemini-models.mjs';
+import { CODEX_ACCOUNT_SYNC, PERMISSION_LEVELS, QUOTA_SYNC_STATES } from '../shared/constants.mjs';
 
 const DEFAULT_FALLBACK_COOLDOWN_MS = 15 * 60_000;
 const MAX_EXPLICIT_RESET_MS = 14 * 24 * 60 * 60_000;
@@ -482,6 +483,7 @@ export class QuotaGuard {
     this.accountObservations = new Map();
     this.unknownCooldowns = new Map();
     this.quotaSync = new Map();
+    this.switchIntents = new Map();
     this._syncs = new Map();
     this.rateLimitsWrittenAt = new Map();
     if (statePath) this._load();
@@ -529,12 +531,16 @@ export class QuotaGuard {
   }
 
   _reviveCooldown(backend, rec, nowMs) {
-    if (!validTime(rec?.resetAtMs) || nowMs >= rec.resetAtMs || !Number.isFinite(rec.hitAt)) return null;
+    if (!validTime(rec?.resetAtMs) || !Number.isFinite(rec.hitAt)) return null;
+    const until = Object.fromEntries(Object.entries(rec.until || {}).filter(([model, at]) => quotaModel(backend, model) === model && validTime(at)));
+    if (Object.keys(until).length) settleModels(rec = { ...rec, until }, nowMs);
+    if (nowMs >= rec.resetAtMs) return null;
     return {
       backend, state: 'cooldown', errorCode: 'quota-exceeded', estimated: Boolean(rec.estimated),
       hitAt: rec.hitAt, resetAtMs: rec.resetAtMs, remindAtMs: rec.remindAtMs === rec.resetAtMs ? rec.resetAtMs : null,
       lastRunId: safeLabel(rec.lastRunId), lastSessionId: safeLabel(rec.lastSessionId),
-      accountFp: isFp(rec.accountFp) ? rec.accountFp : ''
+      accountFp: isFp(rec.accountFp) ? rec.accountFp : '',
+      ...(Object.keys(until).length && { until: rec.until, estimatedByModel: rec.estimatedByModel, ...(rec.model && { model: rec.model }) })
     };
   }
 
@@ -555,6 +561,15 @@ export class QuotaGuard {
     const nowMs = Date.now();
     try {
       const state = JSON.parse(readFileSync(this.statePath, 'utf8'));
+      if (Array.isArray(state.awaitSwitch)) {
+        for (const item of state.awaitSwitch) {
+          const { runId, sessionId, backend, accountFp, clickedAt, permission, notifyOnComplete } = item || {};
+          if (typeof runId !== 'string' || !runId || typeof sessionId !== 'string' || !sessionId ||
+              !isFp(accountFp) || !validTime(clickedAt) || (permission && !PERMISSION_LEVELS.includes(permission))) continue;
+          this.switchIntents.set(runId, { runId, sessionId, backend: typeof backend === 'string' ? backend : 'codex', accountFp, clickedAt,
+            permission: permission || '', notifyOnComplete: notifyOnComplete === true });
+        }
+      }
       for (const [backend, rec] of Object.entries(state.cooldowns || {})) {
         const cooldown = this._reviveCooldown(backend, rec, nowMs);
         if (!cooldown) continue;
@@ -599,12 +614,14 @@ export class QuotaGuard {
       this.rateLimits.clear();
       this.accounts.clear();
       this.accountShelf.clear();
+      this.switchIntents.clear();
       this.logger?.warn?.('quota_state_load_failed', { code: err.code || 'invalid-json' });
     }
   }
 
   _serialize() {
     const state = { cooldowns: Object.fromEntries(this.cooldowns), rateLimits: Object.fromEntries(this.rateLimits) };
+    if (this.switchIntents.size) state.awaitSwitch = [...this.switchIntents.values()];
     if (this.accounts.size) {
       state.accounts = Object.fromEntries([...this.accounts].map(([backend, a]) => [backend, {
         fp: a.fp, mode: a.mode, saltId: a.saltId, switchedAt: a.switchedAt, adoptedAt: a.adoptedAt
@@ -657,6 +674,7 @@ export class QuotaGuard {
     const shelf = this.accountShelf.get(backend);
     if (!shelf) return;
     for (const [fp, e] of shelf) {
+      settleModels(e.cooldown, nowMs);
       if (e.cooldown && nowMs >= e.cooldown.resetAtMs) e.cooldown = null;
       if (e.rateLimits && nowMs - e.rateLimits.updatedAt > CODEX_ACCOUNT_SYNC.SHELF_RATE_LIMIT_TTL_MS) e.rateLimits = null;
       if (!e.cooldown && !e.rateLimits) shelf.delete(fp);
@@ -715,6 +733,7 @@ export class QuotaGuard {
     }
     const oldFp = current.fp;
     const oldCooldown = this.cooldowns.get(backend);
+    settleModels(oldCooldown, nowMs);
     const oldQuota = this.rateLimits.get(backend);
     this._disarm(backend);
     const shelf = this._shelf(backend);
@@ -728,6 +747,7 @@ export class QuotaGuard {
     this.rateLimitsWrittenAt.delete(backend);
     const restored = shelf.get(nextFp);
     shelf.delete(nextFp);
+    settleModels(restored?.cooldown, nowMs);
     let restoredCooldown = false;
     if (restored?.cooldown && nowMs < restored.cooldown.resetAtMs) {
       this.cooldowns.set(backend, { ...restored.cooldown, accountFp: nextFp });
@@ -830,11 +850,14 @@ export class QuotaGuard {
       if (this.timers.get(backend) !== timer) return;
       const now = Date.now();
       if (now < rec.remindAtMs) return this._arm(backend, now);
+      const reminded = rec.remindAtMs;
       this.timers.delete(backend);
-      this.cooldowns.delete(backend);
+      settleModels(rec, now);
+      rec.remindAtMs = null;
+      if (now >= rec.resetAtMs) this.cooldowns.delete(backend);
       this._changed();
-      const resetLabel = formatResetTimeLocal(rec.resetAtMs, { nowMs: now, timeZone: this.localTimeZone });
-      this.onReminderFire?.({ backend, resetAtMs: rec.resetAtMs, resetLabel });
+      const resetLabel = formatResetTimeLocal(reminded, { nowMs: now, timeZone: this.localTimeZone });
+      this.onReminderFire?.({ backend, resetAtMs: reminded, resetLabel });
     }, Math.min(rec.remindAtMs - nowMs, 2_147_483_647));
     timer.unref();
     this.timers.set(backend, timer);
@@ -862,7 +885,7 @@ export class QuotaGuard {
     return { ok: true, cancelled };
   }
 
-  recordHit(backend, quotaInfo, { runId = '', sessionId = '', nowMs = Date.now(), accountFp = '', accountVerified } = {}) {
+  recordHit(backend, quotaInfo, { runId = '', sessionId = '', nowMs = Date.now(), accountFp = '', accountVerified, model = '' } = {}) {
     if (!backend || !quotaInfo?.isQuota) return null;
     const incomingEstimated = Boolean(quotaInfo.estimated);
     const resetAtMs = validTime(quotaInfo.resetAtMs) && quotaInfo.resetAtMs > nowMs
@@ -909,11 +932,20 @@ export class QuotaGuard {
       hitAt: nowMs,
       lastRunId: runId || '',
       lastSessionId: sessionId || '',
-      accountFp: isFp(accountFp) ? accountFp : this.currentAccountFp(backend)
+      accountFp: isFp(accountFp) ? accountFp : this.currentAccountFp(backend),
+      ...(model && { model })
     };
+    const others = this._isForeignAccount(backend, accountFp) ? this.accountShelf.get(backend)?.get(accountFp)?.cooldown : this.cooldowns.get(backend);
+    if (model) {
+      const keep = incomingEstimated && others?.until?.[model] > nowMs && !others.estimatedByModel?.[model];
+      record.until = { ...others?.until, [model]: keep ? others.until[model] : resetAtMs };
+      record.estimatedByModel = { ...others?.estimatedByModel, [model]: !keep && incomingEstimated };
+      settleModels(record, nowMs);
+      if (record.resetAtMs !== resetAtMs) record.resetLabel = formatResetTimeLocal(record.resetAtMs, { nowMs, timeZone: this.localTimeZone });
+    }
     if (this._isForeignAccount(backend, accountFp)) {
       const entry = this._shelfEntry(backend, accountFp, nowMs);
-      if (preserveExact(entry.cooldown)) {
+      if (!model && preserveExact(entry.cooldown) && !entry.cooldown.until) {
         entry.cooldown.hitAt = nowMs;
         if (runId) entry.cooldown.lastRunId = runId;
         if (sessionId) entry.cooldown.lastSessionId = sessionId;
@@ -922,14 +954,14 @@ export class QuotaGuard {
         return { ...entry.cooldown, shelved: true };
       }
       if (!entry.cooldown || entry.cooldown.hitAt <= nowMs) {
-        entry.cooldown = { ...record, remindAtMs: entry.cooldown?.remindAtMs ? resetAtMs : null };
+        entry.cooldown = { ...record, remindAtMs: entry.cooldown?.remindAtMs ? record.resetAtMs : null };
       }
       this._pruneShelf(backend, nowMs);
       this._changed();
       return { ...record, shelved: true };
     }
     const existing = this.cooldowns.get(backend);
-    if (preserveExact(existing)) {
+    if (!model && preserveExact(existing) && !existing.until) {
       existing.hitAt = nowMs;
       if (runId) existing.lastRunId = runId;
       if (sessionId) existing.lastSessionId = sessionId;
@@ -940,14 +972,14 @@ export class QuotaGuard {
     const scheduled = existing?.remindAtMs;
     this.cooldowns.set(backend, record);
     if (scheduled) {
-      record.remindAtMs = resetAtMs;
+      record.remindAtMs = record.resetAtMs;
       this._arm(backend, nowMs);
     }
     this._changed();
     return record;
   }
 
-  recordSuccess(backend, { startedAtMs = 0, accountFp = '', accountVerified } = {}) {
+  recordSuccess(backend, { startedAtMs = 0, accountFp = '', accountVerified, model = '' } = {}) {
     if (!backend) return false;
     if (this._isUnknownAccount(backend, accountVerified)) {
       const unknownRec = this.unknownCooldowns.get(backend);
@@ -956,19 +988,26 @@ export class QuotaGuard {
       this._changed({ persist: false });
       return true;
     }
-    if (this._isForeignAccount(backend, accountFp)) {
-      const entry = this.accountShelf.get(backend)?.get(accountFp);
-      if (!entry?.cooldown || !Number.isFinite(startedAtMs) || startedAtMs <= entry.cooldown.hitAt) return false;
+    const foreign = this._isForeignAccount(backend, accountFp);
+    const entry = foreign && this.accountShelf.get(backend)?.get(accountFp);
+    const rec = foreign ? entry?.cooldown : this.cooldowns.get(backend);
+    // An older in-flight success cannot clear a newer hit, or a different model's cooldown.
+    if (!rec || !Number.isFinite(startedAtMs) || startedAtMs <= rec.hitAt) return false;
+    settleModels(rec, startedAtMs);
+    if (rec.until && !Object.hasOwn(rec.until, model)) return false;
+    if (rec.until && Object.keys(rec.until).length > 1) {
+      delete rec.until[model];
+      settleModels(rec, startedAtMs);
+      if (rec.remindAtMs) {
+        rec.remindAtMs = rec.resetAtMs;
+        if (!foreign) this._arm(backend, Date.now());
+      }
+    } else if (foreign) {
       entry.cooldown = null;
       this._pruneShelf(backend);
-      this._changed();
-      return true;
-    }
-    const rec = this.cooldowns.get(backend);
-    if (!rec) return false;
-    // Never let an older in-flight concurrent run that started BEFORE the quota hit wipe out a fresh cooldown.
-    if (!Number.isFinite(startedAtMs) || startedAtMs <= rec.hitAt) return false;
-    return this.clearIfAtMost(backend, rec.hitAt, rec.lastRunId);
+    } else return this.clearIfAtMost(backend, rec.hitAt, rec.lastRunId);
+    this._changed();
+    return true;
   }
 
   clearTemporaryIfCurrent(backend, temporaryId) {
@@ -1032,31 +1071,37 @@ export class QuotaGuard {
     return cleared;
   }
 
-  getActive(backend, nowMs = Date.now()) {
+  /** The cooldown of a backend. With `model`, only one that stops this model. */
+  getActive(backend, nowMs = Date.now(), model = '') {
     const useUnknown = this.unknownCooldowns.has(backend) &&
       (this.accountObservations.has(backend) || !this.accounts.get(backend)?.verified || !this.cooldowns.has(backend));
     const rec = useUnknown ? this.unknownCooldowns.get(backend) : this.cooldowns.get(backend);
     if (!rec) return null;
+    settleModels(rec, nowMs);
     if (nowMs >= rec.resetAtMs) {
       // A snapshot racing the timer must not consume its pending notification.
       if (useUnknown) this.unknownCooldowns.delete(backend);
       else if (!this.timers.has(backend)) this.cooldowns.delete(backend);
       return null;
     }
+    if (model && rec.until && !Object.hasOwn(rec.until, model)) return null;
+    const resetAtMs = (model && rec.until?.[model]) || rec.resetAtMs;
     return {
+      ...(rec.model && { model: rec.model }),
+      ...(rec.until && { until: { ...rec.until } }),
       backend: rec.backend,
       state: rec.state,
       errorCode: rec.errorCode,
-      resetAtMs: rec.resetAtMs,
-      estimated: rec.estimated,
+      resetAtMs,
+      estimated: rec.until && model ? rec.estimatedByModel[model] : rec.estimated,
       hitAt: rec.hitAt,
       lastRunId: rec.lastRunId,
       lastSessionId: rec.lastSessionId,
       ...(rec.temporary ? { temporary: true, temporaryId: rec.temporaryId } : {}),
       remindAtMs: rec.remindAtMs || null,
       reminderScheduled: Boolean(rec.remindAtMs && rec.remindAtMs > nowMs),
-      remainingMs: Math.max(0, rec.resetAtMs - nowMs),
-      resetLabel: formatResetTimeLocal(rec.resetAtMs, { nowMs, timeZone: this.localTimeZone })
+      remainingMs: Math.max(0, resetAtMs - nowMs),
+      resetLabel: formatResetTimeLocal(resetAtMs, { nowMs, timeZone: this.localTimeZone })
     };
   }
 
@@ -1081,17 +1126,36 @@ export class QuotaGuard {
   }
 }
 
+/**
+ * A backend whose models have a quota each keeps the time each one is back in `until`. While one is limited, `model`
+ * names it. While all are, the backend as a whole waits for the first.
+ */
+function settleModels(rec, nowMs) {
+  if (!rec?.until) return;
+  const left = Object.entries(rec.until).filter(([, at]) => at > nowMs);
+  if (!left.length) return;
+  rec.until = Object.fromEntries(left);
+  // Keep numeric deadlines and a scalar for 1.3.4. Older records have only the shared estimate flag.
+  rec.estimatedByModel = Object.fromEntries(left.map(([model]) => [model,
+    typeof rec.estimatedByModel?.[model] === 'boolean' ? rec.estimatedByModel[model] : Boolean(rec.estimated)]));
+  const [first, at] = left.reduce((a, b) => a[1] <= b[1] ? a : b);
+  rec.resetAtMs = at;
+  rec.estimated = rec.estimatedByModel[first];
+  if (left.length === 1) rec.model = left[0][0];
+  else delete rec.model;
+}
+
 const PROBE_ERROR_CODES = new Set(['probe-timeout', 'codex-not-found', 'not-logged-in', 'no-account', 'transport-lost',
   'spawn-failed', 'probe-failed', 'aborted', 'not-supported', 'invalid-response']);
 
 /**
- * Live quota sync for one backend account (Codex). Owns the switch check (1s throttle unless forced)
+ * Live quota sync for one backend account. Owns the switch check (1s throttle unless forced)
  * and a single-flight, side-effect-free quota probe: deferred while the backend is busy, re-verified
  * against the account after it returns, rate limited per account and backed off after failures.
  */
 export class AccountQuotaSync {
   constructor({ guard, backend = 'codex', readAccount, probeLimits, isBusy = () => false, isEnabled = () => true,
-    logger = null, now = Date.now, timing = {}, startupDelayMs = 0 } = {}) {
+    logger = null, now = Date.now, timing = {}, startupDelayMs = 0, onSynced = null, onProbeFailed = null } = {}) {
     this.guard = guard;
     this.backend = backend;
     this.readAccount = readAccount;
@@ -1102,6 +1166,9 @@ export class AccountQuotaSync {
     this.now = now;
     this.t = { ...CODEX_ACCOUNT_SYNC, ...timing };
     this.startupDelayMs = startupDelayMs;
+    this.settledAt = now() + startupDelayMs;
+    this.onSynced = onSynced;
+    this.onProbeFailed = onProbeFailed;
     this.accountEpoch = 0;
     this.lastCheckAt = -Infinity;
     this.lastReading = null;
@@ -1225,8 +1292,19 @@ export class AccountQuotaSync {
         this.pendingReprobe = false;
         void this.requestProbe({ reason: 'switch' }).catch(() => {});
       }
+    }).then(result => {
+      if (result?.state === 'synced') this._notifySynced(fp);
+      else if (result?.ok === false && !this.disposed) this.onProbeFailed?.(Math.max(this.nextAllowedAt, this.lastProbe.at + this.t.AUTO_PROBE_INTERVAL_MS));
     }).catch(() => {});
     return probe;
+  }
+
+  // Starting a run awaits cancelProbeForRun. Only notify after finalization and any reprobe.
+  _notifySynced(fp) {
+    if (this.onSynced && fp) queueMicrotask(() => {
+      if (!this.disposed && !this.inflight && !this.pendingReprobe && !this.pendingAfterIdle &&
+          this._fp() === fp && this.guard.getQuotaSync(this.backend).state === 'synced') this.onSynced(fp);
+    });
   }
 
   // The run already holds a busy reservation, so a watch/manual request cannot
@@ -1236,7 +1314,8 @@ export class AccountQuotaSync {
     this.abort?.abort();
     if (probe) await probe;
     if (this.cleanupPending?.()) {
-      throw Object.assign(new Error('Codex 额度探测进程尚未退出，请稍后重试。'), { code: 'probe-cleanup-unconfirmed' });
+      const name = { codex: 'Codex', claude: 'Claude' }[this.backend] || this.backend;
+      throw Object.assign(new Error(name + ' 额度探测进程尚未退出，请稍后重试。'), { code: 'probe-cleanup-unconfirmed' });
     }
   }
 
@@ -1281,7 +1360,7 @@ export class AccountQuotaSync {
     }
     if (result?.ok && result.rateLimits) {
       const snap = this.guard.recordRateLimits(this.backend, result.rateLimits, {
-        source: 'codex-account-probe', accountFp: fp, nowMs: this.now(),
+        source: this.backend + '-account-probe', accountFp: fp, nowMs: this.now(),
         // An account that can no longer be read is not the one remembered from before.
         accountVerified: Boolean(fp) || !this.guard.currentAccountFp(this.backend)
       });
@@ -1317,6 +1396,7 @@ export class AccountQuotaSync {
     // The finished run already reported this account's quota after the deferral.
     if (quota && quota.updatedAt >= at && (!fp || quota.accountFp === fp)) {
       this._sync(this.unsupported ? this._unsupportedState() : { state: 'synced', errorCode: '' });
+      this._notifySynced(fp);
       return;
     }
     void this.requestProbe({ reason: 'after-idle' }).catch(() => {});

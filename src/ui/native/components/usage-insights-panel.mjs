@@ -18,6 +18,7 @@ import {
   isPartialCost,
   modelLabel,
   normalizeUsageDays,
+  sortRows,
   sumCells,
   supportsUsageInsights,
   usageChart
@@ -38,9 +39,19 @@ export function createUsageInsightsPanel({ R, h, store }) {
       }, text)));
   }
 
-  function Chart({ cells, metric, untilMs }) {
+  function Chart({ cells, metric, range = {} }) {
     const [active, setActive] = R.useState(-1);
-    const chart = usageChart(cells, metric, untilMs);
+    const until = range.untilDay || range.untilMs || Date.now();
+    let from = range.days > 0 ? range.fromDay : null;
+    if (!from && range.days > 0) {
+      if (typeof until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(until)) {
+        from = new Date(Date.parse(until) - (range.days - 1) * 86_400_000).toISOString().slice(0, 10);
+      } else {
+        const end = new Date(until);
+        from = new Date(end.getFullYear(), end.getMonth(), end.getDate() - range.days + 1);
+      }
+    }
+    const chart = usageChart(cells, metric, until, from);
     if (!chart.bars.length) return null;
     const every = Math.max(1, Math.ceil(chart.bars.length / 8));
     const last = chart.bars.length - 1;
@@ -55,11 +66,11 @@ export function createUsageInsightsPanel({ R, h, store }) {
           chart.series.map(b => h('span', { key: b, className: 'asub-usage-legend-item' }, dot(b), backendShortName(b))))),
       h('div', { className: 'asub-usage-plot', role: 'group', 'aria-label': `${unit}的${USAGE_METRICS[metric]}`, onMouseLeave: () => setActive(-1) },
         ...chart.ticks.map(t => h('div', { key: 't' + t.value, className: 'asub-usage-tick', style: { bottom: `${t.pct}%` }, 'aria-hidden': true }, h('span', null, t.label))),
-        h('div', { className: 'asub-usage-bars' }, ...chart.bars.map((bar, i) => h('div', {
+        h('div', { className: 'asub-usage-bars', 'data-hover': active >= 0 || undefined }, ...chart.bars.map((bar, i) => h('div', {
           key: bar.from, className: 'asub-usage-bar-col', 'data-active': active === i || undefined, role: 'img',
           'aria-label': `${bar.title}：${describe(bar)}`, onMouseEnter: () => setActive(i)
         },
-          h('div', { className: 'asub-usage-bar', style: { height: `${bar.value / chart.max * 100}%` } },
+          h('div', { className: 'asub-usage-bar', 'data-empty': bar.value ? undefined : true, style: { height: `${bar.value / chart.max * 100}%` } },
             i === peakAt && h('span', { className: 'asub-usage-peak', 'data-testid': 'agysub-usage-peak' }, fmtUsageMetric(metric, bar.value)),
             bar.parts.toReversed().map(p => h('i', { key: p.backend, className: 'asub-usage-seg', 'data-series': p.backend, style: { flexGrow: p.value } }))),
           (last - i) % every === 0 && h('span', { className: 'asub-usage-bar-day', 'data-minor': (last - i) / every % 2 === 1 || undefined, 'aria-hidden': true }, bar.label)
@@ -89,12 +100,29 @@ export function createUsageInsightsPanel({ R, h, store }) {
         h('span', { key }, h('i', { 'data-part': key, 'aria-hidden': true }), label, ' ', h('b', null, fmtTokens(total[key]))))));
   }
 
+  /** Column heads that sort. The first click puts the largest on top, the next one turns it round. */
+  function useSort(initial) {
+    const [sort, setSort] = R.useState(initial);
+    const head = (key, text, numeric = true) => {
+      const on = sort.key === key;
+      return h('th', { key, className: numeric ? 'is-num' : undefined, 'aria-sort': on ? (sort.descending ? 'descending' : 'ascending') : undefined },
+        h('button', { type: 'button', className: 'asub-usage-sort', 'data-testid': 'agysub-usage-sort-' + key,
+          title: on && sort.descending ? '改为从小到大' : '从大到小排',
+          onClick: () => setSort({ key, descending: on ? !sort.descending : numeric }) },
+          text, h('svg', { width: 7, height: 11, viewBox: '0 0 7 11', 'aria-hidden': true },
+            h('path', { d: 'M3.5 0 7 4H0z', 'data-on': on && !sort.descending || undefined }), h('path', { d: 'M3.5 11 0 7h7z', 'data-on': on && sort.descending || undefined }))));
+    };
+    return [sort, head];
+  }
+
   function Table({ rows, head, name }) {
+    const [sort, column] = useSort({ key: 'tokens', descending: true });
+    const sorted = sortRows(rows, sort.key === 'name' ? name : row => row[sort.key], sort.descending);
     return h('div', { className: 'asub-table-scroll', 'data-testid': 'agysub-usage-table-scroll' },
       h('table', { className: 'asub-usage-table' },
-        h('thead', null, h('tr', null, h('th', null, head),
-          ...['Token', '费用', '运行', '完成率', '平均耗时'].map(t => h('th', { key: t, className: 'is-num' }, t)))),
-        h('tbody', null, ...rows.map(row => h('tr', { key: row.backend + '|' + row.model, 'data-testid': 'agysub-usage-backend-' + row.backend },
+        h('thead', null, h('tr', null, column('name', head, false),
+          ...[['tokens', 'Token'], ['cost', '费用'], ['runs', '运行'], ['rate', '完成率'], ['average', '平均耗时']].map(([key, text]) => column(key, text)))),
+        h('tbody', null, ...sorted.map(row => h('tr', { key: row.backend + '|' + row.model, 'data-testid': 'agysub-usage-backend-' + row.backend },
           h('td', null, dot(row.backend), name(row)),
           h('td', { className: 'is-num is-strong' }, row.tokens == null ? dash() : fmtTokens(row.tokens)),
           h('td', { className: 'is-num' }, row.cost == null ? dash() : fmtUsageMetric('cost', row.cost) + (isPartialCost(row) ? '（部分）' : '')),
@@ -104,15 +132,18 @@ export function createUsageInsightsPanel({ R, h, store }) {
   }
 
   function Prices({ pricing, busy, onRefresh, onAuto }) {
+    const [sort, column] = useSort({ key: '', descending: false });
+    const models = sort.key === '' ? pricing.models
+      : sortRows(pricing.models, m => (sort.key === 'name' ? modelLabel(m.model) : m.price?.[sort.key]), sort.descending);
     return h('div', { className: 'asub-usage-prices', 'data-testid': 'agysub-usage-prices' },
       h('div', { className: 'asub-usage-prices-head' },
         h('span', null, '单价来自 ', h('a', { href: 'https://models.dev', target: '_blank', rel: 'noreferrer' }, pricing.source), ` · ${fmtRelTime(pricing.updatedAt)}更新`),
-        h('label', null, h('input', { type: 'checkbox', checked: pricing.auto, disabled: busy, onChange: e => onAuto(e.target.checked) }), '每天自动更新'),
-        h('button', { type: 'button', className: 'asub-btn asub-btn-ghost asub-btn-sm', 'data-testid': 'agysub-usage-prices-refresh', disabled: busy, onClick: onRefresh }, busy ? '更新中…' : '立即更新')),
+        !store.hostScoped && h('label', null, h('input', { type: 'checkbox', checked: pricing.auto, disabled: busy, onChange: e => onAuto(e.target.checked) }), '每天自动更新'),
+        !store.hostScoped && h('button', { type: 'button', className: 'asub-btn asub-btn-ghost asub-btn-sm', 'data-testid': 'agysub-usage-prices-refresh', disabled: busy, onClick: onRefresh }, busy ? '更新中…' : '立即更新')),
       pricing.error && h('div', { className: 'asub-usage-error', role: 'alert' }, `${pricing.error} 现在用的是上一份单价。`),
       h('div', { className: 'asub-table-scroll' }, h('table', { className: 'asub-usage-table' },
-        h('thead', null, h('tr', null, h('th', null, '用过的模型'), ...PRICE_COLUMNS.map(t => h('th', { key: t, className: 'is-num' }, t)))),
-        h('tbody', null, ...pricing.models.map(m => h('tr', { key: m.backend + '|' + m.model },
+        h('thead', null, h('tr', null, column('name', '用过的模型', false), ...PRICE_COLUMNS.map((text, i) => column(i, text)))),
+        h('tbody', null, ...models.map(m => h('tr', { key: m.backend + '|' + m.model },
           h('td', null, dot(m.backend), modelLabel(m.model),
             m.pricedAs && m.pricedAs !== m.model && h('small', { className: 'asub-usage-na' }, ` 按 ${m.pricedAs}`)),
           ...(m.price ? m.price.map((p, i) => h('td', { key: i, className: 'is-num' }, p == null ? dash() : fmtPrice(p)))
@@ -129,7 +160,9 @@ export function createUsageInsightsPanel({ R, h, store }) {
     const [pricingBusy, setPricingBusy] = R.useState(false);
     const [error, setError] = R.useState('');
     const reqRef = R.useRef(0), shownDays = R.useRef(null), pricesAsked = R.useRef(false);
-    R.useEffect(() => () => { reqRef.current += 1; }, []);
+    const mountedRef = R.useRef(true), daysRef = R.useRef(days);
+    daysRef.current = days;
+    R.useEffect(() => () => { mountedRef.current = false; reqRef.current += 1; }, []);
 
     const supported = supportsUsageInsights(store);
 
@@ -157,7 +190,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
         if (res && !Array.isArray(res.cells)) return fail(USAGE_UPGRADE_NOTICE);
         setData(res || null);
         shownDays.current = nextDays;
-        if (res?.pricing?.auto && res.pricing.stale && !pricesAsked.current) void updatePrices({ refresh: true }, nextDays);
+        if (!store.hostScoped && res?.pricing?.auto && res.pricing.stale && !pricesAsked.current) void updatePrices({ refresh: true });
         return res || null;
       } catch (err) {
         return seq === reqRef.current ? fail(err?.message || String(err)) : null;
@@ -167,17 +200,20 @@ export function createUsageInsightsPanel({ R, h, store }) {
     }
 
     /** New prices change the figures, so they are read again; a failure only shows on the price tab. */
-    async function updatePrices(params, forDays = shownDays.current ?? days) {
+    async function updatePrices(params) {
       pricesAsked.current = true;
       setPricingBusy(true);
       try {
         const { pricing } = await store.request(USAGE_PRICES_METHOD, params, { timeoutMs: params.refresh ? 50_000 : 20_000 });
+        if (!mountedRef.current) return;
         setData(prev => (prev?.pricing ? { ...prev, pricing: { ...prev.pricing, ...pricing } } : prev));
-        if (params.refresh && !pricing.error) await load(forDays);
+        if (params.refresh && !pricing.error) await load(daysRef.current);
       } catch (err) {
-        setData(prev => (prev?.pricing ? { ...prev, pricing: { ...prev.pricing, error: err?.message || '没能更新单价。' } } : prev));
+        if (mountedRef.current) {
+          setData(prev => (prev?.pricing ? { ...prev, pricing: { ...prev.pricing, error: err?.message || '没能更新单价。' } } : prev));
+        }
       } finally {
-        setPricingBusy(false);
+        if (mountedRef.current) setPricingBusy(false);
       }
     }
 
@@ -192,7 +228,6 @@ export function createUsageInsightsPanel({ R, h, store }) {
     const total = sumCells(cells);
     // A metric nobody reported cannot be plotted, so the chart falls back to runs.
     const metric = total[picked] == null ? 'runs' : picked;
-    const untilMs = data?.range?.untilMs || Date.now();
     const missing = only ? `${backendShortName(only)} 不提供` : '没有后端提供';
     const list = (...parts) => parts.filter(Boolean).join(' · ');
     const details = {
@@ -228,7 +263,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
       ),
       !supported && h('div', { className: 'asub-usage-notice', 'data-testid': 'agysub-usage-unsupported' }, USAGE_UPGRADE_NOTICE),
       error && supported && h('div', { className: 'asub-usage-error', role: 'alert', 'data-testid': 'agysub-usage-error' }, error),
-      loading && !data && h('div', { className: 'asub-pref-sub', 'data-testid': 'agysub-usage-loading' }, '正在统计…'),
+      loading && !data && h('div', { className: 'asub-usage-note', 'data-testid': 'agysub-usage-loading' }, '正在统计…'),
       data && !all.length && h('div', { className: 'asub-usage-empty', 'data-testid': 'agysub-usage-empty' }, '这段时间没有运行记录。'),
       all.length > 0 && h(R.Fragment, null,
         h('div', { className: 'asub-usage-kpis', role: 'group', 'aria-label': '图表指标', 'data-testid': 'agysub-usage-kpis' },
@@ -240,7 +275,7 @@ export function createUsageInsightsPanel({ R, h, store }) {
             h('span', { className: 'asub-usage-kpi-value' }, (key === 'cost' && total.estimated > 0 ? '≈ ' : '') + fmtUsageMetric(key, total[key])),
             h('span', { className: 'asub-usage-kpi-detail' }, details[key])))),
         h('div', { className: 'asub-usage-card' },
-          h(Chart, { key: metric + only + days, cells, metric, untilMs }),
+          h(Chart, { key: metric + only + days, cells, metric, range: data.range }),
           metric === 'tokens' && h(TokenMix, { total })),
         h('div', { className: 'asub-usage-tabs', role: 'group', 'aria-label': '明细' },
           ...tabs.map(([id, text]) => h('button', {

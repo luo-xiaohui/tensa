@@ -1,5 +1,6 @@
+import { panelInput, panelReads } from '../shared/panel-contract.mjs';
 import { createHash } from 'node:crypto';
-import { ACTIVE_BACKENDS, LIMITS, PERMISSION_LEVELS } from '../shared/constants.mjs';
+import { ACTIVE_BACKENDS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { SAFE_IDENT_RE, SAFE_TOKEN_RE } from '../shared/profiles.mjs';
 import { redactText } from '../shared/redact.mjs';
 import { isHostNativeRunId, isHostNativeSessionId } from './host-native-subagents.mjs';
@@ -25,6 +26,8 @@ export const MCP_SCOPED_SYM = Symbol.for('tensa.mcpScoped');
 
 // Only the local UI router can inherit ownership from SQLite. Attribution is set by MCP scoping.
 export function externalRunParams({
+  instructions,
+  templateId,
   ownerKey,
   allowCrossOwnerHandoff,
   trustedUiWake,
@@ -64,6 +67,7 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId, { fi
   const ownerKey = ['antigravity', 'agy'].includes(peer.hostKind) ? '' : peer.hostKind;
   if (peer.ownerKey !== ownerKey) deny();
   const { _hostContext, ...params } = args ?? {};
+  if (method === 'panel.write') return scopePanelWrite(db, peer, params, verifyAttribution(peer.hostKind, _hostContext));
   const p = { ...externalRunParams(params), ownerKey, _verifiedOwner: null };
   Object.defineProperty(p, MCP_SCOPED_SYM, { value: true, enumerable: false, configurable: true });
   if (method === 'subagent_run' || method === 'subagent_fork') delete p.conversationId;
@@ -108,6 +112,12 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId, { fi
     case 'subagent_run':
     case 'subagent_fork':
       sessionId = String(p.sessionId || '').trim();
+      if (['enqueue', 'steer'].includes(p.operation) && p.expectedRunId !== undefined) {
+        // Public follow-ups target only the owned session checked below. The expected ID
+        // is an opaque comparison against its active turn, never a run to look up or act on.
+        // Let dispatchFollowUp check replay digests before handling a stale comparison.
+        if (!validManagedTarget(sessionId) || !validManagedTarget(p.expectedRunId)) deny();
+      }
       if (!sessionId && (method === 'subagent_fork' || ['worktree_apply', 'worktree_cleanup', 'enqueue_cancel', 'enqueue_resume'].includes(p.operation))) deny();
       break;
     case 'subagent_wait':
@@ -130,13 +140,26 @@ export async function scopeMcpRequest(db, peer, method, args, connectionId, { fi
   return p;
 }
 
-export function hostResult(peer, method, result, scopedParams) {
+// Session list replies also serve public discovery. The panel gets health only from panel.status.
+function panelList({ backendHealth, platformSummary, ...page }) {
+  return page;
+}
+
+export function hostResult(peer, method, result, scopedParams, canWake = false) {
   const attribution = scopedParams?._verifiedAttribution;
   const hostConversationId = attribution?.verified ? attribution.conversationId : '';
   const attributedHost = peer?.hostKind === 'codex' || peer?.hostKind === 'claude';
   if (method === 'panel.read') {
     const panel = { ...result };
+    if (scopedParams?.method === 'sessions.list') return panelList(panel);
+    if (scopedParams?.method === 'templates.list' && panel.templates) {
+      panel.templates = panel.templates.map(({ id, builtin, name, whenToUse }) =>
+        ({ id, builtin, name: redactText(name), whenToUse: redactText(whenToUse || '') }));
+    }
+    // Public run resolves the original instructions locally using the template ID.
+    if (scopedParams?.method === 'templates.resolve') delete panel.instructions;
     if (attributedHost && scopedParams?.method === 'panel.preferences') {
+      if (panel.firstList) panel.firstList = panelList(panel.firstList);
       panel.hostConversationId = hostConversationId;
       panel.bound = Boolean(hostConversationId);
     }
@@ -158,7 +181,7 @@ export function hostResult(peer, method, result, scopedParams) {
   }
   if (!peer || peer.hostKind === 'antigravity') return result;
   if (method === 'subagent_list') {
-    return { ...result, hostKind: peer.hostKind, wakeupCapability: { nativePushAvailable: false },
+    return { ...result, hostKind: peer.hostKind, wakeupCapability: { nativePushAvailable: canWake },
       ...(attributedHost ? { _panelContext: {
         version: 1, hostKind: peer.hostKind, hostConversationId, bound: Boolean(attribution?.verified)
       } } : {}) };
@@ -167,10 +190,30 @@ export function hostResult(peer, method, result, scopedParams) {
     if (method === 'subagent_run' && ['worktree_apply', 'worktree_cleanup', 'enqueue_cancel', 'enqueue_resume'].includes(scopedParams?.operation)) {
       return { ...result, hostKind: peer.hostKind };
     }
+    const waited = method === 'subagent_wait' ? result : result?.waitResult;
+    if (canWake && (waited ? waited.stillRunning?.length > 0 : !TERMINAL_RUN_STATUSES.has(result?.status)))
+      return { ...result, hostKind: peer.hostKind, wakeArmed: true, wakeMode: 'claude-hook', wakeFallbackReason: null };
     return { ...result, hostKind: peer.hostKind, wakeArmed: false, wakeMode: 'blocking_wait',
       wakeFallbackReason: 'host-without-native-push' };
   }
   return result;
+}
+
+export async function scopePanelWrite(db, peer, args, attribution) {
+  const ownerKey = peer?.hostKind;
+  const parsed = panelInput.safeParse(args);
+  if (!parsed.success || !['claude', 'codex'].includes(ownerKey) || peer.ownerKey !== ownerKey) deny();
+  const { action } = parsed.data;
+  const { sessionId, runId } = action;
+  if (sessionId !== undefined) {
+    const runIds = [runId, action.expectedRunId].filter(Boolean);
+    if (!validManagedTarget(sessionId) || !runIds.every(validManagedTarget) ||
+        !await db.call('ownsTargets', { ownerKey, sessionId, runIds, requireRunInSession: true })) deny();
+  }
+  // A quota chain may span sessions. resolveQuotaRetry also verifies membership in that chain.
+  if (action.originRunId && (!validManagedTarget(action.originRunId) ||
+      !await db.call('ownsTargets', { ownerKey, sessionId: '', runIds: [action.originRunId] }))) deny();
+  return { action, ownerKey, attribution };
 }
 
 // Resource reads are untrusted even when the client advertises MCP Apps.
@@ -178,8 +221,32 @@ export function hostResult(peer, method, result, scopedParams) {
 export async function scopePanel(db, peer, {method,params={}}, verifiedAttribution) {
   if (!['', 'claude', 'codex'].includes(peer?.ownerKey)) deny();
   const {sessionId,runId}=params;
+  const legacyHandoff = method === 'runs.handoff' && sessionId === undefined;
+  if (!legacyHandoff && (method === 'panel.status' || panelReads.includes(method)) &&
+      (!['codex','claude'].includes(peer.ownerKey) || peer.hostKind !== peer.ownerKey)) deny();
+  if (method === 'usage.insights') {
+    return { method, params: { hostKind: peer.hostKind, days: params.days,
+      backend: ACTIVE_BACKENDS.includes(params.backend) ? params.backend : '' } };
+  }
+  if (method === 'panel.settings' || method === 'claude.wake.status' || method === 'codex.remind.status') return { method, params: {} };
+  if (method === 'templates.list') return { method, params: {} };
+  if (method === 'templates.resolve' && typeof params.id === 'string')
+    return { method, params: { id: params.id, hostKind: peer.hostKind } };
+  if (method === 'workspaces.gitStatus' && typeof params.cwd === 'string')
+    return { method, params: { cwd: params.cwd } };
+  if (method === 'workspaces.recent') return { method, params: { ownerKey: peer.ownerKey, limit: 6 } };
+  if (method === 'sessions.previewArchive') {
+    const conversationId = typeof params.conversationId === 'string' ? params.conversationId : '';
+    return { method, params: { ownerKey: peer.ownerKey, conversationId, preview: true } };
+  }
+  if (method === 'panel.status') return { method, params: {} };
+  if (method === 'sessions.handoffSummary' || (method === 'runs.handoff' && sessionId !== undefined)) {
+    if (!validManagedTarget(sessionId) || !validManagedTarget(runId) ||
+        !await db.call('ownsTargets', { ownerKey: peer.ownerKey, sessionId, runIds: [runId], requireRunInSession: true })) deny();
+    return { method: 'sessions.handoffSummary', params: { sessionId, runId, mode: params.mode, offset: params.offset, limit: params.limit } };
+  }
   if (method === 'panel.preferences') {
-    const host = params.host && typeof params.host === 'object' ? { write: params.host.write === true, fullscreen: params.host.fullscreen === true,
+    const host = params.host && typeof params.host === 'object' ? { write: params.host.write === true, fullscreen: params.host.fullscreen === true, act: params.host.act === true,
       ...Object.fromEntries(['readyMs', 'scriptMs', 'connectedMs', 'firstReadMs', 'listMs', 'hiddenListMs', 'listedMs', 'listThereMs', 'listServedMs'].filter(k => Number.isSafeInteger(params.host[k]) && params.host[k] >= 0)
         .map(k => [k, params.host[k]])) } : null;
     return { method, params: {}, ...(host ? { panelHost: host } : {}), ...(params.quick === true && { quick: true }), ...(params.start === true && { start: true }), ...(verifiedAttribution?.verified ? { _verifiedAttribution: verifiedAttribution } : {}) };
@@ -272,10 +339,36 @@ export function panelPreferences(settings,hostKind,probes={},summary=probes.pane
       defaultPermission:permission(p.defaultPermission),permissionCeiling:permission(p.permissionCeiling)};
   }
   const preferences={hostKind,global:{defaultBackend:ACTIVE_BACKENDS.includes(defaultBackend)?defaultBackend:'',
+    quotaDisplayMode:settings.global.quotaDisplayMode === 'used' ? 'used' : 'remaining',
     showHostNativeSubagents:settings.global.showHostNativeSubagents!==false,
     defaultPermission:permission(defaultPermission),permissionCeiling:permission(permissionCeiling),
     maxConcurrent:Number.isFinite(maxConcurrent)?maxConcurrent:null},platforms};
   if(summary?.capabilities) preferences.capabilities=summarizeCapabilities(summary.capabilities);
   if(summary?.modelCatalog) preferences.modelCatalog=summarizeModels(summary.modelCatalog);
   return preferences;
+}
+
+// Settings pages display policy values only. Replace private path lists with counts.
+export function panelSettings(settings, hostKind) {
+  const view = panelPreferences(settings, hostKind);
+  const pick = (object, keys) => Object.fromEntries(keys.filter(k =>
+    ['boolean','number'].includes(typeof object?.[k]) ||
+    (typeof object?.[k] === 'string' && /^[\w.-]{0,80}$/.test(object[k]))).map(k => [k, object[k]]));
+  Object.assign(view.global, pick(settings.global, ['desktopNotifications','allowCallerModelOverride']));
+  for (const backend of ACTIVE_BACKENDS) {
+    const policy = settings.platforms[backend];
+    Object.assign(view.platforms[backend], pick(policy, [
+      'hardTimeoutMs','idleTimeoutMs','inheritProxy','isolateEnv','quotaTier','mcpProfile','strictSeatbelt',
+      'autoCompactWindow','cacheTtl','excludeDynamicSystemPrompt','historyMode','disablePlugins','disableMultiAgentV2',
+      'serviceTier','experimentalAppServer','maxConcurrent','autoLaunch','desktopDriver','hostMode','hostConnectorId','hostStrictSession',
+      'useLegacyBridgeDir','autoImages','structuredDelivery','processPatrol','processPatrolSec','visionAutoConnect',
+      'folderAccess','folderAccessReadOnly','autoApprovePopups','managedWriteGuard','transport'
+    ]));
+  }
+  const gemini = settings.platforms['gemini-desktop'];
+  view.platforms['gemini-desktop'].launchGuards = Object.fromEntries(
+    ['launcherAppPath','requireTunPrefix','timezoneFile'].map(key => [key, gemini.launchGuards?.[key] ? '已配置' : '']));
+  view.folderCounts = { vision: gemini.visionFolders?.length || 0, relay: gemini.relayFolders?.length || 0 };
+  view.copyDependencyCount = settings.worktree?.copyDependencies?.length || 0;
+  return view;
 }

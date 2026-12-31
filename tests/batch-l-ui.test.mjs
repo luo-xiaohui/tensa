@@ -397,7 +397,7 @@ test('L2-3: Workspace renders read-only bar, hides write controls, and useHistor
     findAll(claudeFullTree, n => n.props?.className === 'asub-ws-head-right')[0],
     n => n.type === UI2Full.Button || n.type === 'button'
   ).map(b => `${textOf(b)} ${b.props?.['aria-label'] || ''}`);
-  assert.ok(claudeHeadBtns.some(t => t.includes('清理会话')), 'completed host-native exposes Archive button');
+  assert.ok(claudeHeadBtns.some(t => t.includes('归档')), 'completed host-native exposes Archive button');
   assert.ok(!claudeHeadBtns.some(t => /分支|分叉/.test(t)), 'completed host-native still hides Fork button');
 
   const h3 = createHookHarness({ runEffects: true });

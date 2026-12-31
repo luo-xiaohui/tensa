@@ -610,7 +610,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         return { available: true, bin: codexBin, version: ver, semver,
           capabilities: { meetsExecBaseline: meetsMinVersion(semver, '0.40.0') } };
       } catch (err) {
-        return { available: false, bin: codexBin, error: codexDiagnostic(err?.message || String(err)) };
+        return { available: false, bin: codexBin, ...(err?.killed && { timedOut: true }), error: codexDiagnostic(err?.message || String(err)) };
       }
     },
 

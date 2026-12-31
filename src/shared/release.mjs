@@ -1,8 +1,71 @@
-export const PLUGIN_VERSION = '1.3.4';
+export const PLUGIN_VERSION = '1.4.0';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.4.0",
+    "date": "2026-12-31",
+    "summary": "侧栏能直接操作，额度用完切号后自动继续，子任务做完能叫醒 Claude、提醒 Codex；新增任务模板，并修复一轮全面审查查出的问题。",
+    "items": [
+      {
+        "type": "feat",
+        "text": "Claude 和 Codex 侧栏里现在能直接操作：切号后继续、换模型、回答提问、插话、换后端接手、应用改动、新建任务都不用再去工作台。设置在侧栏里只能看，改动仍在工作台。"
+      },
+      {
+        "type": "feat",
+        "text": "新增“做完后自动叫醒 Claude”（设置 → 默认策略，默认关闭）：Claude 派完任务可以先停下，子任务做完会自动接着干，差不多同时完成的只叫醒一次。"
+      },
+      {
+        "type": "feat",
+        "text": "新增“工作中提醒 Codex”（同一处，默认关闭）：子任务做完后，Codex 下次用完工具时会收到任务编号、状态和取回方法。首次要在 Codex 里用 /hooks 确认信任。"
+      },
+      {
+        "type": "feat",
+        "text": "额度用完时点“去切号”，换好账号后这个任务会自动继续，Claude、Codex、Gemini 和 Antigravity CLI 都支持。Neon 用完时可以直接换 Helium 继续。"
+      },
+      {
+        "type": "feat",
+        "text": "Claude 和 Antigravity CLI 也能显示剩余额度了。概览、侧栏和主页都有额度条，点哪家就跳到哪家的设置。"
+      },
+      {
+        "type": "feat",
+        "text": "任务模板：主页的“模板”菜单能存下后端、模型、权限和一段说明，下次一点就填好；自带“跨家审查”。新建任务时还能填写做完后要跑的验收命令。"
+      },
+      {
+        "type": "feat",
+        "text": "首次在线安装会自动接入检测到的应用，并说明 Claude、Codex 是否已登录、要重开哪些应用、先试什么。"
+      },
+      {
+        "type": "improve",
+        "text": "界面统一成更安静的样子：状态只用转圈、对勾和感叹号，额度用完只占一行，重连只在顶栏提示。用量表的表头可以排序，图表铺满所选时间。归档都要点两次确认。"
+      },
+      {
+        "type": "improve",
+        "text": "Gemini 桌面端在还没输入任何内容前读不到窗口时，会自己重试一次；提醒交付时会写明用哪个工具。"
+      },
+      {
+        "type": "fix",
+        "text": "切换对话时，侧栏不再停在上一个对话的子任务，没写完的新任务也不会带到另一个对话。"
+      },
+      {
+        "type": "fix",
+        "text": "任务已提交成功但界面没反应、再点一次就重复派发的问题。"
+      },
+      {
+        "type": "fix",
+        "text": "Neon 和 Helium 都在冷却时，一个恢复不再把另一个的冷却也清掉；精确的重置时间不再被估算值覆盖。"
+      },
+      {
+        "type": "fix",
+        "text": "Codex 额度显示旧数据、忙碌的电脑被误报为未登录、正在运行的任务被误报“静默”。"
+      },
+      {
+        "type": "fix",
+        "text": "升级中途失败时能完整退回，不再卡在半途。"
+      }
+    ]
+  },
   {
     "version": "1.3.4",
     "date": "2026-12-30",
@@ -609,7 +672,7 @@ export const RELEASES = [
     "version": "7.15.0",
     "channel": "beta",
     "date": "2026-12-19",
-    "summary": "上线主动额度预警与冷却持久化、限额挂起跨号摘要续跑与到点提醒、MCP 运行中插话与只读 Diff 预检、宽屏并排 Diff 及双端运维筛选升级。",
+    "summary": "上线主动额度预警与冷却持久化、限额挂起带摘要另开与到点提醒、MCP 运行中插话与只读 Diff 预检、宽屏并排 Diff 及双端运维筛选升级。",
     "items": [
       {
         "type": "feat",
@@ -617,7 +680,7 @@ export const RELEASES = [
       },
       {
         "type": "feat",
-        "text": "引入限额挂起终态、冷却条「到点提醒我」（仅发桌面通知，不自动续跑）及可编辑「跨号摘要续跑」内联交接草稿。"
+        "text": "引入限额挂起终态、冷却条「到点提醒我」（仅发桌面通知，不自动续跑）及可编辑「带摘要另开」内联交接草稿。"
       },
       {
         "type": "feat",

@@ -169,6 +169,7 @@ export async function syncRunsWithLimit(runIds,syncFn,maxConcurrency=MAX_SYNC_CO
 
 let display;
 let activeStop=null;
+let activeStore=null;
 let mergedHostContext={};
 let lastNotifiedHeight=0;
 let lastSizingKey='';
@@ -272,6 +273,7 @@ function releaseCompactResizeListener(){
 export function dispose(){
   const stop=activeStop;
   activeStop=null;
+  activeStore=null;
   stop?.();
   releaseCompactResizeListener();
   lastNotifiedHeight=0;
@@ -313,8 +315,13 @@ export const expand=async()=>{
   await display.toggle();
   syncInlineAutoResize(app.getHostContext?.() || {},{hostApp:app});
 };
-export const panelCall=createPanelCall(app);
+export const panelCall=createPanelCall(app,{
+  onCapabilitiesChanged(){
+    void activeStore?.loadStatus?.()?.catch(()=>{});
+  }
+});
 export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
+  activeStore=store;
   display=panelDisplay(app,info=>{
     onDisplay(info);
     if(info?.expanded===true || info?.expanded===false){
@@ -357,6 +364,7 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
     try{
       incomplete=(await store.refreshSessions())?.partial===true;
       if(stopped)return;
+      if (state === 'ready') void store.loadStatus?.().catch(()=>{});
       markPanel('listedMs');
       listing=false;
       consecutiveFailures=0;
@@ -442,6 +450,7 @@ export function subscribe({onReady,onStateChange,onDisplay,onListAccess},store){
     lastSizingKey='';
     display=undefined;
     if(activeStop===stop)activeStop=null;
+    if(activeStore===store)activeStore=null;
   };
   activeStop=stop;
   void initialBindingPromise.then(()=>{
@@ -456,7 +465,7 @@ export const send=(method,params={})=>method==='runs.verify'
   : panelCall(method,params);
 export const embedded=true;
 
-export const openSettings=port=>requestLocalSettings(app,port);
+export const openSettings=(port,section)=>requestLocalSettings(app,port,section);
 export const canOpenSettings=()=>Boolean(app.getHostCapabilities()?.openLinks);
 
 export const pickDirectory=async()=>({path:''});
@@ -470,5 +479,6 @@ export function _resetPanelStateForTest(){
   mergedHostContext={};
   lastNotifiedHeight=0;
   lastSizingKey='';
+  activeStore=null;
   releaseCompactResizeListener();
 }

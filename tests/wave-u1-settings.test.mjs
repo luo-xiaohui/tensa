@@ -127,6 +127,8 @@ test('整理条按数量提供动作，拦截重复提交，完成后更新按�
   await running;
   assert.match(textOf(bar()), /已处理 3 条，跳过 1 条，失败 0 条/);
   assert.equal(get(bar(), 'codex-history-move_to_section'), null);
+  get(bar(), 'codex-history-archive_completed').props.onClick();
+  assert.match(textOf(bar()), /确认归档/, 'the first click only asks');
   await get(bar(), 'codex-history-archive_completed').props.onClick();
   assert.match(textOf(bar()), /整理失败/);
   assert.equal(get(bar(), 'codex-history-archive_completed').props.disabled, false);
@@ -137,7 +139,7 @@ test('整理条按数量提供动作，拦截重复提交，完成后更新按�
   assert.equal(saves.length, 0);
 });
 
-test('额度 0% 无最小宽度，过期保留灰条和重置时间', () => {
+test('额度 0% 无最小宽度，过期保留数字和重置时间', () => {
   const { store, render } = setup();
   const quota = { windows: [
     { label: '5h', usedPercent: 100, resetLabel: '今天 18:30' },
@@ -165,11 +167,10 @@ test('额度 0% 无最小宽度，过期保留灰条和重置时间', () => {
   assert.match(SETTINGS_STYLES, /\.asub-health-bars b\{[^}]*min-width:0/);
   change(get(render('global'), 'select-quota-display-mode'), 'used');
   quota.stale = true;
-  assert.match(textOf(bars()), /参考（已过期）.*今天 18:30.*7 天已用 0%/);
+  assert.match(textOf(bars()), /较早的数据.*今天 18:30.*7 天已用 0%/);
   assert.equal(bars().props['data-stale'], true);
   assert.deepEqual(cells(), expected);
   assert.equal(findAll(bars(), n => n.type === 'b')[1].props.style.width, '0%');
-  assert.match(SETTINGS_STYLES, /data-stale=true\] b\{background:var\(--muted-foreground\)/);
 });
 
 test('服务档位支持预设、自定义和保存，更新开关仅留在运行状态', async () => {
@@ -227,6 +228,26 @@ test('运行状态四张卡片双列等高、单列自适应，版本和操作�
   assert.match(SETTINGS_STYLES, /@container asub-page \(max-width:559px\)\{[^{}]*\.asub-health-grid\{grid-auto-rows:auto/);
   assert.match(SETTINGS_STYLES, /\.asub-health-card\{display:flex;flex-direction:column;height:100%;box-sizing:border-box/);
   assert.match(SETTINGS_STYLES, /\.asub-health-foot\{margin-top:auto/);
+});
+
+test('三家额度各刷各的，一家在查不挡另外两家', async () => {
+  const { store, render } = setup();
+  store.supportsMethod = m => m === 'backend.refreshQuota';
+  const gates = {}, asked = [];
+  store.refreshQuota = backend => { asked.push(backend); return (gates[backend] = Promise.withResolvers()).promise; };
+  const button = backend => get(render('health'), 'health-refresh-quota-' + backend);
+  const look = () => ['claude', 'codex', 'agy'].map(backend => [textOf(button(backend)), Boolean(button(backend).props.disabled)]);
+  const agy = button('agy').props.onClick(new Event('click'));
+  assert.deepEqual(look(), [['刷新额度', false], ['刷新额度', false], ['刷新中…', true]]);
+  const claude = button('claude').props.onClick(new Event('click'));
+  void button('agy').props.onClick(new Event('click'));
+  assert.deepEqual(asked, ['agy', 'claude']);
+  gates.claude.resolve({ ok: true });
+  await claude;
+  assert.deepEqual(look(), [['刷新额度', false], ['刷新额度', false], ['刷新中…', true]]);
+  gates.agy.resolve({ ok: true });
+  await agy;
+  assert.deepEqual(look().map(row => row[1]), [false, false, false]);
 });
 
 test('Gemini 健康卡片只在进入时和操作后读状态，移动与召回均拦截冒泡和重复点击', async () => {
@@ -326,7 +347,7 @@ test('Gemini 健康卡片按能力和启用状态显示，失败时仅在卡内�
 });
 
 test('历史整理卸载后完成时不再发起检查', async () => {
-  const {store,mount,unmount} = setup();
+  const {store,mount,render,unmount} = setup();
   const gate = Promise.withResolvers();
   const calls = [];
   store.supportsMethod = m => m.startsWith('codex.history.');
@@ -334,7 +355,8 @@ test('历史整理卸载后完成时不再发起检查', async () => {
     calls.push(m);
     return m.endsWith('inspect') ? {ok:true,available:true,total:1,archivableCount:1} : gate.promise;
   };
-  const pending = get(await mount(),'codex-history-archive_completed').props.onClick();
+  get(await mount(),'codex-history-archive_completed').props.onClick();
+  const pending = get(render(),'codex-history-archive_completed').props.onClick();
   unmount();
   gate.resolve({ok:true,processed:1,failed:0,skipped:0});
   await pending;
@@ -382,6 +404,7 @@ test('归档回执丢失单列未确认数量，剩余项显示为跳过',async(
   store.request=async m=>m.endsWith('inspect')
     ? {ok:true,available:true,total:3,archivableCount:3}
     : {ok:true,processed:1,skipped:1,failed:0,uncertain:1};
-  await get(await mount(),'codex-history-archive_completed').props.onClick();
+  get(await mount(),'codex-history-archive_completed').props.onClick();
+  await get(render(),'codex-history-archive_completed').props.onClick();
   assert.match(textOf(get(render(),'codex-history-actions')),/已处理 1 条，跳过 1 条，失败 0 条，1 条结果未确认，整理已停止/);
 });

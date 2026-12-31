@@ -1,3 +1,4 @@
+import { joinTask } from '../shared/template-contract.mjs';
 import { readIsolation } from '../shared/memory-isolation.mjs';
 import { handoffStorage } from './handoff.mjs';
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
@@ -162,7 +163,7 @@ function parseWorktreeReview(raw) {
 function parseWorktreeLanding(raw) {
   try {
     const { mode, by, at, branch = '', from = '', commit = '' } = JSON.parse(raw || '{}').landing || {};
-    if (!['apply', 'merge'].includes(mode) || !['agent', 'user'].includes(by) || !Number.isSafeInteger(at)) return null;
+    if (!['apply', 'merge'].includes(mode) || !['agent', 'user', 'panel'].includes(by) || !Number.isSafeInteger(at)) return null;
     const sha = value => /^[0-9a-f]{40,64}$/.test(value) ? value : '';
     return { mode, by, at, branch: String(branch), from: sha(from), commit: sha(commit) };
   } catch { return null; }
@@ -302,7 +303,9 @@ function parseLastUsage(raw) {
 
 // SQLite localtime invokes the OS timezone lookup per row on macOS. Use
 // V8's cached timezone rules (including DST) and group by the integer day.
-db.function('local_day', ms => Math.floor((ms - new Date(ms).getTimezoneOffset() * 60_000) / 86_400_000));
+const localDay = ms => Math.floor((ms - new Date(ms).getTimezoneOffset() * 60_000) / 86_400_000);
+const dayLabel = ms => new Date(localDay(ms) * 86_400_000).toISOString().slice(0, 10);
+db.function('local_day', localDay);
 
 function computeCacheHitRatio(inputTokens, cacheReadTokens, cacheCreateTokens) {
   const denom = inputTokens + cacheReadTokens + cacheCreateTokens;
@@ -984,6 +987,10 @@ const handlers = {
     return { ok: true, sqliteVersion: ver.v, schemaVersion: uv.user_version };
   },
 
+  panelBackends({ ownerKey }) {
+    return stmt('SELECT DISTINCT backend FROM sessions WHERE owner_key = ?').all(ownerKey).map(row => row.backend);
+  },
+
   ownsTargets({ ownerKey, sessionId, runIds = [], requireRunInSession = false }) {
     if (sessionId && !stmt('SELECT 1 FROM sessions WHERE session_id = ? AND owner_key = ?').get(sessionId, ownerKey)) return false;
     const lookup = stmt('SELECT r.session_id FROM runs r JOIN sessions s ON s.session_id = r.session_id WHERE r.run_id = ? AND s.owner_key = ?');
@@ -1038,6 +1045,21 @@ const handlers = {
       AND NOT EXISTS (SELECT 1 FROM run_links l WHERE l.from_run_id = r.run_id)
       ORDER BY r.ended_at DESC, r.run_id DESC LIMIT ?`)
       .all(ownerKey, conversationId, sinceMs, ...statuses, Math.max(1, Math.trunc(limit)));
+  },
+
+  /** Runs of a conversation that will still report something, and paused runs that a retry has replaced. */
+  conversationRunState({ ownerKey, conversationId }) {
+    const statuses = [...TERMINAL_RUN_STATUSES];
+    const { live } = stmt(`SELECT COUNT(*) AS live
+      FROM sessions s INDEXED BY idx_sessions_conv JOIN runs r ON r.session_id = s.session_id
+      WHERE s.owner_key = ? AND s.conversation_id = ?
+      AND (r.status NOT IN (${statuses.map(() => '?').join(',')})
+        OR EXISTS (SELECT 1 FROM session_wake_holds h WHERE h.from_run_id = r.run_id))`)
+      .get(ownerKey, conversationId, ...statuses);
+    const retried = stmt(`SELECT q.source_run_id AS runId FROM quota_retry_receipts q
+      JOIN runs r ON r.run_id = q.source_run_id JOIN sessions s ON s.session_id = r.session_id
+      WHERE s.owner_key = ? AND s.conversation_id = ?`).all(ownerKey, conversationId).map(row => row.runId);
+    return { live, retried };
   },
 
   resolveWaitRuns({ runIds }) {
@@ -1242,6 +1264,15 @@ const handlers = {
         }
       }
 
+      // A new turn or archive can commit while an automatic retry is preparing a worktree.
+      if (quotaRetry?.requireLatestPaused) {
+        const latest = stmt(`SELECT r.run_id, r.status FROM runs r JOIN sessions s USING (session_id)
+          WHERE r.session_id = ? AND s.status <> 'archived' ORDER BY r.turn DESC LIMIT 1`).get(quotaRetry.sourceSessionId);
+        if (latest?.run_id !== quotaRetry.sourceRunId || latest.status !== 'paused_quota') {
+          throw Object.assign(new Error('原任务已变更，已取消自动继续。'), { code: 'invalid-retry-source' });
+        }
+      }
+
       // Atomic fork parent check inside BEGIN IMMEDIATE
       if (forkParentSessionId) {
         const parentRow = db.prepare('SELECT session_id, status FROM sessions WHERE session_id = ?').get(forkParentSessionId);
@@ -1347,11 +1378,15 @@ const handlers = {
 
       const promptSource = typeof run.promptFull === 'string' ? run.promptFull : (run.promptSummary || '');
       const promptRedacted = redactText(promptSource);
-      const promptPreview = (typeof run.promptFull === 'string' && (!run.promptSummary || run.promptFull.startsWith(run.promptSummary))
+      // Template instructions may start with the same words as the entire original task.
+      const promptPreview = (!run.separateSummary && typeof run.promptFull === 'string' && (!run.promptSummary || run.promptFull.startsWith(run.promptSummary))
         ? promptRedacted
         : redactText(run.promptSummary || '')
       ).slice(0, 500);
       const requiresOriginal = promptSource !== promptRedacted ? 1 : 0;
+      // Only intact prompts can be replayed. Keep instructions out of the public overrides.
+      const parts = !requiresOriginal && promptSource.length <= PROMPT_FULL_MAX_CHARS && run.composition;
+      const template = parts ? { templateId: parts.templateId, instructions: parts.instructions } : undefined;
       stmt(`
         INSERT INTO runs (
           run_id, session_id, turn, backend, status, prompt_summary, prompt_full, prompt_chars, requires_original, permission,
@@ -1364,12 +1399,12 @@ const handlers = {
         session.backend,
         run.status || 'queued',
         promptPreview,
-        sliceUnicodeSafe(promptRedacted, PROMPT_FULL_MAX_CHARS),
+        parts ? parts.prompt : sliceUnicodeSafe(promptRedacted, PROMPT_FULL_MAX_CHARS),
         promptRedacted.length,
         requiresOriginal,
         run.permission,
         run.clampedFrom || null,
-        JSON.stringify({ ...run.overridden, _route: { model: session.model || '', effort: session.effort || '' } }),
+        JSON.stringify({ ...run.overridden, _template: template, _route: { model: session.model || '', effort: session.effort || '' } }),
         run.hasImages ? 1 : 0,
         run.settingsVersion || 1,
         now,
@@ -1944,14 +1979,17 @@ const handlers = {
 
   /** Full (redacted, ≤ PROMPT_FULL_MAX_CHARS) task prompt of one run; legacy rows fall back to the preview. */
   getRunPrompt({ runId }) {
-    const row = db.prepare('SELECT run_id, prompt_summary, prompt_full, prompt_chars, requires_original FROM runs WHERE run_id = ?').get(String(runId || ''));
+    const row = db.prepare('SELECT run_id, prompt_summary, prompt_full, prompt_chars, requires_original, overridden_json FROM runs WHERE run_id = ?').get(String(runId || ''));
     if (!row) return null;
     const preview = String(row.prompt_summary || '');
     const full = String(row.prompt_full || '');
-    const prompt = full || preview;
+    const meta = JSON.parse(row.overridden_json || '{}')._template;
+    const prompt = meta ? joinTask(meta.instructions, full) : full || preview;
     const totalChars = Math.max(Number(row.prompt_chars || 0), prompt.length);
+    const composition = meta && !row.requires_original && totalChars === prompt.length && { ...meta, prompt: full };
     return {
       runId: row.run_id,
+      ...(composition && { composition }),
       prompt,
       truncated: totalChars > prompt.length,
       totalChars,
@@ -2916,7 +2954,9 @@ const handlers = {
     const parsedDays = Number(days);
     const normalizedDays = Number.isInteger(parsedDays) && VALID_INSIGHT_DAYS.has(parsedDays) ? parsedDays : 30;
     const untilMs = Date.now();
-    const sinceMs = normalizedDays === 0 ? 0 : untilMs - normalizedDays * 86_400_000;
+    const today = new Date(untilMs);
+    const sinceMs = normalizedDays === 0 ? 0
+      : new Date(today.getFullYear(), today.getMonth(), today.getDate() - normalizedDays + 1).getTime();
     const safeBackend = typeof backend === 'string' ? backend.trim() : '';
     const safeHostKind = typeof hostKind === 'string' ? hostKind.trim() : '';
 
@@ -3052,7 +3092,9 @@ const handlers = {
     const top = rank => sessions.filter(row => row[rank] <= 10).sort((a, b) => a[rank] - b[rank]).map(({ place, overall, ...row }) => row);
     const topSessions = top('overall');
     const topSessionsByBackend = Object.groupBy(top('place'), row => row.backend);
-    return { range: { days: normalizedDays, sinceMs, untilMs }, totals, byBackend, byDay, topSessions, cells, topSessionsByBackend };
+    const range = { days: normalizedDays, sinceMs, untilMs, untilDay: dayLabel(untilMs),
+      fromDay: normalizedDays ? dayLabel(sinceMs) : cells[0]?.day ?? null };
+    return { range, totals, byBackend, byDay, topSessions, cells, topSessionsByBackend };
   },
 
   checkpoint({ mode = 'PASSIVE' } = {}) {

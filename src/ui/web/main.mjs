@@ -1,3 +1,5 @@
+import {settingsPage} from '../shared/settings-index.mjs';
+import {renderStatusMark} from '../shared/status-mark.mjs';
 import {PLUGIN_VERSION} from '../../shared/release.mjs';
 import {setHostTabTitle} from '../shared/api.mjs';
 import {describeRecoverableError} from '../shared/diagnostics-model.mjs';
@@ -68,6 +70,18 @@ if(embedded){
 
 const root=createRoot(document.getElementById('app'));
 const qs=new URLSearchParams(location.search);
+// The local launcher opens another tab. Carry only a short-lived page name across that hop.
+const sectionKey='tensa:settings-section';
+function rememberSection(){
+  try { localStorage.setItem(sectionKey,JSON.stringify({section:qs.get('section'),at:Date.now()})); } catch {}
+}
+if(!embedded&&qs.get('tab')==='settings'){
+  try {
+    const pending=JSON.parse(localStorage.getItem(sectionKey));
+    localStorage.removeItem(sectionKey);
+    settingsPage.open(qs.get('section')||(Date.now()-pending?.at<60000&&pending.section));
+  } catch {}
+}
 if(!embedded && location.pathname!=='/embed'){
   document.documentElement?.setAttribute?.('data-surface','console');
 }
@@ -128,6 +142,7 @@ function Workbench(){
   const opener=React.useRef(null);
   const formGeneration=React.useRef(0);
   const [loadingConfig,loading]=React.useState(false);
+  const [creating,setCreating]=React.useState(false);
   const [newRun,compose]=React.useState(false);
   const [error,setError]=React.useState('');
   const [selection]=React.useState(()=>createSelection({embedded:embedded||location.pathname==='/embed'}));
@@ -139,6 +154,7 @@ function Workbench(){
     ? readEmbeddedScope(activeEmbeddedBinding.hostKind,activeEmbeddedBinding.hostConversationId)
     : 'session');
   const prevHostConvRef=React.useRef(hostBinding.bound?hostBinding.hostConversationId:'');
+  const hadHostConvRef=React.useRef(Boolean(prevHostConvRef.current));
   const guard=React.useRef();
   function handleEmbeddedScopeChange(nextScope){
     if(!embedded || (nextScope!=='session' && nextScope!=='all'))return;
@@ -153,17 +169,29 @@ function Workbench(){
     const sync=next=>{
       setHostBinding(next);
       const nextId=next.bound?next.hostConversationId:'';
-      if(nextId && nextId!==prevHostConvRef.current){
-        prevHostConvRef.current=nextId;
+      const prevId=prevHostConvRef.current;
+      if(nextId===prevId)return;
+      prevHostConvRef.current=nextId;
+      // First empty-to-bound transition adopts the initial view; any subsequent switch resets detail and compose state.
+      const switched=Boolean(prevId) || hadHostConvRef.current;
+      if(nextId){
+        hadHostConvRef.current=true;
         const nextScope=readEmbeddedScope(next.hostKind,nextId);
         activeEmbeddedScope=nextScope;
         setEmbeddedScope(nextScope);
-        select('');
-        selection.remember('');
-      }else if(!nextId && prevHostConvRef.current){
-        prevHostConvRef.current='';
+      }else{
         activeEmbeddedScope='all';
         setEmbeddedScope('all');
+      }
+      if(switched){
+        select('');
+        selection.remember('');
+        setCreating(false);
+        formGeneration.current++;
+        loading(false);
+        compose(false);
+        setError('');
+        goHome(n=>n+1);
       }
     };
     sync(getHostBinding());
@@ -177,6 +205,7 @@ function Workbench(){
       history.replaceState(null,'',url.pathname+url.search);
     }
   }
+  function openHealth(backend){settingsPage.openBackend(typeof backend==='string'?backend:'');changeTab(true);}
   // Leaving settings can be held up by unsaved changes; the way home is remembered until it is settled.
   const homeAfterSettings=React.useRef(false);
   function leaveSettings(){
@@ -185,6 +214,7 @@ function Workbench(){
     homeAfterSettings.current=false;
   }
   function returnToSessions(){
+    setCreating(false);
     if(!settings){goHome(n=>n+1);return;}
     if(guard.current)guard.current();
     else leaveSettings();
@@ -225,6 +255,8 @@ function Workbench(){
         if (!embedded) {
           void store.loadSettings().catch(()=>{});
         } else {
+          // A settings view opened during startup may already have loaded the full projection.
+          const initialSettings=store.state.settings;
           void call('panel.preferences', {ready:true,quick:true}).then(pref=>{
             if (generation!==token || !pref || typeof pref!=='object') return;
             if ('hostConversationId' in pref || 'bound' in pref || 'hostKind' in pref) {
@@ -234,11 +266,14 @@ function Workbench(){
                 bound: pref.bound
               });
             }
-            if (pref.global && typeof pref.global==='object') {
+            if (pref.global && typeof pref.global==='object' && store.state.settings===initialSettings) {
               store.state.settings = {
                 ...(store.state.settings || {}),
-                global: { ...(store.state.settings?.global || {}), ...pref.global }
+                hostKind: pref.hostKind, platforms: pref.platforms, global: { ...(store.state.settings?.global || {}), ...pref.global }
               };
+              if (pref.consolePort) store.state.status={...store.state.status,consolePort:pref.consolePort};
+              if (pref.modelCatalog) store.state.modelCatalog = pref.modelCatalog;
+              if (pref.capabilities) store.state.capabilities = pref.capabilities;
               store.emit();
             }
           }).catch(()=>{});
@@ -286,14 +321,27 @@ function Workbench(){
   },[]);
   const connection={text:status,ok:['独立后台','内置连接','已连接'].includes(status)};
   const drafts=React.useSyncExternalStore(submission.subscribe,submission.unconfirmed);
-  const openCmd=resolveOpenCommand();
+  const openCmd=settings?resolveOpenCommand(undefined,'--settings'):resolveOpenCommand();
   const chooseFolder=embedded?null:async()=>{
     const {path}=await pickDirectory();
     if(path && (!path.startsWith('/') || /[\r\n]/.test(path))) throw Error('无法使用该路径，请另选文件夹。');
     return path||'';
   };
+  const panelReady=!embedded||Array.isArray(store.state.status?.supportedMethods);
+  const canStart=canList&&!adapter.readOnly&&panelReady&&(!embedded||store.supportsMethod('runs.start'));
+  function toggleCreate(){
+    setCreating(!creating);
+    openSearch(false);
+    goHome(n=>n+1);
+    if(!creating)void store.loadSettings().catch(()=>{});
+  }
+  async function openWorkbenchPage(page){
+    if(!canOpenSettings()||!await openSettings(store.state.status?.consolePort,page).catch(()=>false))showHelp(true);
+  }
   const panelActions=embedded?[
+    ...(!settings&&canStart?[{id:'create',label:creating?'返回会话':'新建任务',onClick:toggleCreate}]:[]),
     ...(display.fullscreen?[{id:'expand',label:display.expanded?'收起面板':'展开面板',onClick:()=>expand().catch(()=>showHelp(true))}]:[]),
+    ...(store.state.status?.panelAction===false?[{id:'workbench',label:adapter.readOnly?'这里只能查看，去工作台操作':'去工作台切号、归档',onClick:()=>openWorkbenchPage('health')}]:[]),
     {id:'web',label:'在网页版打开',onClick:()=>showHelp(true)}
   ]:undefined;
   const openSettingsAction={id:'settings',label:'设置',onClick:()=>changeTab(true)};
@@ -306,9 +354,10 @@ function Workbench(){
           ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':'会话范围','data-testid':'agysub-embedded-scope'},
               h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},'本对话'),
               h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'全部'))
-          : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},status),
+          : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},renderStatusMark(h,['独立后台','内置连接','已连接','全部对话'].includes(status)?'ok':status.startsWith('正在')?'run':'warn',{decorative:true}),h('span',null,status)),
       h('span',{className:'bar-gap'}),
-      !settings&&canList&&h('button',{type:'button',className:'bar-icon',title:'搜索会话','aria-label':'搜索会话','aria-expanded':searchOpen,'data-testid':'agysub-panel-search',
+      !settings&&canStart&&h('button',{type:'button',className:'bar-back',onClick:toggleCreate},creating?'返回会话':'新建'),
+      !settings&&!creating&&canList&&h('button',{type:'button',className:'bar-icon',title:'搜索会话','aria-label':'搜索会话','aria-expanded':searchOpen,'data-testid':'agysub-panel-search',
         onClick:()=>openSearch(!searchOpen)},icon('search',15)),
       h(PanelMenu,{items:[...(settings?[]:[openSettingsAction]),...panelActions]})),
     !embedded&&!canList&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':false},
@@ -316,7 +365,7 @@ function Workbench(){
       h('div',{className:'tabs',role:'tablist','aria-label':'主视图切换'},
         h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?'返回会话':'会话',title:settings?undefined:'会话列表',onClick:returnToSessions},icon('chat',14),'会话'),
         h('button',{type:'button',role:'tab','aria-selected':settings,onClick:()=>changeTab(true)},icon('settings',14),'设置')),
-      h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},status)),
+      h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},renderStatusMark(h,['独立后台','内置连接','已连接','全部对话'].includes(status)?'ok':status.startsWith('正在')?'run':'warn',{decorative:true}),status)),
     !embedded&&(authError>0||streamDisconnected)&&(()=>{
       const errCard=describeRecoverableError(
         authError===403
@@ -326,6 +375,7 @@ function Workbench(){
             : {kind:'disconnect'}
       );
       return h('div',{className:'asub-auth-banner',role:'alert','data-testid':'agysub-auth-banner'},
+        renderStatusMark(h,'err',{decorative:true}),
         h('div',{className:'asub-auth-banner-copy'},
           h('strong',{className:'asub-auth-banner-title'},errCard.title),
           h('span',{className:'asub-auth-banner-text'},`${errCard.cause} ${errCard.nextStep}`)),
@@ -352,6 +402,7 @@ function Workbench(){
       openCmd&&h(CopyableCommand,{text:openCmd,onCopy:t=>call('clipboard.copy',{text:t}),label:'复制命令'})),
     !settings&&!canList&&status!=='正在连接'&&h('div',{className:'web-help',role:'status'},'暂时无法读取会话。面板会自动重试，也可打开网页版。'),
     canList&&error&&!newRun&&h('div',{className:'alert-banner',role:'alert','data-testid':'agysub-web-error-banner'},
+      renderStatusMark(h,'err',{decorative:true}),
       h('span',{className:'alert-banner-text'},error),
       h('div',{className:'alert-banner-actions'},
         h('button',{type:'button',className:'alert-banner-btn',onClick:()=>{
@@ -359,36 +410,45 @@ function Workbench(){
           void store.refreshSessions?.().catch(e=>setError(e?.message||String(e)));
         }},'重试'),
         h('button',{type:'button',className:'alert-banner-btn',onClick:()=>setError('')},'关闭'))),
-    canList&&!newRun&&!settings&&drafts.length>0&&h('div',{className:'receipts'},
+    canList&&!adapter.readOnly&&!newRun&&!settings&&drafts.length>0&&h('div',{className:'receipts'},
+      renderStatusMark(h,'warn',{decorative:true}),
       h('span',null,'派发未确认，请先检查会话。'),
       ...drafts.map((draft,i)=>h('button',{type:'button',key:i,onClick:()=>openForm(draft)},
         '恢复填写 · '+backendLabel(draft.backend)+' · '+String(draft.prompt||'').slice(0,28)))),
     h('section',{className:'view',hidden:settings||!canList},h(SubagentWorkspaceView,{
       visible:!settings&&canList,initialSessionId:seed,homeSignal,
-      renderHome:!embedded&&!adapter.readOnly?extra=>h(HomeComposer,{
-        store,surface:'web',submission,pickDirectory:chooseFolder,canSubmit:canList,...extra,
-        onSubmitted:result=>{if(result?.sessionId)select(result.sessionId);},onRefreshError:setError
+      renderHome:canStart&&(!embedded||creating)?extra=>h(HomeComposer,{
+        store,embedded,surface:'web',submission,pickDirectory:chooseFolder,canSubmit:canList,onOpenHealth:openHealth,
+        draftKey:embedded?(hostBinding.bound?hostBinding.hostConversationId:''):'',...extra,
+        onSubmitted:result=>{setCreating(false);if(result?.sessionId)select(result.sessionId);},onRefreshError:setError
       }):null,
       shellNav:embedded?null:{onSettings:()=>changeTab(true),status:connection},
-      onOpenNewRunDraft:!embedded&&canList&&!adapter.readOnly?openForm:undefined,
-      onSelectionChange:id=>{selection.remember(id);select(id||'');},
+      onOpenNewRunDraft:canStart?openForm:undefined,
+      onSelectionChange:id=>{if(id)setCreating(false);selection.remember(id);select(id||'');},
       conversationId:embedded?(embeddedScope==='session'&&hostBinding.bound?hostBinding.hostConversationId:''):adapter.currentConversationId(),
       embeddedScope:embedded?embeddedScope:undefined,
       embeddedBound:embedded?hostBinding.bound:false,
       embeddedHostKind:embedded?hostBinding.hostKind:'',
       onEmbeddedScopeChange:embedded?handleEmbeddedScopeChange:undefined,
-      dialogOpen:Boolean(!embedded&&newRun&&canList),
+      dialogOpen:Boolean(newRun&&canList),
       // An open session hides the bar above, so its menu has the same buttons.
       panelActions:panelActions&&[openSettingsAction,...panelActions],
-      ...(embedded&&{searchOpen,onSearchOpen:openSearch})
+      ...(embedded&&{searchOpen,onSearchOpen:openSearch,onOpenHealth:openHealth})
     })),
-    settings&&(embedded?h(PanelSettings,{mark:h(UI.Icon,{name:'subagents',size:19}),send,openSettings:canOpenSettings()?openSettings:null}):
+    settings&&!panelReady&&h('div',{role:'status'},'正在读取面板设置…'),
+    settings&&panelReady&&(embedded&&!store.supportsMethod('panel.settings')?h(PanelSettings,{mark:h(UI.Icon,{name:'subagents',size:19}),send,openSettings:canOpenSettings()?openSettings:null}):
       h('section',{className:'view asub-page settings-page'},
         h(SettingsIndex,{brandIcon:h(UI.Icon,{name:'subagents',size:18}),onBack:returnToSessions,
           onHome:()=>{homeAfterSettings.current=true;returnToSessions();},
           status:{text:connection.ok?`v${PLUGIN_VERSION}`:connection.text,ok:connection.ok}}),
-        h(SettingsView,{onBack:leaveSettings,onCancelLeave:()=>{homeAfterSettings.current=false;},onNavigateSession:sid=>{if(sid){select(sid);selection.remember(sid);}changeTab(false);},registerBackGuard:f=>{guard.current=f;}}))),
-    !embedded&&newRun&&canList&&h(NewRunDialog,{
+        h(SettingsView,{onBack:leaveSettings,onOpenWorkbench:openWorkbenchPage,onCancelLeave:()=>{homeAfterSettings.current=false;},onNavigateSession:sid=>{
+          if(sid){
+            if(embedded&&hostBinding.bound&&!store.state.sessions.some(s=>s.sessionId===sid))handleEmbeddedScopeChange('all');
+            setCreating(false);select(sid);selection.remember(sid);
+          }
+          changeTab(false);
+        },registerBackGuard:f=>{guard.current=f;}}))),
+    newRun&&canList&&h(NewRunDialog,{
       store,
       surface:'web',
       embedded,
@@ -399,7 +459,7 @@ function Workbench(){
       loadingConfig,
       canSubmit:canList,
       onClose:closeForm,
-      onSubmitted:result=>{if(result?.sessionId)select(result.sessionId);},
+      onSubmitted:result=>{setCreating(false);if(result?.sessionId)select(result.sessionId);},
       onRefreshError:setError
     }));
 }
@@ -413,7 +473,7 @@ connect().catch(()=>({ok:false,error:'请从本机打开工作台。'})).then(au
       h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa 设置')),
       h('h1',null,'在这台 Mac 上打开设置'),
       h('p',null,'本机应用将在新标签页打开完整工作台，你可以在那里修改四个后端的配置。'),
-      h('a',{href:'tensa://settings',className:'utility'},icon('external',15),'启动 Tensa 设置'),
+      h('a',{href:'tensa://settings',onClick:rememberSection,className:'utility'},icon('external',15),'启动 Tensa 设置'),
       h('p',null,'没有响应时，按 ⌘ 空格搜索「Tensa」后点「设置」。'),
       settingsCmd&&h('details',{className:'web-details'},
         h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'终端打开方式'),

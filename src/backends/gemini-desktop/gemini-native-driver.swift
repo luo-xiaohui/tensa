@@ -1507,7 +1507,15 @@ struct ScannedTree<Element> {
 }
 typealias LiveTree = ScannedTree<AXUIElement>
 
-enum DriverError: Error { case code(String, String) }
+func treeReason<Element>(_ t: ScannedTree<Element>) -> String {
+    t.timedOut ? "timed-out" : t.ioError ? "ipc" : t.truncated ? "truncated" : "incomplete"
+}
+
+func preflightExtra(_ code: String, _ t: LiveTree) -> [String: Any] {
+    code == "tree-incomplete" ? ["reason": treeReason(t)] : [:]
+}
+
+enum DriverError: Error { case code(String, String, [String: Any] = [:]) }
 
 func parseExpectedStartUs(_ a: [String: Any]) -> UInt64? {
     guard let num = a["expectedStartUs"] as? NSNumber else { return nil }
@@ -2150,6 +2158,7 @@ final class OperationContext {
     var observedModel: String?
     let command: String
     var nonNavigationMutation = false
+    var composerCleared = false
     let media: Bool
     let forceNoFallback: Bool
     let deadline: Date
@@ -2213,6 +2222,19 @@ final class OperationContext {
             && menuClosed == true && readComplete == true && attachmentCount == 0 && stillUploading == false
     }
 
+    func navigationOnlyMutation(_ fields: [String: Any]) -> Bool {
+        guard command == "prepare", fields["stage"] as? String == "prepare",
+              fields["phase"] as? String == "before-send",
+              fields["textWritten"] as? Bool != true, fields["submitted"] as? Bool != true,
+              fields["submissionUnconfirmed"] as? Bool != true, fields["pressReported"] == nil,
+              (fields["sendState"] as? String ?? "not-sent") == "not-sent" else { return false }
+        return uiMutated && navigationAttempted && !nonNavigationMutation && !composerCleared
+            && !modelSwitchAttempted && !pasteAttempted && !folderMutationAttempted
+            && !folderSelectionAttempted && !folderConnected
+            && fields["popoverDismissed"] as? Bool != false
+            && fields["menuClosed"] as? Bool != false
+    }
+
     func addEvidence(to fields: inout [String: Any]) {
         if let connectorStage { fields["stage"] = connectorStage }
         fields["baselineAttachments"] = baselineAttachments
@@ -2223,6 +2245,7 @@ final class OperationContext {
         fields["modelSwitchAttempted"] = modelSwitchAttempted
         if command == "prepare" { fields["stage"] = command }
         fields["inputBusyRetrySafe"] = inputBusyRetrySafe(fields)
+        fields["navigationOnlyMutation"] = navigationOnlyMutation(fields)
         let fg = folderForegroundSampler.stopAndJoin()
         guard media else { return }
         if forceNoFallback { fields["fallbackSafe"] = false }
@@ -2349,8 +2372,8 @@ func discover(_ ctx: OperationContext) -> [String: Any] {
                 return ctx.failure(incompleteInventory, "Gemini has no window yet",
                                    extra: ["initializing": true, "pid": Int(pid), "startUs": Int64(startUs)])
             }
-        } catch DriverError.code(let code, let message) {
-            return ctx.failure(code, message)
+        } catch DriverError.code(let code, let message, let extra) {
+            return ctx.failure(code, message, extra: extra)
         } catch { return ctx.failure(incompleteInventory, "AX inventory failed") }
         let mainWin = inventory.main
         let focusedWin = inventory.focused
@@ -2735,7 +2758,7 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
                        onlyWhenBackground: Bool = false, allowControlsComplete: Bool = false,
                        ctx: OperationContext) -> [String: Any]? {
     guard t.complete || (allowControlsComplete && t.controlsComplete) else {
-        return ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+        return ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true, extra: ["reason": treeReason(t)])
     }
     guard conversationID(conversationPrefix + target.convId) != nil else {
         return ctx.failure("conversation-not-selected", "Missing or invalid conversation ID")
@@ -2784,7 +2807,7 @@ func focusConversation(_ w: DriverWindow, tree t: inout LiveTree, target: FocusT
     }
     guard scroll.permitsWrite() else { return finish(nil) }
     guard t.complete || (allowControlsComplete && t.controlsComplete) else {
-        return finish(ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true))
+        return finish(ctx.failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true, extra: ["reason": treeReason(t)]))
     }
     let rows = target.rows(t.nodes)
     guard !target.ambiguous(t.nodes, otherTitles: otherTitles) else {
@@ -2912,7 +2935,7 @@ func selectModelIfNeeded(_ w: DriverWindow, tree t: inout LiveTree, wantModel: S
     guard popovers.count == 1 else { return menuFailure("model-popover-ambiguous") }
     let menu = readTree(popovers[0], maxElements: 96, deadline: min(ctx.deadline, Date().addingTimeInterval(2)),
                         scope: .menu)
-    guard menu.complete else { return menuFailure("tree-incomplete") }
+    guard menu.complete else { return menuFailure("tree-incomplete", extra: ["reason": treeReason(menu)]) }
     var clicked = false
     switch findModelMenuOption(menu.nodes, want: wantModel) {
     case .failure(let code): return menuFailure(code)
@@ -2961,7 +2984,7 @@ struct MediaTarget {
     }
 
     func check(_ t: LiveTree, until end: Date, menuOpen: Bool = false) throws {
-        guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+        guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree", ["reason": treeReason(t)]) }
         if mode == "new" {
             if let code = newTaskGate(t.nodes, wantModel: model, selection: t.selection) {
                 throw DriverError.code(code, "New task identity changed")
@@ -2972,7 +2995,7 @@ struct MediaTarget {
         if t.first(isStopButton) != nil { throw DriverError.code("conversation-busy", "Target is busy") }
         if awaitsApproval(t.nodes) { throw DriverError.code("approval-pending", "A dialog waits for the user") }
         guard t.menus.count == (menuOpen ? 1 : 0) else { throw DriverError.code("menu-unexpected", "Unexpected menu state: \(t.menus.count) open, expected \(menuOpen ? 1 : 0)") }
-        if let code = resolveComposer(t, mode: mode) { throw DriverError.code(code, "无法确认唯一的空输入框") }
+        if let code = resolveComposer(t, mode: mode) { throw DriverError.code(code, "无法确认唯一的空输入框", preflightExtra(code, t)) }
         guard canNavigate(t, deadline: end) else { throw DriverError.code("composer-unverified", "Cannot verify empty composer") }
     }
 }
@@ -3161,7 +3184,7 @@ extension OperationContext {
 
     func checkEmpty(_ t: LiveTree, target: MediaTarget, until end: Date, menuOpen: Bool = false) throws {
         recordMedia(t)
-        if let code = preflightRefusal(t) { throw DriverError.code(code, "Composer is protected") }
+        if let code = preflightRefusal(t) { throw DriverError.code(code, "Composer is protected", preflightExtra(code, t)) }
         try target.check(t, until: end, menuOpen: menuOpen)
         let status = attachmentStatus(in: t.nodes)
         if status.error != nil { throw DriverError.code("attachment-error", "Attachment rejected") }
@@ -3187,6 +3210,7 @@ extension OperationContext {
               CFEqual(t.elements[i], composer), w.sameWindow(), blank() else { return false }
         uiMutated = true
         nonNavigationMutation = true
+        composerCleared = true
         _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
         t = w.read()
         return true
@@ -3374,9 +3398,9 @@ extension OperationContext {
                     (match, folder) = pickFolder(in: menu.nodes, candidates: candidates)
                     settle()
                     folderMenuRows = folderMenuRowCount(menu.nodes)
-                } catch DriverError.code(let code, let message)
+                } catch DriverError.code(let code, let message, let extra)
                     where ["input-busy", "screen-locked", "display-asleep", "session-state-unknown"].contains(code) {
-                    throw DriverError.code(code, message)
+                    throw DriverError.code(code, message, extra)
                 } catch {
                     // Optional folder: the clean-page checks below still apply.
                 }
@@ -3468,9 +3492,9 @@ extension OperationContext {
         try w.requireInteractive()
         var t = w.read()
         guard t.complete else {
-            return failure("tree-incomplete", "Incomplete AX tree", extra: ["reason": t.timedOut ? "timed-out" : t.ioError ? "ipc" : "truncated"])
+            return failure("tree-incomplete", "Incomplete AX tree", extra: ["reason": treeReason(t)])
         }
-        if let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
+        if let code = preflightRefusal(t) { return failure(code, "Composer is protected", extra: preflightExtra(code, t)) }
         let mode = a["mode"] as? String ?? ""
         let model = (a["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let want = mode == "new" && norm(model) != "active" ? model : ""
@@ -3562,16 +3586,16 @@ extension OperationContext {
                 do {
                     folder = try connect(w, tree: &t, target: target, candidates: candidates, optional: optional)
                     break
-                } catch DriverError.code(let code, let message) {
+                } catch DriverError.code(let code, let message, let extra) {
                     // The menu closed or changed before anything was picked, usually because the user clicked or typed.
                     guard mayReopenMenu(attempt: attempt, picked: folderSelectionAttempted, code: code, retryCodes: folderMenuRetryCodes), closeMenu(w) else {
-                        throw DriverError.code(code, message)
+                        throw DriverError.code(code, message, extra)
                     }
                     Thread.sleep(forTimeInterval: min(0.6, max(0, deadline.timeIntervalSinceNow)))
                     t = w.read()
                     clearStrayBlank(w, tree: &t)
                     try checkEmpty(t, target: target, until: deadline)
-                    guard t.folder.state == "absent" else { throw DriverError.code(code, message) }
+                    guard t.folder.state == "absent" else { throw DriverError.code(code, message, extra) }
                     // The menu is closed, nothing was picked and the page is as it was.
                     recordMedia(t)
                     nonNavigationMutation = mutatedBefore
@@ -3600,7 +3624,7 @@ extension OperationContext {
         try w.requireInteractive()
         if openPanel(w.pid) == nil {
             var t = w.read()
-            guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree") }
+            guard t.complete else { throw DriverError.code("tree-incomplete", "Incomplete AX tree", ["reason": treeReason(t)]) }
             clearStrayBlank(w, tree: &t)
             if let error = prepareNewTask(w, tree: &t) { return error }
             let target = try MediaTarget(a, tree: t, mode: "new")
@@ -3739,10 +3763,10 @@ extension OperationContext {
             }
         }
         for attempt in 1... {
-            do { try pasteOnce(); break } catch DriverError.code(let code, let message) {
+            do { try pasteOnce(); break } catch DriverError.code(let code, let message, let extra) {
                 // A click anywhere closes an open menu. Nothing was picked yet, so start over with a fresh read.
                 guard mayReopenMenu(attempt: attempt, picked: pasteAttempted, code: code, retryCodes: pasteMenuRetryCodes), closeMenu(w, isPaste: true) else {
-                    throw DriverError.code(code, message)
+                    throw DriverError.code(code, message, extra)
                 }
                 Thread.sleep(forTimeInterval: min(0.6, max(0, deadline.timeIntervalSinceNow)))
                 t = w.read()
@@ -3831,9 +3855,9 @@ extension OperationContext {
             if t.controlsComplete {
                 return failure("conversation-too-long", "Conversation exceeds AX element limit for send", fallbackAllowed: false)
             }
-            return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+            return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true, extra: ["reason": treeReason(t)])
         }
-        if !skipPrep, let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
+        if !skipPrep, let code = preflightRefusal(t) { return failure(code, "Composer is protected", extra: preflightExtra(code, t)) }
         clearStrayBlank(w, tree: &t)
         let target = skipPrep ? try MediaTarget(a, tree: t, mode: a["mode"] as? String ?? "").focus : FocusTarget(a)
         if skipPrep {
@@ -3842,7 +3866,7 @@ extension OperationContext {
                 readComplete = false
                 attachmentCount = nil
                 stillUploading = nil
-                return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+                return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true, extra: ["reason": treeReason(t)])
             }
             let sameIdentity = mode == "new"
                 ? (isNewChatWindow(t.nodes) && t.selection == .none)
@@ -3897,7 +3921,7 @@ extension OperationContext {
                 if tree.controlsComplete {
                     return failure("conversation-too-long", "Conversation exceeds AX element limit for send", fallbackAllowed: false)
                 }
-                return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true)
+                return failure("tree-incomplete", "Incomplete AX tree", fallbackAllowed: true, extra: ["reason": treeReason(tree)])
             }
             if tree.first(isStopButton) != nil {
                 return failure("conversation-busy", "Target conversation is running", fallbackAllowed: mode == "new")
@@ -3906,7 +3930,7 @@ extension OperationContext {
                 return failure("approval-pending", "A dialog waits for the user")
             }
             if let code = resolveComposer(tree, mode: mode) {
-                return failure(code, "无法确认唯一的空输入框", fallbackAllowed: !protectionCodes.contains(code))
+                return failure(code, "无法确认唯一的空输入框", fallbackAllowed: !protectionCodes.contains(code), extra: preflightExtra(code, tree))
             }
             if mode == "new", let reason = newTaskGate(tree.nodes, wantModel: "", selection: tree.selection) {
                 return failure("not-new-task", "Unconfirmed new task", fallbackAllowed: tree.selection.reliable,
@@ -4022,11 +4046,14 @@ extension OperationContext {
         }
         do {
             try w.requireInteractive()
-        } catch DriverError.code(let code, let msg) {
+        } catch DriverError.code(let code, let msg, let extra) {
             let rollback = code == "approval-pending" ? (attempted: false, verified: false) : rollbackDraft()
-            return failure(code, msg,
-                           extra: ["textWritten": true, "submitted": false,
-                                   "rollbackAttempted": rollback.attempted, "rollbackVerified": rollback.verified])
+            var merged = extra
+            merged["textWritten"] = true
+            merged["submitted"] = false
+            merged["rollbackAttempted"] = rollback.attempted
+            merged["rollbackVerified"] = rollback.verified
+            return failure(code, msg, extra: merged)
         }
         guard ready, let si = t.first(isSendButton), prepareAX(t.elements[si], until: deadline),
               prepareAX(composer, until: deadline),
@@ -4147,13 +4174,13 @@ extension OperationContext {
 
     func prepareNewTask(_ w: DriverWindow, tree t: inout LiveTree, forceNewChat: Bool = false,
                         detourConvId: String = "") -> [String: Any]? {
-        if let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
+        if let code = preflightRefusal(t) { return failure(code, "Composer is protected", extra: preflightExtra(code, t)) }
         if !isNewChatWindow(t.nodes) || forceNewChat {
             if hasCustomizeMarker(t.nodes) {
                 guard w.canLeaveCustomize(t) else { return failure("composer-unverified", "Cannot safely leave Customize") }
             } else {
                 if let code = resolveComposer(t, mode: "reply") ?? leaveGuard(t.nodes) {
-                    return failure(code, "Current composer holds user content")
+                    return failure(code, "Current composer holds user content", extra: preflightExtra(code, t))
                 }
                 guard canNavigate(t, deadline: deadline) else { return failure("composer-unverified", "Cannot verify empty composer") }
             }
@@ -4228,8 +4255,8 @@ extension OperationContext {
                 return hasTask(t) || (t.complete && t.first(isTaskModeButton) != nil)
             }
         }
-        if let code = preflightRefusal(t) { return failure(code, "Composer is protected") }
-        if let code = resolveComposer(t, mode: "reply") { return failure(code, "无法确认唯一的空输入框") }
+        if let code = preflightRefusal(t) { return failure(code, "Composer is protected", extra: preflightExtra(code, t)) }
+        if let code = resolveComposer(t, mode: "reply") { return failure(code, "无法确认唯一的空输入框", extra: preflightExtra(code, t)) }
         if hasTask(t) { return nil }
         if let code = taskSwitchGate(t.nodes, complete: t.complete, selection: t.selection) {
             return failure(code, "Task mode not safely available", fallbackAllowed: !protectionCodes.contains(code))
@@ -4243,7 +4270,10 @@ extension OperationContext {
         guard poll(5.0, { end in
             t = w.read(until: end)
             return hasTask(t) && isNewChatWindow(t.nodes) && t.selection == .none
-        }) else { return failure(resolveComposer(t, mode: "new") ?? "selection-unconfirmed", "任务输入框尚未就绪") }
+        }) else {
+            let code = resolveComposer(t, mode: "new") ?? "selection-unconfirmed"
+            return failure(code, "任务输入框尚未就绪", extra: preflightExtra(code, t))
+        }
         return nil
     }
 
@@ -4264,6 +4294,8 @@ extension OperationContext {
         let current = attr(composer, kAXValueAttribute) as? String
         guard restoredDraftUnchanged(expected: expectedDraft, current: current, sent: sent) else { return false }
         uiMutated = true
+        nonNavigationMutation = true
+        composerCleared = true
         _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
         return w.sameWindow() && (attr(composer, kAXValueAttribute) as? String) == ""
     }
@@ -4527,7 +4559,7 @@ func spaceCommand(_ op: String, _ args: [String: Any], ctx: OperationContext) ->
         else { return result("window-identity-mismatch") }
     let inventory: GeminiInventory
     do { inventory = try verifiedInventory(pid, deadline: ctx.deadline, checkSheets: true) }
-    catch DriverError.code(let code, let msg) {
+    catch DriverError.code(let code, let msg, _) {
         state = code == spaceUnreachable ? "needs-activation" : "transitioning"
         return result(code, msg)
     } catch { return result(incompleteInventory) }
@@ -5226,7 +5258,7 @@ func prepareConnector(_ args: [String: Any], ctx: OperationContext) throws -> [S
                 return nodes[i].selected
             }
             break
-        } catch DriverError.code("connector-tab-timeout", _) where attempt < 2 {
+        } catch DriverError.code("connector-tab-timeout", _, _) where attempt < 2 {
             tree = try waitFor(until: min(selectEnd, Date().addingTimeInterval(0.8)), interval: 0.15,
                                failure: "connector-tab-timeout", pair: sameConnectorTab) { nodes in
                 guard !nodes.contains(where: { $0.ident == "customize_tab_skills" && $0.selected })
@@ -5463,7 +5495,7 @@ func testConnector(_ check: (Bool, String) -> Void) {
     form.append(NodeInfo(role: "AXCheckBox", ident: connectorToggle))
     func decision(_ nodes: [NodeInfo], _ written: Int) -> String {
         do { return try connectorForm(nodes, values: values, written: written).ready ? "ready" : "pending" }
-        catch DriverError.code(let code, _) { return code }
+        catch DriverError.code(let code, _, _) { return code }
         catch { return "failure" }
     }
     check(decision(form + [NodeInfo(role: "AXTextField", label: "Server ID")], 0) == unsupportedForm &&
@@ -6125,7 +6157,7 @@ func selfTest() -> [String: Any] {
               sessionBlockCode(displayFailure) == "session-state-unknown")
     var busyCode = ""
     do { try checkMenuInput(folder: true, quiet: false) }
-    catch DriverError.code(let code, _) { busyCode = code }
+    catch DriverError.code(let code, _, _) { busyCode = code }
     catch {}
     waveCheck("a5-menu-input-isolation", busyCode == "input-busy" &&
               (try? checkMenuInput(folder: false, quiet: false)) != nil &&
@@ -6172,11 +6204,21 @@ func selfTest() -> [String: Any] {
     taskPrep.stillUploading = false
     taskPrep.markTaskSwitch()
     check(taskPrep.uiMutated && taskPrep.failure("input-busy", "test")["inputBusyRetrySafe"] as? Bool == true, "input-busy-task-switch")
+    check(taskPrep.failure("tree-incomplete", "test")["navigationOnlyMutation"] as? Bool == true, "nav-only-mutation-prepare")
+    check(OperationContext(command: "send").failure("tree-incomplete", "test")["navigationOnlyMutation"] as? Bool == false, "nav-only-mutation-send-blocked")
+    for flag in [\OperationContext.modelSwitchAttempted, \.composerCleared, \.nonNavigationMutation,
+                 \.pasteAttempted, \.folderMutationAttempted, \.folderSelectionAttempted, \.folderConnected] {
+        taskPrep[keyPath: flag] = true
+        check(taskPrep.failure("tree-incomplete", "test")["navigationOnlyMutation"] as? Bool == false, "nav-only-mutation-side-effect")
+        taskPrep[keyPath: flag] = false
+    }
+    check(taskPrep.failure("tree-incomplete", "test", extra: ["textWritten": true])["navigationOnlyMutation"] as? Bool == false, "nav-only-mutation-text-written")
+    check(taskPrep.failure("tree-incomplete", "test", extra: ["menuClosed": false])["navigationOnlyMutation"] as? Bool == false, "nav-only-mutation-menu-open")
     func menuActionBlocked(_ sample: [String: Any], expected: String) -> Bool {
         var actions = 0
         do {
             try withMenuSession(sample) { actions += 1 }
-        } catch DriverError.code(let code, _) {
+        } catch DriverError.code(let code, _, _) {
             return actions == 0 && code == expected
         } catch {}
         return false
@@ -6903,6 +6945,15 @@ func selfTest() -> [String: Any] {
     // Quota Chinese labels
     check(isQuotaLimitMenuLabel("已达到使用上限") && isQuotaLimitMenuLabel("额度已用完") && isQuotaLimitMenuLabel("配额已满"), "quota-zh-labels")
 
+    // C6-1: tree-incomplete reason classification
+    check(treeReason(LiveTree(timedOut: true)) == "timed-out"
+          && treeReason(LiveTree(ioError: true)) == "ipc"
+          && treeReason(LiveTree(truncated: true)) == "truncated"
+          && treeReason(LiveTree()) == "incomplete"
+          && preflightExtra("tree-incomplete", LiveTree(timedOut: true))["reason"] as? String == "timed-out"
+          && preflightExtra("approval-pending", LiveTree(timedOut: true)).isEmpty,
+          "tree-incomplete-reason")
+
     let md = nodes.enumerated().map { renderLine($0.offset, $0.element) }.joined(separator: "\n")
     return ["ok": failures.isEmpty, "failures": failures, "waveAChecks": waveAChecks, "focusPressCounts": focusPressCounts, "md": md]
 }
@@ -7063,9 +7114,11 @@ do {
     case "observe": try ConversationObserver(a, ctx: ctx).run(synthetic: args.dropFirst(2).first == "--synthetic")
     default: out(ctx.failure("usage", "unknown command")); exit(2)
     }
-} catch DriverError.code(let code, let msg) {
+} catch DriverError.code(let code, let msg, let extra) {
+    var merged = extra
+    if code == "window-thumbnail" { merged["submitted"] = false }
     out(ctx.failure(code, msg, fallbackAllowed: !ctx.uiMutated && preUiFallbackCodes.contains(code),
-                    extra: code == "window-thumbnail" ? ["submitted": false] : [:]))
+                    extra: merged))
 } catch {
     out(ctx.failure("native-error", String(describing: error), fallbackAllowed: false))
 }

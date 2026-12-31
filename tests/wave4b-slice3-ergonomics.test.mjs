@@ -140,6 +140,7 @@ test('#13 isolated 15s clocks use stream age first, then start time, across Over
   const session = row('a', 'running', { latestStartedAt: Date.now() - 301_000 });
   const { store, render, overview, flushEffects, calls } = setup(t, [session, row('b')]);
   store.liveIdleMs = () => Infinity;
+  store.quietCheckedAt = () => Date.now();
   assert.equal(byClass(overview(), 'asub-idle-pill').length, 1);
   assert.deepEqual(byClass(render(), 'asub-idle-pill').map(textOf), ['静默 5m', '静默 5m']);
   flushEffects();
@@ -239,11 +240,19 @@ test('#13 latest failure only fills, focuses or opens a same-backend draft, with
   await button(render(), '回复补充输入').props.onClick();
   assert.equal(input(render()).props.value, '原任务');
   assert.equal(focused, 3);
-  for (const target of [{ readOnly: true }, { embedded: true }]) {
-    Object.assign(adapter, target);
-    assert.equal(byClass(render(), 'asub-error-actions').length, 0);
-    Object.assign(adapter, { readOnly: false, embedded: false });
-  }
+  adapter.embedded = store.hostScoped = true;
+  store.supportsMethod = name => name === 'runs.start';
+  assert.ok(button(render(), '回复补充输入'));
+  latest.status = 'failed';
+  latest.errorMessage = 'permission-denied';
+  assert.ok(button(render(), '编辑后重试'));
+  assert.equal(button(render(), '提权并重开'), undefined);
+  adapter.readOnly = true;
+  assert.equal(byClass(render(), 'asub-error-actions').length, 0);
+  adapter.readOnly = false;
+  store.supportsMethod = () => false;
+  assert.equal(byClass(render(), 'asub-error-actions').length, 0);
+  adapter.embedded = store.hostScoped = false;
   for (const patch of [{ hasActiveRun: true }, { latestRunId: 'next' }, { origin: 'host-native' }, { status: 'archived' }]) {
     Object.assign(session, patch);
     assert.equal(byClass(render(), 'asub-error-actions').length, 0);

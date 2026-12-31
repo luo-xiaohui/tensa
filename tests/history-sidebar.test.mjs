@@ -94,10 +94,11 @@ function mount({ web = false, innerWidth, runEffects = false, mode = 'fullscreen
   const harness = createHookHarness({ runEffects });
   const UI = createUiKit({ React: harness.R });
   const adapter = { currentConversationId: () => '', ...(web ? { web: true } : {}) };
-  const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store: makeStore(SESSIONS.map(s => ({ ...s }))), adapter });
+  const store = makeStore(SESSIONS.map(s => ({ ...s })));
+  const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets, store, adapter });
   const props = { initialSessionId: 'x1', mode, onToggleFullscreen() {} };
   const render = () => harness.render(SubagentWorkspaceView, props);
-  return { harness, render, restore: () => { harness.unmount(); globalThis.innerWidth = prevWidth; } };
+  return { harness, store, render, restore: () => { harness.unmount(); globalThis.innerWidth = prevWidth; } };
 }
 
 test('history origin: de-duplicated source → executor, Antigravity CLI naming, spoken label', () => {
@@ -163,20 +164,28 @@ test('history rows: title alone on line 1, de-duplicated source/model/status on 
   const [running] = rows.filter(r => textOf(r).includes('R6.2'));
   const copy = running.children.filter(Boolean)[0];
   const [line1, line2] = copy.children.filter(Boolean);
-  assert.equal(line1.props.className, 'asub-ov-row-title');
-  assert.equal(textOf(line1), 'R6.2 · 很长很长的标题需要完整占据第一行');
+  assert.equal(line1.props.className, 'asub-hist-top');
+  const title = findAll(line1, n => hasClass(n, 'asub-ov-row-title'))[0];
+  assert.equal(textOf(title), 'R6.2 · 很长很长的标题需要完整占据第一行');
+  const runMark = findAll(line1, n => hasClass(n, 'asub-hist-mark'))[0];
+  assert.equal(runMark.props['data-kind'], 'run');
+  assert.equal(runMark.props['aria-label'], '运行中');
   assert.equal(line2.props.className, 'asub-hist-meta');
   const origin = findAll(line2, n => hasClass(n, 'asub-hist-origin'))[0];
   assert.equal(textOf(origin), 'Codex→Claude', 'host, arrow, executor are separate non-breaking parts');
   assert.equal(textOf(findAll(line2, n => hasClass(n, 'asub-hist-model'))[0]), 'Opus 5.5', 'executor name is not repeated in the model');
-  assert.equal(textOf(findAll(line2, n => hasClass(n, 'asub-hist-status'))[0]), '运行中');
   assert.match(running.props['aria-label'], /来源 Codex · 执行端 Claude/);
 
   const agy = rows.find(r => textOf(r).includes('缓存与用量统计'));
   assert.equal(textOf(findAll(agy, n => hasClass(n, 'asub-hist-origin'))[0]), 'Antigravity CLI');
   assert.equal(findAll(agy, n => hasClass(n, 'asub-hist-status')).length, 0, 'completed rows stay quiet');
+  const agyMark = findAll(agy, n => hasClass(n, 'asub-hist-mark'))[0];
+  assert.equal(agyMark.props['data-kind'], 'done', 'completed rows use quiet tick mark');
   const failed = rows.find(r => textOf(r).includes('项目文件核查'));
-  assert.equal(textOf(findAll(failed, n => hasClass(n, 'asub-hist-status'))[0]), '失败');
+  const failMark = findAll(failed, n => hasClass(n, 'asub-hist-mark'))[0];
+  assert.equal(failMark.props['data-kind'], 'alert');
+  assert.equal(failMark.props['data-tone'], 'err');
+  assert.equal(failMark.props['aria-label'], '失败');
   assert.equal(findAll(ws, n => n.props?.['aria-label'] === '来源宿主').length, 1, 'source host filter kept');
 });
 
@@ -287,4 +296,33 @@ test('web header: source once, short composer placeholder with key help, compact
     assert.equal(fork.props['aria-label'], '分叉');
     assert.equal(textOf(fork), '分叉');
   } finally { restore(); }
+});
+
+test('history speaks silence only when confirmed for the row', () => {
+  const { render, store } = mount();
+  store.liveIdleMs = () => 190000;
+  store.quietCheckedAt = () => 0;
+  const label = () => findAll(render(), n => n.props?.role === 'option' && textOf(n).includes('R6.2'))[0].props['aria-label'];
+  assert.doesNotMatch(label(), /静默/);
+  store.quietCheckedAt = id => id === 'r1' ? Date.now() : 0;
+  assert.match(label(), /静默/);
+});
+
+test('history marks queued and starting as active', () => {
+  for (const status of ['queued', 'starting']) {
+    const { render, store } = mount();
+    Object.assign(store.state.sessions[0], { status, latestRunStatus: status });
+    const row = findAll(render(), n => n.props?.role === 'option' && textOf(n).includes('R6.2'))[0];
+    assert.equal(findAll(row, n => hasClass(n, 'asub-hist-mark'))[0].props['data-kind'], 'run');
+  }
+});
+
+test('embedded list reads account totals separately from authorized backend actions', () => {
+  const harness = createHookHarness();
+  const store = makeStore([]);
+  store.state.status = { backendHealth: {}, quotaOverview: { codex: { quota: { windows: [{ usedPercent: 17 }] } } } };
+  const { SubagentWorkspaceView } = createWorkspaceView({ UI: createUiKit({ React: harness.R }), Widgets, store,
+    adapter: { embedded: true, web: true, currentConversationId: () => '' } });
+  const tree = harness.render(SubagentWorkspaceView, { searchOpen: false });
+  assert.match(textOf(byTestId(tree, 'agysub-quota-strip')), /Codex83%/);
 });

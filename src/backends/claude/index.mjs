@@ -1,3 +1,4 @@
+import { parseClaudeUsage } from '../usage-limits.mjs';
 import { parseSemver, meetsMinVersion } from '../../shared/semver.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -1040,13 +1041,31 @@ export function createClaudeBackend({ paths = getDataPaths(), claudeBin: configu
       if (semver) cached = { key, result };
       return result;
     } catch (err) {
-      return { available: false, bin: claudeBin, error: err?.message || String(err) };
+      return { available: false, bin: claudeBin, ...(err?.killed && { timedOut: true }), error: err?.message || String(err) };
     }
   }
 
   return {
     name: 'claude',
     probe: settings => probe({ settings }),
+
+    /** Free: `/usage` starts no turn. Without the user's settings none of their hooks run. */
+    readAccountLimits(settings, { signal = null, timeoutMs = 20_000 } = {}) {
+      const executable = findBin();
+      if (!executable?.command || !existsSync(executable.command)) return { ok: false, code: 'not-supported' };
+      return new Promise(resolve => {
+        const child = execFile(executable.command, [...executable.prefixArgs, '-p', '/usage', '--output-format', 'json',
+          '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence'], {
+          cwd: homedir(), env: buildSanitizedChildEnv(buildSubagentRecursionEnv('', 1), process.env, resolveBackendEnvPolicy(settings, 'claude')),
+          encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 512 * 1024, ...(signal && { signal })
+        }, (error, stdout) => {
+          let rateLimits = null;
+          try { rateLimits = parseClaudeUsage(JSON.parse(stdout).result); } catch { /* said below */ }
+          resolve(rateLimits ? { ok: true, rateLimits } : { ok: false, code: error?.killed ? 'probe-timeout' : error ? 'probe-failed' : 'invalid-response' });
+        });
+        child.stdin?.end();
+      });
+    },
 
     async execute(ctx) {
       const executable = findBin();

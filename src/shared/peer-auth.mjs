@@ -247,6 +247,9 @@ export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, univ
       } else if (scriptReal && ['dist/claude-hook.mjs', 'src/cli/claude-hook.mjs']
           .some(entry => scriptReal === strictRealpath(join(pluginRoot, entry)))) {
         role = 'claude-hook';
+      } else if (scriptReal && ['dist/codex-hook.mjs', 'src/cli/codex-hook.mjs']
+          .some(entry => scriptReal === strictRealpath(join(pluginRoot, entry)))) {
+        role = 'codex-hook';
       } else if (allowTestPeers && ((scriptReal && testsRoot && scriptReal.startsWith(testsRoot + '/')) || creds.pid === process.pid)) {
         role = 'test';
       }
@@ -264,7 +267,7 @@ export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, univ
     return { ok: false, reason: `Peer PID ${creds.pid} entrypoint is outside the strict positive whitelist.` };
   }
 
-  if ((role === 'cli-wait' || role === 'claude-hook') && extractNodeScriptPath(argv) !== scriptRaw)
+  if (isRestrictedRole(role) && extractNodeScriptPath(argv) !== scriptRaw)
     return { ok: false, reason: 'Unverified restricted entrypoint.' };
   const peer = kernelProcessInfo(creds.pid);
   const peerReal = strictRealpath(peer?.path);
@@ -275,10 +278,14 @@ export async function verifyUdsSocketPeer(socket, { allowTestPeers = false, univ
   const startTime = legacyStartTime(peer.startUs);
   // Isolated test daemons exercise real UDS credentials and entrypoint checks.
   // Their runner may itself be launched from any IDE, including Codex.
-  if (allowTestPeers && role !== 'cli-wait' && role !== 'claude-hook') return { ok: true, role, hostKind: 'antigravity', ownerKey: '', pid: peer.pid, startTime };
+  if (allowTestPeers && !isRestrictedRole(role)) return { ok: true, role, hostKind: 'antigravity', ownerKey: '', pid: peer.pid, startTime };
   const verified = verifyHostChain(peer, { role, universal, blockedGroups, daemonPid: process.pid, maxHops: 12 });
   if (!verified.ok) return verified;
   return { ...verified, role, pid: peer.pid, startTime };
+}
+
+export function isRestrictedRole(role) {
+  return role === 'cli-wait' || role === 'claude-hook' || role === 'codex-hook';
 }
 
 export function kernelProcessInfo(pid, checkSignature = false) {
@@ -298,7 +305,7 @@ const terminalPaths = new Set([
 // past an arbitrary wrapper for an unrelated signed ancestor.
 export function verifyHostChain(peer, { role, universal = false, blockedGroups = new Set(),
   daemonPid, inspect = kernelProcessInfo, maxHops = 64 } = {}) {
-  const restricted = role === 'cli-wait' || role === 'claude-hook';
+  const restricted = isRestrictedRole(role);
   const limit = Math.min(restricted ? 6 : 64, maxHops);
   const deny = reason => ({ ok: false, reason, ...(restricted && { code: 'peer-denied' }) });
   const seen = new Set();
@@ -347,6 +354,7 @@ export function verifyHostChain(peer, { role, universal = false, blockedGroups =
       }
     }
     if (current.ppid === 1) {
+      if (role === 'codex-hook' && host?.hostKind !== 'codex') return deny('Codex host required.');
       if (role === 'claude-hook' && host?.hostKind !== 'claude') return deny('Claude host required.');
       if (role === 'cli-wait' && !host && terminal) return { ok: true, hostKind: 'terminal', scope: 'terminal', ownerKey: null, allowGlobalWatch: true };
       if (!host) return deny('Missing direct host.');

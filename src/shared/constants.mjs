@@ -75,13 +75,17 @@ export const CODEX_ACCOUNT_SYNC = Object.freeze({
   MANUAL_PROBE_INTERVAL_MS: 10_000,
   PROBE_BACKOFF_BASE_MS: 60_000,
   PROBE_BACKOFF_MAX_MS: 10 * 60_000,
-  PROBE_TIMEOUT_MS: 8000,
+  // Five seconds on an idle Mac, more right after the start.
+  PROBE_TIMEOUT_MS: 20_000,
   // The first-sighting probe is scheduled, not immediate, so short-lived daemons never spawn it.
   STARTUP_PROBE_DELAY_MS: 30_000,
   SHELF_MAX: 4,
   SHELF_RATE_LIMIT_TTL_MS: 7 * 24 * 60 * 60_000,
   RATE_LIMIT_DEDUPE_MS: 60_000
 });
+
+// Claude Code and Antigravity CLI only tell when asked, and asking starts a process for some seconds.
+export const CLI_QUOTA_SYNC = Object.freeze({ AUTO_PROBE_INTERVAL_MS: 5 * 60_000, PROBE_TIMEOUT_MS: 20_000 });
 
 export const QUOTA_SYNC_STATES = Object.freeze([
   'idle', 'probing', 'synced', 'deferred-busy', 'pending-first-run', 'unsupported', 'not-applicable', 'error'

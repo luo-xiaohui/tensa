@@ -1,9 +1,44 @@
-// Keep the embedded view on host-mediated resources and public MCP tools.
+// Keep the embedded view on host-mediated resources and negotiated MCP tools.
 // It never exchanges browser tickets or talks to the loopback HTTP service.
 const tools = { 'runs.start':'subagent_run', 'runs.abort':'subagent_abort', 'runs.fork':'subagent_fork' };
+const optionalReads = ['panel.settings','usage.insights','claude.wake.status','codex.remind.status','templates.list','templates.resolve','workspaces.recent','workspaces.gitStatus','sessions.previewArchive','runs.handoff','sessions.handoffSummary'];
+const actions = {
+  'runs.steer': ({sessionId,itemId,expectedRevision,expectedRunId,commandId}) => ({sessionId,itemId,expectedRevision,expectedRunId,commandId}),
+  'runs.queue.update': ({sessionId,itemId,expectedRevision,prompt}) => ({sessionId,itemId,expectedRevision,prompt}),
+  'sessions.archive': ({sessionId,archived}) => ({sessionId,archived}),
+  'sessions.clearFinished': ({conversationId,expectedDigest}) => ({conversationId,expectedDigest}),
+  'worktree.apply': ({sessionId,mode,expectedSnapshotHash,expectedTargetHead,expectedTargetRef,commitMessage,allowDirtyNonOverlapping}) =>
+    ({sessionId,mode,expectedSnapshotHash,expectedTargetHead,expectedTargetRef,commitMessage,allowDirtyNonOverlapping}),
+  'worktree.cleanup': ({sessionId,force,expectedSnapshotHash,expectedCleanupHash}) => ({sessionId,force,expectedSnapshotHash,expectedCleanupHash}),
+  'worktree.cleanupMissing': ({sessionId}) => ({sessionId}),
+  'quota.awaitSwitch': ({sessionId,runId,permission}) => ({sessionId,runId,...(permission && {permission})}),
+  'quota.cancelAwaitSwitch': ({sessionId,runId}) => ({sessionId,runId}),
+  'quota.resume': ({sessionId,runId,permission,idempotencyKey,hitAt}) => ({sessionId,runId,permission,idempotencyKey,hitAt}),
+  'quota.resumeOtherModel': ({sessionId,runId,permission,idempotencyKey}) => ({sessionId,runId,permission,idempotencyKey}),
+  'attention.activateTarget': ({sessionId}) => ({sessionId}),
+  'backend.refreshQuota': ({backend}) => ({backend}),
+  'backend.scheduleQuotaReminder': ({backend}) => ({backend}),
+  'backend.cancelQuotaReminder': ({backend}) => ({backend}),
+  'handoff.start': p => Object.fromEntries(Object.entries({
+    sessionId: p.retryOfSessionId || p.worktreeFromSessionId, runId: p.handoffSourceRunId,
+    originRunId: p.quotaOriginRunId, backend: p.backend, permission: p.permission,
+    prompt: p.prompt, model: p.model, effort: p.effort, worktree: p.worktree,
+    worktreeBase: p.worktreeBase, verifyCommands: p.verifyCommands, allowWebSearch: p.allowWebSearch, cwd: p.cwd,
+    expectedSnapshotHash: p.expectedSnapshotHash, hitAt: p.expectedCooldownHitAt, idempotencyKey: p.idempotencyKey
+  }).filter(([, value]) => value != null && (typeof value !== 'string' || value.trim())))
+};
 const reads = new Set(['panel.preferences','sessions.list','sessions.detail','runs.events','runs.prompt','runs.verify','runs.queue.get','worktree.inspect']);
 // Queueing goes through the same public tool, with its own operation.
 const followUps = {
+  'runs.steer': ({sessionId,prompt,expectedRunId,commandId,permission}) => {
+    if (!prompt || !expectedRunId) unavailable();
+    return {operation:'steer',fallback:'interrupt',sessionId,prompt,expectedRunId,idempotencyKey:commandId,permission,notifyOnComplete:false};
+  },
+  'worktree.apply': p => {
+    const {mode,...args}=actions['worktree.apply'](p);
+    return {operation:'worktree_apply',worktreeMode:mode,...args};
+  },
+  'worktree.cleanup': p => ({operation:'worktree_cleanup',...actions['worktree.cleanup'](p)}),
   'runs.enqueue': ({ sessionId, prompt, model, effort, commandId, permission, notifyOnComplete, expectedRunId }) => ({ operation: 'enqueue', sessionId, prompt,
     ...(model !== undefined && { model }), ...(effort !== undefined && { effort }),
     ...(expectedRunId ? { expectedRunId } : {}),
@@ -49,30 +84,115 @@ export function markPanel(name) {
   panelMarks[name] ??= Math.round(performance.now());
 }
 
-export function createPanelCall(app) {
+function panelTransportError(error, write) {
+  const message = String(error?.message || error);
+  const timeout = /timed?[- ]?out|ETIMEDOUT|超时/i.test(message + ' ' + error?.code);
+  if (!timeout && panelFailure(error) !== 'reconnecting') return error;
+  const reason = timeout ? '请求超时' : '与后台的连接已断开';
+  const next = write ? '操作结果未确认，请重新打开面板核对，未自动重发。' : '请稍后重新打开面板。';
+  return Object.assign(new Error(reason + '，' + next, { cause: error }), {
+    code: error?.code, retryAfterMs: error?.retryAfterMs
+  });
+}
+
+function toolReplyError(result) {
+  const error = Object.assign(Error(result?.error || '宿主未确认操作，请先检查任务状态。'), {
+    code: result?.code || 'outcome-unknown', retryAfterMs: result?.retryAfterMs
+  });
+  return panelTransportError(error, true);
+}
+
+export function createPanelCall(app, { onCapabilitiesChanged } = {}) {
   const lists = new Map();
-  let first = null, opening = null;
+  let displayStatus = {};
+  let toolMissing = false;
+  function unavailableTool(message) {
+    if (!/(?:unknown tool|tool.*not found|no such tool|tool.*not (?:available|allowed))/i.test(message)) return;
+    const wasMissing = toolMissing;
+    toolMissing = true;
+    for (const m of dedicated) {
+      if (!Object.hasOwn(tools, m) && !Object.hasOwn(followUps, m)) supported.delete(m);
+    }
+    supported.delete('runs.queue.promote');
+    dedicated.clear();
+    if (!wasMissing) {
+      try { onCapabilitiesChanged?.(); } catch {}
+    }
+    unavailable();
+  }
+  let supported = new Set(), dedicated = new Set();
+  let first = null, opening = null, statusPromise = null;
   async function read(method, params) {
     const data = new TextEncoder().encode(JSON.stringify({method,params}));
     if (data.length > 6144) throw Error('面板查询过长。');
     const key = btoa(String.fromCharCode(...data)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
-    const response = await app.readServerResource({uri:'agy-view://local/'+key});
+    let response;
+    try { response = await app.readServerResource({uri:'agy-view://local/'+key}); }
+    catch (error) { throw panelTransportError(error, false); }
     return JSON.parse(response.contents[0].text);
   }
+  function loadStatus(caps) {
+    return statusPromise ??= (async () => {
+      const status = await read('panel.status', {}).catch(() => ({}));
+      const advertised = new Set(status.supportedMethods || []);
+      const canAct = caps.write && !toolMissing && status.panelAction === true;
+      dedicated = new Set(canAct ? Object.keys(actions).filter(m => advertised.has(m)) : []);
+      supported = new Set([...reads, ...optionalReads.filter(m => advertised.has(m)),
+        ...(caps.write ? [...Object.keys(tools), ...Object.keys(followUps)] : []),
+        ...dedicated, ...(dedicated.has('runs.steer') ? ['runs.queue.promote'] : [])]);
+      return { ...displayStatus, ...status, embedded:true, panelAction:canAct, supportedMethods:[...supported] };
+    })().finally(() => { statusPromise = null; });
+  }
   return async (method, params = {}) => {
-    if (method === 'status.get') return {embedded:true};
-    if (method === 'settings.get') return {settings:null};
     const caps = capabilities(app);
     if (!caps.read) unavailable();
+    if (method === 'status.get') return loadStatus(caps);
+    if (method === 'settings.get') {
+      if (!supported.size || statusPromise) await loadStatus(caps);
+      if (supported.has('panel.settings')) {
+        const view = await read('panel.settings', {});
+        displayStatus = view.status;
+        return view;
+      }
+      const {global, platforms, modelCatalog, capabilities, hostKind} = await read('panel.preferences',{});
+      return {settings:{global, platforms, hostKind}, modelCatalog, capabilities};
+    }
+    if (method === 'runs.start' && params.handoffSourceRunId) method = 'handoff.start';
+    if (method === 'worktree.cleanup' && params.allowMissingOnly) method = 'worktree.cleanupMissing';
+    if (method === 'worktree.apply' && (!['merge','apply'].includes(params.mode) || !params.expectedSnapshotHash ||
+        !params.expectedTargetHead || !params.expectedTargetRef) ||
+        method === 'worktree.cleanup' && (!params.expectedSnapshotHash || !params.expectedCleanupHash)) {
+      throw Error('复核信息不完整，请刷新改动后再确认。');
+    }
+    if (dedicated.has(method) && !(method === 'runs.steer' && !params.itemId)) {
+      if (!caps.write || !supported.has(method)) unavailable();
+      first = null;
+      const action = {method, ...actions[method](params)};
+      // Some hosts advertise serverTools but withhold app-only tools. Never resend this write.
+      let reply;
+      try { reply = await app.callServerTool({name:'panel_action', arguments:{action}}); }
+      catch (error) { unavailableTool(error?.message); throw panelTransportError(error, true); }
+      if (reply.isError) unavailableTool(reply.content?.find(c=>c.type==='text')?.text);
+      let result = reply.structuredContent;
+      try { result ??= JSON.parse(reply.content?.find(c=>c.type==='text')?.text); } catch {}
+      if (reply.isError || !result || typeof result !== 'object') {
+        throw toolReplyError(result);
+      }
+      return result;
+    }
     if (Object.hasOwn(tools, method) || Object.hasOwn(followUps, method)) {
       if (!caps.write) unavailable();
       first = null;
       let args = Object.hasOwn(followUps, method) ? followUps[method](params) : params;
       if (method === 'runs.start') {
-        const { hostKind: _stripHostKind, operation: _stripOp, ...rest } = params || {};
-        args = { ...rest, waitMs: 0 };
+        const { hostKind: _stripHostKind, operation: _stripOp, conversationId,
+          sourceIntent, retryOfSessionId, instructions, templateId, ...rest } = params || {};
+        args = { ...rest, ...(templateId && {template:templateId}), waitMs: 0 };
       }
-      const send = arguments_ => app.callServerTool({name:tools[method] || 'subagent_run', arguments:arguments_});
+      const send = async arguments_ => {
+        try { return await app.callServerTool({name:tools[method] || 'subagent_run', arguments:arguments_}); }
+        catch (error) { throw panelTransportError(error, true); }
+      };
       let response, queueNotPaused = false;
       if (method === 'runs.abort') {
         // Stop means stop: what is queued waits for the user, as in the workbench. A host that still runs the previous
@@ -91,15 +211,13 @@ export function createPanelCall(app) {
       let result;
       try { result = JSON.parse(body); } catch {}
       if (response.isError || !result || typeof result !== 'object') {
-        throw Object.assign(Error(result?.error || '宿主未确认操作，请先检查任务状态。'), {
-          code:result?.code || 'outcome-unknown', retryAfterMs:result?.retryAfterMs
-        });
+        throw toolReplyError(result);
       }
       if (queueNotPaused) return { ...result, queueNotPaused };
       // The receipt of the tool nests the queued item.
       return method === 'runs.enqueue' && result.queued?.item ? { ...result, queued: result.queued.item } : result;
     }
-    if (!reads.has(method)) unavailable();
+    if (!reads.has(method) && !(optionalReads.includes(method) && supported.has(method))) unavailable();
     // The daemon notes what this host allows, which decides whether stopping and follow-ups work here.
     if (method === 'panel.preferences') {
       const { quick, start } = params;
@@ -152,7 +270,7 @@ export function panelFailure(error) {
   if (error?.status === 401 || /\b401\b|unauthorized|unauthenticated|登录失效|认证失效|令牌失效/i.test(reason)) return 'unauthorized';
   if (error?.status === 403 || /host-scope-denied|unavailable to this host|access denied|permission denied|forbidden|\b403\b|无访问权限|权限不足/i.test(reason)) return 'denied';
   if (error?.code === -32001) return 'reconnecting';
-  if (/disconnect|transport closed|connection (?:closed|lost|reset)|timed? ?out|failed to fetch|network error|ECONN|超时|断开|中断/i.test(reason)) return 'reconnecting';
+  if (/disconnect|(?:transport|connection|socket) (?:closed|lost|reset)|timed?[- ]?out|failed to fetch|network error|ECONN|EPIPE|超时|断开|中断/i.test(reason)) return 'reconnecting';
   return 'read_error';
 }
 
@@ -182,13 +300,14 @@ export function panelDisplay(app, notify) {
 // Hosts may accept ordinary web links but not custom application schemes.
 // Never take a URL, query, or ticket from a tool result. This address is an
 // unauthenticated landing page; a local user must launch the installed app.
-export function settingsDestination(port) {
+export function settingsDestination(port, section) {
   if(!Number.isSafeInteger(port)||port<1||port>65535)return null;
-  return 'http://127.0.0.1:'+port+'/console?tab=settings';
+  const page = ['health','usage','global','backends','storage','advanced'].includes(section) ? '&section='+section : '';
+  return 'http://127.0.0.1:'+port+'/console?tab=settings'+page;
 }
 
-export async function requestLocalSettings(app,port){
-  const url=settingsDestination(port);
+export async function requestLocalSettings(app,port,section){
+  const url=settingsDestination(port,section);
   if(!url||!app.getHostCapabilities()?.openLinks)return false;
   const reply=await app.openLink({url},{timeout:8000});
   return Boolean(reply)&&!reply.isError;

@@ -16,11 +16,12 @@ import { DbClient } from '../src/db/client.mjs';
 import { SubagentsDaemon } from '../src/core/daemon.mjs';
 import { EventBus } from '../src/core/event-bus.mjs';
 import { watchRuns } from '../src/core/run-watch.mjs';
-import { createClaudeNotifications, notificationSummary } from '../src/core/claude-notifications.mjs';
+import { createClaudeNotifications, createCodexNotifications, notificationSummary } from '../src/core/claude-notifications.mjs';
 import { verifyHostChain } from '../src/shared/peer-auth.mjs';
-import { claudeHintPath, createDaemonClient } from '../src/shared/daemon-client.mjs';
+import { claudeHintPath, notificationHintPath, createDaemonClient } from '../src/shared/daemon-client.mjs';
 import { createServiceControl } from '../src/shared/service-control.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
+import { runCodexHook } from '../src/cli/codex-hook.mjs';
 import { runClaudeHook } from '../src/cli/claude-hook.mjs';
 import { runWait } from '../src/cli/wait.mjs';
 
@@ -620,4 +621,150 @@ test('MCP prompt, diff and a run finishing during a partial read preserve notifi
   assert.deepEqual(retrieved, ['r', 'r', 'r']);
   assert.equal(responses.length, 6);
   for (const frame of responses) assert.equal(frame.ok, true, JSON.stringify(frame.error));
+});
+
+test('Codex hook requires a Codex ancestor, keeps recursion barriers and can only claim/ack', () => {
+  const role = 'codex-hook', daemon = SubagentsDaemon.prototype;
+  const peer = { pid: 10, ppid: 9, path: '/node', uid: 501, startUs: 20 };
+  const inspect = pid => ({ ...peer, pid, ppid: pid === 8 ? 1 : 8, pgid: pid,
+    path: pid === 9 ? '/bin/sh' : '/codex', hostKind: pid === 8 ? 'codex' : '' });
+  const verify = opts => verifyHostChain(peer, { role, inspect, ...opts });
+  assert.equal(verify().ownerKey, 'codex');
+  assert.equal(verify({ blockedGroups: new Set([8]) }).ok, false);
+  for (const hostKind of ['claude', '', 'agy'])
+    assert.equal(verify({ inspect: pid => ({ ...inspect(pid), hostKind: pid === 8 ? hostKind : '' }) }).ok, false);
+  for (const method of ['notifications.claim', 'notifications.ack']) assert.ok(daemon._isMethodAllowedForRole(role, method));
+  for (const method of ['notifications.wait', 'runs.watch', 'subagent_read', 'ui.rpc'])
+    assert.equal(daemon._isMethodAllowedForRole(role, method), false);
+});
+
+test('Codex PostToolUse skips children, waits only briefly and acks only after writing context', async t => {
+  const paths = temp(t), calls = [], claim = { leaseId: 'L', summary: 'r 已完成' };
+  const event = { session_id: 'a', hook_event_name: 'PostToolUse', tool_name: 'Bash', agent_id: null };
+  const options = { paths, env: {}, output: line => calls.push(JSON.parse(line)),
+    createClient: (_, opts) => {
+      calls.push([opts.role, opts.autoActivate]);
+      return { connect: async () => ({ capabilities: { codexNotificationsV1: true } }),
+        async request(method, params) { calls.push([method, params]); return claim; }, close() {} };
+    } };
+  await runCodexHook(event, options);
+  for (const file of [paths.daemonSock, claudeHintPath(paths, 'a')]) writeFileSync(file, '');
+  await runCodexHook(event, options);
+  writeFileSync(notificationHintPath(paths, 'a', 'codex'), '');
+  for (const patch of [{ session_id: 'b' }, { agent_id: 'sub' }, { hook_event_name: 'Stop' }])
+    await runCodexHook({ ...event, ...patch }, options);
+  await runCodexHook(event, { ...options, env: { TENSA_SUBAGENT_RUN_ID: 'r' } });
+  assert.deepEqual(calls, []);
+  await runCodexHook(event, options);
+  assert.deepEqual(calls.splice(0), [['codex-hook', false], ['notifications.claim', { conversationId: 'a' }],
+    { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: claim.summary } },
+    ['notifications.ack', { conversationId: 'a', leaseId: 'L' }]]);
+  await runCodexHook(event, { ...options, output() { throw Error('pipe closed'); } });
+  assert.equal(calls.length, 2);
+  const start = Date.now();
+  await runCodexHook(event, { ...options, createClient: () => ({ connect: () => new Promise(() => {}), close() {} }) });
+  assert.ok(Date.now() - start < 1000);
+  assert.equal(calls.length, 2);
+});
+
+test('Codex leases are separate from Claude, durable, restricted to the installed period and conversation', async t => {
+  const { paths, db } = await fixture(t);
+  const store = createCodexNotifications({ paths, db });
+  const hint = notificationHintPath(paths, 'a', 'codex'), request = { conversationId: 'a' };
+  assert.equal(await store.claim(request), null);
+  const install = since => writeFileSync(join(paths.stateDir, 'install-integrations-v1.json'), JSON.stringify({ codexHook: { enabled: true, since } }));
+  install(Date.now() + 1000);
+  assert.equal(await store.claim(request), null);
+  install(1);
+  await store.onTerminal('foreign');
+  assert.ok(existsSync(hint));
+  assert.ok(!existsSync(claudeHintPath(paths, 'a')));
+  assert.equal(await store.claim({ conversationId: 'b' }), null);
+  const leases = (await Promise.all([store.claim(request), store.claim(request)])).filter(Boolean);
+  assert.equal(leases.length, 1);
+  const [{ summary, leaseId }] = leases;
+  assert.match(summary, /foreign 已完成.*subagent_wait.*subagent_read/s);
+  assert.doesNotMatch(summary, /secret|\nr 已完成|other|same/);
+  assert.equal((await store.ack({ conversationId: 'b', leaseId })).acked, false);
+  assert.ok((await store.ack({ ...request, leaseId })).acked);
+  assert.equal(existsSync(hint), false);
+  assert.equal(await createCodexNotifications({ paths, db }).claim(request), null);
+  assert.match((await createClaudeNotifications({ paths, db }).claim(request)).summary, /\nr 已完成/);
+});
+
+for (const action of ['wait', 'read', 'abort']) test('daemon consumes Codex ' + action + ' without arming wake', async t => {
+  const { paths, db, sql } = await fixture(t);
+  writeFileSync(join(paths.stateDir, 'install-integrations-v1.json'), JSON.stringify({ codexHook: { enabled: true, since: 1 } }));
+  const daemon = new SubagentsDaemon({ dataDir: paths.root });
+  const runId = 'foreign';
+  const codexNotifications = createCodexNotifications({ paths, db });
+  Object.assign(daemon, { db, codexNotifications, claudeNotifications: createClaudeNotifications({ paths, db }),
+    orchestrator: {
+      wait: async () => ({ results: [{ runId, status: 'completed' }], stillRunning: ['next'] }),
+      read: async () => ({ found: true }),
+      abort: async () => { sql.exec("UPDATE runs SET status='cancelled' WHERE run_id='foreign'"); return {}; }
+    } });
+  await codexNotifications.rebuildHints();
+  async function request(role, method, params) {
+    let reply;
+    await daemon._processUdsMessage({ id: 1, method, params }, { getRole: () => role, connectionId: 'c',
+      getPeer: () => ({ hostKind: 'codex', ownerKey: 'codex' }), isAuthenticated: () => true, socket: {},
+      activeWaitIds: new Set(), cancelledWaitIds: new Set(), sendLine: line => { reply = line; } });
+    assert.ok(reply.ok, JSON.stringify(reply.error));
+    return reply.result;
+  }
+  const result = await request('mcp', 'subagent_' + action, action === 'wait' ? { runIds: [runId] } : { runId });
+  if (action === 'wait') assert.equal(result.wakeArmed, false);
+  assert.equal(await request('codex-hook', 'notifications.claim', { conversationId: 'a', ownerKey: 'claude' }), null);
+  assert.match((await request('claude-hook', 'notifications.claim', { conversationId: 'a' })).summary, /\nr 已完成/);
+});
+
+test('bundled Codex hook accepts a large tool response and sends only the session and lease to the daemon', async t => {
+  const paths = temp(t);
+  const outfile = join(paths.root, 'dist/codex-hook.mjs');
+  const { metafile } = await build({ entryPoints: ['src/cli/codex-hook.mjs'], outfile, format: 'esm',
+    platform: 'node', bundle: true, target: 'node24', metafile: true });
+  assert.doesNotMatch(Object.keys(metafile.inputs).join('\n'), /manager\.mjs|node_modules|src\/(core|backends|db)\//);
+  for (const file of [paths.daemonSock, notificationHintPath(paths, 'a', 'codex')]) writeFileSync(file, '');
+  const preload = `
+    import net from 'node:net';
+    import { duplexPair } from 'node:stream';
+    import { createInterface } from 'node:readline';
+    net.createConnection = () => {
+      const [client, socket] = duplexPair();
+      queueMicrotask(() => client.emit('connect'));
+      createInterface({ input: socket }).on('line', line => {
+        console.error(line);
+        const { type, role, id } = JSON.parse(line);
+        const reply = type === 'hello' ? { type: 'hello_ack', ok: true, role, capabilities: { codexNotificationsV1: true } }
+          : { id, ok: true, result: { leaseId: 'L', summary: 'r 已完成' } };
+        socket.write(JSON.stringify(reply) + '\\n');
+      });
+      return client;
+    };
+  `;
+  const child = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), outfile], {
+    env: { HOME: paths.root, TENSA_DATA_DIR: paths.root }, timeout: 5000, encoding: 'utf8',
+    input: JSON.stringify({ session_id: 'a', hook_event_name: 'PostToolUse', tool_name: 'mcp__tensa__subagent_run',
+      tool_response: 'private'.repeat(20000) })
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'r 已完成' } });
+  const [hello, claim, ack] = child.stderr.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(hello, { type: 'hello', role: 'codex-hook' });
+  assert.deepEqual(claim, { id: claim.id, method: 'notifications.claim', params: { conversationId: 'a' } });
+  assert.deepEqual(ack, { id: ack.id, method: 'notifications.ack', params: { conversationId: 'a', leaseId: 'L' } });
+});
+
+test('review: disabled Codex clears the hint on the next claim', async t => {
+  const { paths, db } = await fixture(t);
+  const store = createCodexNotifications({ paths, db });
+  const manifest = join(paths.stateDir, 'install-integrations-v1.json');
+  const hint = notificationHintPath(paths, 'a', 'codex');
+  writeFileSync(manifest, JSON.stringify({ codexHook: { enabled: true, since: 1 } }));
+  await store.onTerminal('foreign');
+  assert.ok(existsSync(hint));
+  rmSync(manifest);
+  assert.equal(await store.claim({ conversationId: 'a' }), null);
+  assert.equal(existsSync(hint), false);
 });

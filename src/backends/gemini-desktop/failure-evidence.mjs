@@ -9,7 +9,7 @@ const CATEGORIES = {
   causeCode: new Set(knownFailureCodes()),
   phase: new Set(['before-send', 'prepared', 'pasted', 'after-paste', 'after-send']),
   pasteState: new Set(['not-pasted', 'pasted', 'confirmed', 'unknown']),
-  reason: new Set(['ambiguous-no-retry', 'client-rejected', 'composer-busy', 'invalid-conversation-id', 'ipc', 'multiple-outline-selections',
+  reason: new Set(['ambiguous-no-retry', 'client-rejected', 'composer-busy', 'incomplete', 'invalid-conversation-id', 'ipc', 'multiple-outline-selections',
     'multiple-selected-buttons', 'no-effect', 'outline-button-disagreement', 'partial', 'paste-inserted-text', 'timed-out', 'tree-incomplete',
     'truncated', 'unresolved-outline-row', 'upload-late', 'window-changed', 'window-identity-mismatch'])
 };

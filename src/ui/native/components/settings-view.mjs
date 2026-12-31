@@ -4,14 +4,17 @@
  * The probe trigger lives in the page header and shares the store's diagnostic state.
  */
 
+import { geminiModelLabel } from '../../../shared/gemini-models.mjs';
 import {
   BACKEND_FULL_LABEL,
   MODEL_CATALOG,
   PERMISSION_OPTIONS,
   backendIconName,
-  formatModelLabel
+  formatModelLabel,
+  fmtRelTime
 } from '../shared.mjs';
-import { formatQuotaHealthPills } from '../../shared/attention-inbox.mjs';
+import { formatQuotaHealthPills, isActiveCooldown, quotaUsedPercent, quotaWindows } from '../../shared/attention-inbox.mjs';
+import { quotaPlaceholder } from './quota-strip.mjs';
 import { createQuotaReminder } from './quota-reminder.mjs';
 import { failureHint } from '../../../shared/failure-guide.mjs';
 import { DEFAULT_HOST_CONNECTOR_ID, LEGACY_HOST_CONNECTOR_ID, shSingleQuote } from '../../../shared/host-contract.mjs';
@@ -25,9 +28,11 @@ import { appBaseName, describeGeminiDriver, fmtBytes, formatMacAgentHostDetails,
 import { isEmbedConsole } from '../../shared/api.mjs';
 import { SETTINGS_PAGES, settingsPage, useSettingsPage } from '../../shared/settings-index.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
-import { quotaWindows } from '../../shared/attention-inbox.mjs';
+import { renderStatusMark } from '../../shared/status-mark.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
 import { versionCheckText } from '../../../shared/gemini-version.mjs';
+import { CONFIRM_WINDOW_MS } from './workspace-helpers.mjs';
+import { createClaudeWake, createCodexReminder } from './claude-wake.mjs';
 import { createGeminiSpace, useGeminiSpace } from './gemini-space.mjs';
 import { createFolderAuthorize } from './folder-authorize.mjs';
 
@@ -360,6 +365,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
 
   // macOS System Settings / Linear-style grouped inset primitives (pure `.asub-*` markup so the look
   // stays identical whether or not Antigravity exposes its own SettingRow / Section components).
+  const ClaudeWake = createClaudeWake({ UI, store, Row });
+  const CodexReminder = createCodexReminder({ UI, store, Row });
   function Row({ label, description, rightElement, nested = false }) {
     if (rightElement?.type === UI.Switch && !rightElement.props['aria-label'] && typeof label === 'string') {
       rightElement = h(UI.Switch, { ...rightElement.props, 'aria-label': label });
@@ -369,7 +376,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         h('div', { className: 'asub-setting-label' }, label),
         description && h('div', { className: 'asub-setting-desc' }, description)
       ),
-      rightElement && h('div', { className: 'asub-setting-ctrl' }, rightElement)
+      rightElement && h('div', { className: 'asub-setting-ctrl' }, store.hostScoped
+        ? h('fieldset', {disabled:true, style:{display:'contents'}}, rightElement) : rightElement)
     );
   }
 
@@ -377,6 +385,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const [info, setInfo] = R.useState(null);
     const [pending, setPending] = R.useState('');
     const [feedback, setFeedback] = R.useState('');
+    const [armed, setArmed] = R.useState(false);
     const busy = R.useRef(false);
 
     const mounted = R.useRef(false);
@@ -420,20 +429,31 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       }
     }
 
+    R.useEffect(() => {
+      if (!armed) return undefined;
+      const timer = setTimeout(() => setArmed(false), CONFIRM_WINDOW_MS);
+      return () => clearTimeout(timer);
+    }, [armed]);
+
     if (!info && !feedback) return null;
     const button = (action, label) => h(UI.Button, {
       type: 'button', variant: 'secondary', size: 'sm',
       'data-testid': 'agysub-codex-history-' + action,
-      disabled: Boolean(pending), onClick: () => organize(action)
+      disabled: Boolean(pending), 'data-armed': armed && action === 'archive_completed' ? 'true' : undefined,
+      onClick: () => {
+        if (action === 'archive_completed' && !armed) return setArmed(true);
+        setArmed(false);
+        return organize(action);
+      }
     }, pending === action ? '整理中…' : label);
     return h('div', { className: 'asub-setting-helper asub-history-actions', 'data-testid': 'agysub-codex-history-actions' },
       h('span', { role: 'status' }, feedback || `检测到 ${info.total} 条 Tensa 历史对话`),
       h('span', { className: 'asub-tool-buttons' },
         info?.ungroupedCount > 0 && button('move_to_section', `移入 ${info.sectionName || sectionName} 分组`),
-        info?.archivableCount > 0 && button('archive_completed', '归档已完成')));
+        info?.archivableCount > 0 && button('archive_completed', armed ? `确认归档 ${info.archivableCount} 条` : '归档已完成')));
   }
 
-  function CodexHistory({ policy, patchDraft }) {
+  function CodexHistory({ policy, patchDraft, readOnly }) {
     const sectionName = String(policy.historySectionName || '').trim() || 'Tensa';
     const modes = [
       ['section', `归入 ${sectionName} 分组（推荐）`, `新对话会集中放在 Codex 的「${sectionName}」分组里，方便查找。`],
@@ -442,14 +462,14 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
       ['normal', '按当前项目照常显示', '新对话会和你在当前项目里的其他 Codex 对话一起显示。']
     ];
     const [mode, , description] = modes.find(([value]) => value === policy.historyMode) || modes[0];
-    const supported = store.supportsMethod?.('codex.history.inspect') === true
+    const supported = !readOnly && store.supportsMethod?.('codex.history.inspect') === true
       && store.supportsMethod?.('codex.history.organize') === true && typeof store.request === 'function';
     return h(R.Fragment, null,
       h('div', { className: 'asub-history-mode' },
         h('label', { className: 'asub-setting-label' }, 'Codex 历史记录',
           h('select', {
             className: 'asub-field', value: mode, 'aria-label': 'Codex 历史记录',
-            'data-testid': 'agysub-codex-history-mode',
+            'data-testid': 'agysub-codex-history-mode', disabled: readOnly,
             onChange: e => {
               const value = e.target.value;
               patchDraft(d => { ensurePlatformPolicy(d, 'codex').historyMode = value; });
@@ -536,8 +556,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     return h('span', { className: 'asub-health-err' }, cooldownLabel(health, now));
   }
 
-  function SettingsView({ onBack, registerBackGuard, onCancelLeave, onNavigateSession } = {}) {
+  function SettingsView({ onBack, registerBackGuard, onCancelLeave, onNavigateSession, onOpenWorkbench } = {}) {
     useStoreSlices(R, store, ['settings', 'probes', 'status', 'storage']);
+    const readOnly = Boolean(store.hostScoped);
     const hasDirectoryPicker = typeof pickDirectory === 'function'
       && (adapter?.web || store.supportsMethod?.('workspaces.pickDirectory') !== false);
     const liveSettings = store.state.settings;
@@ -550,8 +571,11 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const daemonStatus = store.state.status || null;
     const tamperedAlert = store.state.tamperedAlert;
     const tamperedNotice = tamperedAlert && h('div', { className: 'asub-alert', 'data-tone': 'warn', role: 'alert' },
-      '检测到配置文件异常，守护进程已保护当前配置。',
-      tamperedAlert.message && h('small', { className: 'asub-error-detail' }, tamperedAlert.message)
+      renderStatusMark(h, 'warn', { decorative: true }),
+      h('div', { className: 'asub-alert-body' },
+        '检测到配置文件异常，守护进程已保护当前配置。',
+        tamperedAlert.message && h('small', { className: 'asub-error-detail' }, tamperedAlert.message)
+      )
     );
     const [draft, setDraft] = R.useState(() => (liveSettings ? structuredClone(liveSettings) : null));
     const [dirty, setDirty] = R.useState(false);
@@ -576,8 +600,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const [showDaemonDetails, setShowDaemonDetails] = R.useState(false);
     const [checksOpenOverride, setChecksOpenOverride] = R.useState(null);
     const [quotaNow, setQuotaNow] = R.useState(Date.now);
-    const [refreshingQuota, setRefreshingQuota] = R.useState(false);
-    const refreshingQuotaRef = R.useRef(false);
+    const [refreshingQuota, setRefreshingQuota] = R.useState([]);
+    const refreshingQuotaRef = R.useRef(new Set());
     const [verifyingHost, setVerifyingHost] = R.useState(false);
     const verifyingHostRef = R.useRef(false);
     const [manageTools, setManageTools] = R.useState(false);
@@ -610,7 +634,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const isolatedSlots = Array.isArray(daemonStatus?.slots?.isolated) ? daemonStatus.slots.isolated : [];
     const backendHealth = daemonStatus?.backendHealth || {};
     const quotaDisplayMode = draft?.global?.quotaDisplayMode || liveSettings?.global?.quotaDisplayMode || 'remaining';
-    const quotaPills = formatQuotaHealthPills(backendHealth, quotaNow, { displayMode: quotaDisplayMode });
+    const readings = (readOnly && daemonStatus?.quotaOverview) || backendHealth;
+    const quotaPills = formatQuotaHealthPills(readings, quotaNow, { displayMode: quotaDisplayMode });
     const maintenance = daemonStatus?.maintenance;
     const lastError = maintenance?.lastError;
     const maintenanceAlert = Number(maintenance?.consecutiveFailures || 0) > 0
@@ -733,26 +758,30 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     const checksOpen = checksOpenOverride !== null ? checksOpenOverride : Boolean(checks?.open);
     const supportsRefreshQuota = typeof store.refreshQuota === 'function'
       && store.supportsMethod?.('backend.refreshQuota') === true;
-    const handleRefreshCodexQuota = async e => {
+    const handleRefreshQuota = async (e, backend) => {
+      const name = BACKEND_FULL_LABEL[backend];
       e?.stopPropagation?.();
-      if (refreshingQuotaRef.current) return;
-      refreshingQuotaRef.current = true;
-      setRefreshingQuota(true);
+      // Each backend on its own: agy alone takes eight seconds.
+      const busy = refreshingQuotaRef.current;
+      if (busy.has(backend)) return;
+      busy.add(backend);
+      setRefreshingQuota([...busy]);
       try {
-        const res = await store.refreshQuota('codex');
+        setMsg(null);
+        const res = await store.refreshQuota(backend);
         if (res?.ok === false) {
           const text = res.code === 'method-not-found'
             ? '后台守护进程尚在旧版本，升级或重启后台后即可手动刷新额度。'
-            : (res.error || '刷新 Codex 额度失败，请稍后重试。');
+            : (res.error || `刷新 ${name} 额度失败，请稍后重试。`);
           setMsg({ tone: 'err', text });
         } else {
-          setMsg({ tone: 'ok', text: '已触发 Codex 额度同步。' });
+          setMsg({ tone: 'ok', text: `${name} 额度已更新。` });
         }
       } catch (err) {
-        setMsg({ tone: 'err', text: err?.message || '刷新 Codex 额度失败，请稍后重试。' });
+        setMsg({ tone: 'err', text: err?.message || `刷新 ${name} 额度失败，请稍后重试。` });
       } finally {
-        refreshingQuotaRef.current = false;
-        setRefreshingQuota(false);
+        busy.delete(backend);
+        setRefreshingQuota([...busy]);
       }
     };
     R.useEffect(() => () => {
@@ -891,7 +920,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         h('div', { className: 'asub-host-card-head' },
           h('span', { className: 'asub-host-card-summary' }, '本机工具'),
           h('span', { className: 'asub-tool-badge', 'data-tone': connection.tone, role: 'status' },
-            h('span', { className: 'asub-status-dot', 'data-tone': connection.tone, 'aria-hidden': 'true' }),
+            renderStatusMark(h, connection.tone || 'muted', { decorative: true }),
             h('span', null, connection.label)),
           ready && !assisting && h(UI.Button, {
             type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-manage-local-tools',
@@ -1062,7 +1091,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
 
     R.useEffect(() => {
       void store.loadSettings().catch(err => setLoadError(err?.message || '读取配置失败'));
-      if (!store.state.probes && !store.state.probeError) void store.loadProbes(false).catch(() => {});
+      if (!readOnly && !store.state.probes && !store.state.probeError) void store.loadProbes(false).catch(() => {});
       if (page !== 'health' && page !== 'backends') void refreshHost();
       if (typeof store.request === 'function' && (typeof store.supportsMethod !== 'function' || store.supportsMethod('update.status'))) {
         void store.request('update.status', { autoCheck: true }).then(res => {
@@ -1107,6 +1136,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     }, [page, warningSig, seenWarningSig]);
 
     const patchDraft = fn => {
+      if (readOnly) return;
       setDraft(prev => {
         if (!prev) return prev;
         const next = structuredClone(prev);
@@ -1355,7 +1385,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           role: 'alert',
           'data-testid': `${testIdPrefix}-error`,
           style: {
-            fontSize: 11.5,
+            fontSize: 12,
             lineHeight: 1.4,
             color: 'var(--asub-ctx-danger)',
             overflowWrap: 'anywhere'
@@ -1364,7 +1394,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         folders.length === 0
           ? h('div', {
               'data-testid': `${testIdPrefix}-empty`,
-              style: { fontSize: 11.5, color: 'var(--muted-foreground)' }
+              style: { fontSize: 12, color: 'var(--muted-foreground)' }
             }, emptyText)
           : h('div', {
               style: {
@@ -1405,7 +1435,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                     fontFamily: 'var(--asub-mono)',
-                    fontSize: 11.5,
+                    fontSize: 12,
                     lineHeight: 1.4,
                     color: 'var(--foreground)'
                   }
@@ -1416,7 +1446,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   size: 'sm',
                   'aria-label': `${removeAriaPrefix} ${folderPath}`,
                   'data-testid': `${testIdPrefix}-remove-btn`,
-                  style: { flex: 'none', height: 24, padding: '0 7px', fontSize: 11.5 },
+                  style: { flex: 'none', height: 24, padding: '0 7px', fontSize: 12 },
                   onClick: () => handlers.remove(folderPath)
                 }, '移除')
               ))
@@ -1498,6 +1528,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
     };
 
     const handleSave = async () => {
+      if (readOnly) return;
       if (!draft || saving) return;
       const resolved = resolveDraftForSave();
       setDraft(resolved);
@@ -1588,7 +1619,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
 
     const releaseOpts = {
       updateInfo: updateInfo ? { ...updateInfo, copiedUpgrade } : null,
-      onCheckUpdate: supportsUpdateCheck || typeof store.request === 'function' ? handleCheckUpdate : undefined,
+      onCheckUpdate: !readOnly && (supportsUpdateCheck || typeof store.request === 'function') ? handleCheckUpdate : undefined,
       onCopyUpgrade: handleCopyUpgrade,
       onDismissUpdate: handleDismissUpdate
     };
@@ -1599,7 +1630,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           renderReleaseInfo(h, daemonStatus, undefined, releaseOpts),
           tamperedNotice,
           loadError
-            ? h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, loadError)
+            ? h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, renderStatusMark(h, 'err', { decorative: true }), h('span', null, loadError))
             : '正在加载 Tensa 配置…'
         )
       );
@@ -1607,7 +1638,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
 
     const g = draft.global || {};
     const platforms = draft.platforms || {};
-    const copyDepsStr = copyDepsText ?? (draft.worktree?.copyDependencies || []).join(', ');
+    const copyDepsStr = readOnly ? `已配置 ${draft.copyDependencyCount || 0} 项` : copyDepsText ?? (draft.worktree?.copyDependencies || []).join(', ');
     const globalMaxStr = globalMaxText ?? String(g.maxConcurrent ?? 6);
     const agyMaxStr = agyMaxText ?? String(resolvePlatformPolicy(draft, 'agy').maxConcurrent ?? AGY_DEFAULT_CONCURRENCY);
     const geminiMaxStr = geminiMaxText ?? String(resolvePlatformPolicy(draft, 'gemini-desktop').maxConcurrent ?? 2);
@@ -1729,16 +1760,22 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           }, label))),
         h('header', { className: 'asub-settings-head' },
           h('div', null, h('h1', null, pageTitle), h('p', null, pageDesc)),
-          page === 'health' && h('button', {
+          readOnly && h('button', { type:'button', className:'asub-pill-action',
+            'data-testid':'agysub-panel-open-settings', onClick:()=>onOpenWorkbench?.(page)
+          }, '在工作台打开这一页'),
+          !readOnly && page === 'health' && h('button', {
             type: 'button', className: 'asub-pill-action', 'data-testid': 'agysub-page-reprobe', disabled: probing,
             title: '重新检查四个后端', onClick: () => { void store.loadProbes(true).catch(() => {}); }
           }, lineIcon(h, 'refresh', 15), probing ? '检查中…' : probeError ? '重试' : '重新检查')),
+        readOnly && h('p', {className:'asub-usage-note'}, page === 'usage'
+          ? '用量只统计本宿主的任务。单价在工作台更新。'
+          : '设置只读。修改配置、安装钩子、授权文件夹、清理磁盘和重启后台请在工作台操作。'),
         page !== 'health' && alerts.length > 0 && h('button', {
           type: 'button', className: 'asub-diagnostics-hint', onClick: () => settingsPage.open('health')
-        }, alerts.join(' · ') + '，去运行状态看看'),
+        }, renderStatusMark(h, 'warn', { decorative: true }), alerts.join(' · ') + '，去运行状态看看'),
         tamperedNotice,
-        loadError && h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, loadError),
-        msg && msg.tone !== 'ok' && h('div', { className: 'asub-alert', 'data-tone': msg.tone, role: msg.tone === 'err' ? 'alert' : undefined }, msg.text),
+        loadError && h('div', { className: 'asub-alert', 'data-tone': 'err', role: 'alert' }, renderStatusMark(h, 'err', { decorative: true }), h('span', null, loadError)),
+        msg && msg.tone !== 'ok' && h('div', { className: 'asub-alert', 'data-tone': msg.tone, role: msg.tone === 'err' ? 'alert' : undefined }, renderStatusMark(h, msg.tone || 'warn', { decorative: true }), h('span', null, msg.text)),
 
         // Backend Health Diagnostics (re-probe trigger lives in the page header)
         page === 'health' && h(Group, { anchor: 'health' },
@@ -1747,23 +1784,30 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               const info = probes?.[bk];
               const health = backendHealth?.[bk];
               const showSpace = bk === 'gemini-desktop' && supportsSpace && space.status?.code !== 'not-supported';
-              const cooling = health?.state === 'cooldown';
-              const quota = !cooling && quotaPills.find(p => p.backend === bk);
+              const cooling = isActiveCooldown(health, quotaNow);
+              const reading = readings[bk];
+              const pending = quotaPlaceholder(reading, quotaNow);
+              const quota = !cooling && (pending || quotaPills.find(p => p.backend === bk));
               const ok = !probeError && Boolean(info?.available);
-              const missing = !probeError && !probes;
-              const status = probing ? '探测中' : cooling ? '限额冷却' : ok ? '就绪' : missing ? '待探测' : info && !probeError ? '不可用' : '探测失败';
+              const missing = !probeError && !info;
+              const quotaOnly = readOnly && missing && (reading?.quota || pending);
+              const status = probing ? '探测中' : cooling ? (health.model ? `${geminiModelLabel(health.model)} 限额冷却` : '限额冷却') : ok ? '就绪' : quotaOnly ? '仅额度' : missing ? (readOnly ? '暂无探测结果' : '待探测') : info && !probeError ? '不可用' : '探测失败';
               const sub = HEALTH_SUBTITLES[bk] || '';
               const [permission, ...transport] = healthLabels(bk, liveSettings, info, PERMISSION_OPTIONS);
-              const limits = health?.quota ? quotaWindows(health.quota, quotaNow) : null;
-              const bars = limits ? limits.windows.map(w => ({ ...w, used: Math.max(0, Math.min(100, Math.round(w.usedPercent))) })) : [];
+              const canRefreshQuota = ['codex', 'claude', 'agy'].includes(bk) && supportsRefreshQuota && (!readOnly || daemonStatus?.refreshableBackends?.includes(bk));
+              const limits = !pending && reading?.quota ? quotaWindows(reading.quota, quotaNow) : null;
+              const bars = limits ? limits.windows.map(w => ({ ...w, used: quotaUsedPercent(w.usedPercent) })) : [];
               const noLabel = bars.every(w => !w.label);
               const agyUnavailableHint = bk === 'agy' && !ok && !probing && !missing && !probeError
-                ? (info?.error
-                    ? (/安装|登录/.test(String(info.error)) ? String(info.error) : `${info.error}（请先安装并登录 agy）`)
-                    : '请先安装并登录 agy')
+                && (!info?.error || /not found/i.test(info.error)) ? '没有找到 Antigravity CLI，请先安装并登录。'
                 : '';
               return h('div', {
                 key: bk,
+                ref: el => {
+                  if (!el || settingsPage.backend !== bk) return;
+                  settingsPage.backend = '';
+                  el.scrollIntoView?.({ block: 'center' });
+                },
                 className: 'asub-health-card',
                 role: 'button',
                 tabIndex: 0,
@@ -1785,7 +1829,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     renderBackendMark(bk, 14),
                     BACKEND_FULL_LABEL[bk]
                   ),
-                  h('span', { className: 'asub-health-status', 'data-tone': probing || missing ? 'muted' : cooling ? 'warn' : ok ? 'ok' : 'err' }, status)
+                  h('span', { className: 'asub-health-status', 'data-tone': probing || missing ? 'muted' : cooling ? 'warn' : ok ? 'ok' : 'err' }, renderStatusMark(h, probing ? 'run' : missing ? 'muted' : cooling ? 'warn' : ok ? 'ok' : 'err', { decorative: true }), status)
                 ),
                 h('div', { className: 'asub-health-sub', title: transport.join(' · ') }, sub),
                 quota && (bars.length > 0
@@ -1794,13 +1838,13 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       'data-stale': limits.stale || undefined,
                       'aria-label': quota.detail.replace(/\b\d+[mhdw]\b/g, quotaPeriodTitle)
                     },
-                      limits.stale && h('small', null, '参考（已过期）'),
+                      limits.stale && h('small', null, `${fmtRelTime(reading?.quota?.updatedAt) || '较早'}的数据${canRefreshQuota ? '，点「刷新额度」更新' : ''}`),
                       ...bars.map(w => {
                         const used = quotaDisplayMode === 'used';
                         const pct = used ? w.used : 100 - w.used;
                         const title = quotaPeriodTitle(w.label);
                         const label = w.label === '5h' || w.label === '7d' ? title : w.label;
-                        return h('div', { key: w.id || w.label, className: 'asub-health-quota-row', 'data-tone': !limits.stale && w.used >= 80 ? 'warn' : undefined },
+                        return h('div', { key: w.id || w.label, className: 'asub-health-quota-row', 'data-tone': w.used >= 80 ? 'warn' : undefined },
                           h('span', { title }, label),
                           h('i', { 'aria-hidden': true }, h('b', { style: { width: `${pct}%` } })),
                           h('span', null, `${used ? '已用' : '剩'} ${pct}%`),
@@ -1808,7 +1852,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                       }))
                   : h('div', { className: 'asub-health-quota', 'data-tone': quota.tone }, quota.detail)),
                 showSpace && h('div', { className: 'asub-health-space', role: 'status' },
-                  h('i', { className: 'asub-status-dot', 'aria-hidden': true, 'data-tone': space.isolated ? 'ok' : 'muted' }),
+                  renderStatusMark(h, space.isolated ? 'ok' : 'muted', { decorative: true }),
                   (space.isolated ? '独立桌面空间' : space.status?.state === 'shared-space' ? '普通桌面' : space.summary)
                     + (space.status?.busy ? ' · 任务中' : '')),
                 h('div', { className: 'asub-health-perm' }, permission),
@@ -1842,11 +1886,11 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     : !probeError && info?.version
                     ? (() => {
                       const verText = /^\d/.test(String(info.version)) ? `v${info.version}` : String(info.version);
-                      return h('span', { className: 'asub-health-ver', title: `版本 ${verText}` }, verText);
+                      return h('span', { className: 'asub-health-ver', title: info.timedOut ? info.error : `版本 ${verText}` }, verText, info.timedOut && ' · 电脑忙，沿用上次结果');
                     })()
                     : h('span', { className: 'asub-health-err' }, agyUnavailableHint ||
                       (bk === 'gemini-desktop' ? geminiDisplayText(probeError || info?.error) : probeError || info?.error) ||
-                      (probing || missing ? '等待探测结果' : '暂无版本信息')),
+                      (probing || (missing && !readOnly) ? '等待探测结果' : '暂无版本信息')),
                   showSpace && (space.isolated || space.status?.state === 'shared-space') && h('button', {
                     type: 'button', className: 'asub-daemon-chip asub-daemon-chip-btn',
                     'data-testid': 'agysub-health-gemini-space',
@@ -1860,19 +1904,19 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                     }
                   }, space.busyAction === 'recall' ? '召回中…' : space.busyAction === 'isolate' ? '移动中…'
                     : space.isolated ? '召回桌面' : '移到独立空间'),
-                  bk === 'codex' && supportsRefreshQuota && h('button', {
+                  canRefreshQuota && h('button', {
                     type: 'button',
                     className: 'asub-daemon-chip asub-daemon-chip-btn',
-                    'data-testid': 'agysub-health-refresh-quota-codex',
-                    disabled: refreshingQuota || health?.quotaSync?.state === 'probing',
-                    title: '立即探测并刷新 Codex 额度',
-                    onClick: handleRefreshCodexQuota
-                  }, (refreshingQuota || health?.quotaSync?.state === 'probing') ? '刷新中…' : '刷新额度')
+                    'data-testid': `agysub-health-refresh-quota-${bk}`,
+                    disabled: refreshingQuota.includes(bk) || health?.quotaSync?.state === 'probing',
+                    title: `重新查询 ${BACKEND_FULL_LABEL[bk]} 的剩余额度，不消耗额度`,
+                    onClick: e => handleRefreshQuota(e, bk)
+                  }, (refreshingQuota.includes(bk) || health?.quotaSync?.state === 'probing') ? '刷新中…' : '刷新额度')
                 )
               );
             })
           ),
-          checks && h('details', {
+          !readOnly && checks && h('details', {
             className: 'asub-disclosure asub-gemini-checks',
             open: checksOpen,
             'data-testid': 'agysub-gemini-checks',
@@ -1894,7 +1938,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   'data-ok': item.ok,
                   'data-tone': tone
                 },
-                  h('span', { className: 'asub-status-dot', 'data-tone': tone, 'aria-hidden': 'true' }),
+                  renderStatusMark(h, tone === 'danger' ? 'err' : tone, { decorative: true }),
                   h('span', { className: 'asub-check-label', title: item.meta || undefined }, item.label),
                   h('span', { className: item.action ? 'asub-check-detail asub-tool-action' : 'asub-check-detail' },
                     h('span', { className: 'asub-check-conclusion' }, geminiDisplayText(item.detail)),
@@ -1915,7 +1959,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 'data-ok': false,
                 'data-tone': 'warn'
               },
-                h('span', { className: 'asub-status-dot', 'data-tone': 'warn', 'aria-hidden': 'true' }),
+                renderStatusMark(h, 'warn', { decorative: true }),
                 h('span', { className: 'asub-check-label' }, '运行提示'),
                 h('span', { className: 'asub-check-detail' },
                   h('span', { className: 'asub-check-conclusion' }, geminiDisplayText(String(warning)))
@@ -1929,8 +1973,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           },
             maintenanceAlert && h('div', {
               className: 'asub-alert', role: 'alert', 'data-tone': 'warn', 'data-testid': 'agysub-maintenance-alert'
-            }, ['维护异常', maintenanceText(lastError?.step), maintenanceText(lastError?.message || lastError?.code),
-              maintenanceAtLabel].filter(Boolean).join(' · ')),
+            }, renderStatusMark(h, 'warn', { decorative: true }), h('span', null, ['维护异常', maintenanceText(lastError?.step), maintenanceText(lastError?.message || lastError?.code),
+              maintenanceAtLabel].filter(Boolean).join(' · '))),
             h('div', { className: 'asub-daemon-strip-row' },
               h('span', { className: 'asub-daemon-strip-title' }, '后台服务'),
               ...coreStatusItems.map(item => h('span', {
@@ -1980,7 +2024,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             ),
             h('div', { className: 'asub-daemon-strip-row' },
               '超过 7 天的日常备份自动滚动，独立工作区与历史迁移备份仅支持手动清理（不会删除你的项目代码）',
-              daemonStatus?.logPath && h('button', {
+              !readOnly && daemonStatus?.logPath && h('button', {
                 type: 'button', className: 'asub-daemon-chip asub-daemon-chip-btn', title: daemonStatus.logPath,
                 onClick: async () => {
                   const text = daemonStatus.logPath;
@@ -2056,7 +2100,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   className: 'asub-daemon-binding-item',
                   'data-ok': it.ok ? 'true' : 'false'
                 },
-                  h('span', { className: 'asub-status-dot', 'data-tone': it.ok ? 'ok' : 'danger', 'aria-hidden': 'true' }),
+                  renderStatusMark(h, it.ok ? 'ok' : 'err', { decorative: true }),
                   h('span', null, it.key)
                 ))
               )
@@ -2163,6 +2207,8 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               onCheckedChange: val => patchDraft(d => { d.global.allowCallerModelOverride = val; })
             })
           }),
+          h(ClaudeWake, { key: 'claude-wake' }),
+          h(CodexReminder, { key: 'codex-remind' }),
           h(Row, {
             label: 'macOS 桌面通知',
             description: '点通知会跳回派任务的应用。Gemini 等你审批时，直接跳到 Gemini。',
@@ -2339,12 +2385,16 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
               : '',
             onToggleCollapse: () => setCollapsedOverrides(prev => ({ ...prev, [bk]: !collapsed })),
             headerRight: h(UI.Switch, {
+              disabled: readOnly,
               'aria-label': `启用 ${BACKEND_FULL_LABEL[bk] || bk}`,
               checked: Boolean(p.enabled),
               onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, bk).enabled = val; })
             })
           },
-            bk === 'gemini-desktop' && renderLocalTools(),
+            bk === 'gemini-desktop' && !readOnly && renderLocalTools(),
+            bk === 'gemini-desktop' && readOnly && draft.folderCounts && h(Row, {
+              label: '文件夹授权', description: '图片目录 ' + draft.folderCounts.vision + ' 个，中转目录 ' + draft.folderCounts.relay + ' 个。自动连接' + (p.visionAutoConnect ? '已启用' : '已关闭') + '。路径请在工作台查看。'
+            }),
             h(Row, {
               label: '默认模型',
               rightElement: h('select', {
@@ -2450,7 +2500,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 onCheckedChange: val => patchDraft(d => { ensurePlatformPolicy(d, 'codex').disablePlugins = val; })
               })
             }),
-            bk === 'codex' && h(CodexHistory, { policy: p, patchDraft }),
+            bk === 'codex' && h(CodexHistory, { policy: p, patchDraft, readOnly }),
             bk === 'agy' && h(Row, {
               label: `最大并发数（1–${AGY_MAX_CONCURRENCY}）`,
               description: '同时运行的 Antigravity CLI 任务数。',
@@ -2479,8 +2529,10 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
             ),
             bk === 'gemini-desktop' && geminiDiag?.versionProblem && h('div', { className: 'asub-setting-helper' },
               h('div', { className: 'asub-alert', 'data-tone': 'warn', role: 'status', 'data-testid': 'agysub-gemini-version-problem' },
-                geminiDiag.versionProblem,
-                h('small', { className: 'asub-error-detail' }, '先确认 Gemini 停在聊天页面，再点“重新探测”。仍然这样，请把 Gemini 版本反馈给 Tensa。'))),
+                renderStatusMark(h, 'warn', { decorative: true }),
+                h('div', { className: 'asub-alert-body' },
+                  geminiDiag.versionProblem,
+                  h('small', { className: 'asub-error-detail' }, '先确认 Gemini 停在聊天页面，再点“重新探测”。仍然这样，请把 Gemini 版本反馈给 Tensa。')))),
             bk === 'gemini-desktop' && h('div', {
               className: 'asub-setting-helper asub-gemini-modes', role: 'radiogroup',
               'aria-label': 'Gemini 工作模式', 'data-testid': 'agysub-gemini-mode-group'
@@ -2498,7 +2550,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 ]]
               ].map(([mode, title, lines]) => h('label', { key: mode, className: 'asub-gemini-mode' },
                 h('input', {
-                  type: 'radio', name: 'gemini-mode', value: mode,
+                  type: 'radio', name: 'gemini-mode', value: mode, disabled: readOnly,
                   'data-testid': 'agysub-gemini-mode-' + mode,
                   checked: mode === 'off' ? p.folderAccess === 'off' : p.folderAccess !== 'off',
                   onChange: () => {
@@ -2732,13 +2784,13 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                           h('span', { className: 'asub-host-tech-key' }, item.label),
                           h('span', { className: 'asub-host-tech-val' }, geminiDisplayText(item.value, '请使用配置中的复制按钮'))))),
                       hostDetails.error && h('span', null, geminiDisplayText(hostDetails.error)),
-                      p.useLegacyBridgeDir && h(UI.Button, {
+                      !readOnly && p.useLegacyBridgeDir && h(UI.Button, {
                         type: 'button', variant: 'secondary', size: 'sm', 'data-testid': 'agysub-switch-default-bridge',
                         onClick: () => patchDraft(d => { ensurePlatformPolicy(d, bk).useLegacyBridgeDir = false; })
                       }, '切换至默认路径（需保存）')
                     )
                   ),
-                  p.folderAccess !== 'off' && h('div', null,
+                  !readOnly && p.folderAccess !== 'off' && h('div', null,
                     h('div', { className: 'asub-setting-helper', 'data-testid': 'agysub-gemini-approval-note' },
                       '原生连接允许 Gemini 修改目录内容。移除登记只停止自动连接，如需撤销授权，请在 Gemini 中管理。'
                     ),
@@ -3127,7 +3179,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
         ),
 
         // Floating glass save bar (visible across ALL Settings tabs whenever dirty === true)
-        dirty && h('div', {
+        !readOnly && dirty && h('div', {
           className: 'asub-sticky-save',
           role: 'region',
           'aria-label': '未保存的更改',
@@ -3136,7 +3188,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           confirmBack
             ? h(R.Fragment, null,
                 h('span', { className: 'asub-save-msg' },
-                  h('span', { className: 'asub-save-dot', 'aria-hidden': true }),
+                  renderStatusMark(h, 'warn', { decorative: true }),
                   '有未保存修改'
                 ),
                 h('div', { className: 'asub-save-actions' },
@@ -3169,10 +3221,15 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                 )
               )
             : h(R.Fragment, null,
-                h('span', { className: 'asub-save-msg' },
-                  h('span', { className: 'asub-save-dot', 'aria-hidden': true }),
-                  '你有未保存的配置更改'
-                ),
+                msg?.tone === 'err'
+                  ? h('span', { className: 'asub-save-msg', role: 'alert', 'data-tone': 'err', title: msg.text },
+                      renderStatusMark(h, 'err', { decorative: true }),
+                      msg.text
+                    )
+                  : h('span', { className: 'asub-save-msg' },
+                      renderStatusMark(h, 'warn', { decorative: true }),
+                      '你有未保存的配置更改'
+                    ),
                 h('div', { className: 'asub-save-actions' },
                   h(UI.Button, {
                     variant: 'ghost',

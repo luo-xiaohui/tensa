@@ -5,7 +5,9 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
-import { createSharedWidgets } from '../src/ui/native/shared.mjs';
+import { createSharedWidgets, classifyToolKind, toolIconName } from '../src/ui/native/shared.mjs';
+import { shortToolAction, isPatchToolName } from '../src/ui/shared/status-meta.mjs';
+import { buildActivityTrace, classifyTraceToolKind } from '../src/ui/native/activity-trace.mjs';
 import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
 import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import { icon as webNavIcon } from '../src/ui/web/navigation.mjs';
@@ -205,4 +207,95 @@ test('Track C: findGeminiProtectedPath blocks mac-agent-host secret roots and al
   assert.equal(findGeminiProtectedPath(join(home, 'Downloads/project-x'), { home }), '');
   assert.ok(findGeminiProtectedPath('/tmp/custom-agy-data/state/nested', { home, pluginDataDir: '/tmp/custom-agy-data' }));
   assert.equal(findGeminiProtectedPath('/tmp/custom-agy-data/worktrees/wt-2', { home, pluginDataDir: '/tmp/custom-agy-data' }), '');
+});
+
+test('C6-3: unified isPatchToolName matches apply_patch/ApplyPatch/PatchFile/mcp:fs:patch without matching dispatch', () => {
+  for (const patchTool of ['patch', 'apply_patch', 'ApplyPatch', 'PatchFile', 'mcp:fs:patch']) {
+    assert.equal(isPatchToolName(patchTool), true, `isPatchToolName(${patchTool})`);
+    assert.equal(shortToolAction(patchTool), '编辑', `shortToolAction(${patchTool})`);
+    assert.equal(classifyTraceToolKind(patchTool), 'edit', `classifyTraceToolKind(${patchTool})`);
+    assert.equal(classifyToolKind(patchTool), 'edit', `classifyToolKind(${patchTool})`);
+    assert.equal(toolIconName(patchTool), 'edit', `toolIconName(${patchTool})`);
+  }
+  for (const nonPatch of ['gemini_desktop_dispatch', 'dispatch_task', 'DispatchPatcher', 'gemini_desktop_resume']) {
+    assert.equal(isPatchToolName(nonPatch), false, `isPatchToolName(${nonPatch})`);
+  }
+  assert.equal(shortToolAction('gemini_desktop_dispatch'), '派发');
+  assert.equal(shortToolAction('gemini_desktop_resume'), '续聊');
+  assert.equal(classifyTraceToolKind('gemini_desktop_dispatch'), 'other');
+  assert.equal(classifyTraceToolKind('gemini_desktop_resume'), 'other');
+  assert.equal(classifyToolKind('gemini_desktop_dispatch'), 'explore');
+  assert.equal(toolIconName('gemini_desktop_dispatch'), 'build');
+
+  // Historical failed dispatch event without explicit toolKind/actionLabel
+  const trace = buildActivityTrace([{
+    type: 'toolGroup',
+    key: 'tg-1',
+    events: [{
+      itemId: 'dispatch:1',
+      type: 'tool_call_update',
+      status: 'error',
+      payload: { name: 'gemini_desktop_dispatch', target: 'tree-incomplete', isError: true }
+    }]
+  }]);
+  assert.equal(trace.length, 1);
+  assert.equal(trace[0].counts.edit, 0);
+  assert.equal(trace[0].counts.other, 1);
+  assert.equal(trace[0].counts.error, 1);
+});
+
+test('C7: TurnView renders memory-isolated folder notice without authorize button', () => {
+  const h = createHarness();
+  const UI = createUiKit({ React: h.R });
+  const Widgets = createSharedWidgets(UI);
+  const session = {
+    sessionId: 'gd-iso', backendSessionId: 'conv-iso',
+    conversationId: 'conv-1',
+    backend: 'gemini-desktop',
+    title: 'Isolated Session',
+    status: 'idle',
+    latestRunStatus: 'completed',
+    permission: 'read-only',
+    updatedAt: 5000
+  };
+  const run = { runId: 'r-iso', turn: 1, backend: 'gemini-desktop', permission: 'read-only', status: 'completed', finalText: 'done' };
+  const events = [{
+    itemId: 'dispatch:1',
+    type: 'tool_call_update',
+    status: 'ok',
+    payload: {
+      name: 'gemini_desktop_dispatch',
+      folderAccess: { mode: 'host', reason: 'memory-isolated' }
+    }
+  }];
+  const store = {
+    state: {
+      sessions: [session],
+      details: new Map([[session.sessionId, { session, runs: [run] }]]),
+      runEvents: new Map([[run.runId, events]]),
+      queuedBySession: new Map(),
+      settings: { global: { permissionCeiling: 'full-access' }, platforms: { 'gemini-desktop': { folderAccess: 'workspace' } }, backends: {} }
+    },
+    subscribe: () => () => {},
+    getRevision: () => 0,
+    supportsMethod: () => true,
+    emit() {},
+    request: async () => ({ ok: true }),
+    refreshSessions: async () => ({}),
+    loadSessionDetail: async () => null,
+    loadRunEvents: async () => events
+  };
+  const { SubagentWorkspaceView } = createWorkspaceView({
+    UI, Widgets, store, adapter: { currentConversationId: () => 'conv-1' }
+  });
+  const tree = h.render(SubagentWorkspaceView, { mode: 'docked', initialSessionId: 'gd-iso', sessionId: 'gd-iso' });
+  const turnEls = findAll(tree, n => typeof n.type === 'function' && n.props?.run?.runId === 'r-iso');
+  assert.equal(turnEls.length, 1, 'expected TurnView element for r-iso');
+  const renderedTurn = h.render(turnEls[0].type, turnEls[0].props);
+  const allText = textOf(renderedTurn);
+  assert.ok(
+    allText.includes('已开启记忆隔离：本轮未连接本地文件夹，改用本机工具访问工作区（避免暴露主目录及客户端记忆）。'),
+    `expected memory-isolated notice in rendered TurnView, got: ${allText}`
+  );
+  assert.ok(!allText.includes('授权后，Gemini 就能直接访问这个项目'), 'must not render FolderPrompt authorize UI');
 });

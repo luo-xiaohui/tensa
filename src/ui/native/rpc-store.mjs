@@ -184,6 +184,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     daemonReady: false,
     activeRuns: 0,
     sessions: [],
+    sessionsLoaded: false, // until the first list arrives an empty one says nothing
     details: new Map(), // sessionId -> { session, runs, latestRunEvents } (LRU, see DETAIL_CACHE_MAX)
     runEvents: new Map(), // runId -> Event[] (LRU, see RUN_EVENTS_CACHE_MAX)
     runSessions: new Map(), // runId -> sessionId (learned from pushes & loaded details)
@@ -436,7 +437,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   function request(method, params = {}, options = {}) {
     const spaceWrite = method === 'gemini.space.isolate' || method === 'gemini.space.recall';
     const defaultTimeout = method.startsWith('codex.history.') ? 55_000 : spaceWrite ? 30_000
-      : method === 'gemini.space.status' ? 10_000 : 20_000;
+      // The service itself waits up to 20 seconds for the command.
+      : method === 'backend.refreshQuota' ? 45_000 : method === 'gemini.space.status' ? 10_000 : 20_000;
     const timeoutMs = typeof options === 'number' ? options : options?.timeoutMs ?? defaultTimeout;
     return new Promise((resolve, reject) => {
       const host = transport || globalThis.__agysubNativeHost;
@@ -450,7 +452,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       const timer = setTimeout(() => {
         pending.delete(id);
         chunks.delete(id);
-        reject(new Error(`请求超时: ${method}`));
+        reject(Object.assign(new Error(method === 'backend.refreshQuota' ? '查询额度超时，请稍后再试。' : `请求超时: ${method}`), { code: 'timeout' }));
       }, timeoutMs);
       pending.set(id, { method, resolve, reject, timer });
       try {
@@ -797,6 +799,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     const next = applyPatch(state.sessions);
     if (changedIds.length) {
       state.sessions = next;
+      state.sessionsLoaded = true;
       rawBackendSessions = rawBackendSessions.map(row => {
         if (!predicate(row)) return row;
         const delta = patch(row);
@@ -944,6 +947,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       }
     }
     state.sessions = [...byId.values()];
+    state.sessionsLoaded = true;
   }
 
   /** `row` lends its wording, `current` is the row being changed. */
@@ -1161,6 +1165,10 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       deliver();
       return;
     }
+    if (msg.kind === 'quota_switch_changed') {
+      scheduleStatusRefresh();
+      return;
+    }
     if (msg.kind === 'follow_up_changed') {
       if (state.details.has(msg.sessionId) || openSessionIds().includes(msg.sessionId)) {
         scheduleDetailRefresh(msg.sessionId);
@@ -1250,11 +1258,13 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     return typeof (transport || globalThis.__agysubNativeHost) === 'function';
   }
 
-  const CAPABILITY_GATED_METHODS = new Set([...STORAGE_METHODS, 'runs.steer', 'runs.queue.update', 'backend.clearCooldown', 'backend.refreshQuota', 'daemon.restartIfIdle',
+  const CAPABILITY_GATED_METHODS = new Set([...STORAGE_METHODS,
+    'panel.settings', 'sessions.previewArchive', 'sessions.archive', 'sessions.clearFinished', 'worktree.apply', 'worktree.cleanup', 'worktree.cleanupMissing',
+    'runs.queue.promote', 'handoff.start', 'quota.resume', 'quota.resumeOtherModel', 'runs.steer', 'runs.queue.update', 'backend.clearCooldown', 'backend.refreshQuota', 'daemon.restartIfIdle',
     'workspaces.pickDirectory', 'attention.activateTarget',
     'gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup',
     'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall',
-    'codex.history.inspect', 'codex.history.organize', 'gemini.authorizeFolder', 'gemini.folderAuthorization', 'backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder', 'sessions.handoffSummary', 'runs.handoff', 'usage.insights', 'slots.releaseIsolated', 'sessions.dismissAttention']);
+    'quota.awaitSwitch', 'quota.cancelAwaitSwitch', 'codex.history.inspect', 'codex.history.organize', 'gemini.authorizeFolder', 'gemini.folderAuthorization', 'claude.wake.status', 'claude.wake.set', 'codex.remind.status', 'codex.remind.set', 'backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder', 'sessions.handoffSummary', 'runs.handoff', 'usage.insights', 'slots.releaseIsolated', 'sessions.dismissAttention']);
   function supportsMethod(method) {
     if (!method) return false;
     const list = state.status?.supportedMethods;
@@ -1350,8 +1360,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       ? handoffRequest('sessions.handoffSummary', { sessionId, runId, mode, offset, limit })
       : handoffRequest('runs.handoff', { runId, offset, limit });
   }
-  const loadHandoffSummary = (sessionId, mode = 'quota') => handoffRequest('sessions.handoffSummary',
-    mode === 'context' ? { sessionId, mode } : { sessionId });
+  const loadHandoffSummary = (sessionId, mode = 'quota', runId) => handoffRequest('sessions.handoffSummary',
+    { sessionId, ...(mode === 'context' && { mode }), ...(runId && { runId }) });
 
   const refreshQuotaInFlight = new Map();
   async function refreshQuota(backend = 'codex') {
@@ -1362,7 +1372,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       return { ok: false, unsupported: true, code: 'method-not-found', backend: key };
     }
     const task = (async () => {
-      const rev = ++healthRevision;
+      const rev = healthRevision; // Backends refresh side by side, so one must not discard the other.
       const nonce = actionNonce;
       try {
         const res = await request('backend.refreshQuota', { backend: key, force: true });
@@ -1451,6 +1461,11 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
         && sequence === listSequence && (Number.isInteger(res?.revision) || requestedAt === sessionRevision) && nonce === actionNonce) {
       if (Number.isInteger(res.revision)) summaryRevision = res.revision;
       applySessionRows(res.sessions);
+      quietCheckedAt.clear();
+      const checked = Date.now();
+      for (const row of res.sessions) {
+        if (row.latestRunId && isInboxRunning(row)) quietCheckedAt.set(row.latestRunId, checked);
+      }
       state.daemonReady = true;
       state.activeRuns = countRunningSessions(state.sessions, { includeHostNative: false });
       if (state.status) state.status = { ...state.status, activeRuns: state.activeRuns };
@@ -1632,6 +1647,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       const done = {
         status: 'ok',
         prompt: res.prompt,
+        ...(res.composition && { composition: res.composition }),
         truncated: Boolean(res.truncated),
         legacy: Boolean(res.legacy),
         requiresOriginal: Boolean(res.requiresOriginal),
@@ -1649,6 +1665,19 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     });
     setRunPrompt(runId, entry);
     return entry.promise;
+  }
+
+  // The list only moves when something in it changed. A run that is busy without a new status looks
+  // silent from here, so the service is asked before anyone says so.
+  const quietCheckedAt = new Map();
+  let quietCheck = null, nextQuietCheck = 0;
+  function confirmQuiet(runId) {
+    const now = Date.now();
+    if (disposed || quietCheck || now < nextQuietCheck || now - (quietCheckedAt.get(runId) ?? -Infinity) < 60_000) return;
+    quietCheck = refreshSessions().catch(() => {}).finally(() => {
+      nextQuietCheck = Date.now() + 60_000;
+      quietCheck = null;
+    });
   }
 
   function liveIdleMs(runId) {
@@ -1681,6 +1710,12 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     if (disposed || nonce !== actionNonce || rev !== settingsRevision) return res;
     const prevShowNative = shouldShowHostNative();
     state.settings = res?.settings || null;
+    if (state.status?.embedded && res?.status) {
+      state.status = { ...state.status, ...res.status };
+      state.probes = res.probes;
+      state.probeError = '';
+      touch('status', 'probes');
+    }
     state.tamperedAlert = res?.tamperedAlert || null;
     state.modelCatalog = res?.modelCatalog || null;
     if (res?.capabilities && typeof res.capabilities === 'object') state.capabilities = res.capabilities;
@@ -1768,8 +1803,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     const nonce = actionNonce;
     const res = await request('status.get', {});
     if (res && !disposed && nonce === actionNonce && rev === statusRevision) {
-      state.status = res;
-      state.capabilities = res.capabilities && typeof res.capabilities === 'object' ? res.capabilities : null;
+      state.status = res.embedded ? { consolePort: state.status?.consolePort, ...res } : res;
+      if (!res.embedded || res.capabilities) state.capabilities = res.capabilities && typeof res.capabilities === 'object' ? res.capabilities : null;
       state.capabilitiesRevalidating = false;
       state.daemonReady = true;
       touch('status', 'sessions');
@@ -1807,6 +1842,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     cancelProbeRetry();
     probeRequest = null;
     actionNonce = nonce;
+    quietCheckedAt.clear();
     summaryRevision = 0;
     sessionRevision += 1;
     // Retain previous status & capabilities as read-only transitional state while revalidating
@@ -1998,6 +2034,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       return request('runs.verify', offset == null ? { runId } : { runId, output: true, offset, limit: 16384 });
     },
     liveIdleMs,
+    confirmQuiet,
+    quietCheckedAt: runId => quietCheckedAt.get(runId) || 0,
     detailAgeMs,
     isRunPartial,
     loadSettings,

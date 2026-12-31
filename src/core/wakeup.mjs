@@ -41,6 +41,7 @@ export class WakeupManager {
     this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
     this.batches = new Map(); // batchId -> batchRecord
     this.quotaGraceMs = quotaGraceMs;
+    this.isAwaitingSwitch = () => false;
     this.quotaPaused = new Map(); // batchId -> paused members, even before mode=all qualifies
     this.quotaGrace = new Map(); // batchId -> original deadline timer
     this.retryTimers = new Map(); // batchId -> timeout
@@ -548,6 +549,12 @@ export class WakeupManager {
     const grace = { expired: false, timer: null };
     const expire = async () => {
       if (this.quotaGrace.get(batchId) !== grace) return;
+      // The user is on the way to another account. The task goes on by itself, or the wait ends and is told then.
+      if (this.batches.get(batchId)?.mode !== 'any' && [...this.quotaPaused.get(batchId) || []].some(id => this.isAwaitingSwitch(id))) {
+        grace.timer = setTimeout(expire, Math.min(this.quotaGraceMs, 5000));
+        grace.timer.unref?.();
+        return;
+      }
       grace.expired = true;
       try {
         // A takeover may commit while the summaries are being read.

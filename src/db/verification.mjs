@@ -26,7 +26,7 @@ const requireState = condition => {
 
 export function publicOverrides(json) {
   if (!json) return null;
-  const { _verification, _handoff, _route, ...rest } = JSON.parse(json);
+  const { _verification, _handoff, _route, _template, ...rest } = JSON.parse(json);
   return Object.keys(rest).length ? rest : null;
 }
 

@@ -1,3 +1,4 @@
+import { coolsModel, geminiModelLabel, otherGeminiModel } from '../../shared/gemini-models.mjs';
 import { BACKEND_LABEL, getEffectiveStatus } from './status-meta.mjs';
 
 export const LAST_VIEWED_KEY = 'agysub:last-viewed-v1';
@@ -168,7 +169,7 @@ export function quotaWindows(quota, now) {
   return { windows: visible, peak, stale, expired, warning };
 }
 
-const clampPct = v => Math.max(0, Math.min(100, Math.round(v)));
+export const quotaUsedPercent = v => Math.max(0, Math.min(100, Math.round(v)));
 export const isActiveCooldown = (health, now) => health?.state === 'cooldown'
   && !(Number(health.resetAtMs) > 0 && Number(health.resetAtMs) <= now);
 
@@ -178,8 +179,8 @@ export function normalizeQuotaDisplayMode(mode) {
 
 function formatQuotaWindow(w, mode, compact = false) {
   const prefix = w.label ? w.label + ' ' : '';
-  if (mode === 'used') return `${prefix}已用 ${clampPct(w.usedPercent)}%`;
-  return `${prefix}${compact ? '剩' : '剩余'} ${clampPct(100 - w.usedPercent)}%`;
+  if (mode === 'used') return `${prefix}已用 ${quotaUsedPercent(w.usedPercent)}%`;
+  return `${prefix}${compact ? '剩' : '剩余'} ${100 - quotaUsedPercent(w.usedPercent)}%`;
 }
 
 export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displayMode = 'remaining' } = {}) {
@@ -188,8 +189,8 @@ export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displa
   for (const [backend, health] of Object.entries(backendHealth || {})) {
     const name = BACKEND_LABEL[backend] || backend;
     if (isActiveCooldown(health, now)) {
-      const label = name + (health.resetLabel ? ' 冷却至 ' + health.resetLabel : ' 冷却中');
-      pills.push({ backend, label, detail: `${label} · 切号后点击前往设置解除冷却或设置到点提醒`, tone: 'warn', stale: false, expired: false });
+      const label = name + (health.model ? ' ' + geminiModelLabel(health.model) : '') + (health.resetLabel ? ' 冷却至 ' + health.resetLabel : ' 冷却中');
+      pills.push({ backend, label, detail: health.model ? `${label} · 可以换 ${geminiModelLabel(otherGeminiModel(health.model))}，或切换账号` : `${label} · 切号后点击前往设置解除冷却或设置到点提醒`, tone: 'warn', stale: false, expired: false });
       continue;
     }
     const syncState = health?.quotaSync?.state || '';
@@ -219,7 +220,7 @@ export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displa
       }
       continue;
     }
-    const detail = windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') + (stale ? ' · 参考' : '');
+    const detail = windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') + (stale ? ' · 较早的数据' : '');
     const pillWindow = windows.find(w => w.id === 'primary' || w.label === '5h') || peak;
     const label = expired ? `${name} 额度参考` : `${name} ${formatQuotaWindow(pillWindow, mode, true)}`;
     pills.push({ backend, label, detail, tone: warning ? 'warn' : 'muted', stale, expired });
@@ -227,7 +228,7 @@ export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displa
   return pills;
 }
 
-export function describeBackendTrafficLight({ backend, profile, status, probes, quotaDisplayMode = 'remaining', now = Date.now() }) {
+export function describeBackendTrafficLight({ backend, model = '', profile, status, probes, quotaDisplayMode = 'remaining', now = Date.now() }) {
   const mode = normalizeQuotaDisplayMode(quotaDisplayMode);
   const health = status?.backendHealth?.[backend];
   const probe = probes?.[backend];
@@ -237,8 +238,8 @@ export function describeBackendTrafficLight({ backend, profile, status, probes, 
   if (probe?.available === false) {
     return { tone: 'err', label: '当前未就绪', detail: probe.error || probe.reason || probe.message || '探测不可用' };
   }
-  if (isActiveCooldown(health, now)) {
-    return { tone: 'warn', label: '冷却中', detail: health.resetLabel ? `预计 ${health.resetLabel} 恢复` : '' };
+  if (isActiveCooldown(health, now) && coolsModel(health, backend, model)) {
+    return { tone: 'warn', label: health.model ? `${geminiModelLabel(health.model)} 冷却中` : '冷却中', detail: health.resetLabel ? `预计 ${health.resetLabel} 恢复` : '' };
   }
 
   // status.get reports held slots by backend and a separate shared ceiling.
@@ -272,7 +273,7 @@ export function describeBackendTrafficLight({ backend, profile, status, probes, 
         detail: peak.resetLabel ? `预计 ${peak.resetLabel} 重置` : ''
       };
       return { tone: 'ok', label: `就绪${count}`,
-        detail: stale ? '额度缓存较旧（参考）' : windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') };
+        detail: stale ? '额度数据较早' : windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') };
     }
   }
   if (switchedAt > 0) {

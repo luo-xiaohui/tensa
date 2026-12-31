@@ -20,7 +20,7 @@ async function waitForTrace(f, method) {
 
 function fixture(t, scenario = 'ok') {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'w2-codex-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const cwd = join(root, 'repo'), brainDir = join(root, 'brain'), bin = join(root, 'codex');
   const trace = join(root, 'trace'), image = join(brainDir, 'tempmediaStorage', 'a.png');
   mkdirSync(cwd);

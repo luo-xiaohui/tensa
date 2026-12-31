@@ -16,7 +16,8 @@ import { SubagentsDaemon } from '../src/core/daemon.mjs';
 import { EventBus } from '../src/core/event-bus.mjs';
 import { createDesktopNotifier } from '../src/core/notifications.mjs';
 import { Orchestrator } from '../src/core/orchestrator.mjs';
-import { activateRunningGemini, SUPPORTED_UI_RPC_METHODS, UiRpcRouter } from '../src/core/ui-router.mjs';
+import { activateRunningGemini } from '../src/core/gemini-activate.mjs';
+import { SUPPORTED_UI_RPC_METHODS, UiRpcRouter } from '../src/core/ui-router.mjs';
 import { DbClient } from '../src/db/client.mjs';
 import { createMcpProxyServer } from '../src/mcp/server.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
@@ -269,7 +270,7 @@ test('#09 connection loss cannot automatically replay a consumed queue item or i
   assert.equal(calls, 4);
 });
 
-test('#12 #14 #15 MCP and panel cannot open local UI or land changes', async t => {
+test('#12 #14 #15 MCP denies direct UI RPC and panel requires complete worktree reviews', async t => {
   const daemon = new SubagentsDaemon({ dataDir: temp(t) });
   const call = rpc(daemon);
   const panel = createPanelCall({ getHostCapabilities: () => ({ serverResources: true, serverTools: true }), getHostContext: () => ({}) });
@@ -278,7 +279,7 @@ test('#12 #14 #15 MCP and panel cannot open local UI or land changes', async t =
     'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall', 'apply_worktree', 'cleanup_worktree', 'worktree.apply', 'worktree.cleanup', 'ui.rpc']) {
     await assert.rejects(call(method, {}), { code: 'forbidden-method' });
     await assert.rejects(call('panel.read', { method }), { code: 'host-scope-denied' });
-    await assert.rejects(panel(method), /本机工作台/);
+    await assert.rejects(panel(method), method.startsWith('worktree.') ? /复核信息不完整/ : /本机工作台/);
   }
 });
 

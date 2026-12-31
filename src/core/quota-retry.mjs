@@ -4,7 +4,7 @@ import { normalizeVerifyCommands } from '../shared/verification-contract.mjs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { sessionOwnerKey } from './orchestrator-helpers.mjs';
-import { WORKBENCH_HANDOFF, UI_INHERIT_SOURCE } from './request-identity.mjs';
+import { ORIGINAL_TASK, WORKBENCH_HANDOFF, UI_INHERIT_SOURCE } from './request-identity.mjs';
 import { MCP_SCOPED_SYM } from './host-scope.mjs';
 
 export const QUOTA_SOURCE_BACKEND = Symbol('quotaSourceBackend');
@@ -27,7 +27,7 @@ const ACCOUNT_RECOVERY_FAILURE_CODES = new Set([
 
 const ACCOUNT_RECOVERY_FAILURE_RE = /session-not-found|thread-not-found|missing-thread-id|no conversation found|auth[-_]required|codex-turn-failed/i;
 
-function isQuotaInterruptedRun(run) {
+export function isQuotaInterruptedRun(run) {
   if (!run || run.agentStatus === 'completed') return false;
   return run.status === 'paused_quota' || QUOTA_ERROR_CODES.has(run.errorCode);
 }
@@ -55,7 +55,8 @@ function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sour
     effort: String(params?.effort || ''),
     permission: String(params?.permission || ''),
     cwd: normalizedCwd,
-    prompt: String(params?.prompt || '').trim(),
+    prompt: params.instructions !== undefined ? params.prompt : String(params?.prompt || '').trim(),
+    ...(params.instructions !== undefined && { instructions: params.instructions, templateId: params.templateId }),
     retryMode: retryMode || 'retry',
     ...(params.isolateMemory !== undefined && { isolateMemory: params.isolateMemory }),
     ...(hasBlindPath(sourceSession, cwdRaw, normalizedCwd) && { autoPath: true }),
@@ -243,8 +244,13 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
         { code: 'prompt-unavailable' }
       );
     }
-    if (!callerPrompt) {
-      inheritedParams.prompt = promptInfo.prompt;
+    const saved = promptInfo.composition;
+    if (!callerPrompt || callerPrompt === promptInfo.prompt.trim() || callerPrompt === saved?.prompt.trim()) {
+      delete inheritedParams.template;
+      delete inheritedParams.instructions;
+      delete inheritedParams.templateId;
+      Object.assign(inheritedParams, saved || { prompt: promptInfo.prompt });
+      inheritedParams[ORIGINAL_TASK] = saved?.prompt || sourceRun.promptSummary || promptInfo.prompt;
     }
   }
 

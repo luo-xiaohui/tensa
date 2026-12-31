@@ -478,6 +478,25 @@ test('Item 6: rpc-store.refreshQuota enforces capability gate, deduplicates conc
   store.dispose();
 });
 
+test('quotas refreshed side by side all arrive, also from the backend that takes longest', async () => {
+  const replies = {};
+  const store = createRpcStore({ transport: raw => {
+    const msg = JSON.parse(raw);
+    if (msg.method === 'backend.refreshQuota') replies[msg.params.backend] = usedPercent =>
+      store.receive(msg.id, { ok: true, backend: msg.params.backend, quota: { windows: [{ id: 'primary', usedPercent }] } });
+    else queueMicrotask(() => store.receive(msg.id, { code: 'offline', error: 'offline' }));
+  } });
+  store.state.status = { supportedMethods: ['backend.refreshQuota'], backendHealth: {} };
+  const agy = store.refreshQuota('agy'), claude = store.refreshQuota('claude');
+  replies.claude(28);
+  await claude;
+  replies.agy(68);
+  await agy;
+  const used = backend => store.state.status.backendHealth[backend].quota.windows[0].usedPercent;
+  assert.deepEqual([used('claude'), used('agy')], [28, 68]);
+  store.dispose();
+});
+
 test('Item 6: 60s lightweight quota expiry timer exists with cleanup in SettingsView and OverviewSubagents', () => {
   for (const rel of [
     'src/ui/native/components/settings-view.mjs',

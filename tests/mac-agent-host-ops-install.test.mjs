@@ -105,7 +105,10 @@ test('ensureBuilt rejects incomplete bridge builds, invalid protocol and unloada
 });
 
 test('Gemini installs atomically with a private directory, separate from managed clients',async t=>{
-  const {home,paths,dir,bridge,source,plist,manifest,run}=setup(t);
+  const {home,paths,dir,bridge,source,plist,manifest,run,opt}=setup(t);
+  // An installed Codex CLI creates .codex/tmp even for "login status".
+  // This fixture measures only files created by the Gemini installer.
+  opt.detectBin=()=>'';
   const preview=await run('--dry-run','--gemini-host');
   assert.deepEqual(preview.clients,[]);
   assert.ok(preview.changes.includes(bridge));

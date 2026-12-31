@@ -164,6 +164,20 @@ export function describeGeminiDriver(_policyDriver, probe) {
   return { short: '原生驱动', long: '原生驱动', tone: 'ok' };
 }
 
+const FORM_ERRORS = new Map([
+  ['dirty-source-requires-choice', ['仓库有未提交的改动', '当前工作目录存在未提交的改动，使用独立工作区前需要先确认是否带上。', '请选择「带上未提交改动」或「不带」后再派发（新文件不会带过去）。']],
+  ['verify-invalid-input', ['验证命令格式不正确', '验证命令数量超出 8 条，或包含不支持的 Shell 语法。', '请每行填写一条直接命令（1–8 条），去掉管道、重定向、&&、;、反引号或变量展开后重试。']],
+  ['template-not-found', ['模板不存在', '这个模板可能已被删除或尚未保存。', '请刷新模板列表后重新选择，或改用「不用模板」。']],
+  ['template-invalid', ['模板内容不符合要求', '模板名称、适用场景、附加要求或配置字段超出限制。', '请检查名称（必填且不超过 60 字）及其他字段后重试。']],
+  ['template-name-taken', ['模板名称已被占用', '已经存在同名的模板。', '请换一个不同的模板名称后再保存。']],
+  ['template-limit', ['模板数量已达上限', '最多可保存 50 个自定义模板。', '请先删除不再需要的旧模板，再保存新模板。']],
+  ['template-builtin', ['内置模板不能修改或删除', '系统内置模板受保护，无法直接删改。', '如需自定义，请将当前设置另存为新模板。']],
+  ['template-on-resume', ['续聊时不能套用模板', '模板仅用于新建任务，续聊、重试或恢复会话时不会再次套用。', '请直接发送续聊内容，或新建任务后再选择模板。']],
+  ['template-locked', ['内置模板已锁定安全设置', '跨家审查模板锁定为只读权限并隔离记忆，无法放宽。', '请保持只读与隔离记忆，或改选「不用模板」后再调整。']],
+  ['template-no-reviewer', ['没有可用的其他后端', '跨家审查需要启用至少一个与当前归属平台不同家的可用后端。', '请先在设置中启用另一家后端并确认可用，或切换归属平台后重试。']],
+  ['template-family-unknown', ['无法判断当前归属平台的模型家族', '跨家审查需要知道主代理所属家族以挑选另一家后端。', '请先在「归属平台」中选择具体平台，或改用「不用模板」手动选定后端。']],
+]);
+
 export function describeRecoverableError({ kind = '', status = 0, code = '', message = '' } = {}) {
   const normCode = typeof code === 'string' ? code.trim() : '';
   const normMsg = typeof message === 'string' ? message.trim() : '';
@@ -258,6 +272,14 @@ export function describeRecoverableError({ kind = '', status = 0, code = '', mes
       action: { label: '重试', id: 'retry' },
       detailCode: normCode
     };
+  }
+  const formError = FORM_ERRORS.get(normCode);
+  if (formError) {
+    const [title, cause, nextStep] = formError;
+    const action = normCode === 'template-no-reviewer'
+      ? { label: '前往设置', id: 'open-settings' } : { label: '重试', id: 'retry' };
+    const useMessage = normCode === 'template-invalid' || normCode === 'verify-invalid-input';
+    return { title, cause: (useMessage && normMsg) || cause, nextStep, action, detailCode: normCode };
   }
   if (normCode.startsWith('worktree-')) {
     return {

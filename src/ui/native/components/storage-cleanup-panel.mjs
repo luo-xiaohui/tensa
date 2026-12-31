@@ -231,7 +231,8 @@ export function createStorageCleanupPanel({ R, h, store }) {
         : h('div', { className: 'asub-storage-empty', 'data-testid': 'agysub-storage-empty' }, '当前暂无可统计占用'),
       h('div', { className: 'asub-storage-legend' }, ...segments.map(([name, bytes, color], idx) =>
         h('span', { key: name }, h('i', { style: { backgroundColor: segColor(idx, color) } }), name + ' ' + fmtBytes(bytes)))),
-      !supported ? h('div', { role: 'status' }, UPGRADE_NOTICE) :
+      store.hostScoped ? h('div', {role:'status'}, '显示后台最近一次统计。清理列表和操作在工作台。')
+        : !supported ? h('div', { role: 'status' }, UPGRADE_NOTICE) :
         h(R.Fragment, null,
           h('div', { className: 'asub-storage-line' },
             !focused && button(open ? '收起清理列表' : '展开清理列表', 'expand', () => {

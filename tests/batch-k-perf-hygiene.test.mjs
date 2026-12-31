@@ -130,6 +130,17 @@ test('native UDS checks reject markers, flags, wrong identity, unsigned hosts an
   const calls = context.mock.method(ChildProcess.prototype, 'spawn');
   const verify = options => verifyUdsSocketPeer(socket, { universal: true, ...options });
   assert.equal((await verify()).ownerKey, 'codex');
+  for (const entry of ['src/cli/codex-hook.mjs', 'dist/codex-hook.mjs']) {
+    changed = { argv: [process.execPath, join(getPluginRoot(), entry)] };
+    const hook = await verify();
+    assert.equal(hook.role, 'codex-hook');
+    assert.equal(hook.ownerKey, 'codex');
+    hostKind = 'claude';
+    assert.equal((await verify({ allowTestPeers: true })).ok, false);
+    hostKind = 'codex';
+    changed.env = ['TENSA_SUBAGENT_DEPTH=1'];
+    assert.equal((await verify()).ok, false);
+  }
   changed = { execPath: '/bin/sh' };
   assert.match((await verify()).reason, /Unverified command/);
   changed = { env: ['AGY_SUBAGENT_DEPTH=000'] };

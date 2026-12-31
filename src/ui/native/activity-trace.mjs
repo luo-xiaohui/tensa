@@ -1,5 +1,5 @@
 import { isGeminiNoiseStep } from './gemini-display.mjs';
-import { isTraceToolError } from '../shared/status-meta.mjs';
+import { isTraceToolError, isPatchToolName } from '../shared/status-meta.mjs';
 
 export { isTraceToolError };
 
@@ -8,7 +8,7 @@ const VALID_TRACE_KINDS = new Set(['read', 'search', 'edit', 'command', 'web', '
 export function classifyTraceToolKind(name) {
   const k = String(name || '').toLowerCase();
   if (/web_?search|web_?fetch|search_web|read_url|fetch|http|url|\bweb\b/.test(k)) return 'web';
-  if (/edit|write|patch|create|delete|replace_file|file_change/.test(k)) return 'edit';
+  if (/edit|write|create|delete|replace_file|file_change/.test(k) || isPatchToolName(name)) return 'edit';
   if (/run_shell|job_(?:start|status|kill|list)|bash|shell|exec|cmd|run_command|command_status|send_command|terminal/.test(k)) return 'command';
   if (/fs_search|grep|search|glob|find/.test(k)) return 'search';
   if (/fs_read|fs_list|read|view|cat|list|^ls$|file/.test(k)) return 'read';
@@ -17,6 +17,18 @@ export function classifyTraceToolKind(name) {
 
 export function isTraceToolRunning(ev) {
   return ev?.status === 'running' || String(ev?.payload?.status || '').toLowerCase() === 'running';
+}
+
+/** Codex heads each thought with a bold line, often with nothing under it. The host's Markdown would show it as a headline. */
+export function splitThinkingTitles(text) {
+  const lines = String(text || '').trim().split('\n'), titles = [];
+  while (lines.length) {
+    const title = /^\s*\*\*((?:(?!\*\*).)+)\*\*\s*$/.exec(lines[0]);
+    if (!title && lines[0].trim()) break;
+    if (title) titles.push(title[1].trim());
+    lines.shift();
+  }
+  return { titles, body: lines.join('\n').replace(/(\*\*[^\n]+\*\*)\n(?=\*\*[^\n]+\*\*)/g, '$1\n\n') };
 }
 
 /**

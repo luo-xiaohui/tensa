@@ -43,7 +43,9 @@ export function useContextHandoff(R, {
     setLoading(true);
     setActionError(null);
     try {
-      const summary = await store.loadHandoffSummary(selectedId, 'context');
+      const summary = store.hostScoped
+        ? await store.loadHandoffSummary(selectedId, 'context', latestRunId)
+        : await store.loadHandoffSummary(selectedId, 'context');
       if (pending.current !== request || !current()) return;
       if (summary?.sessionId !== selectedId || summary.backend !== backend
           || (summary.mode && summary.mode !== 'context') || typeof summary.summaryPrompt !== 'string') {
@@ -72,6 +74,7 @@ export function useContextHandoff(R, {
     setActionError(null);
     try {
       const params = buildFreshSessionParams(session, active, resumeCwd, latestRun.permission, effectiveWakeParent);
+      if (store.hostScoped) params.handoffSourceRunId = latestRunId;
       if (dialog) {
         onOpenNewRunDraft(params);
         setDraft(null);

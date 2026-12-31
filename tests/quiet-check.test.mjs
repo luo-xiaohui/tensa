@@ -1,0 +1,50 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
+import { createLiveIdleBadge } from '../src/ui/native/components/live-idle-badge.mjs';
+
+test('a run is called silent only after the service confirmed it', () => {
+  const effects = [];
+  const R = { useState: v => [v, () => {}], useEffect: fn => { effects.push(fn); } };
+  const h = (type, props, ...children) => ({ type, props, children });
+  const row = { latestRunId: 'r', backend: 'codex' };
+  let checkedAt = 0, asked = 0;
+  const store = { liveIdleMs: () => 23 * 60_000, quietCheckedAt: () => checkedAt, confirmQuiet: () => { asked++; } };
+  const Badge = createLiveIdleBadge({ UI: { R, h }, store });
+  assert.equal(Badge({ session: row }), null);
+  const stop = effects[0](); stop();
+  assert.equal(asked, 1);
+  checkedAt = Date.now();
+  assert.match(Badge({ session: row }).children[0], /静默 23m/);
+  row.latestEventAt = Date.now();
+  assert.equal(Badge({ session: row }), null, 'the fresh list says it is busy');
+});
+
+test('quiet checks ignore discarded replies, back off on failure and confirm only returned runs', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const pending = [];
+  const store = createRpcStore({ transport: raw => pending.push(JSON.parse(raw).id) });
+  t.after(() => store.dispose());
+  const reply = async data => { store.receive(pending.shift(), data); await new Promise(resolve => setImmediate(resolve)); };
+  const row = { sessionId: 's', latestRunId: 'r', status: 'running', latestEventAt: now - 200000 };
+  store.confirmQuiet();
+  store.confirmQuiet();
+  assert.equal(pending.length, 1);
+  const later = store.refreshSessions().catch(() => {});
+  await reply({ sessions: [row] });
+  await reply({ error: 'offline' });
+  await later;
+  assert.equal(store.quietCheckedAt('r'), 0);
+  now += 61000;
+  store.confirmQuiet();
+  await reply({ error: 'offline' });
+  now += 59000;
+  store.confirmQuiet();
+  assert.equal(pending.length, 0);
+  now += 1000;
+  store.confirmQuiet();
+  await reply({ sessions: [row] });
+  assert.equal(store.quietCheckedAt('r'), now);
+  assert.equal(store.quietCheckedAt('other'), 0);
+});

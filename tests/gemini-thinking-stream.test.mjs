@@ -631,7 +631,7 @@ test('selected conversation reader passes flags safely and settles errors withou
 
 test('GeminiDesktopBackend settles dispatch tool card to error when dispatchNewTask or replyToConversation fails', async t => {
   for (const scenario of [
-    { turn: 1, isResume: false, expectedName: 'gemini_desktop_dispatch', expectedTarget: '(failed)', expectedErr: 'dispatch boom' },
+    { turn: 1, isResume: false, expectedName: 'gemini_desktop_dispatch', expectedTarget: '发送失败', expectedErr: 'dispatch boom' },
     { turn: 2, isResume: true, expectedName: 'gemini_desktop_resume', expectedTarget: 'conv_dup_1', expectedErr: 'Could not confirm target conversation' }
   ]) {
     const root = mkdtempSync(join(tmpdir(), 'agy-gemini-dispatch-err-'));

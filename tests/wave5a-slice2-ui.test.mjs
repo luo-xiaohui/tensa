@@ -137,7 +137,7 @@ test('Store gates all three RPCs, refreshes a paused terminal and handles inline
 
 test('paused quota gets attention, amber state and no ordinary recovery button', t => {
   const paused = row('a');
-  assert.deepEqual(STATUS_META.paused_quota, { label: '限额暂停', cls: 'pill-warn' });
+  assert.deepEqual(STATUS_META.paused_quota, { label: '额度用完', cls: 'pill-warn' });
   assert.equal(classifyStatusLane(paused), 'attention');
   assert.ok(needsIntervention(paused));
   assert.ok(compareAttentionFirst(paused, row('b', 'running', { updatedAt: Date.now() })) < 0);
@@ -171,7 +171,7 @@ test('traffic light ignores expired windows, warns at 85%, shows remaining or st
   assert.equal(formatQuotaHealthPills({ codex: health }, Date.now(), { displayMode: 'used' })[0].detail, '5h 已用 46% · 7d 已用 42%');
   health.quota = quota(98, true);
   assert.equal(light().tone, 'ok');
-  assert.match(light().detail, /参考/);
+  assert.match(light().detail, /较早/);
   health.state = 'cooldown';
   assert.equal(light().label, '冷却中');
 });
@@ -191,20 +191,20 @@ test('Overview hides empty and collapsed quota, opens settings, keeps only run c
   };
   const tree = overview();
   const pills = byId(tree, 'agysub-overview-quota-pills');
-  assert.match(textOf(tree), /限额暂停/);
-  assert.equal(textOf(pills), 'Codex 冷却至 16:30Claude 5h 剩 9%');
-  assert.equal(buttons(pills)[1].props.title, '5h 剩余 9% · 7d 剩余 58%');
+  assert.match(textOf(tree), /额度用完/);
+  assert.equal(textOf(pills), 'Claude9%16:30 重置5h 剩余 9% · 7d 剩余 58%Codex用完16:30 恢复额度用完，16:30 恢复');
+  assert.equal(textOf(byClass(buttons(pills)[0], 'asub-hover-tip')), '5h 剩余 9% · 7d 剩余 58%');
   // Non-expired stale snapshot (e.g. >30m without running backend, window not yet reset) stays visible in Overview.
   store.state.status.backendHealth.claude = { quota: { ...quota(91, true), windows: [
     { label: '5h', usedPercent: 91, resetAtMs: Date.now() + 60_000, resetLabel: '16:30' },
     { label: '7d', usedPercent: 42, resetAtMs: Date.now() + 86_400_000 }
   ] } };
   const staleLivePills = byId(overview(), 'agysub-overview-quota-pills');
-  assert.equal(textOf(staleLivePills), 'Codex 冷却至 16:30Claude 5h 剩 9%');
-  assert.match(buttons(staleLivePills)[1].props.title, /5h 剩余 9% · 7d 剩余 58% · 参考/);
+  assert.match(textOf(staleLivePills), /^Claude9%较早的数据5h /);
+  assert.match(textOf(byClass(buttons(staleLivePills)[0], 'asub-hover-tip')), /5h 剩余 9% · 7d 剩余 58% · 较早的数据/);
   store.state.status.backendHealth.claude = { quota: quota(91) };
   store.state.settings = { global: { quotaDisplayMode: 'used' } };
-  assert.equal(textOf(byId(overview(), 'agysub-overview-quota-pills')), 'Codex 冷却至 16:30Claude 5h 已用 91%');
+  assert.match(textOf(byId(overview(), 'agysub-overview-quota-pills')), /^Claude91%16:30 重置5h 已用 91%/);
   store.state.settings = { global: { quotaDisplayMode: 'remaining' } };
   buttons(pills)[0].props.onClick();
   assert.deepEqual(opened, [{ tab: 'settings', settingsSection: 'health' }]);
@@ -230,7 +230,7 @@ test('reminders toggle without dispatch; only other unarchived paused sessions o
     row('d', 'archived', { latestRunStatus: 'paused_quota' }), row('e', 'paused_quota', { backend: 'claude' })
   ]);
   const remind = () => byId(workspace(), 'agysub-quota-remind');
-  assert.match(textOf(byId(workspace(), 'agysub-quota-banner')), /同后端另有 2 个挂起会话/);
+  assert.match(byId(workspace(), 'agysub-quota-banner').children[0].props.title, /另有 2 个 Codex 会话/);
   assert.equal(textOf(remind()), '到点提醒我');
   await remind().props.onClick();
   assert.match(textOf(workspace()), /不会自动续跑/);
@@ -242,8 +242,9 @@ test('reminders toggle without dispatch; only other unarchived paused sessions o
   store.state.status.backendHealth.codex = cooling();
   for (const embedded of [true, false]) {
     adapter.embedded = embedded;
+    store.hostScoped = embedded;
     if (!embedded) store.state.status.supportedMethods = [];
-    assert.equal(remind(), null);
+    assert.equal(Boolean(remind()), embedded);
     assert.equal(byId(workspace(), 'agysub-quota-handoff'), null);
   }
 });
@@ -311,7 +312,7 @@ test('resume rejection offers manual handoff, lost reply retains draft and key, 
     return { runId: 'r2', sessionId: 'new' };
   };
   await byId(workspace(), 'agysub-quota-resume').props.onClick();
-  assert.match(textOf(role(workspace(), 'alert')), /请使用「跨号摘要续跑」/);
+  assert.match(textOf(role(workspace(), 'alert')), /请使用「带摘要另开」/);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].sessionId, 'a');
   await byId(workspace(), 'agysub-quota-handoff').props.onClick();
@@ -367,10 +368,9 @@ test('diagnostics shows redacted maintenance, measured quota, non-bubbling remin
   assert.equal(textOf(byClass(byId(settings(), 'agysub-health-claude'), 'asub-health-bars')), '5 小时已用 91%16:30 重置7 天已用 42%');
   byId(settings('global'), 'agysub-select-quota-display-mode').props.onChange({ target: { value: 'remaining' } });
   const stale = byClass(byId(tree, 'agysub-health-agy'), 'asub-health-bars');
-  assert.equal(textOf(stale), '参考（已过期）5 小时剩 1%16:30 重置7 天剩 58%');
+  assert.equal(textOf(stale), '较早的数据5 小时剩 1%16:30 重置7 天剩 58%');
   assert.equal(stale.props['data-stale'], true);
-  assert.ok(stale.children.every(n => !n.props['data-tone']));
-  assert.match(SETTINGS_STYLES, /\.asub-health-bars\[data-stale=true\] b\{background:var\(--muted-foreground\)/);
+  assert.ok(stale.children.some(n => n.props['data-tone'] === 'warn'), 'a low figure stays marked, however old');
   assert.match(textOf(byClass(settings('global'), 'asub-diagnostics-hint')), /维护异常/);
   status.maintenance = { consecutiveFailures: 0, lastError: null };
   status.backendHealth.codex = cooling();
@@ -431,7 +431,7 @@ test('filter toolbar uses a single tab stop with arrow wrap and Home/End, defers
     assert.deepEqual(buttons(toolbar()).flatMap((n, i) => n.props.tabIndex === 0 ? [i] : []), [index]);
   }
   adapter.embedded = true;
-  assert.equal(toolbar(), null);
+  assert.ok(toolbar(), 'backend filters are available inside the host');
 });
 
 test('filters reach all pages, isolate cache keys and prune mixed live rows, archive keeps backend', async t => {
@@ -540,7 +540,7 @@ test('an accepted resume can still fail on a different account; the next draft r
   store.state.sessions = [row('a', 'failed', { latestRunId: 'retry' })];
   store.state.details.get('a').runs.push({ runId: 'retry', status: 'failed', errorCode: 'codex-turn-failed' });
   store.state.runEvents.set('retry', []);
-  assert.match(textOf(byId(workspace(), 'agysub-quota-banner')), /原会话恢复失败.*跨号摘要续跑/);
+  assert.match(textOf(byId(workspace(), 'agysub-quota-banner')), /打不开原会话.*带摘要另开/);
   assert.equal(byId(workspace(), 'agysub-quota-resume'), null);
   await byId(workspace(), 'agysub-quota-handoff').props.onClick();
   assert.equal(calls.length, 2);
@@ -745,7 +745,7 @@ test('Slice 2 P1/P2 regressions: quota edge cases, maintenance recovery/invalid 
     row('d', 'paused_quota', { status: 'archived', archived: true }),
     row('e', 'failed', { latestErrorCode: 'timeout' })
   ]);
-  assert.match(textOf(byId(workspace(), 'agysub-quota-banner')), /2 个/);
+  assert.match(byId(workspace(), 'agysub-quota-banner').children[0].props.title, /2 个/);
   wsStore.request = async (method, params) => {
     calls.push([method, params]);
     return { sessionId: 'handoff-new', runId: 'handoff-run' };
@@ -786,7 +786,7 @@ for (const enabled of [true, false]) {
   test('额度横幅和续跑反馈遵循自动唤醒开关 ' + enabled, async t => {
     const { workspace, store } = setup(t);
     if (!enabled) byId(workspace(), 'agysub-wake-parent-toggle').props.onClick();
-    const banner = textOf(byId(workspace(), 'agysub-quota-banner'));
+    const banner = byId(workspace(), 'agysub-quota-banner').children[0].props.title || '';
     assert.equal(banner.includes('30 秒内切号'), enabled);
     store.request = async (method, params) => {
       assert.equal(params.notifyOnComplete, enabled);
@@ -824,4 +824,60 @@ test('展开的插话条拖选文字松手时保持展开，清空选区后可�
   selection = '';
   item().onClick();
   assert.equal(item()['aria-expanded'], false);
+});
+
+test('strip, title and accessible name agree on half-percent readings', t => {
+  const { overview, store } = setup(t);
+  store.state.status.backendHealth = { codex: { quota: quota(29.5) } };
+  for (const [mode, pct, label] of [['used', '30%', '已用'], ['remaining', '70%', '剩余']]) {
+    store.state.status.quotaDisplayMode = mode;
+    const cell = buttons(byId(overview(), 'agysub-overview-quota-pills'))[0];
+    assert.ok(textOf(cell).includes(pct));
+    for (const text of [cell.props['aria-label'], textOf(byClass(cell, 'asub-hover-tip'))]) assert.ok(text.includes(label + ' ' + pct));
+  }
+});
+
+test('quota strip keeps switching accounts and hides expired windows', async () => {
+  const { quotaCells } = await import('../src/ui/native/components/quota-strip.mjs');
+  const value = health => quotaCells({ codex: health })[0]?.value;
+  assert.equal(value({ account: { switchedAt: 1 } }), '待同步');
+  assert.equal(value({ quota: quota(23), quotaSync: { state: 'probing' } }), '77%', 'a routine refresh keeps the figure');
+  assert.equal(value({ quota: quota(23), quotaSync: { state: 'probing' }, account: { switchedAt: Date.now() } }), '刷新中');
+  assert.equal(value({ quota: quota(23), account: { verified: false, fp8: '12345678' } }), '待同步');
+  assert.equal(value({ syncState: 'pending-first-run' }), '待同步');
+  assert.equal(value({ quota: quota(23), syncState: 'probing' }), '刷新中');
+  const entry = { cooldown: cooling(), quota: quota(23), syncState: 'idle' };
+  assert.equal(value(entry), '用完');
+  assert.doesNotMatch(quotaCells({ codex: entry })[0].detail, /77%/);
+  entry.cooldown.resetAtMs = 1;
+  assert.equal(value(entry), '77%');
+  assert.equal(value({ quota: { windows: [{ usedPercent: 100, resetAtMs: 1 }] } }), undefined);
+});
+
+test('quota actions describe the hidden hint for both switch and resume', t => {
+  const { workspace, store } = setup(t, [row('a'), row('b')]);
+  store.state.status.supportedMethods.push('quota.awaitSwitch', 'quota.cancelAwaitSwitch');
+  const banner = byId(workspace(), 'agysub-quota-banner');
+  for (const action of ['switch', 'resume']) {
+    const id = byId(banner, 'agysub-quota-' + action).props['aria-describedby'];
+    assert.ok(id);
+    const hint = findAll(banner, node => node.props.id === id)[0];
+    assert.equal(textOf(hint), banner.children[0].props.title);
+    assert.match(textOf(hint), /另有 1 个.*30 秒/);
+  }
+});
+
+test('settings keep quota display separate from controls and suppress cache during sync', t => {
+  const { settings, store } = setup(t);
+  settingsPage.open('health');
+  const card = () => byId(settings(), 'agysub-health-codex');
+  store.state.status.backendHealth.codex = { quota: quota(19), quotaSync: { state: 'probing' }, account: { switchedAt: Date.now() } };
+  assert.doesNotMatch(textOf(card()), /81%/);
+  assert.match(textOf(card()), /刷新中/);
+  store.hostScoped = true;
+  store.state.status.backendHealth = {};
+  store.state.status.quotaOverview = { codex: { quota: quota(19), syncState: 'synced' } };
+  assert.match(textOf(card()), /81%/);
+  store.state.status.quotaOverview.codex.cooldown = cooling();
+  assert.doesNotMatch(textOf(card()), /81%|到点提醒|解除冷却|刷新额度/);
 });

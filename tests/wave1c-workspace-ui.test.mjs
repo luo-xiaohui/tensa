@@ -487,10 +487,11 @@ test('5c. Header: effort label prefers latestRun.effort, archive re-entrancy loc
   assert.match(textOf(byId(tree, 'agysub-workspace-model')), /超高/);
 
   // Re-entrancy lock on archive button
-  const archBtn = buttons(tree).find(b => b.props['aria-label'] === '清理会话');
-  const p1 = archBtn.props.onClick();
+  buttons(tree).find(b => b.props['aria-label'] === '归档').props.onClick();
+  assert.equal(archiveCalls, 0, 'the first click only asks');
+  const p1 = buttons(render()).find(b => b.props['aria-label'] === '再次点击确认归档').props.onClick();
   const midTree = render();
-  const archBtnBusy = buttons(midTree).find(b => /清理中/.test(b.props['aria-label'] || ''));
+  const archBtnBusy = buttons(midTree).find(b => /归档中/.test(b.props['aria-label'] || ''));
   assert.equal(archBtnBusy.props.disabled, true);
   archBtnBusy.props.onClick();
   assert.equal(archiveCalls, 1, 'second click blocked while archiving');
@@ -612,6 +613,7 @@ test('5e. Popover Escape IME, Blocker multi-question Enter, Sidebar priority & a
     sessions: [staleSession],
     details: { 'stale-1': { session: staleSession, runs: [] } }
   });
+  ws.store.quietCheckedAt = () => Date.now();
   const optBtn = findAll(ws.render(), n => n.type === 'button' && n.props.role === 'option')[0];
   assert.match(optBtn.props['aria-label'], /静默 10m/);
 

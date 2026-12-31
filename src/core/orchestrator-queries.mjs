@@ -1,3 +1,4 @@
+import { otherGeminiModel } from '../shared/gemini-models.mjs';
 import { resolveWaitTargets, waitForTargets } from './run-watch.mjs';
 import { STATUS_PHASES } from '../shared/status-phase.mjs';
 import { isCompactBoundary } from './event-bus.mjs';
@@ -214,6 +215,7 @@ export async function getRunPrompt(orch, { runId }) {
   return {
     runId: res.runId,
     prompt: String(res.prompt || ''),
+    ...(res.composition && { composition: res.composition }),
     truncated: Boolean(res.truncated),
     totalChars: Number(res.totalChars) || 0,
     requiresOriginal: Boolean(res.requiresOriginal),
@@ -283,21 +285,27 @@ export function publicBackendHealth({ lastRunId, lastSessionId, temporaryId, acc
 export function getBackendHealth(orch) {
   // Health reads double as the auth.json switch check (throttled to once per second).
   orch.checkBackendAccount?.('codex', { reason: 'health' });
-  orch.checkBackendAccount?.('gemini-desktop', { reason: 'health' });
+  for (const backend of ['gemini-desktop', 'claude', 'agy']) {
+    orch.checkBackendAccount?.(backend, { reason: 'health' });
+    // Somebody is looking. The user's own work uses the same quota, so an old answer is asked again.
+    const sync = orch.quotaSyncs?.[backend];
+    // Not in the first seconds of a service, which may be a short-lived one.
+    if (sync && sync.now() >= sync.settledAt && !(sync.now() - orch.quotaGuard.rateLimits.get(backend)?.updatedAt < 15 * 60_000)) void sync.requestProbe({ reason: 'health' }).catch(() => {});
+  }
   return orch.quotaGuard.getSnapshot(ACTIVE_BACKENDS);
 }
 
 /** UI-only manual quota refresh. Never throws: failures come back as `{ ok: false, code, error }`. */
 export async function refreshBackendQuota(orch, { backend = 'codex', force = false } = {}) {
   try {
-    if (backend !== 'codex') {
-      return { ok: false, code: 'unsupported-backend', error: '仅 Codex 支持主动刷新额度。' };
+    if (!['codex', 'claude', 'agy'].includes(backend)) {
+      return { ok: false, code: 'unsupported-backend', error: '这个后端没有可以查询剩余额度的途径。' };
     }
-    const sync = orch.codexQuotaSync;
-    if (!sync) return { ok: false, code: 'quota-sync-unavailable', error: '当前守护进程未启用 Codex 额度同步。' };
+    const sync = backend === 'codex' ? orch.codexQuotaSync : orch.quotaSyncs?.[backend];
+    if (!sync) return { ok: false, code: 'quota-sync-unavailable', error: '当前守护进程未启用额度同步。' };
     sync.check({ force: true, reason: 'manual' });
     const result = await sync.requestProbe({ manual: true, force: force === true, reason: 'manual' });
-    const health = publicBackendHealth(orch.quotaGuard.getSnapshot(['codex']).codex);
+    const health = publicBackendHealth(orch.quotaGuard.getSnapshot([backend])[backend]);
     const snapshot = { backend, account: health.account, quotaSync: health.quotaSync, quota: health.quota ?? null };
     if (result?.ok === false) {
       return { ok: false, code: result.code || 'quota-probe-failed', error: '刷新额度失败，请稍后重试。', ...snapshot };
@@ -349,10 +357,16 @@ export async function _probeBackends(orch, forceRefresh) {
   const settings = orch.settingsStore.get();
   const entries = Object.entries(orch.backends).filter(([, adapter]) => typeof adapter.probe === 'function');
   const catalogPromise = orch.getModelCatalog().catch(() => MODEL_CATALOG);
+  const last = orch.probeCache.value;
   const results = await Promise.all(entries.map(async ([name, adapter]) => {
     let probe;
     try { probe = await adapter.probe(settings, { forceRefresh }); }
     catch (err) { probe = { available: false, error: err?.message || String(err) }; }
+    // No answer in time says the Mac is busy, not that the program is gone or signed out.
+    if (probe?.timedOut) {
+      const error = '电脑正忙，没等到回答。稍后再查一次。';
+      probe = last?.[name]?.available && last[name].bin === probe.bin ? { ...last[name], timedOut: true, error } : { ...probe, error };
+    }
     return [name, settings.platforms?.[name]?.enabled === false ? { ...probe, disabled: true } : probe];
   }));
   const probes = Object.fromEntries(results);
@@ -400,6 +414,7 @@ export async function archiveSession(orch, { sessionId, archived }) {
     if (isolated && archived === true && !localVerification(isolated)) await orch.backends[isolated.backend]?.manualRelease?.(isolatedId, sessionId);
     res = await orch.db.call('setSessionArchived', { sessionId, archived, expectedRunId: isolated && archived === true ? isolatedId : '' });
     if (!res?.ok) return res;
+    if (archived !== false) orch.quotaSwitch?.clearSession(sessionId);
     orch._releaseWakeTransfer(res.releasedWakeFromRunId);
     if (archived === true) {
       for (const [runId, meta] of orch.unconfirmedRunsMeta) {
@@ -445,6 +460,7 @@ export async function clearFinishedSessions(orch, {
   });
   if (preview) return res;
   if (res?.clearedCount > 0) {
+    for (const id of res.clearedSessionIds || []) orch.quotaSwitch?.clearSession(id);
     // One coalesced notification (stable key) instead of N per-session broadcasts
     orch.eventBus.notifyRunStatus('sessions_clear_finished', 'archived');
   }
@@ -613,7 +629,7 @@ export async function wait(orch, {
       ...(failure ? { failure } : {}),
       ...(row.errorCode === 'quota-exceeded' ? (() => {
         const cd = orch.quotaGuard.getActive(row.backend);
-        return cd ? { quotaCooldown: { resetAtMs: cd.resetAtMs, resetLabel: cd.resetLabel, estimated: cd.estimated } } : {};
+        return cd ? { quotaCooldown: { resetAtMs: cd.resetAtMs, resetLabel: cd.resetLabel, estimated: cd.estimated, ...(cd.model && { model: cd.model, alternativeModel: otherGeminiModel(cd.model) }) } } : {};
       })() : {}),
       usage: row.usage || null,
       startedAt: row.startedAt,

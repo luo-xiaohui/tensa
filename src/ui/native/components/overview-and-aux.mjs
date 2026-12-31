@@ -10,6 +10,8 @@
  *    tab strip + docked `SubagentWorkspaceView` (zero iframe, zero double header, drag sash).
  */
 
+import { settingsPage } from '../../shared/settings-index.mjs';
+import { renderQuotaStrip } from './quota-strip.mjs';
 import {
   BACKEND_LABEL,
   computeContextPercentages, contextColor, fmtPct,
@@ -21,7 +23,7 @@ import { createLiveIdleBadge } from './live-idle-badge.mjs';
 import { createIsolatedSlotsNotice } from './isolated-slots.mjs';
 import { useStoreSlices } from '../rpc-store.mjs';
 import {
-  countRunningSessions, formatQuotaHealthPills, isCancelUnconfirmed, isInboxRunning
+  countRunningSessions, isCancelUnconfirmed, isInboxRunning
 } from '../../shared/attention-inbox.mjs';
 
 const COLLAPSED_LIMIT = 6;
@@ -33,7 +35,7 @@ const ATTENTION_LABELS = new Map([
   ['approval_required', '等待审批'],
   ['input_required', '需要输入'],
   ['auth_required', '需要登录'],
-  ['paused_quota', '限额暂停']
+  ['paused_quota', '额度用完']
 ]);
 
 function readOverviewCleared() {
@@ -469,9 +471,6 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
     if (!approvalError && !showSwept && primaryList.length === 0 && !abortError && sweptConvSessions.length === 0 && isolatedSlots.length === 0) return null;
     const listOpen = effectiveOpen && primaryList.length > 0;
     const quotaDisplayMode = store.state.status?.quotaDisplayMode || store.state.settings?.global?.quotaDisplayMode || 'remaining';
-    const pills = listOpen
-      ? formatQuotaHealthPills(store.state.status?.backendHealth, quotaNow, { displayMode: quotaDisplayMode }).filter(p => !p.expired)
-      : [];
 
     async function handleApproval(e, s, role, status) {
       e.stopPropagation();
@@ -846,12 +845,8 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         className: 'asub-ov-list',
         'data-has-running': visible.some(r => r.s.origin !== 'host-native' && !isCancelUnconfirmed(r.s) && isInboxRunning(r.s) && r.s.latestRunId) ? 'true' : undefined
       },
-        pills.length > 0 && h('div', { className: 'asub-ov-quota', 'data-testid': 'agysub-overview-quota-pills' },
-          ...pills.map(p => h(actions?.openFullPage ? 'button' : 'span', {
-            key: p.backend, className: 'asub-daemon-chip' + (actions?.openFullPage ? ' asub-daemon-chip-btn' : ''),
-            'data-backend': p.backend, 'data-tone': p.tone, title: p.detail,
-            ...(actions?.openFullPage ? { type: 'button', onClick: () => actions.openFullPage({ tab: 'settings', settingsSection: 'health' }) } : {})
-          }, p.label))),
+        renderQuotaStrip(h, { backendHealth: store.state.status?.backendHealth, now: quotaNow, displayMode: quotaDisplayMode, testId: 'agysub-overview-quota-pills',
+          onOpen: actions?.openFullPage && (backend => { settingsPage.openBackend(backend); actions.openFullPage({ tab: 'settings', settingsSection: 'health' }); }) }),
         ...rowsWithHeads,
         showSwept && historyExtra.convId === convId && historyExtra.cursor && h('button', {
           type: 'button', className: 'asub-ov-more',

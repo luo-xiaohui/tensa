@@ -24,7 +24,7 @@ import { createNativeDriver, NATIVE_SWIFT_SOURCE } from '../src/backends/gemini-
 let fixtureBinary;
 if (process.platform === 'darwin') {
   const dir = mkdtempSync(join(tmpdir(), '2c-ax-'));
-  test.after(() => rmSync(dir, { recursive: true, force: true }));
+  test.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   test.before(() => {
     fixtureBinary = join(dir, 'ax');
     const source = join(dir, 'main.swift');

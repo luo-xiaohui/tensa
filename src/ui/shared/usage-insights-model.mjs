@@ -155,6 +155,16 @@ export function groupCells(cells, key) {
     .sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0) || b.runs - a.runs || a.backend.localeCompare(b.backend) || a.model.localeCompare(b.model));
 }
 
+/** Rows by one column. What a backend does not report stays at the end either way. */
+export function sortRows(rows, value, descending) {
+  return rows.toSorted((a, b) => {
+    const x = value(a), y = value(b);
+    if (x == null || y == null) return (x == null) - (y == null);
+    const order = typeof x === 'string' ? x.localeCompare(y, 'zh-CN') : x - y;
+    return descending ? -order : order;
+  });
+}
+
 export const modelLabel = model => (model === 'active' ? '桌面端当前所选' : model === '<synthetic>' ? 'Claude 自动消息' : model || '未记录');
 
 /** One heading per price, in the order prices are stored. All are per million tokens. */
@@ -164,14 +174,18 @@ export const fmtPrice = value => (value == null ? '—' : `$${Number(value.toFix
 const DAY = 86_400_000;
 const isoDay = ms => new Date(ms).toISOString().slice(0, 10);
 
-/** Every day from the first record to the last day of the range, or every week once the days get too many to read. */
-export function usageBuckets(cells, untilMs, maxDays = 45) {
+// Dates from the service already name local days. Older services only supply timestamps.
+function calendarDay(value) {
+  if (typeof value === 'string') return Date.parse(value);
+  const date = new Date(value);
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+export function usageBuckets(cells, until, maxDays = 45, start = null) {
   const dates = cells.map(c => c.day).filter(day => /^\d{4}-\d{2}-\d{2}$/.test(day));
   if (!dates.length) return [];
-  const local = new Date(untilMs);
-  const today = Date.UTC(local.getFullYear(), local.getMonth(), local.getDate());
-  let first = Date.parse(dates.reduce((a, b) => (a < b ? a : b)));
-  const last = Math.max(today, Date.parse(dates.reduce((a, b) => (a > b ? a : b))));
+  const last = calendarDay(until);
+  let first = calendarDay(start ?? dates.reduce((a, b) => a < b ? a : b));
   const weekly = (last - first) / DAY + 1 > maxDays;
   if (weekly) first -= ((new Date(first).getUTCDay() + 6) % 7) * DAY;
   const step = weekly ? 7 * DAY : DAY, out = [];
@@ -205,8 +219,8 @@ const axisLabel = (metric, v, unit) => (metric === 'duration' ? `${Number((v / u
       : fmtMetric(metric, v));
 
 /** Bars for one metric, stacked by backend. */
-export function usageChart(cells, metric, untilMs) {
-  const buckets = usageBuckets(cells, untilMs);
+export function usageChart(cells, metric, until, from = null) {
+  const buckets = usageBuckets(cells, until, 45, from);
   const series = USAGE_BACKENDS.filter(b => sumCells(cells.filter(c => c.backend === b))[metric]);
   const bars = buckets.map(bucket => {
     const parts = series.map(backend => ({ backend, value: sumCells(bucket.cells.filter(c => c.backend === backend))[metric] || 0 }))

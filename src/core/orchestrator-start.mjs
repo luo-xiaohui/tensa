@@ -1,10 +1,13 @@
+import { REVIEW_FAMILY } from './templates.mjs';
+import { assertTemplateOperation } from '../shared/template-contract.mjs';
+import { geminiModel, geminiModelLabel, otherGeminiModel, quotaModel } from '../shared/gemini-models.mjs';
 import { MEMORY_SOURCE, hasBlindPath, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { QUOTA_SOURCE_BACKEND } from './quota-retry.mjs';
 import { inferModelFamily, validateHandoffOperation } from '../shared/handoff-contract.mjs';
 import { normalizeVerifyCommands, validateVerificationOperation } from '../shared/verification-contract.mjs';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { FALLBACK_BACKEND_ORDER, pickBackend } from '../shared/backend-fallback.mjs';
+import { FALLBACK_BACKEND_ORDER, freshProbes, pickBackend } from '../shared/backend-fallback.mjs';
 import { BACKENDS } from '../shared/constants.mjs';
 import { isAgyConcreteModel } from '../backends/agy/index.mjs';
 import {
@@ -38,10 +41,13 @@ export function assertLiveLaunchPolicy(ctx, settings) {
   }
 }
 
-function checkCooldown(orch, backend, params) {
+export const geminiLimitText = ({ model, resetLabel }) =>
+  `Gemini 桌面端的 ${geminiModelLabel(model)} 额度用完了（预计 ${resetLabel} 恢复）。可以换成 ${geminiModelLabel(otherGeminiModel(model))}（model: "${otherGeminiModel(model)}"）继续，或切换账号。`;
+
+function checkCooldown(orch, backend, params, model = '') {
   const reading = orch.checkBackendAccount?.(backend, { force: true, reason: 'admission' });
   const guard = orch.quotaGuard;
-  const cooldown = guard.getActive(backend);
+  const cooldown = guard.getActive(backend, Date.now(), quotaModel(backend, model));
   if (!cooldown || params.bypassCooldown !== true) return { cooldown };
   if (cooldown.temporary || params.expectedTemporaryCooldownId !== undefined) {
     // Only a verified retry on this backend may consume the exact temporary hit the user reviewed.
@@ -115,15 +121,11 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
     : (params.backend || settings.global.defaultBackend || 'codex');
 
   if (!isResume && !params.backend && !params.model) {
-    const cache = orch.probeCache;
-    const failed = Object.values(cache?.value || {}).some(p =>
-      p?.available === false && p.implemented !== false && p.disabled !== true);
-    const age = Date.now() - cache?.ts;
-    const probes = age >= 0 && age < (failed ? 10_000 : 60_000) ? cache.value : null;
+    const probes = freshProbes(orch.probeCache);
     const cooling = key => {
       // A pause belongs to an account, so the one in use now has to be known first.
       orch.checkBackendAccount?.(key, { force: true, reason: 'admission' });
-      return Boolean(orch.quotaGuard.getActive(key));
+      return Boolean(orch.quotaGuard.getActive(key, Date.now(), quotaModel(key, settings.platforms[key]?.defaultModel)));
     };
     const limited = !params.bypassCooldown && cooling(backend);
     const choice = pickBackend({
@@ -153,14 +155,17 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
     err.code = 'backend-disabled';
     throw err;
   }
-  const { cooldown, bypass } = checkCooldown(orch, backend, params);
+  const wantedModel = backend !== 'gemini-desktop' ? ''
+    : (settings.global.allowCallerModelOverride !== false && params.model) || existingSession?.model || existingSession?.startFingerprint?.model
+      || settings.platforms[backend].defaultModel;
+  const { cooldown, bypass } = checkCooldown(orch, backend, params, wantedModel);
   if (cooldown) {
     orch.desktopNotifier?.notify({ status: 'backend-quota-cooldown', backend,
       hostKind: existingSession?.ownerKey || params.ownerKey || 'antigravity',
       sessionId: requestedSessionId || backend, title: existingSession?.title || params.title, role: existingSession?.role || params.role });
     orch.logger?.warn('quota_dispatch_blocked', { backend, resetLabel: cooldown.resetLabel, remainingMs: cooldown.remainingMs });
-    const err = new Error(
-      `${backend} 当前处于限额冷却中（预计 ${cooldown.resetLabel} 恢复${cooldown.estimated ? '，估算' : ''}）。请切换账号后点击「已切号 · 恢复并重试」，或改派其他后端。`
+    const err = new Error(cooldown.model ? geminiLimitText(cooldown)
+      : `${backend} 当前处于限额冷却中（预计 ${cooldown.resetLabel} 恢复${cooldown.estimated ? '，估算' : ''}）。请切换账号后点击「已切号 · 恢复并重试」，或改派其他后端。`
     );
     err.code = 'backend-quota-cooldown';
     err.retryAfterMs = cooldown.remainingMs;
@@ -262,6 +267,8 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
       }
       effort = compatibleEffort(backend, model, effort, catalog);
     }
+    // Gemini picks the model again for every message.
+    if (backend === 'gemini-desktop') model = (settings.global.allowCallerModelOverride !== false && geminiModel(params.model)) || existingSession.model || model;
     if (backend === 'agy' && !isAgyConcreteModel(model) && existingSession.startFingerprint?.model !== 'default') {
       throw Object.assign(new Error('Antigravity CLI resume requires the observed model from the first turn.'), {
         code: 'missing-conversation-model'
@@ -279,6 +286,9 @@ export function prepareRun(orch, { params, settings, reviewModel, requestedSessi
     overridden = backendFallback ? { ...me.overridden, backendFallback } : me.overridden;
   }
 
+  if (params[REVIEW_FAMILY] && params[REVIEW_FAMILY] !== inferModelFamily(backend, model)) {
+    throw Object.assign(new Error('跨家审查的模型家族已变化，请重新选择后端。'), { code: 'template-no-reviewer' });
+  }
   if (reviewModel) {
     const family = inferModelFamily(backend, model);
     if (backend !== 'agy' || !isAgyConcreteModel(model) || model !== reviewModel.expectedModel ||
@@ -352,6 +362,7 @@ export function prepareFork(orch, params, parentSessionId, parent) {
 }
 
 export function verificationPlan(operation, params) {
+  assertTemplateOperation(params, operation);
   const { verifyCommands } = params;
   const handoff = validateHandoffOperation({ ...params, operation });
   if (!handoff.ok) throw Object.assign(new Error(handoff.errorCode), { code: handoff.errorCode });

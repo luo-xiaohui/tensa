@@ -686,7 +686,7 @@ test('J3-3: dynamic modelCatalog/effort options, worktree/allowWebSearch flags, 
   assert.match(mainSrc, /NewRunDialog/);
   assert.match(dialogSrc, /name:\s*'worktree'/);
   assert.match(dialogSrc, /name:\s*'allowWebSearch'/);
-  assert.match(mainSrc, /renderHome:!embedded&&!adapter\.readOnly\?/);
+  assert.match(mainSrc, /renderHome:canStart&&\(!embedded\|\|creating\)\?/);
   assert.match(dialogSrc, /pickDirectory && h\('button'/);
   assert.match(mainSrc, /agysub-auth-banner/);
   assert.match(mainSrc, /resolveOpenCommand\(\)/);

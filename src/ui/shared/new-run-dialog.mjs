@@ -1,8 +1,10 @@
+import { coolsModel } from '../../shared/gemini-models.mjs';
 import { HANDOFF_ERROR_CODES, supportsWorktreeDerivation, validateHandoffOperation } from '../../shared/handoff-contract.mjs';
 import { failureHint } from '../../shared/failure-guide.mjs';
 import { effortOptionLabel } from '../../shared/model-catalog.mjs';
 import { describeBackendTrafficLight, isActiveCooldown } from './attention-inbox.mjs';
 import { describeRecoverableError } from './diagnostics-model.mjs';
+import { parseVerifyCommands } from './verify-commands.mjs';
 import {
   BACKEND_LABELS,
   HOST_CHOICES,
@@ -37,7 +39,7 @@ function basenameOf(p) {
   return parts.at(-1) || String(p || '');
 }
 
-/** Map runs.start error codes to user-friendly Chinese messages. */
+/** Map runs.start and template RPC error codes to user-friendly Chinese messages. */
 export function formatRunStartError(err) {
   if (err?.code === 'submission-in-progress') return err.message;
   if (HANDOFF_ERROR_CODES.includes(err?.code)) return failureHint(err.code);
@@ -101,6 +103,7 @@ export function createNewRunForm({ React }) {
     onSubmitted,
     onRefreshError,
     storage,
+    templateMenu = false,
     autoFocus = true
   }) {
     const [, setStoreTick] = React.useState(0);
@@ -108,10 +111,15 @@ export function createNewRunForm({ React }) {
     const probes = store?.state?.probes || null;
     const catalog = store?.state?.modelCatalog || null;
     const sessions = store?.state?.sessions || [];
+    const capabilities = store?.state?.capabilities ?? store?.state?.status?.capabilities;
+    const templatesEnabled = embedded ? Boolean(store.supportsMethod?.('templates.list') && store.supportsMethod?.('templates.resolve'))
+      : capabilities?.templatesV1 === true;
+    const canReadRecent = typeof store?.request === 'function' && (!embedded || store.supportsMethod?.('workspaces.recent'));
 
     const [backend, setBackend] = React.useState(() => initialBackend(config, draft?.backend, probes));
     const [hostKind, setHostKind] = React.useState(() =>
-      draft?.hostKind ? normalizeHostKind(draft.hostKind)
+      embedded ? config?.hostKind || store.state.status?.hostKind || ''
+      : draft?.hostKind ? normalizeHostKind(draft.hostKind)
         : draft?.conversationId ? 'antigravity' : readRememberedHostKind(storage)
     );
     const [{ sourceConvId, sourceSessionId, sourceIntent, sourceHost }] = React.useState(() => ({
@@ -148,6 +156,30 @@ export function createNewRunForm({ React }) {
       const { worktreeFromSessionId, worktreeFromRunId, expectedSnapshotHash } = draft;
       return { worktreeFromSessionId, worktreeFromRunId, expectedSnapshotHash };
     });
+    const [worktreeBase, setWorktreeBase] = React.useState(() =>
+      draft?.worktreeBase === 'snapshot' || draft?.worktreeBase === 'head' ? draft.worktreeBase : ''
+    );
+    const [forceDirtyChoice, setForceDirtyChoice] = React.useState(false);
+    const [dirtyCwd, setDirtyCwd] = React.useState('');
+    const [verifyText, setVerifyText] = React.useState(() => typeof draft?.verifyText === 'string' ? draft.verifyText : '');
+    const [verifyOpen, setVerifyOpen] = React.useState(() => Boolean(typeof draft?.verifyText === 'string' && draft.verifyText.trim()));
+    const [activeTemplate, setActiveTemplate] = React.useState(draft?.activeTemplate || null);
+    const [templates, setTemplates] = React.useState(null);
+    const [listRevision, refreshTemplates] = React.useState(0);
+    const [resolving, setResolving] = React.useState(false);
+    const lockHost = activeTemplate?.id === 'cross-review';
+    const lockBackend = lockHost && hostKind !== 'workbench';
+    const revalidating = store?.state?.capabilitiesRevalidating;
+    function templateChange(list) {
+      if (!activeTemplate || !list) return '';
+      const current = list.find(t => t.id === activeTemplate.id);
+      if (!current) return '所选模板已删除，已保留任务正文。';
+      if (activeTemplate.name && current.name !== activeTemplate.name)
+        return '所选模板已改名，请重新选择。已保留任务正文。';
+      return '';
+    }
+    const templateProblem = templateChange(templates);
+    const templateBusy = resolving || Boolean(activeTemplate && (revalidating || !templatesEnabled || !templates || templateProblem));
     const [allowWebSearch, setAllowWebSearch] = React.useState(() => Boolean(draft?.allowWebSearch && draft.backend === backend));
     const [prompt, setPrompt] = React.useState(() => draft?.prompt || '');
     const [pending, setPending] = React.useState(false);
@@ -157,7 +189,7 @@ export function createNewRunForm({ React }) {
     const [matchedReceipt, setMatchedReceipt] = React.useState(false);
     const [settingsLoading, setSettingsLoading] = React.useState(() => !config && typeof store?.loadSettings === 'function');
     const [workspacesState, setWorkspacesState] = React.useState(() =>
-      (embedded || typeof store?.request !== 'function')
+      (!canReadRecent)
         ? { status: 'fallback', items: [] }
         : { status: 'loading', items: [] }
     );
@@ -166,12 +198,18 @@ export function createNewRunForm({ React }) {
     const formRef = React.useRef(null);
     const cwdInputRef = React.useRef(null);
     const promptInputRef = React.useRef(null);
+    const mountedRef = React.useRef(true);
     const revisionRef = React.useRef(0);
+    const resolveRevisionRef = React.useRef(0);
     const receiptTimerRef = React.useRef(null);
     const inflightRef = React.useRef(false);
     // A reply belongs only to the mounted form and the revision that sent it.
     const useCommitEffect = React.useLayoutEffect || React.useEffect;
-    useCommitEffect(() => () => { revisionRef.current++; }, []);
+    useCommitEffect(() => () => {
+      mountedRef.current = false;
+      revisionRef.current++;
+      resolveRevisionRef.current++;
+    }, []);
     const touchedRef = React.useRef({
       backend: Boolean(draft?.backend),
       permission: Boolean(draft?.permission),
@@ -185,7 +223,7 @@ export function createNewRunForm({ React }) {
       const keys = ['settings', 'status', 'probes'];
       const stop = store?.subscribeSlices?.(keys, refresh) ?? store?.subscribe?.(refresh, keys);
       void store?.loadStatus?.()?.catch(() => {});
-      void store?.loadProbes?.(false)?.catch(() => {});
+      if (!embedded) void store?.loadProbes?.(false)?.catch(() => {});
       return stop;
     }, [store]);
 
@@ -216,12 +254,13 @@ export function createNewRunForm({ React }) {
       const backendPinned = touchedRef.current.backend || touchedRef.current.model || touchedRef.current.effort;
       const targetBackend = backendPinned
         ? backend
-        : initialBackend(config, draft?.backend, probes);
+        : initialBackend(config, draft?.activeTemplate ? '' : draft?.backend, probes);
       if (!backendPinned && targetBackend !== backend) {
         setBackend(targetBackend);
       }
-      if (!touchedRef.current.permission || draft?.lockPermission) {
-        const nextPerm = initialPermission(backendProfile(config, targetBackend), draft?.permission);
+      if (!touchedRef.current.permission || draft?.lockPermission || lockHost) {
+        const permTarget = lockHost ? 'read-only' : draft?.activeTemplate ? undefined : draft?.permission;
+        const nextPerm = initialPermission(backendProfile(config, targetBackend), permTarget);
         setPermission(nextPerm);
       }
       if (!touchedRef.current.model) {
@@ -231,11 +270,11 @@ export function createNewRunForm({ React }) {
           setCustomModel('');
         }
       }
-    }, [config, probes, draft?.backend, draft?.permission, draft?.lockPermission]);
+    }, [config, probes, draft?.backend, draft?.permission, draft?.lockPermission, lockHost]);
 
-    // Fetch recent workspaces on dialog open (skipped in embedded mode; 3-state loading/loaded/fallback)
+    // Fetch recent workspaces on dialog open (3-state loading/loaded/fallback)
     React.useEffect(() => {
-      if (embedded || typeof store?.request !== 'function') {
+      if (!canReadRecent) {
         setWorkspacesState({ status: 'fallback', items: [] });
         return undefined;
       }
@@ -255,7 +294,40 @@ export function createNewRunForm({ React }) {
           if (alive) setWorkspacesState({ status: 'fallback', items: [] });
         });
       return () => { alive = false; };
-    }, [store, embedded]);
+    }, [store, canReadRecent]);
+
+    const isWorktreeActive = worktree && !inheritance && supportsWorktreeDerivation(backend);
+    const trimmedCwd = cwd.trim();
+    React.useEffect(() => {
+      setDirtyCwd('');
+      if (!isWorktreeActive || !trimmedCwd || !store?.request) return;
+      let alive = true;
+      store.request('workspaces.gitStatus', { cwd: trimmedCwd }).then(res => {
+        if (alive && res?.isRepo && (res.dirtyTracked > 0 || res.untracked > 0)) setDirtyCwd(trimmedCwd);
+      }).catch(() => {});
+      return () => { alive = false; };
+    }, [store, isWorktreeActive, trimmedCwd]);
+
+    React.useEffect(() => {
+      setTemplates(null);
+      setResolving(false);
+      if (!templatesEnabled || revalidating || !(templateMenu || draft?.activeTemplate)) return;
+      let alive = true;
+      store.request('templates.list', {}).then(res => {
+        if (alive) setTemplates(res.templates);
+      }).catch(err => {
+        if (alive) { setTemplates(false); setError(formatRunStartError(err)); }
+      });
+      return () => { alive = false; resolveRevisionRef.current++; };
+    }, [store, templatesEnabled, revalidating, listRevision]);
+
+    React.useEffect(() => {
+      if (!activeTemplate) return;
+      if (!templatesEnabled && (store?.state?.daemonReady || capabilities || !store?.loadStatus) && !revalidating)
+        clearTemplate('当前服务不支持模板，已保留任务正文。');
+      else if (templatesEnabled && templateProblem)
+        clearTemplate(templateProblem);
+    }, [activeTemplate, templateProblem, templatesEnabled, capabilities, store?.state?.daemonReady, revalidating]);
 
     // Clear pending receipt timer on unmount
     React.useEffect(() => () => {
@@ -277,19 +349,6 @@ export function createNewRunForm({ React }) {
     const backendInfo = initialBackendInfo(config, draft?.backend, probes);
     const choices = backendChoices(config);
     const profile = backendProfile(config, backend);
-    const traffic = describeBackendTrafficLight({
-      backend, profile: { ...config?.platforms?.[backend], enabled: profile.enabled },
-      status: store?.state?.status, probes,
-      quotaDisplayMode: config?.global?.quotaDisplayMode
-    });
-    const backendHealth = store?.state?.status?.backendHealth?.[backend] || null;
-    const isBackendCooling = isActiveCooldown(backendHealth, Date.now());
-    const canClearBackendCooldown = Boolean(
-      !embedded
-      && isBackendCooling
-      && typeof store?.clearBackendCooldown === 'function'
-      && (typeof store?.supportsMethod !== 'function' || store.supportsMethod('backend.clearCooldown'))
-    );
     async function handleClearBackendCooldown() {
       if (!canClearBackendCooldown || clearingCooldown) return;
       setClearingCooldown(true);
@@ -302,9 +361,11 @@ export function createNewRunForm({ React }) {
         setClearingCooldown(false);
       }
     }
-    const lockedPermSupported = Boolean(draft?.lockPermission && profile.options.includes(draft?.permission));
-    const lockPermissionDowngraded = Boolean(draft?.lockPermission && !lockedPermSupported);
-    const lockedPermission = lockedPermSupported ? draft.permission : null;
+    const templateLockPerm = lockHost ? 'read-only' : null;
+    const requestedLockPerm = templateLockPerm || (draft?.lockPermission ? draft.permission : null);
+    const lockedPermSupported = Boolean(requestedLockPerm && profile.options.includes(requestedLockPerm));
+    const lockPermissionDowngraded = Boolean(!templateLockPerm && draft?.lockPermission && !lockedPermSupported);
+    const lockedPermission = lockedPermSupported ? requestedLockPerm : null;
     const effectivePermission = lockedPermission
       || (profile.options.includes(permission) ? permission : initialPermission(profile));
     const modelOptions = modelOptionsForBackend(catalog, backend);
@@ -312,6 +373,19 @@ export function createNewRunForm({ React }) {
     const effectiveModel = profile.modelOverride
       ? (isCustomModel ? customModel.trim() : modelSelect)
       : '';
+    const traffic = describeBackendTrafficLight({
+      backend, model: effectiveModel || profile.model, profile: { ...config?.platforms?.[backend], enabled: profile.enabled },
+      status: store?.state?.status, probes,
+      quotaDisplayMode: config?.global?.quotaDisplayMode
+    });
+    const backendHealth = store?.state?.status?.backendHealth?.[backend] || null;
+    const isBackendCooling = isActiveCooldown(backendHealth, Date.now()) && coolsModel(backendHealth, backend, effectiveModel || profile.model);
+    const canClearBackendCooldown = Boolean(
+      !embedded
+      && isBackendCooling
+      && typeof store?.clearBackendCooldown === 'function'
+      && (typeof store?.supportsMethod !== 'function' || store.supportsMethod('backend.clearCooldown'))
+    );
     const effortOptions = effortOptionsForModel(catalog, backend, effectiveModel, profile.model);
     const effectiveEffort = effortOptions.includes(effort) ? effort : '';
     const showWebSearch = canAllowWebSearch(backend, effectivePermission);
@@ -330,6 +404,13 @@ export function createNewRunForm({ React }) {
         : normalizeRecentWorkspaces(null, sessions, 4);
     const firstRecentPath = recentWorkspaces[0]?.path || '';
 
+    const verifyParsed = React.useMemo(() => parseVerifyCommands(verifyText), [verifyText]);
+    const verifyCommands = verifyParsed.commands;
+    const verifyError = verifyParsed.error || (verifyCommands.length && !['workspace-exec', 'full-access'].includes(effectivePermission)
+      ? '验证命令需要“编辑与命令”或“完全访问”权限，请清空命令或调整权限。' : '');
+    const repoDirty = isWorktreeActive && (forceDirtyChoice || Boolean(dirtyCwd && dirtyCwd === trimmedCwd));
+    const needsWorktreeBaseChoice = Boolean(repoDirty && !worktreeBase);
+
     React.useEffect(() => {
       if (!draft?.lockPermission || touchedRef.current.cwd || cwd.trim() || !firstRecentPath) return;
       setCwd(firstRecentPath);
@@ -346,13 +427,14 @@ export function createNewRunForm({ React }) {
     const changedDraft = Boolean(draft) && draft.backend === backend && !effectiveLoadingConfig &&
       ((draft.permission && !profile.options.includes(draft.permission)) || (draft.model && !profile.modelOverride));
 
-
     function buildPayload(overrides = null) {
       const nextBackend = overrides && 'backend' in overrides ? overrides.backend : backend;
       const nextProfile = nextBackend === backend ? profile : backendProfile(config, nextBackend);
-      const nextLockedSupported = Boolean(draft?.lockPermission && nextProfile.options.includes(draft?.permission));
+      const nextActiveTemplate = overrides && 'activeTemplate' in overrides ? overrides.activeTemplate : activeTemplate;
+      const nextReqLock = nextActiveTemplate?.id === 'cross-review' ? 'read-only' : (draft?.lockPermission ? draft.permission : null);
+      const nextLockedSupported = Boolean(nextReqLock && nextProfile.options.includes(nextReqLock));
       const rawPerm = nextLockedSupported
-        ? draft.permission
+        ? nextReqLock
         : (overrides && 'permission' in overrides ? overrides.permission : permission);
       const nextPerm = nextProfile.options.includes(rawPerm)
         ? rawPerm
@@ -366,13 +448,16 @@ export function createNewRunForm({ React }) {
       const nextEffort = nextEffortOpts.includes(rawEffort) ? rawEffort : '';
       const nextHostKind = normalizeHostKind(overrides && 'hostKind' in overrides ? overrides.hostKind : hostKind);
       const nextCwd = String(overrides && 'cwd' in overrides ? overrides.cwd : cwd).trim();
-      const nextPrompt = String(overrides && 'prompt' in overrides ? overrides.prompt : prompt);
+      const rawPrompt = String(overrides && 'prompt' in overrides ? overrides.prompt : prompt);
       const nextWorktree = Boolean(overrides && 'worktree' in overrides ? overrides.worktree : worktree);
+      const nextWorktreeBase = overrides && 'worktreeBase' in overrides ? overrides.worktreeBase : worktreeBase;
+      const nextVerifyText = overrides && 'verifyText' in overrides ? overrides.verifyText : verifyText;
+      const nextVerifyParsed = nextVerifyText === verifyText ? verifyParsed : parseVerifyCommands(nextVerifyText);
       const nextWebSearch = Boolean(overrides && 'allowWebSearch' in overrides ? overrides.allowWebSearch : allowWebSearch);
       const nextAssociation = overrides?.association ?? association;
       const nextShowWebSearch = canAllowWebSearch(nextBackend, nextPerm);
       const quotaHandoff = draft?.retryMode === 'handoff';
-      const detached = quotaHandoff && (nextHostKind !== sourceHost || nextAssociation === 'none'
+      const detached = quotaHandoff && !embedded && (nextHostKind !== sourceHost || nextAssociation === 'none'
         || (nextAssociation === 'current' && Boolean(sourceConvId || canLink(nextHostKind))));
       const targetId = !detached && canLink(nextHostKind) && nextAssociation !== 'none'
         ? nextAssociation === 'original' ? sourceConvId : returnConvId : '';
@@ -383,11 +468,13 @@ export function createNewRunForm({ React }) {
         backend: nextBackend,
         cwd: nextCwd,
         permission: nextPerm,
-        prompt: nextPrompt
+        prompt: rawPrompt,
+        ...(nextActiveTemplate && { templateId: nextActiveTemplate.id, instructions: nextActiveTemplate.instructions })
       };
       if (draft?.ephemeral && nextBackend === 'codex') data.ephemeral = true;
       if (draft?.handoffSourceRunId) {
         data.handoffSourceRunId = draft.handoffSourceRunId;
+        if (embedded) data.retryOfSessionId = draft.retryOfSessionId || draft.worktreeFromSessionId;
         if (quotaHandoff && !detached) {
           if (draft.quotaSnapshot?.backend === nextBackend) Object.assign(data, draft.quotaSnapshot.fields);
           Object.assign(data, { retryMode: 'handoff', retryOfSessionId: draft.retryOfSessionId,
@@ -397,7 +484,7 @@ export function createNewRunForm({ React }) {
       if (!embedded) data.hostKind = nextHostKind;
       if (draft?.title) data.title = draft.title;
       if (draft?.role) data.role = draft.role;
-      if (draft?.isolateMemory) data.isolateMemory = true;
+      if ((draft?.isolateMemory && (!draft.activeTemplate || hasOriginalSource)) || nextActiveTemplate?.id === 'cross-review' || nextActiveTemplate?.isolateMemory) data.isolateMemory = true;
       if (draft?.systemPrompt && nextBackend === draft.backend) data.systemPrompt = draft.systemPrompt;
       if (nextBackend === 'claude' && draft?.backend === 'claude') {
         if (draft.mcpProfile) data.mcpProfile = draft.mcpProfile;
@@ -405,11 +492,16 @@ export function createNewRunForm({ React }) {
       }
       if (nextModel) data.model = nextModel;
       if (nextEffort) data.effort = nextEffort;
-      if (nextWorktree && nextBackend !== 'gemini-desktop') {
+      if (nextWorktree && supportsWorktreeDerivation(nextBackend)) {
         data.worktree = true;
         if (inheritance) Object.assign(data, inheritance);
+        else if (nextWorktreeBase === 'snapshot' || nextWorktreeBase === 'head') data.worktreeBase = nextWorktreeBase;
+      }
+      if (nextVerifyParsed.ok && nextVerifyParsed.commands.length > 0) {
+        data.verifyCommands = nextVerifyParsed.commands;
       }
       if (nextShowWebSearch && nextWebSearch) data.allowWebSearch = true;
+      else if (embedded && draft?.handoffSourceRunId) data.allowWebSearch = false;
       if (targetId) data.conversationId = targetId;
       else if (inherit && sourceConvId) data.conversationId = sourceConvId;
       if (inherit) Object.assign(data, { retryOfSessionId: sourceSessionId, sourceIntent });
@@ -423,7 +515,10 @@ export function createNewRunForm({ React }) {
     }
 
     function scheduleReceiptCheck(nextOverrides) {
+      setResolving(false);
+      setError('');
       const token = ++revisionRef.current;
+      resolveRevisionRef.current++;
       if (typeof submission?.hasPendingReceipt !== 'function') return;
       if (receiptTimerRef.current) {
         clearTimeout(receiptTimerRef.current);
@@ -451,7 +546,9 @@ export function createNewRunForm({ React }) {
         if (picked) {
           touchedRef.current.cwd = true;
           setCwd(picked);
-          scheduleReceiptCheck({ cwd: picked });
+          setWorktreeBase('');
+          setForceDirtyChoice(false);
+          scheduleReceiptCheck({ cwd: picked, worktreeBase: '' });
         }
       } catch (err) {
         setError(err?.message || '\u9009\u62e9\u6587\u4ef6\u5939\u5931\u8d25\u3002');
@@ -461,14 +558,19 @@ export function createNewRunForm({ React }) {
     }
 
     async function handleSubmit() {
-      if (inflightRef.current || !canSubmit || pending || picking || effectiveLoadingConfig || !profile.enabled) return;
+      if (templateBusy || inflightRef.current || !canSubmit || pending || picking || effectiveLoadingConfig || !profile.enabled) return;
+      if (verifyError) { setVerifyOpen(true); return; }
+      if (needsWorktreeBaseChoice) {
+        setError('当前仓库有未提交的改动，请先选择是否带上这些改动再派发。');
+        return;
+      }
       const payload = buildPayload();
       if (!payload.cwd) {
         setError('\u8bf7\u586b\u5199\u5de5\u4f5c\u76ee\u5f55\u3002');
         cwdInputRef.current?.focus?.();
         return;
       }
-      if (!payload.prompt.trim()) {
+      if (!prompt.trim()) {
         setError('\u8bf7\u586b\u5199\u4efb\u52a1\u5185\u5bb9\u3002');
         promptInputRef.current?.focus?.();
         return;
@@ -479,10 +581,23 @@ export function createNewRunForm({ React }) {
       setPending(true);
       setError('');
       try {
+        // A different window can remove the template while this editor stays mounted.
+        if (activeTemplate && !lockHost) {
+          const current = await store.request('templates.list', {});
+          if (revision !== revisionRef.current) return;
+          setTemplates(current.templates);
+          const change = templateChange(current.templates);
+          if (change) {
+            clearTemplate(change);
+            return;
+          }
+        }
         const result = typeof submission === 'function'
-          ? await submission(payload, draft && {
-            ...(draft.lockPermission && { lockPermission: draft.lockPermission }),
-            ...(draft.notice && { notice: draft.notice })
+          ? await submission(payload, {
+            ...(verifyText && { verifyText }),
+            ...(activeTemplate && { activeTemplate }),
+            ...(draft?.lockPermission && { lockPermission: draft.lockPermission }),
+            ...(draft?.notice && { notice: draft.notice })
           })
           : await store.request('runs.start', payload);
         const validSessionId = typeof result?.sessionId === 'string' && result.sessionId.trim().length > 0;
@@ -505,16 +620,23 @@ export function createNewRunForm({ React }) {
         }
       } catch (err) {
         if (revision !== revisionRef.current) return;
+        if (err?.code === 'dirty-source-requires-choice') {
+          setForceDirtyChoice(true);
+          setWorktreeBase('');
+          setError('仓库刚出现未提交的改动，请先选择是否带上这些改动后再派发。');
+          return;
+        }
         const msg = formatRunStartError(err);
         const needsReceipt = typeof submission?.needsReceipt === 'function' && submission.needsReceipt(payload);
         setError(needsReceipt ? `${msg} \u8bf7\u5148\u68c0\u67e5\u4f1a\u8bdd\uff0c\u539f\u6837\u91cd\u8bd5\u4f1a\u590d\u7528\u540c\u4e00\u8bf7\u6c42\u3002` : msg);
       } finally {
         inflightRef.current = false;
-        setPending(false);
+        if (mountedRef.current) setPending(false);
       }
     }
 
     function chooseBackend(next, model = '') {
+      if (lockBackend) return;
       touchedRef.current.backend = true;
       if (model) touchedRef.current.model = true;
       const nextProfile = backendProfile(config, next);
@@ -522,14 +644,17 @@ export function createNewRunForm({ React }) {
       if (!supportsWorktreeDerivation(next)) {
         setInheritance(null);
         setWorktree(false);
+        setWorktreeBase('');
+        setForceDirtyChoice(false);
       }
       setBackend(next);
       setModelSelect(nextModel);
       setCustomModel('');
       setEffort('');
-      const explicitPerm = next === 'gemini-desktop' && inheritance ? 'read-only' : draft?.lockPermission
-        ? (draft?.permission || 'read-only')
-        : (touchedRef.current.permission || draft?.permission ? permission : undefined);
+      const explicitPerm = next === 'gemini-desktop' && inheritance ? 'read-only'
+        : lockHost ? 'read-only'
+          : draft?.lockPermission ? (draft?.permission || 'read-only')
+            : (touchedRef.current.permission || (!draft?.activeTemplate && draft?.permission) ? permission : undefined);
       const nextPerm = initialPermission(nextProfile, explicitPerm);
       setPermission(nextPerm);
       setAllowWebSearch(false);
@@ -537,6 +662,7 @@ export function createNewRunForm({ React }) {
     }
 
     function chooseHost(value) {
+      if (lockHost) return;
       const next = draft ? normalizeHostKind(value) : writeRememberedHostKind(value, storage);
       setHostKind(next);
       scheduleReceiptCheck({ hostKind: next });
@@ -567,7 +693,9 @@ export function createNewRunForm({ React }) {
     function chooseCwd(next) {
       touchedRef.current.cwd = true;
       setCwd(next);
-      scheduleReceiptCheck({ cwd: next });
+      setWorktreeBase('');
+      setForceDirtyChoice(false);
+      scheduleReceiptCheck({ cwd: next, worktreeBase: '' });
     }
 
     function choosePermission(next) {
@@ -579,8 +707,98 @@ export function createNewRunForm({ React }) {
     }
 
     function toggleWorktree(next) {
+      if (next && !supportsWorktreeDerivation(backend)) return;
       setWorktree(next);
-      scheduleReceiptCheck({ worktree: next });
+      if (!next) {
+        setWorktreeBase('');
+        setForceDirtyChoice(false);
+      }
+      scheduleReceiptCheck({ worktree: next, ...(next ? {} : { worktreeBase: '' }) });
+    }
+
+    function chooseWorktreeBase(next) {
+      const normalized = next === 'snapshot' || next === 'head' ? next : '';
+      setWorktreeBase(normalized);
+      if (normalized) setError('');
+      scheduleReceiptCheck({ worktreeBase: normalized });
+    }
+
+    function editVerifyText(next) {
+      setVerifyText(next);
+      scheduleReceiptCheck({ verifyText: next });
+    }
+
+    function toggleVerifyOpen(next) {
+      setError('');
+      setVerifyOpen(prev => (typeof next === 'boolean' ? next : !prev));
+    }
+
+    function applySettings(next, template) {
+      setBackend(next.backend);
+      setModelSelect(next.modelSelect);
+      setCustomModel(next.customModel);
+      setEffort(next.effort);
+      setPermission(next.permission);
+      setWorktree(next.worktree);
+      setWorktreeBase(next.worktreeBase);
+      setForceDirtyChoice(next.forceDirtyChoice);
+      setAllowWebSearch(next.allowWebSearch);
+      Object.assign(touchedRef.current, next.touched);
+      setActiveTemplate(template);
+      scheduleReceiptCheck({ ...next, activeTemplate: template,
+        model: next.modelSelect === CUSTOM_MODEL_SENTINEL ? next.customModel : next.modelSelect });
+    }
+
+    async function selectTemplate(tpl, close) {
+      if (resolving || pending) return;
+      const version = ++resolveRevisionRef.current;
+      setResolving(true);
+      setError('');
+      try {
+        const res = await store.request('templates.resolve', { id: tpl.id, hostKind });
+        if (version !== resolveRevisionRef.current) return;
+        const before = activeTemplate?.before || { backend, modelSelect, customModel, effort, permission,
+          worktree, worktreeBase, forceDirtyChoice, cwd, allowWebSearch, touched: { ...touchedRef.current } };
+        const target = res.backend || initialBackend(config, '', probes);
+        const profile = backendProfile(config, target);
+        const model = profile.modelOverride ? res.model || '' : '';
+        const custom = model && !modelOptionsForBackend(catalog, target).some(m => m.id === model);
+        const lockReadOnly = tpl.id === 'cross-review';
+        const perm = lockReadOnly ? 'read-only' : initialPermission(profile, res.permission);
+        const isolated = Boolean(res.worktree && supportsWorktreeDerivation(target));
+        const applied = {
+          backend: target, permission: perm, modelSelect: custom ? CUSTOM_MODEL_SENTINEL : model,
+          customModel: custom ? model : '', effort: res.effort || '', worktree: isolated,
+          worktreeBase: isolated ? worktreeBase : '', forceDirtyChoice: isolated && forceDirtyChoice,
+          allowWebSearch: before.allowWebSearch && canAllowWebSearch(target, perm),
+          touched: { backend: true, model: true, effort: true, permission: true }
+        };
+        applySettings(applied, { id: tpl.id, name: tpl.name, instructions: res.instructions || '', before, applied,
+          isolateMemory: res.isolateMemory });
+        close();
+      } catch (err) {
+        if (version !== resolveRevisionRef.current) return;
+        setResolving(false);
+        if (err.code === 'template-not-found') setTemplates(list => list?.filter(t => t.id !== tpl.id));
+        setError(formatRunStartError(err));
+      }
+    }
+
+    function clearTemplate(message = '') {
+      const { before, applied } = activeTemplate || {};
+      const now = { backend, modelSelect, customModel, effort, permission, worktree, worktreeBase, forceDirtyChoice, allowWebSearch };
+      // What the user changed after choosing the template stays. Backend, model and effort belong together.
+      const kept = {};
+      for (const group of [['backend', 'modelSelect', 'customModel', 'effort'], ['permission'], ['worktree', 'worktreeBase', 'forceDirtyChoice'], ['allowWebSearch']]) {
+        if (applied && group.some(key => now[key] !== applied[key])) for (const key of group) kept[key] = now[key];
+      }
+      const target = kept.backend ?? before?.backend;
+      if (before) applySettings({ ...before, ...kept, ...(!supportsWorktreeDerivation(target) && { worktree: false, worktreeBase: '', forceDirtyChoice: false }),
+        ...(!canAllowWebSearch(target, kept.permission ?? before.permission) && { allowWebSearch: false }), touched: { ...before.touched, cwd: touchedRef.current.cwd,
+          ...('backend' in kept && { backend: true, model: true, effort: true }), ...('permission' in kept && { permission: true }) },
+        ...(cwd !== before.cwd && { cwd, worktreeBase: '', forceDirtyChoice: false }) }, null);
+      else { setActiveTemplate(null); scheduleReceiptCheck({ activeTemplate: null }); }
+      setError(message);
     }
 
     function toggleWebSearch(next) {
@@ -608,21 +826,59 @@ export function createNewRunForm({ React }) {
     }
 
     return {
-      backend, backendInfo, choices, profile, traffic, touchedRef,
+      backend, backendInfo, choices, profile, traffic, touchedRef, templatesEnabled,
       hostKind, linkConversation, showLinkConv, linkedToOriginal, sourceConvId, association,
       changeAssociation, showWake, notifyOnComplete, toggleWake,
       modelSelect, isCustomModel, customModel, modelOptions, effectiveModel, defaultModelText,
       effortOptions, effectiveEffort,
       cwd, recentWorkspaces, firstRecentPath,
       effectivePermission, permissionNote, lockedPermSupported, lockPermissionDowngraded,
-      worktree, inheritance, allowWebSearch, showWebSearch, prompt,
-      pending, picking, error, matchedReceipt, changedDraft, effectiveLoadingConfig,
+      worktree, inheritance, worktreeBase, repoDirty, needsWorktreeBaseChoice, canWorktree: supportsWorktreeDerivation(backend),
+      verifyText, verifyOpen, verifyCommands, verifyError,
+      activeTemplate, selectTemplate, clearTemplate, templates, setTemplates, resolving, templateBusy, lockHost, lockBackend,
+      retryTemplates: () => { setError(''); refreshTemplates(n => n + 1); },
+      allowWebSearch, showWebSearch, prompt,
+      pending, picking, error, setError, matchedReceipt, changedDraft, effectiveLoadingConfig,
       canClearBackendCooldown, clearingCooldown, handleClearBackendCooldown,
       dialogRef, formRef, cwdInputRef, promptInputRef,
       chooseBackend, chooseHost, chooseModel, editCustomModel, chooseEffort, chooseCwd, choosePermission,
-      toggleWorktree, toggleWebSearch, toggleLinkConversation, editPrompt, handlePickDirectory, handleSubmit
+      toggleWorktree, chooseWorktreeBase, editVerifyText, toggleVerifyOpen,
+      toggleWebSearch, toggleLinkConversation, editPrompt, handlePickDirectory, handleSubmit
     };
   };
+}
+
+export function dirtyChoice(h, form) {
+  if (!form.repoDirty) return null;
+  const choice = (value, label) => h('button', {
+    type: 'button', className: 'asub-choice-btn', 'aria-pressed': form.worktreeBase === value,
+    'aria-label': label, 'data-testid': 'agysub-worktree-base-' + value, onClick: () => form.chooseWorktreeBase(value)
+  }, label);
+  return h('div', { className: 'asub-dirty-choice asub-home-panel', role: 'group',
+    'aria-label': '未提交改动处理方式', 'data-testid': 'agysub-dirty-worktree-choice' },
+    h('p', { className: 'asub-dirty-choice-title' }, '当前仓库有未提交的改动，独立工作区要带上吗？'),
+    h('div', { className: 'asub-dirty-choice-actions' }, choice('snapshot', '带上未提交改动'), choice('head', '不带未提交改动')),
+    h('small', { className: 'asub-form-hint' }, '仅带上已跟踪文件的改动，新文件不会带过去。'));
+}
+
+export function verifyToggle(h, form, icon) {
+  const count = form.verifyCommands.length;
+  return h('button', { type: 'button', className: icon ? 'asub-pick-btn' : 'asub-verify-toggle',
+    'aria-expanded': form.verifyOpen, 'aria-pressed': count > 0, 'aria-label': '验证命令',
+    'data-testid': 'agysub-verify-toggle', onClick: () => form.toggleVerifyOpen()
+  }, icon, h('span', { className: 'asub-pick-label' }, count ? '验证命令（' + count + '）' : '验证命令'));
+}
+
+export function verifyPanel(h, form) {
+  if (!form.verifyOpen && !form.verifyError) return null;
+  return h('div', { className: 'asub-verify-panel asub-home-panel' },
+    form.verifyOpen && h('textarea', {
+      name: 'verifyCommands', rows: 3, className: 'asub-verify-input', 'aria-label': '验证命令列表',
+      'data-testid': 'agysub-verify-input', value: form.verifyText, onChange: e => form.editVerifyText(e.target.value),
+      placeholder: '每行一条命令（1–8 条），例如：\nnpm test\nnode --test tests/app.test.mjs'
+    }),
+    form.verifyOpen && h('small', { className: 'asub-form-hint' }, '每行一条直接命令，最多 8 条。请去掉管道、重定向、&&、分号、反引号和变量展开。'),
+    form.verifyError && h('p', { className: 'err', role: 'alert', 'data-testid': 'agysub-verify-error' }, form.verifyError));
 }
 
 /**
@@ -635,6 +891,7 @@ export function createNewRunDialog({ React }) {
 
   return function NewRunDialog(props) {
     const { embedded = false, draft = null, pickDirectory = null, canSubmit = true, onClose } = props;
+    const form = useNewRunForm(props);
     const {
       backend, backendInfo, choices, profile, traffic, touchedRef,
       hostKind, linkConversation, showLinkConv, linkedToOriginal, sourceConvId, association,
@@ -643,14 +900,16 @@ export function createNewRunDialog({ React }) {
       effortOptions, effectiveEffort,
       cwd, recentWorkspaces, firstRecentPath,
       effectivePermission, permissionNote, lockedPermSupported, lockPermissionDowngraded,
-      worktree, inheritance, allowWebSearch, showWebSearch, prompt,
+      worktree, inheritance, needsWorktreeBaseChoice, verifyError,
+      allowWebSearch, showWebSearch, prompt,
       pending, picking, error, matchedReceipt, changedDraft, effectiveLoadingConfig,
       canClearBackendCooldown, clearingCooldown, handleClearBackendCooldown,
       dialogRef, formRef, cwdInputRef, promptInputRef,
       chooseBackend, chooseHost, chooseModel, editCustomModel, chooseEffort, chooseCwd, choosePermission,
       toggleWorktree, toggleWebSearch, toggleLinkConversation, editPrompt, handlePickDirectory, handleSubmit
-    } = useNewRunForm(props);
+    } = form;
     const hostNote = HOST_NOTES[hostKind] || HOST_NOTES.workbench;
+    const submitBlocked = form.templateBusy || pending || picking || effectiveLoadingConfig || !profile.enabled || !canSubmit || Boolean(verifyError) || needsWorktreeBaseChoice;
 
     return h('div', {
       className: 'shade asub-dialog-shade',
@@ -706,7 +965,7 @@ export function createNewRunDialog({ React }) {
               '\u6267\u884c\u540e\u7aef'
             ),
             h('select', {
-              name: 'backend',
+              name: 'backend', disabled: form.lockBackend,
               value: backend,
               onChange: e => chooseBackend(e.target.value)
             }, ...choices.map(c =>
@@ -721,7 +980,7 @@ export function createNewRunDialog({ React }) {
           !embedded && h('label', { className: 'asub-form-field' },
             h('span', { className: 'asub-form-label' }, '\u5f52\u5c5e\u5e73\u53f0'),
             h('select', {
-              name: 'hostKind',
+              name: 'hostKind', disabled: form.lockHost,
               value: hostKind,
               onChange: e => chooseHost(e.target.value)
             }, ...HOST_CHOICES.map(c =>
@@ -821,6 +1080,7 @@ export function createNewRunDialog({ React }) {
               ref: cwdInputRef,
               id: 'asub-new-run-cwd',
               name: 'cwd',
+              readOnly: Boolean(embedded && draft?.handoffSourceRunId),
               required: true,
               value: cwd,
               placeholder: '/Users/...',
@@ -833,7 +1093,7 @@ export function createNewRunDialog({ React }) {
               onClick: () => { void handlePickDirectory(); }
             }, picking ? '\u9009\u62e9\u4e2d\u2026' : '\u9009\u62e9\u6587\u4ef6\u5939')
           ),
-          recentWorkspaces.length > 0 && h('div', { className: 'asub-cwd-chips', 'aria-label': '\u6700\u8fd1\u9879\u76ee' },
+          !(embedded && draft?.handoffSourceRunId) && recentWorkspaces.length > 0 && h('div', { className: 'asub-cwd-chips', 'aria-label': '\u6700\u8fd1\u9879\u76ee' },
             h('span', { className: 'asub-cwd-chips-label' }, '\u6700\u8fd1\u9879\u76ee'),
             ...recentWorkspaces.map(w =>
               h('button', {
@@ -870,7 +1130,7 @@ export function createNewRunDialog({ React }) {
           h('div', { className: 'asub-form-field asub-form-options' },
             h('div', { className: 'asub-form-flags' },
               inheritance ? h('span', { role: 'status' }, '已选择继承改动 · 独立工作区')
-                : backend !== 'gemini-desktop' && h('label', { className: 'asub-form-check' },
+                : form.canWorktree && h('label', { className: 'asub-form-check' },
                 h('input', {
                   type: 'checkbox',
                   name: 'worktree',
@@ -889,10 +1149,12 @@ export function createNewRunDialog({ React }) {
                 h('span', null, '\u5141\u8bb8\u8054\u7f51\u68c0\u7d22')
               )
             ),
-            !inheritance && backend !== 'gemini-desktop' && h('small', { className: 'asub-form-hint asub-worktree-hint' }, WORKTREE_DESCRIPTION),
+            !inheritance && form.canWorktree && h('small', { className: 'asub-form-hint asub-worktree-hint' }, WORKTREE_DESCRIPTION),
             !inheritance && draft?.worktreeFromSessionId && h('small', { role: 'status' }, '已改为仅带摘要，新会话看不到未合并的改动。')
           )
         ),
+
+        dirtyChoice(h, form),
 
         // Row 5: 任务内容
         h('label', { className: 'asub-form-field' },
@@ -908,6 +1170,13 @@ export function createNewRunDialog({ React }) {
           })
         ),
 
+        h('div', { className: 'asub-verify-box' }, verifyToggle(h, form), verifyPanel(h, form)),
+
+        form.templates === false && h('button', { type: 'button', onClick: form.retryTemplates }, '重新加载模板'),
+        form.activeTemplate && h('p', { role: 'status' },
+          '模板：', form.activeTemplate.name || (form.templates || []).find(t => t.id === form.activeTemplate.id)?.name, form.lockHost && '（只读，隔离记忆）',
+          form.lockHost && !form.lockBackend && '。没有主代理，按默认后端选，可切换后端。',
+          h('button', { type: 'button', onClick: () => form.clearTemplate() }, '不用模板')),
         changedDraft && h('p', { className: 'note', role: 'status' }, '\u8bbe\u7f6e\u5df2\u53d8\u66f4\uff0c\u5df2\u6309\u5f53\u524d\u4e0a\u9650\u8c03\u6574\u8349\u7a3f\uff0c\u4e0d\u4f1a\u590d\u7528\u65e7\u8bf7\u6c42\u3002'),
         !effectiveLoadingConfig && !profile.enabled && h('p', { className: 'err', role: 'status' }, '\u5f53\u524d\u540e\u7aef\u5df2\u505c\u7528\uff0c\u8bf7\u6539\u9009\u5176\u4ed6\u540e\u7aef\u6216\u5728\u8bbe\u7f6e\u4e2d\u542f\u7528\u3002'),
         matchedReceipt && h('p', { className: 'note', role: 'status' }, '\u4e0e\u4e0a\u6b21\u672a\u786e\u8ba4\u7684\u8bf7\u6c42\u76f8\u540c\uff0c\u70b9\u51fb\u6d3e\u53d1\u4f1a\u590d\u7528\u540c\u4e00\u8bf7\u6c42\uff0c\u4e0d\u4f1a\u91cd\u590d\u521b\u5efa\u4f1a\u8bdd\u3002'),
@@ -922,7 +1191,7 @@ export function createNewRunDialog({ React }) {
           h('button', {
             type: 'submit',
             className: 'primary',
-            disabled: pending || picking || effectiveLoadingConfig || !profile.enabled || !canSubmit
+            disabled: submitBlocked
           }, pending ? '\u6d3e\u53d1\u4e2d\u2026' : '\u6d3e\u53d1')
         )
       )

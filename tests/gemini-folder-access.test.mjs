@@ -851,3 +851,11 @@ test('isolated prepare refusal preserves before-send evidence when folder remain
   );
   assert.deepEqual(names(), ['prepare']);
 });
+
+test('C7: memoryIsolated run with folderAccess workspace records reason memory-isolated, while explicit off stays disabled', async t => {
+  const ws = await turn(t, { memoryIsolated: true, permission: 'workspace-exec', settings: { folderAccess: 'workspace' } });
+  assert.deepEqual(dispatched(ws.events), { mode: 'host', reason: 'memory-isolated' });
+
+  const off = await turn(t, { memoryIsolated: true, permission: 'workspace-exec', settings: { folderAccess: 'off' } });
+  assert.deepEqual(dispatched(off.events), { mode: 'host', reason: 'disabled' });
+});

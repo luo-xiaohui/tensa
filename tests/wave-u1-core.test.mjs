@@ -424,9 +424,10 @@ for (const via of ['retry','send','enter']) test('lost receipt reuses the frozen
   byId('composer-send').props.onClick();
   await until(()=>calls.length);
   const alert=findAll(render(),n=>n.props.className==='asub-alert')[0];
-  assert.deepEqual(alert.children.map(n=>n.props.className),['asub-alert-body','asub-action-error-close']);
-  assert.ok(findAll(alert.children[0],n=>n.props.role==='alert').length);
-  if (via==='retry') await findAll(alert.children[0],n=>n.type==='button' && textOf(n)==='重试')[0].props.onClick();
+  assert.deepEqual(alert.children.map(n=>n.props.className),['asub-hist-mark','asub-alert-body','asub-action-error-close']);
+  const body=alert.children[1];
+  assert.ok(findAll(body,n=>n.props.role==='alert').length);
+  if (via==='retry') await findAll(body,n=>n.type==='button' && textOf(n)==='重试')[0].props.onClick();
   if (via==='send') byId('composer-send').props.onClick();
   if (via==='enter') input().props.onKeyDown({key:'Enter',preventDefault(){}});
   await until(()=>calls.length===2);

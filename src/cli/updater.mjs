@@ -3,7 +3,7 @@ import { redactManifestAssets } from '../shared/redact.mjs';
 import { createSystemProxyCache } from '../shared/proxy-policy.mjs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir, homedir } from 'node:os';
-import { inspectPluginOwnership, validateIntegrations, mergeClaudeHooks } from './integrations.mjs';
+import { inspectPluginOwnership, validateIntegrations, mergeClaudeHooks, mergeCodexHook, removeRewake, suspendedCodexFile, suspendedCodexHook } from './integrations.mjs';
 import { assertPluginUpgradeable, pendingDryRun } from './install-layout.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -104,7 +104,7 @@ async function applyService({ force, currentDir, dataDir, home, geminiHost, befo
   const { manage } = await import(entry.href);
   const args = ['--upgrade', ...(force ? ['--force'] : []), ...(geminiHost ? ['--gemini-host'] : [])];
   return manage(args, {
-    pluginRoot: currentDir, transactional: true,
+    pluginRoot: currentDir, transactional: true, integrationsPlanned: true,
     paths: getDataPaths(dataDir, home ? { home } : undefined),
     ...(home ? { home } : {}),
     ...(typeof beforeServiceStart === 'function' ? { beforeServiceStart } : {})
@@ -223,7 +223,10 @@ function integrationContext(options) {
   const { tensaHome, dataDir, pluginLinkPath } = options;
   const home = options.home ?? (tensaHome === getTensaHomeDir() ? homedir() : undefined);
   const link = pluginLinkPath ?? (home && join(home, '.gemini/config/plugins/tensa'));
-  const statePath = join(getDataPaths(dataDir, { home }).stateDir, 'install-integrations-v1.json');
+  const { stateDir } = getDataPaths(dataDir, { home });
+  const statePath = join(stateDir, 'install-integrations-v1.json');
+  const suspendedPath = join(stateDir, suspendedCodexFile);
+  const suspended = readIntegrationFile(suspendedPath);
   const before = readIntegrationFile(statePath);
   const state = before === null ? { version: 1 } : validateIntegrations(JSON.parse(before));
   const plugin = link && inspectPluginOwnership(link, tensaHome, undefined, state.antigravity);
@@ -232,13 +235,16 @@ function integrationContext(options) {
   const pluginBefore = watch ? pluginSnapshot(link) : undefined;
   if (watch && (pluginBefore.dev !== (plugin.dev ?? null) || pluginBefore.ino !== (plugin.ino ?? null)))
     throw pluginConflict(link);
-  return { home, link, statePath, before, state, pluginLinkPath: watch ? link : undefined, pluginBefore,
+  return { home, link, statePath, before, state, suspendedPath, suspended, pluginLinkPath: watch ? link : undefined, pluginBefore,
     managePlugin: plugin?.ownership === 'created' || (!!pluginLinkPath && plugin.ownership === 'missing') };
 }
 
+const realPath = path => { try { return realpathSync(path); } catch { return path; } };
+
 function planIntegrations(context, target, tx) {
-  const { home, statePath, state, before } = context;
-  if (readIntegrationFile(statePath) !== before) throw Error('Integration manifest changed during upgrade');
+  const { home, statePath, state, before, suspendedPath, suspended } = context;
+  if (readIntegrationFile(statePath) !== before || readIntegrationFile(suspendedPath) !== suspended)
+    throw Error('Integration manifest changed during upgrade');
   const files = [];
   const json = value => JSON.stringify(value, null, 2) + '\n';
   if (tx.pluginCreated && state.antigravity && tx.oldPlugin !== tx.expectedPlugin) {
@@ -246,14 +252,16 @@ function planIntegrations(context, target, tx) {
   }
   const hook = state.claudeHook;
   const supported = lstatSync(join(target, 'dist/claude-hook.mjs'), { throwIfNoEntry: false })?.isFile() === true;
-  const suspend = hook && !supported && !hook.suspendedForRollback;
-  const resume = supported && hook?.suspendedForRollback;
-  if (suspend || resume) {
-    if (!home) throw Error('Missing Claude settings home');
-    const path = join(home, '.claude/settings.json');
+  const wakes = supported && readFileSync(join(target, 'dist/claude-hook.mjs'), 'utf8').includes('TENSA_CLAUDE_REWAKE');
+  function reconcileHook(hook, available, configPath, merge, resumeWake = false) {
+    const suspend = hook && !available && !hook.suspendedForRollback;
+    const resume = available && (hook?.suspendedForRollback || resumeWake);
+    if (!suspend && !resume) return;
+    if (!configPath) throw Error('Missing hook settings home');
+    const path = realPath(configPath);
     const original = readIntegrationFile(path);
     const doc = JSON.parse(original?.replace(/^\uFEFF/, '').trim() || '{}');
-    const merged = mergeClaudeHooks(doc, { prior: hook, command: hook.command, stopHook: hook.stopHook, remove: suspend });
+    const merged = merge(doc, { prior: hook, command: hook.command, remove: suspend });
     const next = JSON.stringify(doc) === JSON.stringify(merged.settings) ? original : json(merged.settings);
     if (next !== original) files.push({ path, before: original, next });
     if (resume) {
@@ -268,8 +276,54 @@ function planIntegrations(context, target, tx) {
       delete hook.originalHash;
     }
   }
-  if (before !== null && JSON.stringify(state) !== JSON.stringify(JSON.parse(before)))
-    files.push({ path: statePath, before, next: json(state) });
+  // Restore the prompt and wake together so recovery sees one before/after pair per file.
+  const resumeWake = Boolean(hook && state.claudeRewakeSuspended && wakes);
+  reconcileHook(hook, supported, home && join(home, '.claude/settings.json'), (doc, opts) => {
+    const merged = mergeClaudeHooks(doc, { ...opts, priorRewake: state.claudeRewake, stopHook: hook.stopHook,
+      wakes: resumeWake && !hook.stopHook });
+    if (resumeWake) {
+      if (merged.rewake) state.claudeRewake = merged.rewake;
+      delete state.claudeRewakeSuspended;
+    }
+    return merged;
+  }, resumeWake);
+  const available = lstatSync(join(target, 'dist/codex-hook.mjs'), { throwIfNoEntry: false })?.isFile() === true;
+  if (suspended !== null && available) {
+    if (state.codexHook) throw Error('Conflicting Codex hook records');
+    state.codexHook = suspendedCodexHook(suspended);
+    files.push({ path: suspendedPath, before: suspended, next: null });
+  }
+  if (state.codexHook) {
+    const { codexHome } = state.codexHook;
+    reconcileHook(state.codexHook, available, join(codexHome, 'hooks.json'),
+      (doc, opts) => mergeCodexHook(doc, { ...opts, codexHome }));
+    if (!available) {
+      if (suspended !== null) throw Error('Conflicting Codex hook records');
+      files.push({ path: suspendedPath, before: null, next: json({ version: 1, codexHook: state.codexHook }) });
+      delete state.codexHook;
+    }
+  }
+  if (state.claudeRewake && !wakes) {
+    if (!home) throw Error('Missing Claude settings home');
+    // The version we go back to could not remove this hook. The next upgrade puts it back.
+    const path = realPath(join(home, '.claude/settings.json'));
+    const original = readIntegrationFile(path);
+    if (!files.some(file => file.path === path) && original !== null) {
+      const doc = JSON.parse(original.replace(/^\uFEFF/, '').trim() || '{}');
+      const settings = removeRewake(structuredClone(doc), state.claudeRewake, hook);
+      if (JSON.stringify(settings) !== JSON.stringify(doc)) {
+        const next = json(settings), digest = value => createHash('sha256').update(value).digest('hex');
+        files.push({ path, before: original, next });
+        if (hook.digest === digest(original)) hook.digest = digest(next);
+      }
+    }
+    delete state.claudeRewake;
+    state.claudeRewakeSuspended = true;
+  }
+  if (JSON.stringify(state) !== JSON.stringify(before === null ? { version: 1 } : JSON.parse(before))) {
+    const next = state.claudeHook || state.codexHook || state.antigravity ? json(state) : null;
+    files.push({ path: statePath, before, next });
+  }
   return files;
 }
 
