@@ -377,7 +377,11 @@ export function redactObject(value, depth = 0, seen = new WeakSet()) {
 export function truncateHeadTail(text, maxChars = 16_384) {
   const s = String(text ?? '');
   if (s.length <= maxChars) return { text: s, truncated: false, omittedChars: 0 };
-  const half = Math.max(256, Math.floor((maxChars - 64) / 2));
+  if (maxChars < 66) {
+    const text = s.slice(0, Math.max(0, maxChars));
+    return { text, truncated: true, omittedChars: s.length - text.length };
+  }
+  const half = Math.floor((maxChars - 64) / 2);
   const omitted = s.length - half * 2;
   return {
     text: `${s.slice(0, half)}\n[... ${omitted} chars omitted ...]\n${s.slice(-half)}`,

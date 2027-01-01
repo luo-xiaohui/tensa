@@ -1,3 +1,5 @@
+import { t } from '../../i18n/ui.mjs';
+
 /**
  * Shared UI status metadata, backend labels, Kanban lane classification,
  * and step-card display resolution (single source of truth across UI views).
@@ -35,12 +37,6 @@ export const BACKEND_FULL_LABEL = Object.freeze({
   'gemini-desktop': 'Gemini Desktop'
 });
 
-export const BACKEND_COLOR_FAMILY = Object.freeze({
-  claude: 'terracotta',
-  codex: 'blue',
-  agy: 'emerald',
-  'gemini-desktop': 'emerald'
-});
 
 export function getEffectiveStatus(session) {
   if (!session) return 'idle';
@@ -48,24 +44,6 @@ export function getEffectiveStatus(session) {
   return session.latestRunStatus || session.status || 'idle';
 }
 
-export function classifyStatusLane(session) {
-  const st = getEffectiveStatus(session);
-  if (st === 'queued' || st === 'starting' || st === 'running' || st === 'cancelling') return 'active';
-  if (st === 'archived') return 'archived';
-  if (
-    st === 'paused_quota'
-    || st === 'failed'
-    || st === 'cancelled'
-    || st === 'interrupted'
-    || st === 'cancel_unconfirmed'
-    || st === 'input_required'
-    || st === 'auth_required'
-    || (session?.worktreePath && session.worktreeStatus && session.worktreeStatus !== 'cleaned' && session.worktreeStatus !== 'merged')
-  ) {
-    return 'attention';
-  }
-  return 'completed';
-}
 
 export function stripMarkdownInline(text) {
   return String(text || '')
@@ -134,12 +112,15 @@ export function resolveStepDisplay(ev) {
     const summary = isGeminiBurst
       ? stripMarkdownInline(firstLineOf(p.latestStep || p.summaryText || '')) || firstLine
       : firstLine;
-    const headline = (isGeminiBurst ? summary : summary.slice(0, 90)) || (done ? '已完成推理' : '思考中…');
+    const heading = isGeminiBurst ? summary : summary.slice(0, 90);
     return {
       kind: 'thinking',
       pillLabel: isMilestone ? (done ? '步骤' : '进行中') : isGeminiBurst ? '过程' : '思考',
       pillCls: isMilestone ? (done ? 'pill-ok' : 'pill-running') : 'pill-muted',
-      summaryText: isGeminiBurst && stepCount > 1 ? `${headline} (${stepCount} 步)` : headline,
+      get summaryText() {
+        const headline = heading || (done ? t('已完成推理') : t('思考中…'));
+        return isGeminiBurst && stepCount > 1 ? t`${headline} (${stepCount} 步)` : headline;
+      },
       bodyText: rawText,
       defaultOpen: isGeminiBurst,
       ...(isGeminiBurst ? { expandable: stepCount > 1 || rawText.includes('\n') } : {}),

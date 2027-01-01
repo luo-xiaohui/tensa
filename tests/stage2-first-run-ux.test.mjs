@@ -68,12 +68,10 @@ test('permission levels and Git Worktree provide plain-language one-line descrip
 });
 
 test('describeGeminiDriver reports native state independently of legacy preferences', () => {
-  for(const mode of ['auto','native','cua']) {
-    assert.deepEqual(describeGeminiDriver(mode,null),{short:'原生驱动',long:'原生驱动（待探测）',tone:'neutral'});
-    assert.deepEqual(describeGeminiDriver(mode,{available:false,checks:{nativeBinary:{ok:true},accessibility:{ok:true,axTrusted:true}}}),{short:'原生驱动',long:'原生驱动',tone:'ok'});
-    assert.equal(describeGeminiDriver(mode,{available:false}).tone,'neutral');
-    assert.equal(describeGeminiDriver(mode,{available:true,checks:{nativeBinary:{ok:false}}}).tone,'warn');
-  }
+  assert.deepEqual(describeGeminiDriver(null), { short: '原生驱动', long: '原生驱动（待探测）', tone: 'neutral' });
+  assert.deepEqual(describeGeminiDriver({ available: false, checks: { nativeBinary: { ok: true }, accessibility: { ok: true, axTrusted: true } } }), { short: '原生驱动', long: '原生驱动', tone: 'ok' });
+  assert.equal(describeGeminiDriver({ available: false }).tone, 'neutral');
+  assert.equal(describeGeminiDriver({ available: true, checks: { nativeBinary: { ok: false } } }).tone, 'warn');
   // healthLabels delegates to describeGeminiDriver
   const perms = [
     { value: 'read-only', title: '只读' },
@@ -93,8 +91,8 @@ test('describeGeminiDriver reports native state independently of legacy preferen
 test('describeRecoverableError covers composer-cleanup-required, 401, 403, network, and run-start errors', () => {
   const cleanup = describeRecoverableError({ kind: 'session-detail', code: 'composer-cleanup-required' });
   assert.equal(cleanup.detailCode, 'composer-cleanup-required');
-  assert.ok(cleanup.cause.includes('残留'));
-  assert.ok(cleanup.nextStep.includes('清空'));
+  assert.match(cleanup.cause, /未能确认图片是否贴好/);
+  assert.match(cleanup.nextStep, /只移除本次任务留下的附件/);
   assert.equal(cleanup.action.id, 'retry');
 
   const err401 = describeRecoverableError({ status: 401 });
@@ -166,18 +164,18 @@ test('Web panel 401/403 split, no hardcoded plugin path, and copy fallback', () 
   assert.ok(mainSrc.includes('onAuthError'));
   assert.ok(mainSrc.includes('浏览器不允许复制，请手动选中上方命令'));
   assert.ok(mainSrc.includes("userSelect:'all'"));
-  assert.ok(mainSrc.includes('打开方式：⌘ 空格搜索「Subagents」'));
+  assert.ok(mainSrc.includes('按 ⌘ 空格，搜索 Tensa 打开'));
 
   const navSrc = readSrc('src/ui/web/navigation.mjs');
   assert.ok(!navSrc.includes('config/plugins/agy-subagents'));
-  assert.ok(navSrc.includes("text:'tensa settings'"));
+  assert.ok(!navSrc.includes("text:'tensa settings'"));
 });
 
 test('workspace empty state trial run, native example copy, liveEventsVersion, and settings folding wiring', () => {
   const wsSrc = readSrc('src/ui/native/components/workspace.mjs');
   assert.ok(wsSrc.includes('试跑一次（只读）'));
   assert.ok(wsSrc.includes('lockPermission: true'));
-  assert.ok(wsSrc.includes('在主对话里说「让子智能体只读看看这个项目」即可'));
+  assert.ok(wsSrc.includes('在主对话里说「让子代理只读看看这个项目」即可'));
   assert.ok(wsSrc.includes('复制示例说法'));
   assert.ok(!wsSrc.includes('让智能体调用 subagent_run'));
   assert.ok(wsSrc.includes('liveEventsVersion'));
@@ -213,7 +211,6 @@ test('forced-colors high-contrast focus ring rules exist in both native and web 
     assert.ok(css.includes('@media (forced-colors: active)'), `${name} defines @media (forced-colors: active)`);
     assert.ok(css.includes('outline:2px solid Highlight!important'), `${name} restores 2px solid Highlight outline`);
     assert.ok(css.includes('outline-offset:1px!important'), `${name} sets outline-offset:1px!important`);
-    assert.ok(css.includes('.asub-ov-abort:focus-visible'), `${name} covers .asub-ov-abort:focus-visible`);
     assert.ok(css.includes('.asub-ov-row:focus-visible'), `${name} covers .asub-ov-row:focus-visible`);
   }
 });

@@ -123,7 +123,7 @@ export async function _reserveSourceWriter(orch, runId, cwd, hasWorktree, backen
       excludeRunId: runId
     });
     if (conflict) {
-      throw Object.assign(new Error('该目录已有可写任务，请等待其结束或使用独立 Worktree。'), {
+      throw Object.assign(new Error('该目录已有可写任务，请等待其结束或使用独立工作区。'), {
         code: 'cwd-write-conflict',
         conflict
       });

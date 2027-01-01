@@ -230,7 +230,7 @@ test('install.sh enforces fixed layout, SHA-256, strict CLI ownership, PATH shad
 
   const fakeHome = join(work, 'home');
   mkdirSync(fakeHome, { recursive: true });
-  const env = { ...process.env, HOME: fakeHome, PATH: process.env.PATH };
+  const env = { ...process.env, HOME: fakeHome, PATH: process.env.PATH, TENSA_LANG: 'zh-CN' };
   delete env.TENSA_HOME;
   delete env.TENSA_BIN_DIR;
 

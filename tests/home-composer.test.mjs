@@ -95,7 +95,7 @@ test('the workbench keeps its sidebar in a session and leads back to the home pa
   assert.match(textOf(byClass(render(), 'asub-hist-side')[0]), /新建任务.*今天.*第一个/s);
   assert.equal(byClass(render(), 'asub-side-filters')[0].props.hidden, true);
   assert.match(textOf(byClass(render(), 'asub-side-foot')[0]), /设置.*正在重连/);
-  findAll(byClass(render(), 'asub-side-foot')[0], n => n.type === 'button')[0].props.onClick();
+  findAll(byClass(render(), 'asub-side-foot')[0], n => n.type === 'button' && textOf(n) === '设置')[0].props.onClick();
   assert.equal(settings, 1);
 
   byClass(render(), 'asub-ov-row')[0].props.onClick();

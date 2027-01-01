@@ -510,15 +510,16 @@ test('workspace drops cached commandId after rejected steer and rotates on wake 
 });
 
 test('in-flight steerPending chains cancel_unconfirmed persistence once steer settles even if execute hangs', async t => {
-  const gate = Promise.withResolvers();
+  const gate = Promise.withResolvers(), arrived = Promise.withResolvers();
   const h = await setup(t, async req => {
+    arrived.resolve();
     await gate.promise;
     return { kind: 'accepted', turnId: req.expectedTurnId, clientMessageId: req.commandId };
   });
   const run = h.runs[0];
   run.registerAbortHandler(async () => ({ status: 'cancel_unconfirmed', error: 'hung child' }));
   const steerPromise = h.submit({ commandId: 'inflight-c' });
-  await delay(20);
+  await arrived.promise;
   const abortRes = await h.orch.abort({ runId: h.runId });
   assert.equal(abortRes.status, 'cancel_unconfirmed');
   gate.resolve();

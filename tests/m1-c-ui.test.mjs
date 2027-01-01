@@ -71,7 +71,7 @@ test('V36 failures open automatically, access, evidence and changed files are vi
     assert.match(textOf(tree), /测试0.*通过.*测试1.*未通过.*测试2.*未执行.*查看输出/);
   }
   for (const [v, msg] of [
-    [{ status: 'permission_denied' }, '子智能体已完成任务，当前权限不支持运行验证'],
+    [{ status: 'permission_denied' }, '子代理已完成任务，当前权限不支持运行验证'],
     [{ executionMode: 'full-access' }, '全权限执行验证'],
     [{ snapshot: { changedDuringVerify: true } }, '验证期间文件发生变化'],
     [{ incomplete: true }, '验证记录不完整'], [{ freshness: 'stale' }, '验证后文件已改动']

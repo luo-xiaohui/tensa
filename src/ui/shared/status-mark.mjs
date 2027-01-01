@@ -1,3 +1,4 @@
+import { t } from '../../i18n/ui.mjs';
 /**
  * Shared 14×14 thin-line status mark (turning ring, tick, or exclamation).
  * Reuses the `.asub-hist-mark` visual grammar across sidebar, turns, headers,
@@ -7,7 +8,7 @@ export function renderStatusMark(h, spec, options = {}) {
   const normalized = typeof spec === 'string'
     ? (spec === 'run' || spec === 'running' ? { kind: 'run', tone: 'running' }
       : spec === 'warn' ? { kind: 'alert', tone: 'warn' }
-      : spec === 'err' || spec === 'alert' ? { kind: 'alert', tone: 'err' }
+      : spec === 'err' || spec === 'danger' || spec === 'alert' ? { kind: 'alert', tone: 'err' }
       : spec === 'muted' ? { kind: 'done', tone: 'muted' }
       : { kind: 'done', tone: 'ok' })
     : (spec && typeof spec === 'object' ? spec : {});
@@ -18,7 +19,7 @@ export function renderStatusMark(h, spec, options = {}) {
   const kind = normalized.kind
     || (running ? 'run' : (tone === 'warn' || tone === 'err' ? 'alert' : 'done'));
   const decorative = Boolean(options.decorative);
-  const label = normalized.label || (kind === 'run' ? '进行中' : kind === 'alert' ? '需注意' : '已完成');
+  const label = normalized.label || (kind === 'run' ? t('进行中') : kind === 'alert' ? t('需注意') : t('已完成'));
   const className = options.className ? `asub-hist-mark ${options.className}` : 'asub-hist-mark';
   const props = decorative
     ? { className, 'data-kind': kind, 'data-tone': tone || undefined, 'aria-hidden': true }

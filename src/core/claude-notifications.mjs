@@ -19,14 +19,14 @@ const labels = new Map(Object.entries({
 // Hosts whose process stays after a turn. A one-shot "claude -p" ends and takes its hooks along.
 const STAYING_ENTRYPOINTS = new Set(['cli', 'claude-desktop']);
 const validConversation = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id);
-const stamp = row => [row.runId, row.status, row.endedAt].join(':');
+const stamp = row => row.itemId ? 'queue:' + row.itemId + ':' + row.revision : [row.runId, row.status, row.endedAt].join(':');
 
 export function notificationSummary(rows, limit = HINT_ITEMS, next = '请调用 subagent_wait 或 subagent_read 取回结果。') {
   const safe = rows.filter(row => validRunId(row.runId) && labels.has(row.status));
   if (!safe.length) return '';
   const lines = safe.slice(0, limit).map(row => row.runId + ' ' + labels.get(row.status));
   if (safe.length > limit) lines.push('另有 ' + (safe.length - limit) + ' 项');
-  return wrapUntrusted(lines.join('\n')) + '\n' + next;
+  return wrapUntrusted(lines.join('\n')) + (next ? '\n' + next : '');
 }
 
 /** When these results should wake the conversation. */
@@ -59,7 +59,7 @@ export function createCodexNotifications(options) {
   return createNotifications('codex', options);
 }
 
-function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAKE_TIMING, isAwaitingSwitch = () => false, settingsPath = join(homedir(), '.claude/settings.json') }) {
+function createNotifications(ownerKey, { paths, db, logger, now = Date.now, timing = WAKE_TIMING, isAwaitingSwitch = () => false, settingsPath = join(homedir(), '.claude/settings.json') }) {
   const manifest = join(paths.stateDir, 'install-integrations-v1.json');
   const root = join(paths.stateDir, 'notifications');
   const dir = join(root, ownerKey + '-v1');
@@ -76,7 +76,6 @@ function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAK
   }
   const leases = new Map();
   const waiters = new Map();
-  const wakeable = new Set();
   const aborting = new Set();
   let nextGc = 0;
   function gc() {
@@ -155,7 +154,10 @@ function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAK
     for (const { conversationId } of sessions) {
       if (!validConversation(conversationId) || existsSync(hintPath(conversationId))) continue;
       // A broken notification record must not block other conversations.
-      try { await refresh(conversationId, { sinceMs }); } catch {}
+      try { await refresh(conversationId, { sinceMs }); }
+      catch (err) {
+        logger?.warn('notification_hint_refresh_failed', { ownerKey, code: err?.code || 'refresh-error' });
+      }
     }
   }
 
@@ -197,7 +199,9 @@ function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAK
    */
   async function waitClaim({ conversationId }, isCancelled = () => false) {
     if (!validConversation(conversationId) || wakeSince() === null) return null;
-    wakeable.add(conversationId);
+    // Kept on disk, so that a restart of the service does not make Claude wait again.
+    const { state: known, save } = load(conversationId);
+    if (!(known.waited > wakeSince())) { known.waited = now(); save(); }
     let changed = false, resume = null, timer;
     const waiter = { look() { changed = true; resume?.(); } };
     const previous = waiters.get(conversationId);
@@ -206,16 +210,22 @@ function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAK
     try {
       while (waiters.get(conversationId) === waiter && !isCancelled()) {
         changed = false;
-        const state = await db.call('conversationRunState', { ownerKey: 'claude', conversationId });
+        const state = await db.call('conversationRunState', { ownerKey, conversationId, sinceMs: now() - WEEK });
         const all = await refresh(conversationId), since = wakeSince();
         if (since === null) return null;
         // The user is on the way to another account for these. They go on by themselves, so they count as running.
         const switching = all.filter(row => row.status === 'paused_quota' && isAwaitingSwitch(row.runId)).map(row => row.runId);
         const live = state.live + switching.length;
-        const rows = all.filter(row => row.endedAt >= since && !state.retried.includes(row.runId) && !switching.includes(row.runId));
+        const rows = all.filter(row => row.endedAt >= since && !switching.includes(row.runId));
+        if (state.failures.length) {
+          const { notified } = load(conversationId).state;
+          for (const item of state.failures) {
+            if (item.endedAt >= since && !notified[stamp(item)]) rows.push({ ...item, status: 'failed' });
+          }
+        }
         if (waiters.get(conversationId) !== waiter || isCancelled()) return null;
         if (changed) continue;
-        if (!rows.length && !live) return null;
+        if (!rows.length && !live && !state.queued) return null;
         const lease = leases.get(conversationId);
         // A paused run in its grace period stays out, even if others go now.
         const ready = rows.filter(row => row.status !== 'paused_quota' || row.endedAt + timing.quotaMs <= now());
@@ -224,7 +234,13 @@ function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAK
           const told = ready.toSorted((a, b) => a.endedAt - b.endedAt).slice(0, WAKE_ITEMS);
           const leaseId = randomUUID();
           leases.set(conversationId, { leaseId, until: now() + 30000, stamps: told.map(stamp) });
-          return { leaseId, summary: '子任务有结果了：\n' + notificationSummary(told, WAKE_ITEMS, '请用 subagent_read 逐个取回，再接着做。') +
+          const runs = notificationSummary(told, WAKE_ITEMS, '');
+          const paused = told.filter(row => row.itemId).map(item =>
+            `sessionId=${item.sessionId} queueItemId=${item.itemId} expectedRevision=${item.revision} ${item.code}`);
+          const summary = [];
+          if (runs) summary.push(`子任务有结果了：\n${runs}\n请用 subagent_read 逐个取回，再接着做。`);
+          if (paused.length) summary.push(`排队追问启动失败，已暂停：\n${wrapUntrusted(paused.join('\n'))}\n请先解决上述问题（额度冷却请等待恢复或切号），再用 subagent_run 的 enqueue_resume 继续。`);
+          return { leaseId, summary: summary.join('\n') +
             (ready.length > told.length ? `\n还有 ${ready.length - told.length} 个也有结果，稍后再告诉你。` : '') +
             (live ? `\n还有 ${live} 个在运行，结束后会再叫醒你，不要为它们调用 subagent_wait。` : '') };
         }
@@ -245,10 +261,17 @@ function createNotifications(ownerKey, { paths, db, now = Date.now, timing = WAK
   /** Whether this conversation is woken when it ends its turn: it already waited once, or it started after the hook was installed. */
   async function canWake({ conversationId, entrypoint, startedAt }, { runIds = [], sessionId = '' } = {}) {
     const since = STAYING_ENTRYPOINTS.has(entrypoint) ? wakeSince() : null;
-    if (since === null || !(wakeable.has(conversationId) || startedAt > since)) return false;
+    if (since === null || !(startedAt > since || load(conversationId).state.waited > since)) return false;
     // A result goes to the conversation that started the run, which need not be the one waiting for it.
     const rows = runIds.length ? await db.call('getWatchRows', { runIds }) : [];
-    if (sessionId) rows.push(await db.call('getSession', { sessionId, includeOwnerKey: true }) ?? {});
+    if (runIds.length && rows.every(row => TERMINAL_RUN_STATUSES.has(row.status))) return false;
+    if (sessionId) {
+      const session = await db.call('getSession', { sessionId, includeOwnerKey: true });
+      if (!session || session.status === 'archived') return false;
+      const { live, queued } = await db.call('conversationRunState', { ownerKey, conversationId });
+      if (!live && !queued) return false;
+      rows.push(session);
+    }
     return rows.length === runIds.length + (sessionId ? 1 : 0) && rows.every(row => row.ownerKey === 'claude' && row.conversationId === conversationId);
   }
 

@@ -186,8 +186,8 @@ test('状态、失败提示、结果和会话操作使用统一术语', () => {
   assert.equal(SHARED_STATUS_META.cancel_unconfirmed.label, '停止未响应');
   assert.equal(STATUS_META.cancel_unconfirmed.label, '停止未响应');
   assert.match(failureHint('delivery-rollback-unavailable'), /补图未发出，已保留上一轮结果并停止自动重试。/);
-  assert.match(failureHint('backend-error'), /任务执行中断（未识别的异常），请查看日志或重试。/);
-  assert.match(failureHint('worker-reported-failure'), /子智能体/);
+  assert.match(failureHint('backend-error'), /任务中途出错，没能完成。/);
+  assert.match(failureHint('worker-reported-failure'), /子代理/);
   const source = file => readFileSync(new URL('../src/ui/native/components/' + file + '.mjs', import.meta.url), 'utf8');
   const header = source('workspace-header');
   for (const label of ['分叉', '归档', '并发名额状态', '正占用并发名额（需手动清理）']) assert.ok(header.includes(label));
@@ -545,7 +545,7 @@ test('唤醒主对话按钮为 30x30 铃铛图标并位于右侧操作区，不�
   assert.ok(toggleOn);
   assert.equal(toggleOn.props['aria-pressed'], true);
   assert.equal(toggleOn.props['aria-label'], '完成后唤醒主对话：已开启');
-  assert.equal(textOf(toggleOn), '');
+  assert.equal(textOf(toggleOn), textOf(findAll(toggleOn, n => n.props?.className === 'asub-hover-tip')[0]));
   assert.equal(findAll(toggleOn, n => n.type === 'svg').length, 1);
   const offTree = renderBar(false);
   const toggleOff = findByTestId(offTree, 'agysub-wake-parent-toggle');

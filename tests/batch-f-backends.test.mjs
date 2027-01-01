@@ -550,3 +550,13 @@ test('F8.8 ModelWindowRegistry load tolerates a read-only directory while stripp
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('short head-tail budgets never duplicate content or report a negative omitted count', () => {
+  const input = 'x'.repeat(401);
+  for (const max of [400, 100, 64, 10, 1, 0]) {
+    const cut = truncateHeadTail(input, max);
+    assert.ok(cut.truncated && cut.omittedChars > 0);
+    assert.ok(cut.text.length <= max);
+    assert.equal(cut.text.split('x').length - 1 + cut.omittedChars, input.length);
+  }
+});

@@ -58,7 +58,7 @@ test('new UI action bindings require an explicit panel decision',()=>{
 test('narrow panel wraps the home controls, settings header and usage filters', async () => {
   const { NATIVE_STYLES } = await import('../src/ui/native/styles.mjs');
   const web = readFileSync(new URL('../src/ui/web/styles.css', import.meta.url), 'utf8');
-  for (const name of ['home-bar', 'settings-head', 'usage-ranges']) {
+  for (const name of ['settings-head', 'usage-ranges']) {
     assert.match(NATIVE_STYLES, new RegExp('\\.asub-' + name + '\\{[^}]*flex-wrap:wrap'), name);
   }
   assert.match(NATIVE_STYLES, /\.asub-table-scroll\{[^}]*overflow-x:auto/);

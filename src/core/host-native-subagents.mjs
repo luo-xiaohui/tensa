@@ -628,7 +628,21 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
     const seen = new Set();
     const unique = sorted.filter(row => !seen.has(row.sessionId) && seen.add(row.sessionId));
     const sessions = unique.slice(0, limit).map(row => ({ ...row }));
-    return { sessions, hasMore: unique.length > sessions.length };
+    return { sessions, hasMore: unique.length > sessions.length, total: wantArchived ? unique.length : unique.filter(row => row.status !== 'archived').length };
+  }
+
+  function countArchived({ conversationId, ownerKey, hostKind, backend } = {}) {
+    const rows = collectRows({ ownerKey, hostKind, backend });
+    const seen = new Set();
+    let total = 0;
+    for (const row of rows) {
+      if (row.status !== 'archived') continue;
+      if (conversationId && row.conversationId !== conversationId) continue;
+      if (seen.has(row.sessionId)) continue;
+      seen.add(row.sessionId);
+      total += 1;
+    }
+    return total;
   }
 
   function findRawRow(sessionId) {
@@ -766,7 +780,7 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
       source = { root: brain, file: join(logDir, 'transcript.jsonl'), fullDir: logDir };
     }
     const parsed = loadTranscript(row, source);
-    if (host === 'antigravity' && !parsed.hasLog) fallback.output = '本机暂无可读取的 Antigravity 子智能体记录。';
+    if (host === 'antigravity' && !parsed.hasLog) fallback.output = '本机暂无可读取的 Antigravity 子代理记录。';
     const session = { ...decorateArchive(row) };
     session.model ||= clean(parsed.session.model);
     session.cwd ||= clean(parsed.session.cwd, 1024);
@@ -811,7 +825,7 @@ export function createHostNativeSubagents({ paths, homeDir = homedir(), now = ()
   }
   return {
     list, getSessionDetail, getRunPrompt, getRunEvents,
-    archiveSession, listClearableIds, archiveMany,
+    archiveSession, listClearableIds, archiveMany, countArchived,
     listArchivedIds: () => archivedStore.list(),
     reportAntigravity: agy.report, close
   };

@@ -1,0 +1,7 @@
+{
+  "name": "tensa",
+  "owner": { "name": "Tensa" },
+  "plugins": [
+    { "name": "tensa-panel", "source": "./", "description": "A button above the message box that opens the Tensa subagent panel." }
+  ]
+}

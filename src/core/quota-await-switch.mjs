@@ -189,7 +189,8 @@ export class QuotaAwaitSwitch {
         const fp = reading?.state === 'known' ? reading.fp : '';
         // Seen twice: a switch may write its files one after another.
         // Also asks again now and then, for an account that was out of quota or a service that restarted. The sync spaces it out.
-        const sync = this.orch.quotaSyncs?.[backend];
+        // The settings page has no model identity. Only a real model cooldown can hold a Gemini retry.
+        const sync = backend !== 'gemini-desktop' && this.orch.quotaSyncs?.[backend];
         if (sync && fp && [...this.intents.values()].some(item => item.backend === backend && item.accountFp !== fp)) {
           void sync.requestProbe({ reason: 'await-switch' }).catch(() => {});
         }
@@ -231,7 +232,7 @@ export class QuotaAwaitSwitch {
       // Antigravity CLI has a second quota for the models of others. Only that of the default model is read.
       const family = model => inferModelFamily(item.backend, model || '');
       const other = item.backend === 'agy' && family(item.sessionModel) !== family(this.orch.settingsStore?.get?.()?.platforms?.agy?.defaultModel);
-      const quota = !other && this.guard.getQuotaSync(item.backend).state === 'synced' ? this.guard.rateLimits.get(item.backend) : null;
+      const quota = item.backend !== 'gemini-desktop' && !other && this.guard.getQuotaSync(item.backend).state === 'synced' ? this.guard.rateLimits.get(item.backend) : null;
       // Where the quota cannot be read, the task goes on. If there is none left it pauses again and the banner is back.
       return this.guard.getActive(item.backend, this.now(), item.model)
         || (quota?.accountFp === fp && quota.windows.some(w => w.usedPercent >= 100 && !(w.resetAtMs && w.resetAtMs <= this.now()))) ? 'full' : 'ready';

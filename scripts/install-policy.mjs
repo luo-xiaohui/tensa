@@ -337,7 +337,7 @@ export function verifyLayer3GeminiDriver({
 export function detectClientCandidates({ paths = {}, configs = {} } = {}) {
   const detectedClients = [];
   if (paths.claude || configs.claude?.exists) detectedClients.push('claude');
-  if (paths.codex || paths.Codex || configs.codex?.exists) detectedClients.push('codex');
+  if (paths.codex || paths.Codex || paths.ChatGPT || configs.codex?.exists) detectedClients.push('codex');
   if (paths.Claude || configs['claude-desktop']?.exists) detectedClients.push('claude-desktop');
 
   if (paths.Antigravity || configs.antigravity?.registered) detectedClients.push('antigravity');

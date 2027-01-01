@@ -1,14 +1,15 @@
+import { msg } from '../../i18n/core.mjs';
+import { getUiLocale, t } from '../../i18n/ui.mjs';
 import { coolsModel } from '../../shared/gemini-models.mjs';
 import { HANDOFF_ERROR_CODES, supportsWorktreeDerivation, validateHandoffOperation } from '../../shared/handoff-contract.mjs';
-import { failureHint } from '../../shared/failure-guide.mjs';
 import { effortOptionLabel } from '../../shared/model-catalog.mjs';
 import { describeBackendTrafficLight, isActiveCooldown } from './attention-inbox.mjs';
-import { describeRecoverableError } from './diagnostics-model.mjs';
+import { translatedFailureHint, describeRecoverableError } from './diagnostics-model.mjs';
 import { parseVerifyCommands } from './verify-commands.mjs';
 import {
   BACKEND_LABELS,
   HOST_CHOICES,
-  HOST_NOTES,
+  hostNote,
   PERMISSION_DESCRIPTIONS,
   PERMISSION_LABELS,
   WORKTREE_DESCRIPTION,
@@ -20,6 +21,7 @@ import {
   initialBackendInfo,
   initialPermission,
   isPlainEscape,
+  modelOptionLabel,
   modelOptionsForBackend,
   normalizeHostKind,
   readRememberedHostKind,
@@ -39,17 +41,22 @@ function basenameOf(p) {
   return parts.at(-1) || String(p || '');
 }
 
-/** Map runs.start and template RPC error codes to user-friendly Chinese messages. */
+/** Map runs.start and template RPC error codes to user-facing messages. */
 export function formatRunStartError(err) {
   if (err?.code === 'submission-in-progress') return err.message;
-  if (HANDOFF_ERROR_CODES.includes(err?.code)) return failureHint(err.code);
+  if (HANDOFF_ERROR_CODES.includes(err?.code)) return translatedFailureHint(err.code);
   const card = describeRecoverableError({
     kind: 'run-start',
     status: err?.status,
     code: err?.code,
     message: err?.message
   });
-  return card.cause && card.nextStep ? `${card.title}：${card.cause} ${card.nextStep}` : (err?.message || '\u6d3e\u53d1\u5931\u8d25\u3002');
+  return card.cause && card.nextStep ? t`${card.title}：${card.cause}` + ' ' + card.nextStep : (err?.message || t('派发失败。'));
+}
+
+function requestErrorText(error, needsReceipt) {
+  const text = formatRunStartError(error);
+  return needsReceipt ? t`${text} 请先检查会话，原样重试会复用同一请求。` : text;
 }
 
 /** Normalize workspace candidates from authoritative RPC (no temp/worktree re-filter) or session fallback (filtered). */
@@ -172,20 +179,23 @@ export function createNewRunForm({ React }) {
     const revalidating = store?.state?.capabilitiesRevalidating;
     function templateChange(list) {
       if (!activeTemplate || !list) return '';
-      const current = list.find(t => t.id === activeTemplate.id);
-      if (!current) return '所选模板已删除，已保留任务正文。';
+      const current = list.find(item => item.id === activeTemplate.id);
+      if (!current) return msg('所选模板已删除，已保留任务正文。');
       if (activeTemplate.name && current.name !== activeTemplate.name)
-        return '所选模板已改名，请重新选择。已保留任务正文。';
+        return msg('所选模板已改名，请重新选择。已保留任务正文。');
       return '';
     }
-    const templateProblem = templateChange(templates);
+    const templateProblem = React.useMemo(() => templateChange(templates), [templates, activeTemplate]);
     const templateBusy = resolving || Boolean(activeTemplate && (revalidating || !templatesEnabled || !templates || templateProblem));
     const [allowWebSearch, setAllowWebSearch] = React.useState(() => Boolean(draft?.allowWebSearch && draft.backend === backend));
     const [prompt, setPrompt] = React.useState(() => draft?.prompt || '');
     const [pending, setPending] = React.useState(false);
     const [picking, setPicking] = React.useState(false);
     const [clearingCooldown, setClearingCooldown] = React.useState(false);
-    const [error, setError] = React.useState('');
+    const [feedback, setError] = React.useState('');
+    const error = feedback?.requestError
+      ? requestErrorText(feedback.requestError, feedback.needsReceipt)
+      : t.render(feedback);
     const [matchedReceipt, setMatchedReceipt] = React.useState(false);
     const [settingsLoading, setSettingsLoading] = React.useState(() => !config && typeof store?.loadSettings === 'function');
     const [workspacesState, setWorkspacesState] = React.useState(() =>
@@ -316,7 +326,7 @@ export function createNewRunForm({ React }) {
       store.request('templates.list', {}).then(res => {
         if (alive) setTemplates(res.templates);
       }).catch(err => {
-        if (alive) { setTemplates(false); setError(formatRunStartError(err)); }
+        if (alive) { setTemplates(false); setError({ requestError: err }); }
       });
       return () => { alive = false; resolveRevisionRef.current++; };
     }, [store, templatesEnabled, revalidating, listRevision]);
@@ -324,7 +334,7 @@ export function createNewRunForm({ React }) {
     React.useEffect(() => {
       if (!activeTemplate) return;
       if (!templatesEnabled && (store?.state?.daemonReady || capabilities || !store?.loadStatus) && !revalidating)
-        clearTemplate('当前服务不支持模板，已保留任务正文。');
+        clearTemplate(msg('当前服务不支持模板，已保留任务正文。'));
       else if (templatesEnabled && templateProblem)
         clearTemplate(templateProblem);
     }, [activeTemplate, templateProblem, templatesEnabled, capabilities, store?.state?.daemonReady, revalidating]);
@@ -356,7 +366,7 @@ export function createNewRunForm({ React }) {
       try {
         await store.clearBackendCooldown(backend);
       } catch (err) {
-        setError(err?.message || '\u89e3\u9664\u51b7\u5374\u5931\u8d25\u3002');
+        setError(err?.message || msg('解除冷却失败。'));
       } finally {
         setClearingCooldown(false);
       }
@@ -368,7 +378,9 @@ export function createNewRunForm({ React }) {
     const lockedPermission = lockedPermSupported ? requestedLockPerm : null;
     const effectivePermission = lockedPermission
       || (profile.options.includes(permission) ? permission : initialPermission(profile));
-    const modelOptions = modelOptionsForBackend(catalog, backend);
+    const modelOptions = modelOptionsForBackend(catalog, backend).map(option => ({
+      ...option, label: modelOptionLabel(backend, option.id, option.label)
+    }));
     const isCustomModel = modelSelect === CUSTOM_MODEL_SENTINEL;
     const effectiveModel = profile.modelOverride
       ? (isCustomModel ? customModel.trim() : modelSelect)
@@ -404,10 +416,10 @@ export function createNewRunForm({ React }) {
         : normalizeRecentWorkspaces(null, sessions, 4);
     const firstRecentPath = recentWorkspaces[0]?.path || '';
 
-    const verifyParsed = React.useMemo(() => parseVerifyCommands(verifyText), [verifyText]);
+    const verifyParsed = React.useMemo(() => parseVerifyCommands(verifyText), [verifyText, getUiLocale()]);
     const verifyCommands = verifyParsed.commands;
     const verifyError = verifyParsed.error || (verifyCommands.length && !['workspace-exec', 'full-access'].includes(effectivePermission)
-      ? '验证命令需要“编辑与命令”或“完全访问”权限，请清空命令或调整权限。' : '');
+      ? t('验证命令需要“编辑与命令”或“完全访问”权限，请清空命令或调整权限。') : '');
     const repoDirty = isWorktreeActive && (forceDirtyChoice || Boolean(dirtyCwd && dirtyCwd === trimmedCwd));
     const needsWorktreeBaseChoice = Boolean(repoDirty && !worktreeBase);
 
@@ -417,12 +429,12 @@ export function createNewRunForm({ React }) {
     }, [draft?.lockPermission, cwd, firstRecentPath]);
 
     const defaultModelOption = modelOptions.find(m => m.id === profile.model);
-    const defaultModelText = defaultModelOption?.label || profile.model || '\u540e\u7aef\u9ed8\u8ba4';
+    const defaultModelText = defaultModelOption?.label || profile.model || t('后端默认');
     const permissionNote = effectiveLoadingConfig
-      ? '\u6b63\u5728\u8bfb\u53d6\u8bbe\u7f6e\u2026'
+      ? t('正在读取设置…')
       : !profile.known
-        ? '\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\u9ed8\u8ba4\u6743\u9650\u3002'
-        : `\u9ed8\u8ba4 ${PERMISSION_LABELS[profile.savedPermission] || '\u53ea\u8bfb'} \u00b7 \u4e0a\u9650 ${PERMISSION_LABELS[profile.ceiling]}`;
+        ? t('暂时无法读取默认权限。')
+        : t`默认 ${PERMISSION_LABELS[profile.savedPermission] || t('只读')} · 上限 ${PERMISSION_LABELS[profile.ceiling]}`;
 
     const changedDraft = Boolean(draft) && draft.backend === backend && !effectiveLoadingConfig &&
       ((draft.permission && !profile.options.includes(draft.permission)) || (draft.model && !profile.modelOverride));
@@ -514,6 +526,14 @@ export function createNewRunForm({ React }) {
       return data;
     }
 
+    async function pendingPayload(values) {
+      if (await submission.hasPendingReceipt(values)) return values;
+      if (!draft?.alternateTrial) return;
+      const other = { ...values, title: draft.alternateTrial.title };
+      if (values.prompt === draft.prompt) other.prompt = draft.alternateTrial.prompt;
+      if (await submission.hasPendingReceipt(other)) return other;
+    }
+
     function scheduleReceiptCheck(nextOverrides) {
       setResolving(false);
       setError('');
@@ -530,7 +550,7 @@ export function createNewRunForm({ React }) {
       receiptTimerRef.current = setTimeout(() => {
         receiptTimerRef.current = null;
         if (token !== revisionRef.current) return;
-        void submission.hasPendingReceipt(values)
+        void pendingPayload(values)
           .then(yes => { if (token === revisionRef.current) setMatchedReceipt(Boolean(yes)); })
           .catch(() => {});
       }, 180);
@@ -551,7 +571,7 @@ export function createNewRunForm({ React }) {
           scheduleReceiptCheck({ cwd: picked, worktreeBase: '' });
         }
       } catch (err) {
-        setError(err?.message || '\u9009\u62e9\u6587\u4ef6\u5939\u5931\u8d25\u3002');
+        setError(err?.message || msg('选择文件夹失败。'));
       } finally {
         setPicking(false);
       }
@@ -561,17 +581,17 @@ export function createNewRunForm({ React }) {
       if (templateBusy || inflightRef.current || !canSubmit || pending || picking || effectiveLoadingConfig || !profile.enabled) return;
       if (verifyError) { setVerifyOpen(true); return; }
       if (needsWorktreeBaseChoice) {
-        setError('当前仓库有未提交的改动，请先选择是否带上这些改动再派发。');
+        setError(msg('当前仓库有未提交的改动，请先选择是否带上这些改动再派发。'));
         return;
       }
       const payload = buildPayload();
       if (!payload.cwd) {
-        setError('\u8bf7\u586b\u5199\u5de5\u4f5c\u76ee\u5f55\u3002');
+        setError(msg('请填写工作目录。'));
         cwdInputRef.current?.focus?.();
         return;
       }
       if (!prompt.trim()) {
-        setError('\u8bf7\u586b\u5199\u4efb\u52a1\u5185\u5bb9\u3002');
+        setError(msg('请填写任务内容。'));
         promptInputRef.current?.focus?.();
         return;
       }
@@ -592,6 +612,14 @@ export function createNewRunForm({ React }) {
             return;
           }
         }
+        if (draft?.alternateTrial && submission?.hasPendingReceipt) {
+          const previous = await pendingPayload(payload);
+          if (revision !== revisionRef.current) return;
+          if (previous) {
+            Object.assign(payload, previous);
+            setPrompt(previous.prompt);
+          }
+        }
         const result = typeof submission === 'function'
           ? await submission(payload, {
             ...(verifyText && { verifyText }),
@@ -604,7 +632,7 @@ export function createNewRunForm({ React }) {
         const validRunId = typeof result?.runId === 'string' && result.runId.trim().length > 0;
         if (!validSessionId || !validRunId) {
           throw Object.assign(
-            new Error('\u6d3e\u53d1\u7ed3\u679c\u4e0d\u5b8c\u6574\uff0c\u8bf7\u5148\u68c0\u67e5\u4f1a\u8bdd\u5217\u8868\u786e\u8ba4\u662f\u5426\u5df2\u521b\u5efa\u3002'),
+            new Error(t('派发结果不完整，请先检查会话列表确认是否已创建。')),
             { code: 'outcome-unknown' }
           );
         }
@@ -615,7 +643,7 @@ export function createNewRunForm({ React }) {
         }
         if (typeof store?.refreshSessions === 'function') {
           void store.refreshSessions().catch(() => {
-            onRefreshError?.('\u4efb\u52a1\u5df2\u53d7\u7406\uff0c\u4f1a\u8bdd\u5217\u8868\u6682\u65f6\u65e0\u6cd5\u5237\u65b0\u3002\u8bf7\u52ff\u91cd\u590d\u6d3e\u53d1\u3002');
+            onRefreshError?.(t('任务已受理，会话列表暂时无法刷新。请勿重复派发。'));
           });
         }
       } catch (err) {
@@ -623,12 +651,11 @@ export function createNewRunForm({ React }) {
         if (err?.code === 'dirty-source-requires-choice') {
           setForceDirtyChoice(true);
           setWorktreeBase('');
-          setError('仓库刚出现未提交的改动，请先选择是否带上这些改动后再派发。');
+          setError(msg('仓库刚出现未提交的改动，请先选择是否带上这些改动后再派发。'));
           return;
         }
-        const msg = formatRunStartError(err);
         const needsReceipt = typeof submission?.needsReceipt === 'function' && submission.needsReceipt(payload);
-        setError(needsReceipt ? `${msg} \u8bf7\u5148\u68c0\u67e5\u4f1a\u8bdd\uff0c\u539f\u6837\u91cd\u8bd5\u4f1a\u590d\u7528\u540c\u4e00\u8bf7\u6c42\u3002` : msg);
+        setError({ requestError: err, needsReceipt });
       } finally {
         inflightRef.current = false;
         if (mountedRef.current) setPending(false);
@@ -779,8 +806,8 @@ export function createNewRunForm({ React }) {
       } catch (err) {
         if (version !== resolveRevisionRef.current) return;
         setResolving(false);
-        if (err.code === 'template-not-found') setTemplates(list => list?.filter(t => t.id !== tpl.id));
-        setError(formatRunStartError(err));
+        if (err.code === 'template-not-found') setTemplates(list => list?.filter(item => item.id !== tpl.id));
+        setError({ requestError: err });
       }
     }
 
@@ -855,29 +882,29 @@ export function dirtyChoice(h, form) {
     'aria-label': label, 'data-testid': 'agysub-worktree-base-' + value, onClick: () => form.chooseWorktreeBase(value)
   }, label);
   return h('div', { className: 'asub-dirty-choice asub-home-panel', role: 'group',
-    'aria-label': '未提交改动处理方式', 'data-testid': 'agysub-dirty-worktree-choice' },
-    h('p', { className: 'asub-dirty-choice-title' }, '当前仓库有未提交的改动，独立工作区要带上吗？'),
-    h('div', { className: 'asub-dirty-choice-actions' }, choice('snapshot', '带上未提交改动'), choice('head', '不带未提交改动')),
-    h('small', { className: 'asub-form-hint' }, '仅带上已跟踪文件的改动，新文件不会带过去。'));
+    'aria-label': t('未提交改动处理方式'), 'data-testid': 'agysub-dirty-worktree-choice' },
+    h('p', { className: 'asub-dirty-choice-title' }, t('当前仓库有未提交的改动，独立工作区要带上吗？')),
+    h('div', { className: 'asub-dirty-choice-actions' }, choice('snapshot', t('带上未提交改动')), choice('head', t('不带未提交改动'))),
+    h('small', { className: 'asub-form-hint' }, t('仅带上已跟踪文件的改动，新文件不会带过去。')));
 }
 
 export function verifyToggle(h, form, icon) {
   const count = form.verifyCommands.length;
   return h('button', { type: 'button', className: icon ? 'asub-pick-btn' : 'asub-verify-toggle',
-    'aria-expanded': form.verifyOpen, 'aria-pressed': count > 0, 'aria-label': '验证命令',
+    'aria-expanded': form.verifyOpen, 'aria-pressed': count > 0, 'aria-label': t('验证命令'),
     'data-testid': 'agysub-verify-toggle', onClick: () => form.toggleVerifyOpen()
-  }, icon, h('span', { className: 'asub-pick-label' }, count ? '验证命令（' + count + '）' : '验证命令'));
+  }, icon, h('span', { className: 'asub-pick-label' }, count ? t`验证命令（${count}）` : t('验证命令')));
 }
 
 export function verifyPanel(h, form) {
   if (!form.verifyOpen && !form.verifyError) return null;
   return h('div', { className: 'asub-verify-panel asub-home-panel' },
     form.verifyOpen && h('textarea', {
-      name: 'verifyCommands', rows: 3, className: 'asub-verify-input', 'aria-label': '验证命令列表',
+      name: 'verifyCommands', rows: 3, className: 'asub-verify-input', 'aria-label': t('验证命令列表'),
       'data-testid': 'agysub-verify-input', value: form.verifyText, onChange: e => form.editVerifyText(e.target.value),
-      placeholder: '每行一条命令（1–8 条），例如：\nnpm test\nnode --test tests/app.test.mjs'
+      placeholder: t('每行一条命令（1–8 条），例如：\nnpm test\nnode --test tests/app.test.mjs')
     }),
-    form.verifyOpen && h('small', { className: 'asub-form-hint' }, '每行一条直接命令，最多 8 条。请去掉管道、重定向、&&、分号、反引号和变量展开。'),
+    form.verifyOpen && h('small', { className: 'asub-form-hint' }, t('每行一条直接命令，最多 8 条。请去掉管道、重定向、&&、分号、反引号和变量展开。')),
     form.verifyError && h('p', { className: 'err', role: 'alert', 'data-testid': 'agysub-verify-error' }, form.verifyError));
 }
 
@@ -908,7 +935,7 @@ export function createNewRunDialog({ React }) {
       chooseBackend, chooseHost, chooseModel, editCustomModel, chooseEffort, chooseCwd, choosePermission,
       toggleWorktree, toggleWebSearch, toggleLinkConversation, editPrompt, handlePickDirectory, handleSubmit
     } = form;
-    const hostNote = HOST_NOTES[hostKind] || HOST_NOTES.workbench;
+    const templateName = form.activeTemplate?.name || form.templates?.find?.(item => item.id === form.activeTemplate?.id)?.name;
     const submitBlocked = form.templateBusy || pending || picking || effectiveLoadingConfig || !profile.enabled || !canSubmit || Boolean(verifyError) || needsWorktreeBaseChoice;
 
     return h('div', {
@@ -943,11 +970,11 @@ export function createNewRunDialog({ React }) {
         }
       },
         h('header', { className: 'asub-dialog-head' },
-          h('h2', { id: 'new-run-title' }, draft?.handoffSourceRunId || draft?.retryMode === 'handoff' ? '换后端继续' : '新建会话'),
+          h('h2', { id: 'new-run-title' }, draft?.handoffSourceRunId || draft?.retryMode === 'handoff' ? t('换后端继续') : t('新建会话')),
           h('button', {
             type: 'button',
             className: 'asub-dialog-close',
-            'aria-label': '\u5173\u95ed',
+            'aria-label': t('关闭'),
             disabled: pending || picking,
             onClick: () => onClose?.()
           }, '\u00d7')
@@ -962,14 +989,14 @@ export function createNewRunDialog({ React }) {
           h('label', { className: 'asub-form-field' },
             h('span', { className: 'asub-form-label' },
               h('span', { className: 'asub-backend-dot', 'data-backend': backend, 'aria-hidden': 'true' }),
-              '\u6267\u884c\u540e\u7aef'
+              t('执行后端')
             ),
             h('select', {
               name: 'backend', disabled: form.lockBackend,
               value: backend,
               onChange: e => chooseBackend(e.target.value)
             }, ...choices.map(c =>
-              h('option', { key: c.key, value: c.key, disabled: !c.enabled }, c.enabled ? c.label : `${c.label}\uff08\u5df2\u505c\u7528\uff09`)
+              h('option', { key: c.key, value: c.key, disabled: !c.enabled }, c.enabled ? c.label : t`${c.label}（已停用）`)
             )),
             backendInfo.fallback && backend === backendInfo.backend && !touchedRef.current.backend && backendInfo.note && h('small', {
               className: 'asub-form-hint asub-fallback-note',
@@ -978,7 +1005,7 @@ export function createNewRunDialog({ React }) {
             }, displayNotice(backendInfo.note))
           ),
           !embedded && h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, '\u5f52\u5c5e\u5e73\u53f0'),
+            h('span', { className: 'asub-form-label' }, t('归属平台')),
             h('select', {
               name: 'hostKind', disabled: form.lockHost,
               value: hostKind,
@@ -997,13 +1024,13 @@ export function createNewRunDialog({ React }) {
             className: 'asub-daemon-chip asub-daemon-chip-btn asub-traffic-action',
             'data-testid': `agysub-dialog-clear-cooldown-${backend}`,
             disabled: clearingCooldown || pending,
-            title: '\u5207\u6362\u8d26\u53f7\u540e\u70b9\u51fb\u7acb\u5373\u89e3\u9664\u8be5\u540e\u7aef\u51b7\u5374',
+            title: t('切换账号后点击立即解除该后端冷却'),
             onClick: () => { void handleClearBackendCooldown(); }
-          }, clearingCooldown ? '\u89e3\u9664\u4e2d\u2026' : '\u5df2\u5207\u53f7 \u00b7 \u89e3\u9664\u51b7\u5374')
+          }, clearingCooldown ? t('解除中…') : t('已切号 · 解除冷却'))
         ),
 
         !embedded && h('div', { className: 'asub-form-host-bar' },
-          h('small', { id: 'new-run-note', className: 'asub-form-subnote' }, hostNote),
+          h('small', { id: 'new-run-note', className: 'asub-form-subnote' }, hostNote(hostKind)),
           showLinkConv && h('label', { className: 'asub-form-check asub-form-link-conv' },
             h('input', {
               type: 'checkbox',
@@ -1012,69 +1039,69 @@ export function createNewRunDialog({ React }) {
               onChange: e => toggleLinkConversation(e.target.checked)
             }),
             h('span', null, sourceConvId && association !== 'current'
-              ? `关联原对话（#${sourceConvId.slice(0, 8)}）` : '关联到当前对话')
+              ? t`关联原对话（#${sourceConvId.slice(0, 8)}）` : t('关联到当前对话'))
           ),
           showWake && h('label', { className: 'asub-form-check' },
             h('input', { type: 'checkbox', name: 'notifyOnComplete', checked: notifyOnComplete,
               onChange: e => toggleWake(e.target.checked) }),
-            h('span', null, '完成后唤醒原对话主代理')
+            h('span', null, t('完成后唤醒原对话主代理'))
           )
         ),
         linkedToOriginal && props.returnConvId && props.returnConvId !== sourceConvId && h('div', { className: 'asub-form-hint', role: 'status' },
-          '原样重试仍归属原对话。改为关联当前对话会派发新任务。',
-          h('button', { type: 'button', disabled: pending, onClick: () => changeAssociation('current') }, '改为关联当前对话')
+          t('原样重试仍归属原对话。改为关联当前对话会派发新任务。'),
+          h('button', { type: 'button', disabled: pending, onClick: () => changeAssociation('current') }, t('改为关联当前对话'))
         ),
 
         // Row 2: 本次模型 + 推理强度
         h('div', { className: 'asub-form-grid' },
           h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, '\u672c\u6b21\u6a21\u578b'),
+            h('span', { className: 'asub-form-label' }, t('本次模型')),
             h('select', {
               name: isCustomModel ? 'modelPreset' : 'model',
               value: profile.modelOverride ? modelSelect : '',
               disabled: !profile.modelOverride,
               onChange: e => chooseModel(e.target.value)
             },
-              h('option', { value: '' }, `\u6cbf\u7528\u9ed8\u8ba4\uff08${defaultModelText}\uff09`),
+              h('option', { value: '' }, t`沿用默认（${defaultModelText}）`),
               ...modelOptions.map(m =>
                 h('option', { key: m.id, value: m.id }, m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id)
               ),
-              h('option', { value: CUSTOM_MODEL_SENTINEL }, '\u81ea\u5b9a\u4e49\u6a21\u578b ID\u2026')
+              h('option', { value: CUSTOM_MODEL_SENTINEL }, t('自定义模型 ID…'))
             ),
-            !profile.modelOverride && h('small', { className: 'asub-form-hint' }, '\u5df2\u6309\u5168\u5c40\u8bbe\u7f6e\u9501\u5b9a\u9ed8\u8ba4\u6a21\u578b'),
+            !profile.modelOverride && h('small', { className: 'asub-form-hint' }, t('已按全局设置锁定默认模型')),
             profile.modelOverride && isCustomModel && h('input', {
               name: 'model',
               className: 'asub-form-custom-model',
               value: customModel,
-              placeholder: '\u8f93\u5165\u81ea\u5b9a\u4e49\u6a21\u578b ID',
+              placeholder: t('输入自定义模型 ID'),
               onChange: e => editCustomModel(e.target.value)
             })
           ),
           h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, '\u63a8\u7406\u5f3a\u5ea6'),
+            h('span', { className: 'asub-form-label' }, t('推理强度')),
             h('select', {
               name: 'effort',
               value: effectiveEffort,
               disabled: effortOptions.length === 0,
               onChange: e => chooseEffort(e.target.value)
             },
-              h('option', { value: '' }, '\u6cbf\u7528\u9ed8\u8ba4'),
+              h('option', { value: '' }, t('沿用默认')),
               ...effortOptions.map(opt =>
-                h('option', { key: opt, value: opt }, effortOptionLabel(opt))
+                h('option', { key: opt, value: opt }, getUiLocale().language === 'en' ? opt : effortOptionLabel(opt))
               )
             ),
             effortOptions.length === 0 && h('small', {
               className: 'asub-form-hint',
               'data-testid': 'agysub-effort-unsupported-hint'
             }, isCustomModel
-              ? '\u81ea\u5b9a\u4e49\u6a21\u578b\u6682\u4e0d\u63d0\u4f9b\u9884\u8bbe\u63a8\u7406\u5f3a\u5ea6\uff0c\u5c06\u6cbf\u7528\u540e\u7aef\u9ed8\u8ba4\u3002'
-              : '\u5f53\u524d\u540e\u7aef\u6216\u6a21\u578b\u4e0d\u652f\u6301\u8c03\u8282\u63a8\u7406\u5f3a\u5ea6\uff0c\u5c06\u6cbf\u7528\u9ed8\u8ba4\u3002')
+              ? t('自定义模型暂不提供预设推理强度，将沿用后端默认。')
+              : t('当前后端或模型不支持调节推理强度，将沿用默认。'))
           )
         ),
 
         // Row 3: 工作目录 + 最近项目
         h('div', { className: 'asub-form-field' },
-          h('label', { htmlFor: 'asub-new-run-cwd', className: 'asub-form-label' }, '\u5de5\u4f5c\u76ee\u5f55'),
+          h('label', { htmlFor: 'asub-new-run-cwd', className: 'asub-form-label' }, t('工作目录')),
           h('div', { className: 'cwd-row' },
             h('input', {
               ref: cwdInputRef,
@@ -1091,10 +1118,10 @@ export function createNewRunDialog({ React }) {
               className: 'asub-cwd-pick',
               disabled: picking || pending,
               onClick: () => { void handlePickDirectory(); }
-            }, picking ? '\u9009\u62e9\u4e2d\u2026' : '\u9009\u62e9\u6587\u4ef6\u5939')
+            }, picking ? t('选择中…') : t('选择文件夹'))
           ),
-          !(embedded && draft?.handoffSourceRunId) && recentWorkspaces.length > 0 && h('div', { className: 'asub-cwd-chips', 'aria-label': '\u6700\u8fd1\u9879\u76ee' },
-            h('span', { className: 'asub-cwd-chips-label' }, '\u6700\u8fd1\u9879\u76ee'),
+          !(embedded && draft?.handoffSourceRunId) && recentWorkspaces.length > 0 && h('div', { className: 'asub-cwd-chips', 'aria-label': t('最近项目') },
+            h('span', { className: 'asub-cwd-chips-label' }, t('最近项目')),
             ...recentWorkspaces.map(w =>
               h('button', {
                 type: 'button',
@@ -1111,7 +1138,7 @@ export function createNewRunDialog({ React }) {
         // Row 4: 权限 + 开关
         h('div', { className: 'asub-form-perm-row' },
           h('label', { className: 'asub-form-field asub-form-perm-field' },
-            h('span', { className: 'asub-form-label' }, '\u6743\u9650'),
+            h('span', { className: 'asub-form-label' }, t('权限')),
             h('select', {
               name: 'permission',
               value: effectivePermission,
@@ -1124,12 +1151,12 @@ export function createNewRunDialog({ React }) {
               className: 'asub-form-hint asub-fallback-note',
               role: 'status',
               'data-testid': 'agysub-lock-perm-downgrade'
-            }, `\u5f53\u524d\u540e\u7aef\u4e0d\u652f\u6301\u9501\u5b9a\u7684\u300c${PERMISSION_LABELS[draft?.permission] || draft?.permission}\u300d\u6743\u9650\uff0c\u5df2\u89e3\u9664\u9501\u5b9a\u5e76\u56de\u843d\u4e3a\u300c${PERMISSION_LABELS[effectivePermission] || effectivePermission}\u300d\uff0c\u53ef\u81ea\u884c\u8c03\u6574\u3002`),
+            }, t`当前后端不支持锁定的「${PERMISSION_LABELS[draft?.permission] || draft?.permission}」权限，已解除锁定并回落为「${PERMISSION_LABELS[effectivePermission] || effectivePermission}」，可自行调整。`),
             h('small', { className: 'asub-form-hint' }, [PERMISSION_DESCRIPTIONS[effectivePermission], permissionNote].filter(Boolean).join(' · '))
           ),
           h('div', { className: 'asub-form-field asub-form-options' },
             h('div', { className: 'asub-form-flags' },
-              inheritance ? h('span', { role: 'status' }, '已选择继承改动 · 独立工作区')
+              inheritance ? h('span', { role: 'status' }, t('已选择继承改动 · 独立工作区'))
                 : form.canWorktree && h('label', { className: 'asub-form-check' },
                 h('input', {
                   type: 'checkbox',
@@ -1137,7 +1164,7 @@ export function createNewRunDialog({ React }) {
                   checked: worktree,
                   onChange: e => toggleWorktree(e.target.checked)
                 }),
-                h('span', null, '使用独立工作区')
+                h('span', null, t('使用独立工作区'))
               ),
               showWebSearch && h('label', { className: 'asub-form-check' },
                 h('input', {
@@ -1146,11 +1173,11 @@ export function createNewRunDialog({ React }) {
                   checked: allowWebSearch,
                   onChange: e => toggleWebSearch(e.target.checked)
                 }),
-                h('span', null, '\u5141\u8bb8\u8054\u7f51\u68c0\u7d22')
+                h('span', null, t('允许联网检索'))
               )
             ),
-            !inheritance && form.canWorktree && h('small', { className: 'asub-form-hint asub-worktree-hint' }, WORKTREE_DESCRIPTION),
-            !inheritance && draft?.worktreeFromSessionId && h('small', { role: 'status' }, '已改为仅带摘要，新会话看不到未合并的改动。')
+            !inheritance && form.canWorktree && h('small', { className: 'asub-form-hint asub-worktree-hint' }, t.group('worktree', WORKTREE_DESCRIPTION)),
+            !inheritance && draft?.worktreeFromSessionId && h('small', { role: 'status' }, t('已改为仅带摘要，新会话看不到未合并的改动。'))
           )
         ),
 
@@ -1158,41 +1185,42 @@ export function createNewRunDialog({ React }) {
 
         // Row 5: 任务内容
         h('label', { className: 'asub-form-field' },
-          h('span', { className: 'asub-form-label' }, '\u4efb\u52a1\u5185\u5bb9'),
+          h('span', { className: 'asub-form-label' }, t('任务内容')),
           h('textarea', {
             ref: promptInputRef,
             name: 'prompt',
             rows: 4,
             required: true,
             value: prompt,
-            placeholder: '\u63cf\u8ff0\u9700\u8981\u5b50\u667a\u80fd\u4f53\u5b8c\u6210\u7684\u4efb\u52a1\u2026 (\u2318+Enter \u6d3e\u53d1)',
+            placeholder: t('描述需要子代理完成的任务… (⌘+Enter 派发)'),
             onChange: e => editPrompt(e.target.value)
           })
         ),
 
         h('div', { className: 'asub-verify-box' }, verifyToggle(h, form), verifyPanel(h, form)),
 
-        form.templates === false && h('button', { type: 'button', onClick: form.retryTemplates }, '重新加载模板'),
+        form.templates === false && h('button', { type: 'button', onClick: form.retryTemplates }, t('重新加载模板')),
         form.activeTemplate && h('p', { role: 'status' },
-          '模板：', form.activeTemplate.name || (form.templates || []).find(t => t.id === form.activeTemplate.id)?.name, form.lockHost && '（只读，隔离记忆）',
-          form.lockHost && !form.lockBackend && '。没有主代理，按默认后端选，可切换后端。',
-          h('button', { type: 'button', onClick: () => form.clearTemplate() }, '不用模板')),
-        changedDraft && h('p', { className: 'note', role: 'status' }, '\u8bbe\u7f6e\u5df2\u53d8\u66f4\uff0c\u5df2\u6309\u5f53\u524d\u4e0a\u9650\u8c03\u6574\u8349\u7a3f\uff0c\u4e0d\u4f1a\u590d\u7528\u65e7\u8bf7\u6c42\u3002'),
-        !effectiveLoadingConfig && !profile.enabled && h('p', { className: 'err', role: 'status' }, '\u5f53\u524d\u540e\u7aef\u5df2\u505c\u7528\uff0c\u8bf7\u6539\u9009\u5176\u4ed6\u540e\u7aef\u6216\u5728\u8bbe\u7f6e\u4e2d\u542f\u7528\u3002'),
-        matchedReceipt && h('p', { className: 'note', role: 'status' }, '\u4e0e\u4e0a\u6b21\u672a\u786e\u8ba4\u7684\u8bf7\u6c42\u76f8\u540c\uff0c\u70b9\u51fb\u6d3e\u53d1\u4f1a\u590d\u7528\u540c\u4e00\u8bf7\u6c42\uff0c\u4e0d\u4f1a\u91cd\u590d\u521b\u5efa\u4f1a\u8bdd\u3002'),
-        error && h('p', { className: 'err', role: 'alert' }, displayNotice(error)),
+          t('模板：'), form.lockHost && templateName ? t('跨家审查') : templateName,
+          form.lockHost && t('（只读，隔离记忆）'),
+          form.lockHost && !form.lockBackend && t('。没有主代理，按默认后端选，可切换后端。'),
+          h('button', { type: 'button', onClick: () => form.clearTemplate() }, t('不用模板'))),
+        changedDraft && h('p', { className: 'note', role: 'status' }, t('设置已变更，已按当前上限调整草稿，不会复用旧请求。')),
+        !effectiveLoadingConfig && !profile.enabled && h('p', { className: 'err', role: 'status' }, t('当前后端已停用，请改选其他后端或在设置中启用。')),
+        matchedReceipt && h('p', { className: 'note', role: 'status' }, t('与上次未确认的请求相同，点击派发会复用同一请求，不会重复创建会话。')),
+        error && h('p', { className: 'err', role: 'alert' }, getUiLocale().language === 'zh' ? displayNotice(error) : error),
 
         h('footer', { className: 'asub-dialog-foot' },
           h('button', {
             type: 'button',
             disabled: pending || picking,
             onClick: () => onClose?.()
-          }, '\u53d6\u6d88'),
+          }, t('取消')),
           h('button', {
             type: 'submit',
             className: 'primary',
             disabled: submitBlocked
-          }, pending ? '\u6d3e\u53d1\u4e2d\u2026' : '\u6d3e\u53d1')
+          }, pending ? t('派发中…') : t('派发'))
         )
       )
     );

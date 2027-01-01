@@ -1,3 +1,4 @@
+import { t } from '../../../i18n/ui.mjs';
 import { isPlainEscape, PERMISSION_LABELS, trapTab } from '../../web/dispatch-form.mjs';
 import { BACKEND_LABEL } from '../shared.mjs';
 
@@ -11,8 +12,8 @@ export function renderHandoffDialog({ h, R }, {
   const panelId = mode === 'context' ? 'agysub-context-handoff-panel'
     : mode === 'quota' ? 'agysub-quota-handoff-panel' : 'agysub-workspace-handoff';
   const prefix = panelId.replace(/-panel$/, '');
-  const title = mode === 'quota' ? '带摘要另开'
-    : mode === 'context' || !turn ? '带摘要开新会话' : '第 ' + turn + ' 轮交接';
+  const title = mode === 'quota' ? t('带摘要另开')
+    : mode === 'context' || !turn ? t('带摘要开新会话') : t`第 ${turn} 轮交接`;
   const close = () => { if (!busy) cancel(); };
   const blocked = busy || disabled || !text?.trim();
   return h('div', {
@@ -34,18 +35,18 @@ export function renderHandoffDialog({ h, R }, {
   },
     h('header', { className: 'asub-dialog-head' },
       h('h2', null, title),
-      !loading && h('span', { className: 'asub-handoff-permission' }, PERMISSION_LABELS[permission] || '默认权限'),
-      h('button', { type: 'button', className: 'asub-dialog-close', 'aria-label': '关闭', disabled: busy, onClick: close }, '×')
+      !loading && h('span', { className: 'asub-handoff-permission' }, PERMISSION_LABELS[permission] || t('默认权限')),
+      h('button', { type: 'button', className: 'asub-dialog-close', 'aria-label': t('关闭'), disabled: busy, onClick: close }, '×')
     ),
     h('div', { className: 'asub-handoff-body' },
       loading ? h('div', { role: 'status' }, loading) : h(R.Fragment, null,
         controls,
         warning && h('div', { className: 'asub-handoff-warning', role: 'status' }, warning),
         notes.length > 0 && h('details', { className: 'asub-handoff-notes' },
-          h('summary', null, '交接前注意（' + notes.length + ' 项）'),
+          h('summary', null, t`交接前注意（${notes.length} 项）`),
           h('ul', null, ...notes.map((note, i) => h('li', { key: i }, note)))),
         h('textarea', {
-          'data-testid': prefix + '-input', 'aria-label': '交接草稿', rows: 8,
+          'data-testid': prefix + '-input', 'aria-label': t('交接草稿'), rows: 8,
           value: text, disabled: busy, onChange: e => edit(e.target.value)
         }),
         error
@@ -53,10 +54,10 @@ export function renderHandoffDialog({ h, R }, {
     ),
     !loading && h('footer', { className: 'asub-dialog-foot' },
       dialog && h('button', { type: 'button', className: 'asub-handoff-more', 'data-testid': prefix + '-dialog',
-        disabled: blocked, onClick: dialog }, '更多配置'),
-      h('button', { type: 'button', disabled: busy, onClick: close }, '取消'),
+        disabled: blocked, onClick: dialog }, t('更多配置')),
+      h('button', { type: 'button', disabled: busy, onClick: close }, t('取消')),
       h('button', { type: 'button', className: 'primary', 'data-testid': prefix + '-submit',
-        disabled: blocked, onClick: submit }, '开始新会话')
+        disabled: blocked, onClick: submit }, t('开始新会话'))
     )
   ));
 }
@@ -65,13 +66,13 @@ export function renderHandoffDialog({ h, R }, {
 export function renderSummaryDialog(UI, handoff, { quota, busy, disabled, backend, permission, error }) {
   const { draft } = handoff;
   const notes = new Set((draft?.warnings || []).filter(note => typeof note === 'string' && note.trim())
-    .map(note => note.replace(/worktree/gi, '独立工作区')));
-  if (draft?.isolated) notes.add('将创建新的独立工作区，未合并的改动保留在原目录。');
+    .map(note => note.replace(/worktree/gi, t.in('交接说明', '独立工作区'))));
+  if (draft?.isolated) notes.add(t('将创建新的独立工作区，未合并的改动保留在原目录。'));
   return renderHandoffDialog(UI, {
     mode: quota ? 'quota' : 'context',
-    loading: handoff.loading && '正在生成交接草稿…',
+    loading: handoff.loading && t('正在生成交接草稿…'),
     permission, busy, disabled, error, text: draft?.text, notes: [...notes],
-    controls: UI.h('div', { className: 'asub-form-subnote' }, '目标后端 · ' + (BACKEND_LABEL[backend] || '原后端')),
+    controls: UI.h('div', { className: 'asub-form-subnote' }, t`目标后端 · ${BACKEND_LABEL[backend] || t('原后端')}`),
     edit: handoff.edit, cancel: handoff.cancel, dialog: handoff.dialog, submit: handoff.submit
   });
 }

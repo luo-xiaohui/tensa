@@ -20,7 +20,7 @@ import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import { turnRecoveryKind } from '../src/ui/native/components/workspace-turn.mjs';
 import { createSettingsView } from '../src/ui/native/components/settings-view.mjs';
 import { matchesHistoryFilters } from '../src/ui/native/history.mjs';
-import { STATUS_META, classifyStatusLane } from '../src/ui/shared/status-meta.mjs';
+import { STATUS_META } from '../src/ui/shared/status-meta.mjs';
 import { compareAttentionFirst, describeBackendTrafficLight, formatQuotaHealthPills,
   needsIntervention, summarizeInboxCounts } from '../src/ui/shared/attention-inbox.mjs';
 import { createNewRunDialog } from '../src/ui/shared/new-run-dialog.mjs';
@@ -138,7 +138,6 @@ test('Store gates all three RPCs, refreshes a paused terminal and handles inline
 test('paused quota gets attention, amber state and no ordinary recovery button', t => {
   const paused = row('a');
   assert.deepEqual(STATUS_META.paused_quota, { label: '额度用完', cls: 'pill-warn' });
-  assert.equal(classifyStatusLane(paused), 'attention');
   assert.ok(needsIntervention(paused));
   assert.ok(compareAttentionFirst(paused, row('b', 'running', { updatedAt: Date.now() })) < 0);
   assert.equal(summarizeInboxCounts([paused], {}).attentionCount, 1);
@@ -192,8 +191,8 @@ test('Overview hides empty and collapsed quota, opens settings, keeps only run c
   const tree = overview();
   const pills = byId(tree, 'agysub-overview-quota-pills');
   assert.match(textOf(tree), /额度用完/);
-  assert.equal(textOf(pills), 'Claude9%16:30 重置5h 剩余 9% · 7d 剩余 58%Codex用完16:30 恢复额度用完，16:30 恢复');
-  assert.equal(textOf(byClass(buttons(pills)[0], 'asub-hover-tip')), '5h 剩余 9% · 7d 剩余 58%');
+  assert.equal(textOf(pills), 'Claude9%16:30 重置5h 剩余 9% · 7d 剩余 58% · 16:30 重置Codex用完16:30 恢复额度用完，16:30 恢复');
+  assert.equal(textOf(byClass(buttons(pills)[0], 'asub-hover-tip')), '5h 剩余 9% · 7d 剩余 58% · 16:30 重置');
   // Non-expired stale snapshot (e.g. >30m without running backend, window not yet reset) stays visible in Overview.
   store.state.status.backendHealth.claude = { quota: { ...quota(91, true), windows: [
     { label: '5h', usedPercent: 91, resetAtMs: Date.now() + 60_000, resetLabel: '16:30' },
@@ -483,7 +482,8 @@ for (const embedded of [false, true]) {
     const { R, expand } = createMiniReact();
     const store = createRpcStore();
     t.after(() => store.dispose());
-    replace(t, 'document', { getElementById: () => ({}) });
+    replace(t, 'window', { navigator: { languages: ['zh-CN'] }, addEventListener() {} });
+    replace(t, 'document', { documentElement: {}, getElementById: () => ({}) });
     replace(t, 'location', new URL('http://localhost/console?tab=settings'));
     const changes = [];
     replace(t, 'history', { replaceState: (...args) => changes.push(args.at(-1)) });
@@ -880,4 +880,27 @@ test('settings keep quota display separate from controls and suppress cache duri
   assert.match(textOf(card()), /81%/);
   store.state.status.quotaOverview.codex.cooldown = cooling();
   assert.doesNotMatch(textOf(card()), /81%|到点提醒|解除冷却|刷新额度/);
+});
+
+test('archiving leaves the session, and an archived one says restore in words', async t => {
+  const before = globalThis.document;
+  globalThis.document = { activeElement: null, hidden: false, addEventListener() {}, removeEventListener() {} };
+  t.after(() => { globalThis.document = before; });
+  const a = row('a', 'completed'), { workspace, flushEffects, store, calls } = setup(t, [a, row('b', 'completed')]);
+  const act = tree => buttons(tree).filter(n => /归档|恢复会话/.test(n.props['aria-label'] || ''));
+  const settle = async () => { workspace(); flushEffects(); await new Promise(resolve => setImmediate(resolve)); return workspace(); };
+  act(await settle())[0].props.onClick();
+  act(workspace())[0].props.onClick();
+  const tree = await settle();
+  assert.deepEqual(calls.filter(([m]) => m === 'sessions.archive').map(([, p]) => p), [{ sessionId: a.sessionId, archived: true }]);
+  assert.equal(act(tree).length, 0, 'no session is open any more');
+
+  const old = setup(t, [row('old', 'archived')]);
+  old.workspace(); old.flushEffects(); await new Promise(resolve => setImmediate(resolve));
+  const [restore] = act(old.workspace());
+  assert.match(textOf(restore), /恢复会话/);
+  restore.props.onClick();
+  old.workspace(); old.flushEffects(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(act(old.workspace()).length, 1, 'restoring stays in the session');
+  void store;
 });

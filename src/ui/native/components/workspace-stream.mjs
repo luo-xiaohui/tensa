@@ -1,3 +1,5 @@
+import { displayStatusLine } from '../../../i18n/legacy.mjs';
+import { t } from '../../../i18n/ui.mjs';
 import { geminiStatusText } from '../gemini-display.mjs';
 import { computeContextPercentages, STATUS_META, isRunningStatus, resolveApprovalStatus } from '../shared.mjs';
 import { getCachedRunSegments } from './workspace-helpers.mjs';
@@ -23,11 +25,11 @@ export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, m
       !summaryRow && (session?.latestRunStatus || session?.status)].find(value => value && !isRunningStatus(value));
     if (!isRunning || status) {
       return { showLiveBanner: false, isPaused: false, isWaitingApprovalLive: false,
-        liveStatusLine: STATUS_META[status]?.label || '', liveUsage: null };
+        liveStatusLine: STATUS_META[status] ? t.group('status', STATUS_META[status].label) : '', liveUsage: null };
     }
     return {
       showLiveBanner: true, liveTone: undefined, isPaused: false, isWaitingApprovalLive: false, isCompacting: true,
-      liveStatusLine: '正在整理上下文…', liveUsage
+      liveStatusLine: t('正在整理上下文…'), liveUsage
     };
   }
   const rawLiveStatusLine = String(liveStatus?.text || summaryRow?.latestStatusLine || latestRun?.statusLine || session?.latestStatusLine || '');
@@ -66,7 +68,7 @@ export function describeLiveStatus(input, maybeLatestEvents, maybeLiveBackend, m
     || liveTone === 'warn'
     || liveTone === 'err'
   );
-  return { showLiveBanner, liveTone, isPaused, isWaitingApprovalLive, liveStatusLine, liveUsage };
+  return { showLiveBanner, liveTone, isPaused, isWaitingApprovalLive, liveStatusLine: displayStatusLine(liveStatusLine, t, liveBackend), liveUsage };
 }
 
 export function useStreamTracking(R, { store, view, latestEvents, scroll, seenItemIdsRef, snapToBottom }) {
@@ -192,7 +194,8 @@ export function useWorkspaceQuotes(R, {
   // Worktree diff `+` button: quote `path:L<line>` + the line into the follow-up composer
   const quoteDiffLine = ({ path = '', line = 0, side = 'new', text = '', stay = false } = {}) => {
     if (composerDisabledReason) return;
-    const label = `${path || 'diff'}${line ? `:L${line}` : ''}${side === 'old' ? '（改动前）' : ''}`;
+    const base = `${path || 'diff'}${line ? `:L${line}` : ''}`;
+    const label = side === 'old' ? t`${base}（改动前）` : base;
     const body = String(text || '').replace(/\s+$/, '');
     updateQuotes(prev => [...prev, { id: `q_${Date.now()}_${Math.random()}`, text: body ? `${label}\n${body}` : label, source: 'diff' }]);
     setSelectionQuote(null);

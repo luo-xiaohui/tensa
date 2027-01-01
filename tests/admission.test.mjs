@@ -55,3 +55,12 @@ test('Claude custom and Codex nested project configuration filter aliases of thi
   writeFileSync(path,JSON.stringify({mcpServers:{'agy-subagents':{},other:{},alias:{args:['/agy-subagents/dist/mcp-server.mjs']}}}));
   assert.deepEqual(customClaudeServers(project,path),{other:{}});
 });
+
+test('non-string prompts are rejected without taking a reservation', () => {
+  const admission = new Admission();
+  for (const prompt of [42, {}, ['text']]) {
+    assert.throws(() => admission.reserve('run', { prompt }, 0), { code: 'invalid-prompt' });
+  }
+  assert.equal(admission.pending, 0);
+  assert.equal(admission.history.size, 0);
+});

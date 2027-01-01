@@ -127,6 +127,7 @@ test('P1-6: default blockers notifications include cancel_unconfirmed and per-ba
   const sent = [];
   let nowMs = 1_800_000_000_000;
   const notifier = createDesktopNotifier({
+    settingsStore: { get: () => ({ global: { uiLanguage: 'zh-CN' } }) },
     send: (title, body, meta) => sent.push({ title, body, meta }),
     now: () => nowMs
   });

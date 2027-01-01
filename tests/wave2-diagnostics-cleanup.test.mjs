@@ -288,7 +288,7 @@ test('shared SettingsView modes, diagnostics, effective live policy, automatic G
     assert.match(transport(bk), /受全局上限限制/);
   }
   assert.match(transport('codex'), /App Server/);
-  assert.match(transport('agy'), /ACP/);
+  assert.match(transport('agy'), /stream-json/);
   assert.match(transport('gemini-desktop'), /原生驱动/);
   assert.equal(get('gemini-checks').props.open, false);
   checks.accessibility.axTrusted = false;

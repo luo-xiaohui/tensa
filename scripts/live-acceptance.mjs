@@ -54,6 +54,7 @@ const NAMES = { new: '新任务', resume: '续聊', image: '贴图', folder: '�
 const FOLDER_PERMISSION = 'workspace-write';
 
 /** Five small tasks. The service only accepts verified hosts, so the main agent dispatches them.
+    They run at the same time, as real work does. Only the resume has to wait for its session.
     The pictures need a folder of their own that Gemini cannot open, or it reads the file in place.
     The folder task runs below home, where Gemini only reads what the user has authorised and Tensa connects. */
 export function createChallenge(workspace, pictures, connected) {
@@ -79,7 +80,7 @@ export function createChallenge(workspace, pictures, connected) {
 }
 
 export function describeTasks({ tasks }) {
-  return ['请主代理现在用 subagent_run 依次派发下面五个任务，每个等上一个完成。不要改动参数，不要重试：',
+  return ['请主代理现在用 subagent_run 同时派发 1、3、4、5（waitMs 填 0），第 1 个完成后马上派第 2 个。不要改动参数，不要重试：',
     ...Object.entries(tasks).map(([name, args], i) => `${i + 1}. ${NAMES[name]}  ${JSON.stringify(args)}`)].join('\n');
 }
 

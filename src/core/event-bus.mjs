@@ -1,5 +1,5 @@
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
-import { TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
+import { LIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES } from '../shared/status-phase.mjs';
 import { boundEventPayload, exceedsEventObjectDepth, isToolEventType } from '../shared/event-bounds.mjs';
 import { redactObject, redactText, shellCredentialState } from '../shared/redact.mjs';
 
@@ -20,7 +20,6 @@ const WS_SECRET_PREFIX_RE = /(?:^|[^A-Za-z0-9_-])(?:bearer|_run_token|run_token|
 const FLUSH_MAX_ITEMS = 32;
 const FLUSH_MAX_BYTES = 32 * 1024;
 const MAX_CACHED_RUNS = 64;
-const ACTIVE_RUN_STATUSES = new Set(['queued', 'starting', 'running', 'cancelling']);
 const TERMINAL_ITEM_STATUSES = new Set(['done', 'ok', 'error', 'neutral', 'killed']);
 
 export function isCompactBoundary(event) {
@@ -323,12 +322,21 @@ export class EventBus {
     });
   }
 
+  notifyUiLanguage(uiLanguage, settingsVersion) {
+    this._broadcast({ kind: 'ui_language', uiLanguage, settingsVersion });
+  }
+
   notifyQuotaSwitchChange() {
     this._broadcast({ kind: 'quota_switch_changed' });
   }
 
   notifyFollowUpChange(sessionId) {
     this._broadcast({ kind: 'follow_up_changed', sessionId });
+  }
+
+  notifySessionsChanged({ action = 'updated', sessionIds = [] } = {}) {
+    const ids = Array.isArray(sessionIds) ? sessionIds.filter(id => typeof id === 'string' && id) : [];
+    this._broadcast({ kind: 'sessions_changed', action, sessionIds: ids, ts: Date.now() });
   }
 
   notifyUiNavigate({ seq = 0, tab = 'sessions', sessionId = '', conversationId = '' }) {
@@ -524,7 +532,7 @@ export class EventBus {
 
   notifyRunStatus(runId, status, sessionId = '') {
     const terminal = TERMINAL_RUN_STATUSES.has(status);
-    if (terminal || ACTIVE_RUN_STATUSES.has(status)) {
+    if (terminal || LIVE_RUN_STATUSES.includes(status)) {
       this.runStates.delete(runId);
       this.runStates.set(runId, status);
     }

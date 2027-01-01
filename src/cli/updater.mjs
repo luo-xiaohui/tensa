@@ -1,3 +1,5 @@
+import { readRuntimeRecord } from '../shared/managed-runtime.mjs';
+import { createCliTranslator } from '../i18n/cli.mjs';
 import { classifyNetworkError, isNetworkError, toSafeNetworkPayload } from '../shared/network-error.mjs';
 import { redactManifestAssets } from '../shared/redact.mjs';
 import { createSystemProxyCache } from '../shared/proxy-policy.mjs';
@@ -341,13 +343,13 @@ async function withLock(options, action) {
 }
 
 async function activate(options, targetVersionDir, version, database, replacement) {
-  const { tensaHome, integrations, force } = options;
+  const { tensaHome, integrations } = options;
   const { pluginLinkPath, pluginBefore, managePlugin } = integrations;
   const cliLink = options.cliLink ?? (options.home || tensaHome === getTensaHomeDir()
     ? join(options.home || homedir(), '.local/bin/tensa') : undefined);
   const tx = swapVersionSymlinksAtomic({ tensaHome, targetVersionDir, version, pluginLinkPath,
     pluginBefore, managePlugin, planIntegrations: tx => planIntegrations(integrations, replacement || targetVersionDir, tx),
-    database, cliLink, force, replacement });
+    database, cliLink, replacement, t: options.t });
   try {
     await restart(options, false, async () => {
       verifyPlugin(tx);
@@ -384,7 +386,8 @@ async function activate(options, targetVersionDir, version, database, replacemen
   advanceTransaction(tensaHome, tx, 'service-verified');
   commitTransaction(tensaHome, tx);
   return { ok: true, version, currentDir: join(tensaHome, 'current'), targetVersionDir,
-    backupDir: options.backupDir, databaseBackup: database?.before, cliBackup: tx.cliBackup, versionBackup: tx.versionBackup };
+    ...(tx.cliWarning && { warnings: [tx.cliWarning] }),
+    backupDir: options.backupDir, databaseBackup: database?.before, versionBackup: tx.versionBackup };
 }
 
 function readSmall(path) {
@@ -393,7 +396,7 @@ function readSmall(path) {
 }
 
 async function obtain(options, work, stagingDir) {
-  const { fromTarball, version, expectedSha256, fetchImpl, env = process.env } = options;
+  const { fromTarball, version, expectedSha256, fetchImpl, env = process.env, t } = options;
   let tarballPath = fromTarball, manifest, checksumsText, bytes;
   if (fromTarball) {
     const dir = dirname(fromTarball);
@@ -414,7 +417,7 @@ async function obtain(options, work, stagingDir) {
     const rawManifest = await request(url, 'manifest');
     let parsedManifest;
     try { parsedManifest = JSON.parse(rawManifest); }
-    catch { throw Object.assign(Error('发布清单格式无效。'), { code: 'invalid-manifest' }); }
+    catch { throw Object.assign(Error(t('发布清单格式无效。')), { code: 'invalid-manifest' }); }
     manifest = validateReleaseManifest(parsedManifest, { localOrigin });
     if (version && version !== manifest.version) throw Error('Release version mismatch');
     const asset = manifest.assets[arch];
@@ -455,8 +458,11 @@ async function obtain(options, work, stagingDir) {
       const data = readEntry(name);
       if (data.length > 65536) throw Error('Release metadata exceeds limit');
       try { return JSON.parse(data); }
-      catch { throw Object.assign(Error('安装包元数据格式无效。'), { code: 'invalid-release-metadata' }); }
+      catch {
+        throw Object.assign(Error(t('安装包元数据格式无效。')), { code: 'invalid-release-metadata' });
+      }
     };
+    checkManagedEntry(options, name => readEntry(name), files.has('scripts/run-node.sh'));
     const build = metadataJson('dist/build-manifest.json');
     checkIdentity(build, metadataJson('package.json'), version, manifest);
     return { manifest, build, sha256 };
@@ -494,7 +500,7 @@ function checkIdentity(build, pkg, requested, manifest) {
   return version;
 }
 
-function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi } = {}) {
+function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi, t } = {}) {
   if (manifest) verifyRuntime(manifest);
   const l1 = verifyLayer1CoreJs({ pluginRoot });
   if (!l1.ok) throw Error('L1 release check failed');
@@ -507,7 +513,7 @@ function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi } = 
     build = readJson(join(pluginRoot, 'dist/build-manifest.json'));
     pkg = readJson(join(pluginRoot, 'package.json'));
   } catch {
-    throw Object.assign(Error('安装包元数据格式无效。'), { code: 'invalid-release-metadata' });
+    throw Object.assign(Error(t('安装包元数据格式无效。')), { code: 'invalid-release-metadata' });
   }
   const version = checkIdentity(build, pkg, requested, manifest);
   const l2 = verifyLayer2MacNative({ pluginRoot, ...(dryRun && { skipAbiProbe: true, probeAbi }) });
@@ -515,7 +521,7 @@ function inspectPayload(pluginRoot, requested, manifest, { dryRun, probeAbi } = 
   return { version, minSchemaVersion: Number.isSafeInteger(build.minSchemaVersion) && build.minSchemaVersion > 0 ? build.minSchemaVersion : null };
 }
 
-async function accessibility(result, { dataDir, home, geminiHost = false, probeNativeAx }) {
+async function accessibility(result, { dataDir, home, t, geminiHost = false, probeNativeAx }) {
   try {
     if (probeNativeAx === false) return;
     const settingsPath = getDataPaths(dataDir, home ? { home } : undefined).settingsJson;
@@ -526,7 +532,7 @@ async function accessibility(result, { dataDir, home, geminiHost = false, probeN
     const probe = typeof probeNativeAx === 'function' ? probeNativeAx : probeNativeAccessibilityPostUpgrade;
     const status = await probe(result.currentDir);
     if (status?.ok && status.axTrusted === false) {
-      result.accessibilityWarning = '如果 Gemini 任务提示没有辅助功能权限：在「系统设置 → 隐私与安全性 → 辅助功能」中，将 node（Tensa 的后台进程）的开关关闭再打开一次。';
+      result.accessibilityWarning = t('如果 Gemini 任务提示没有辅助功能权限：在「系统设置 → 隐私与安全性 → 辅助功能」中，将 node（Tensa 的后台进程）的开关关闭再打开一次。');
     }
   } catch { /* A diagnostic failure must not turn a committed upgrade into a failure. */ }
 }
@@ -570,13 +576,34 @@ function databasePlan({ dbPath, restoreDbBackup, tensaHome }, limit) {
     before: join(tensaHome, 'pre-rollback-' + randomUUID() + '.db') };
 }
 
+function checkManagedEntry(options, readEntry, launcher) {
+  const recorded = readRuntimeRecord(options);
+  let managed = recorded?.kind === 'managed';
+  if (!recorded) {
+    try { managed = readJson(join(options.tensaHome, 'current', metadata)).runtime?.kind === 'managed'; } catch {}
+  }
+  if (!managed) return;
+  const header = launcher && readEntry('bin/tensa.mjs')?.toString().split('\n\n', 1)[0];
+  if (!launcher || !header?.startsWith('#!/bin/sh\n') || !header.includes('exec /bin/sh') ||
+      !header.includes('/scripts/run-node.sh')) {
+    const { t } = options;
+    throw Object.assign(Error(t('这个版本需要系统另外安装 Node。请保留当前版本，或选择支持自带 Node 的版本。')),
+      { code: 'managed-runtime-required' });
+  }
+}
+
+function checkInstalledEntry(options, target) {
+  const file = name => lstatSync(join(target, name), { throwIfNoEntry: false })?.isFile();
+  checkManagedEntry(options, name => file(name) ? readFileSync(join(target, name)) : null, file('scripts/run-node.sh'));
+}
+
 function releaseOptions(options) {
   const tensaHome = resolve(options.tensaHome ?? getTensaHomeDir(options.home));
   const defaultDir = options.home && options.home !== homedir() ? getDefaultPluginDataDir(options.home) : undefined;
   const dbPath = options.dbPath ?? getDataPaths(options.dataDir ?? defaultDir, { home: options.home }).stateDb;
   const parent = dirname(resolve(dbPath));
   const dataDir = options.dataDir ?? (basename(parent) === 'state' ? dirname(parent) : parent);
-  return { ...options, tensaHome, dbPath, dataDir };
+  return { ...options, tensaHome, dbPath, dataDir, t: options.t ?? createCliTranslator(options) };
 }
 
 function inspectInstalled(target, version, options) {
@@ -595,10 +622,10 @@ export async function upgradeRelease(options = {}) {
   const { tensaHome, dryRun } = options;
   // `replaceVersion` only swaps the version directory. `force` also overrides user-edited files.
   const replace = options.force || options.replaceVersion;
-  const pending = dryRun && pendingDryRun(tensaHome, 'upgrade');
+  const pending = dryRun && pendingDryRun(tensaHome, 'upgrade', options);
   if (pending) return pending;
   if (options.pluginLinkPath || options.home || tensaHome === getTensaHomeDir()) {
-    assertPluginUpgradeable(options.home, options.pluginLinkPath);
+    assertPluginUpgradeable(options.home, options.pluginLinkPath, options);
   }
   const version = options.version && options.version !== 'latest' ? releaseVersion(options.version.replace(/^v/, '')) : undefined;
   options.version = version;
@@ -618,7 +645,8 @@ export async function upgradeRelease(options = {}) {
     const work = mkdtempSync(join(tensaHome, '.upgrade-'));
     try {
       const { manifest, sha256 } = await obtain(options, work, stagingDir);
-      const build = inspectPayload(stagingDir, version, manifest);
+      checkInstalledEntry(options, stagingDir);
+      const build = inspectPayload(stagingDir, version, manifest, { t: options.t });
       const limit = schemaLimit(manifest?.minSchemaVersion ?? build.minSchemaVersion);
       if (build.minSchemaVersion && build.minSchemaVersion !== limit) throw Error('Schema metadata mismatch');
       const database = databasePlan(options, limit);
@@ -635,11 +663,14 @@ export async function upgradeRelease(options = {}) {
       }
       const result = await activate(options, target, build.version, database, existing && replace ? stagingDir : undefined);
       // The upgrade is already committed, so a cleanup problem must not turn it into a failure.
-      const warnings = [];
+      const warnings = result.warnings || [];
       try {
         result.pruned = pruneSupersededReleases(tensaHome, { keep: [result.versionBackup, result.databaseBackup],
-          pluginLinkPath: options.integrations.link, warnings });
-      } catch { warnings.push('旧版本清理未完成，已保留未检查的目录。'); }
+          pluginLinkPath: options.integrations.link, warnings, t: options.t });
+      } catch {
+        const { t } = options;
+        warnings.push(t('旧版本清理未完成，已保留未检查的目录。'));
+      }
       if (warnings.length) result.warnings = warnings;
       await accessibility(result, options);
       return result;
@@ -656,7 +687,7 @@ const DB_SNAPSHOT_RE = new RegExp(`^pre-(?:upgrade|rollback)-${UUID}\\.db$`);
 const KEEP_DB_SNAPSHOTS = 2;
 
 /** Remove only files this updater created. Keeps current, previous, the newest snapshots and `keep`. */
-export function pruneSupersededReleases(tensaHome, { keep = [], pluginLinkPath, warnings = [] } = {}) {
+export function pruneSupersededReleases(tensaHome, { keep = [], pluginLinkPath, warnings = [], env, home, t = createCliTranslator({ env, home }) } = {}) {
   const removed = [];
   const versions = join(tensaHome, 'versions');
   const kept = new Set(keep.filter(Boolean).map(path => resolve(path)));
@@ -694,7 +725,7 @@ export function pruneSupersededReleases(tensaHome, { keep = [], pluginLinkPath, 
         if (typeof record.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.sha256) ||
             (hasTree ? !verifiedTree : !metadataOnly)) throw Error();
         drop(path);
-      } catch { warnings.push('已保留无法验证归属的版本目录 ' + path); }
+      } catch { warnings.push(t`已保留无法验证归属的版本目录 ${path}`); }
     }
   }
   const snapshots = readdirSync(tensaHome, { withFileTypes: true })
@@ -707,9 +738,9 @@ export function pruneSupersededReleases(tensaHome, { keep = [], pluginLinkPath, 
 
 export async function rollbackRelease(options = {}) {
   options = releaseOptions(options);
-  const { tensaHome, toVersion, dryRun } = options;
+  const { tensaHome, toVersion, dryRun, t } = options;
   const versions = join(tensaHome, 'versions');
-  const pending = dryRun && pendingDryRun(tensaHome, 'rollback');
+  const pending = dryRun && pendingDryRun(tensaHome, 'rollback', options);
   if (pending) return pending;
   function failure(code, message) {
     const installedVersions = existsSync(versions) ? readdirSync(versions, { withFileTypes: true })
@@ -721,17 +752,22 @@ export async function rollbackRelease(options = {}) {
   async function rollback() {
     const previous = join(tensaHome, 'previous');
     if (!toVersion && !lstatSync(previous, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      return failure('no-previous-version', '没有上一版本，可用 --to 指定已安装版本。');
+      return failure('no-previous-version', t('没有上一版本，可用 --to 指定已安装版本。'));
     }
     const target = toVersion ? join(versions, releaseVersion(toVersion.replace(/^v/, '')))
       : resolve(tensaHome, readlinkSync(previous));
     if (dirname(target) !== versions || !lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) {
-      return failure('version-not-installed', '目标版本未安装。');
+      return failure('version-not-installed', t('目标版本未安装。'));
     }
     const version = releaseVersion(basename(target));
     const current = join(tensaHome, 'current');
     if (existsSync(current) && realpathSync(current) === realpathSync(target)) {
-      return failure('already-current', '当前已在使用该版本。');
+      return failure('already-current', t('当前已在使用该版本。'));
+    }
+    try { checkInstalledEntry(options, target); }
+    catch (error) {
+      if (error.code === 'managed-runtime-required') return failure(error.code, error.message);
+      throw error;
     }
     const record = existsSync(join(target, metadata)) ? readJson(join(target, metadata)) : null;
     const limit = schemaLimit(record?.minSchemaVersion);

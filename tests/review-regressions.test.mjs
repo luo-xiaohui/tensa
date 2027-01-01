@@ -1,4 +1,5 @@
 import { localTransport } from './m3-local-transport.mjs';
+import { setSystemLanguages, subscribeUiLocale } from '../src/i18n/ui.mjs';
 import { settingsPage } from '../src/ui/shared/settings-index.mjs';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -11,7 +12,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import vm from 'node:vm';
 import { CdpHostBridge, CdpTargetSession, SNAPSHOT_THROTTLE_MS } from '../src/core/cdp-bridge.mjs';
 import { SubagentsDaemon } from '../src/core/daemon.mjs';
@@ -33,7 +34,7 @@ import { classifyCommandDisplay } from '../src/shared/command-classifier.mjs';
 import { LIMITS, NODE24_BIN, getDataPaths, getPluginRoot } from '../src/shared/constants.mjs';
 import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
 import { MODEL_CATALOG, SettingsStore, formatModelLabel, normalizeModelId } from '../src/shared/profiles.mjs';
-import { classifyStatusLane, resolveStepDisplay } from '../src/ui/shared/status-meta.mjs';
+import { resolveStepDisplay } from '../src/ui/shared/status-meta.mjs';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
 import { contextColor, createSharedWidgets } from '../src/ui/native/shared.mjs';
 import { createHostSurfaces } from '../src/ui/native/components/overview-and-aux.mjs';
@@ -67,6 +68,9 @@ function initTempGitRepo(dir) {
   const initial = execFileSync('git', ['commit-tree', tree, '-m', 'init'], { cwd: dir, encoding: 'utf8' }).trim();
   execFileSync('git', ['update-ref', 'HEAD', initial], { cwd: dir });
 }
+
+// Starting the interface follows the language of this computer. The words below are Chinese.
+beforeEach(() => setSystemLanguages(['zh-CN']));
 
 test('R1. UI status-meta: thinking_done, classification.displayState/diagnostic, Kanban input/auth lanes & zero-innerHTML', () => {
   // P0-1: thinking_done must render as thinking card (not empty tool card)
@@ -118,13 +122,6 @@ test('R1. UI status-meta: thinking_done, classification.displayState/diagnostic,
   assert.equal(cmdNeutral.badgeCls, 'pill-muted');
   assert.equal(cmdNeutral.badgeText, '无匹配 (exit 1)');
   assert.equal(cmdNeutral.diagnostic, 'rg exited 1: no matches found');
-
-  // P0-4: input_required & auth_required must land in attention lane, never completed
-  assert.equal(classifyStatusLane({ status: 'idle', latestRunStatus: 'input_required' }), 'attention');
-  assert.equal(classifyStatusLane({ status: 'idle', latestRunStatus: 'auth_required' }), 'attention');
-  assert.equal(classifyStatusLane({ status: 'archived', latestRunStatus: 'completed' }), 'archived');
-  assert.equal(classifyStatusLane({ status: 'running', latestRunStatus: 'running' }), 'active');
-  assert.equal(classifyStatusLane({ status: 'idle', latestRunStatus: 'completed' }), 'completed');
 
   // Zero-innerHTML audit including status-meta.mjs, cdp-bridge.mjs, and all native React UI modules
   const root = getPluginRoot();
@@ -678,8 +675,7 @@ test('R6. Native UI refocus: strict conversation Overview + auto-hide + clear bu
   assert.equal(textOf(findAll(ov, n => n.props?.className === 'asub-ov-badge')[0]), '3');
   assert.equal(findAll(ov, n => n.props?.className === 'asub-ov-badge')[0].props['data-tone'], 'active');
   assert.equal(findAll(ov, n => n.props?.className === 'asub-model-pill')[0].props.style?.maxWidth, undefined);
-  assert.equal(findAll(ov, n => n.type === 'Ring').length, 1);
-  assert.ok(findAll(ov, n => n.props?.className === 'asub-ov-abort').length === 3, 'running rows keep 2-click abort');
+  assert.equal(findAll(ov, n => n.type === 'Ring' || n.props?.className === 'asub-ov-abort').length, 0, 'context and stopping are in the session');
   // Header: kanban & settings buttons are gone, a single clear button remains
   const headerIcons = findAll(findAll(ov, n => n.props?.className === 'asub-ov-header')[0], n => n.type === UI.Icon).map(n => n.props.name);
   assert.ok(!headerIcons.includes('view_kanban') && !headerIcons.includes('tune'));
@@ -1191,7 +1187,7 @@ test('R8. Claude stream accuracy (message_delta live tok/s, real generation wind
   harness.reset();
   ws = harness.render(SubagentWorkspaceView, { ...docked, mode: 'fullscreen', nativeTab: false });
   for (const title of ['带独立工作区的会话暂不支持分叉', '归档', '切换会话列表侧栏']) {
-    assert.equal(findAll(ws, n => n.props?.title === title).length, 1, `fullscreen keeps "${title}"`);
+    assert.equal(findAll(ws, n => n.props?.title === title || (n.props?.className === 'asub-hover-tip' && textOf(n) === title)).length, 1, `fullscreen keeps "${title}"`);
   }
   assert.equal(findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-dock').length, 1);
   assert.equal(findAll(ws, n => n.props?.['data-testid'] === 'agysub-ws-side').length, 1);
@@ -1281,7 +1277,7 @@ test('R9. First UI and contract batch', async t => {
     input.props.ref.current = inputNode;
     input.props.onChange({ target: inputNode });
     assert.equal(inputNode.style.height, '108px');
-    findAll(render(), n => n.props?.title === '加入追问队列')[0].props.onClick();
+    findAll(render(), n => n.props?.['aria-label'] === '加入追问队列')[0].props.onClick();
     let view = render();
     assert.equal(inputNode.style.height, '');
     assert.match(textOf(view), /已排队追问：A 的追问/);
@@ -1293,7 +1289,7 @@ test('R9. First UI and contract batch', async t => {
     assert.equal(store.calls.length, 0);
     sessions[1].status = 'running';
     byClass(render(), 'asub-input')[0].props.onChange({ target: { value: 'B 的追问', style: {}, scrollHeight: 40 } });
-    findAll(render(), n => n.props?.title === '加入追问队列')[0].props.onClick();
+    findAll(render(), n => n.props?.['aria-label'] === '加入追问队列')[0].props.onClick();
     clickText(render(), '撤回编辑');
     assert.equal(store.state.queuedBySession.has('session-b'), false);
     assert.equal(store.state.queuedBySession.has('session-a'), true);
@@ -1467,9 +1463,9 @@ test('R9. First UI and contract batch', async t => {
     field(render(), 'Gemini Desktop 最大并发数').props.onBlur();
     assert.equal(field(render(), 'Gemini Desktop 最大并发数').props.value, '8');
     settingsPage.open('global');
-    change('Worktree 自动复制依赖文件', 'local.txt, ');
-    assert.equal(field(render(), 'Worktree 自动复制依赖文件').props.value, 'local.txt, ');
-    change('Worktree 自动复制依赖文件', 'local.txt, config/local.json');
+    change('独立工作区自动复制的文件', 'local.txt, ');
+    assert.equal(field(render(), '独立工作区自动复制的文件').props.value, 'local.txt, ');
+    change('独立工作区自动复制的文件', 'local.txt, config/local.json');
     const save = findAll(render(), n => n.type === UI.Button && textOf(n) === '保存更改')[0];
     save.props.onClick();
     await sleep(0);
@@ -2070,11 +2066,7 @@ test('R10. Connection generations, durable cleanup and bounded live state', asyn
 test('R11. Restrained tool-error timeline styling, neutral-aware group errCount, and safe shell-wrapper unwrapping', () => {
   // 1. Styles: no pink full-row wash on error tool buttons; softened dot, transparent error pill, lightweight group err label
   assert.doesNotMatch(NATIVE_STYLES, /\.asub-tool\[data-state=err\]>\.asub-tool-btn/);
-  assert.match(NATIVE_STYLES, /\.asub-tool\[data-state=err\]\{--asub-node:color-mix\(/);
   assert.match(NATIVE_STYLES, /\.asub-tool-meta \.asub-pill\[data-tone=err\]\{background:transparent;/);
-  assert.match(NATIVE_STYLES, /\.asub-group-err\{/);
-  // Blocking error alert banner stays intact
-  assert.match(NATIVE_STYLES, /\.asub-alert\[data-tone=err\]/);
 
   // 2. Workspace tool group header: uses .asub-group-err (not .asub-pill) and excludes neutral-classified exit-1 commands
   const harness = createHookHarness();
@@ -2204,31 +2196,11 @@ test('R11. Restrained tool-error timeline styling, neutral-aware group errCount,
   assert.match(NATIVE_STYLES, /\.asub-ov-right\{[^}]*flex:0 0 auto;/);
   assert.match(NATIVE_STYLES, /\.asub-ov-right \.asub-model-pill\{[^}]*max-width:88px;[^}]*justify-content:center;/);
   assert.doesNotMatch(NATIVE_STYLES, /\.asub-ov-right \.asub-model-pill\{[^}]*width:90px;/);
-  assert.match(NATIVE_STYLES, /\.asub-ov-list\[data-has-running=true\] \.asub-ov-row-wrap:not\(\[data-running=true\]\)\{padding-right:28px\}/);
   assert.match(NATIVE_STYLES, /\.asub-live\{[^}]*background:transparent;[^}]*box-shadow:none;/);
   assert.match(NATIVE_STYLES, /\.asub-live\[data-tone=warn\]\{[^}]*border:1px solid/);
 });
 
 test('R12. Unified timeline typography/alignment and flicker-free Aux Pane mounting & prefetch', async () => {
-  // 1. Unified 13px / 1.45 typography across thinking, milestone, fallback tool-group, and native NativeCollapsible triggers
-  const extractFontPx = selectorRegex => {
-    const m = NATIVE_STYLES.match(selectorRegex);
-    assert.ok(m, `missing CSS rule for ${selectorRegex}`);
-    return Number(m[1]);
-  };
-  const thinkStaticPx = extractFontPx(/\.asub-think-static\{[^}]*font-size:([\d.]+)px;line-height:1\.45/);
-  const thinkBtnPx = extractFontPx(/\.asub-think-btn\{[^}]*font-size:([\d.]+)px;line-height:1\.45/);
-  const groupBtnPx = extractFontPx(/\.asub-group-btn\{[^}]*font-size:([\d.]+)px;line-height:1\.45/);
-  const k0BtnPx = extractFontPx(/\.asub-k0-wrap > \* > button:not\(\.asub-tool-btn\),\.asub-k0-wrap button\[aria-expanded\]:not\(\.asub-tool-btn\)\{[^}]*font-size:([\d.]+)px!important;line-height:1\.45!important/);
-  const k0TxtPx = extractFontPx(/\.asub-k0-trigger-txt\{[^}]*font-size:([\d.]+)px!important;line-height:1\.45!important/);
-  assert.equal(thinkStaticPx, 13);
-  assert.equal(thinkBtnPx, 13);
-  assert.equal(groupBtnPx, 13);
-  assert.equal(k0BtnPx, 13);
-  assert.equal(k0TxtPx, 13);
-  assert.ok(thinkStaticPx >= groupBtnPx && thinkStaticPx >= k0BtnPx, 'milestone steps must never be smaller than tool group headers');
-  assert.match(NATIVE_STYLES, /\.asub-think-static\[data-kind=milestone\]\{font-weight:500;color:color-mix\(in srgb,var\(--foreground\) 78%,var\(--muted-foreground\)\)\}/);
-  assert.match(NATIVE_STYLES, /\.asub-group-btn\{[^}]*margin-left:-8px;/);
   assert.match(NATIVE_STYLES, /\.asub-tool-btn\{[^}]*font-size:12px;/, 'inner tool rows keep 12px');
 
   // NativeCollapsible trigger renders explicit .asub-k0-trigger-txt span
@@ -4329,8 +4301,6 @@ test('R19. Native UI v7 polish: minimalist composer, adaptive popovers, frameles
   assert.match(NATIVE_STYLES, /\.asub-nav-badge\{[^}]*background:transparent[^}]*border:0/);
   assert.match(NATIVE_STYLES, /\.asub-ov-badge\[data-tone=active\]\{[^}]*background:transparent;border:0/);
   assert.doesNotMatch(NATIVE_STYLES, /\.asub-composer:focus-within\{[^}]*var\(--primary\)/);
-  assert.match(NATIVE_STYLES, /\.asub-think-body\{[^}]*border-left:0;border-radius:0;background:transparent/);
-  assert.ok(NATIVE_STYLES.includes('.asub-think-body :where(strong,b,h1,h2,h3,h4,h5,h6){font-size:13px!important;line-height:1.58!important;font-weight:500!important'));
 });
 
 test('R20. Native UI v7 refinement: trigger-anchored composer popovers, frameless status pill, inline tool SVGs & decluttered tool rows', () => {
@@ -4469,8 +4439,6 @@ test('R20. Native UI v7 refinement: trigger-anchored composer popovers, frameles
   assert.match(NATIVE_STYLES, /\.asub-composer-popover,[^{]+\{position:absolute;top:auto;bottom:calc\(100% \+ 6px\);left:0;z-index:80;overflow-y:auto/);
   assert.match(NATIVE_STYLES, /\.asub-tel-val\{[^}]*flex:0 0 auto;/);
   assert.match(NATIVE_STYLES, /\.asub-status-pill,\.asub-status-pill\[data-tone=running\],\.asub-status-pill\[data-tone=ok\],\.asub-status-pill\[data-tone=warn\],\.asub-status-pill\[data-tone=err\],\.asub-status-pill\[data-tone=muted\]\{background:transparent!important;border:0!important;padding:0 2px;border-radius:0;height:auto(?:;[^}]*)?\}/);
-  assert.match(NATIVE_STYLES, /\.asub-group-list>\.asub-tool::before\{[^}]*width:5\.5px;height:5\.5px;/);
-  assert.match(NATIVE_STYLES, /\.asub-tool-name\{[^}]*font-weight:500;/);
   assert.match(NATIVE_STYLES, /\.asub-tool-meta \.asub-pill\{[^}]*border:0;[^}]*background:transparent;/);
 });
 
@@ -4528,9 +4496,8 @@ test('R21. Minimalist circular stop button (inline SVG stop_circle, armed pill, 
   assert.ok(String(stop.props.className).includes('asub-stop-btn') && String(stop.props.className).includes('no-focus-ring'));
   assert.equal(stop.props['data-armed'], undefined);
   assert.equal(stop.props['data-aborting'], undefined);
-  assert.equal(stop.props.title, '停止当前运行');
   assert.equal(stop.props['aria-label'], '停止当前运行');
-  assert.equal(textOf(stop), '', 'unarmed circular stop button renders icon only');
+  assert.equal(textOf(stop), textOf(findAll(stop, n => n.props?.className === 'asub-hover-tip')[0]), 'unarmed circular stop button renders icon and tip only');
   assert.equal(findAll(stop, n => n.type === wsUI.Icon && n.props.name === 'stop_circle').length, 1);
 
   // First click -> armed pill state
@@ -4570,9 +4537,7 @@ test('R21. Minimalist circular stop button (inline SVG stop_circle, armed pill, 
     actions: { openInAuxPane() {} }
   });
   const ovTree = ovHarness.render(OverviewSubagents);
-  const ovAbort = findAll(ovTree, n => n.props?.className === 'asub-ov-abort')[0];
-  assert.ok(ovAbort);
-  assert.equal(findAll(ovAbort, n => n.type === ovUI.Icon && n.props.name === 'stop_circle').length, 1);
+  assert.equal(findAll(ovTree, n => n.type === ovUI.Icon && n.props.name === 'stop_circle').length, 0);
 
   // 4. Stylesheet contracts: circular/pill geometry, muted crimson token, no blue focus ring, no blink
   assert.match(NATIVE_STYLES, /\.asub-stop-btn\{[^}]*min-width:28px;height:28px;[^}]*border-radius:9999px;[^}]*outline:none!important;box-shadow:none!important/);
@@ -4580,9 +4545,6 @@ test('R21. Minimalist circular stop button (inline SVG stop_circle, armed pill, 
   assert.match(NATIVE_STYLES, /\.asub-stop-btn\[data-armed=true\]\{[^}]*var\(--asub-ctx-danger\)/);
   assert.doesNotMatch(NATIVE_STYLES, /\.asub-stop-btn\[data-armed=true\][^}]*asub-armed/);
   assert.match(NATIVE_STYLES, /\.asub-stop-btn\[data-aborting=true\]\{/);
-  assert.match(NATIVE_STYLES, /\.asub-ov-abort\{[^}]*border-radius:9999px;/);
-  assert.match(NATIVE_STYLES, /\.asub-ov-abort\[data-armed=true\]\{[^}]*var\(--asub-ctx-danger\)/);
-  assert.doesNotMatch(NATIVE_STYLES, /\.asub-ov-abort\[data-armed=true\][^}]*asub-armed/);
 });
 
 test('R22. Standby-Proxy archive whitelist, cleanup_worktree ignoredFiles passthrough, CdpHostBridge dataDir, and sliced Native UI subscriptions', async t => {
@@ -4740,7 +4702,7 @@ test('R22. Standby-Proxy archive whitelist, cleanup_worktree ignoredFiles passth
       let hooked = false;
       const origUseSync = harness.R.useSyncExternalStore;
       harness.R.useSyncExternalStore = (subscribe, getSnapshot) => {
-        if (!hooked) {
+        if (!hooked && subscribe !== subscribeUiLocale) {
           hooked = true;
           const unsub = subscribe(() => { hits += 1; });
           if (typeof unsub === 'function') unsubs.push(unsub);

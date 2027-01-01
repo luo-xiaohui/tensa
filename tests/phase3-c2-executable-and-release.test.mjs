@@ -66,7 +66,7 @@ for (const dir of [
     const opts = sandbox(t);
     const command = install(join(opts.home, dir, 'agy'));
     assert.equal(detectAgyBin('', opts), command);
-    assert.deepEqual(resolveAgyCommand('', opts), { command, prefixArgs: [] });
+    assert.deepEqual(resolveAgyCommand('', opts), { command, prefixArgs: [], source: 'cli' });
   });
 }
 
@@ -77,7 +77,7 @@ test('Claude prefers its local install over system, PATH and shims', t => {
   opts.path = dirname(install(join(opts.home, 'path/claude')));
   install(join(opts.home, '.asdf/shims/claude'));
   assert.equal(detectClaudeBin(opts), command);
-  assert.deepEqual(resolveClaudeCommand(opts), { command, prefixArgs: [] });
+  assert.deepEqual(resolveClaudeCommand(opts), { command, prefixArgs: [], source: 'cli' });
   assert.equal(detectToolBin('claude', { ...opts, configured: '~/path/claude' }), join(opts.path, 'claude'));
 });
 
@@ -91,7 +91,7 @@ test('Codex prefers current nvm over stale adjacent CLI and preserves non-nvm ad
   install(join(opts.home, '.local/bin/codex'));
   assert.deepEqual(nvmBinPaths('codex', opts.home, opts.env), [command, old]);
   assert.equal(detectCodexBin(opts), command);
-  assert.deepEqual(resolveCodexCommand(opts), { command, prefixArgs: [] });
+  assert.deepEqual(resolveCodexCommand(opts), { command, prefixArgs: [], source: 'cli' });
   opts.execPath = join(opts.home, 'runtime/node');
   const adjacent = install(join(opts.home, 'runtime/codex'));
   assert.equal(resolveToolCommand('codex', opts).command, adjacent);

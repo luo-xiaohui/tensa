@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -14,10 +12,13 @@ import {
 } from '../src/backends/gemini-desktop/thinking-stream.mjs';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
+import { compileCachedSwift } from './helpers/swift-cache.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DRIVER_SWIFT = join(REPO_ROOT, 'src/backends/gemini-desktop/gemini-native-driver.swift');
 const READER_SWIFT = join(REPO_ROOT, 'src/backends/gemini-desktop/ax-thinking-reader.swift');
+const DRIVER_DIST = join(REPO_ROOT, 'dist/gemini-native-driver');
+const READER_DIST = join(REPO_ROOT, 'dist/gemini-ax-reader');
 
 function mockChildExecution() {
   const calls = [];
@@ -71,23 +72,28 @@ const SAMPLE_MD = [
   '- [3] AXButton (Send)'
 ].join('\n');
 
-test('Swift native driver and AX thinking reader pass --self-test', { skip: process.platform !== 'darwin' }, t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tensa-w3b1-swift-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  const driverBin = join(dir, 'driver');
-  const c1 = spawnSync('swiftc', ['-Onone', DRIVER_SWIFT, '-o', driverBin], { encoding: 'utf8', timeout: 300_000 });
-  assert.equal(c1.status, 0, c1.stderr || c1.stdout);
-  const r1 = spawnSync(driverBin, ['--self-test'], { encoding: 'utf8', timeout: 30_000 });
+test('Swift native driver and AX thinking reader pass --self-test', { skip: process.platform !== 'darwin' }, () => {
+  const c1 = compileCachedSwift({
+    name: 'gemini-native-driver',
+    sources: [DRIVER_SWIFT],
+    flags: ['-Onone'],
+    productionDistPath: DRIVER_DIST
+  });
+  assert.equal(c1.ok, true, c1.stderr || c1.stdout || c1.reason);
+  const r1 = spawnSync(c1.binaryPath, ['--self-test'], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(r1.status, 0, r1.stderr || r1.stdout);
   const j1 = JSON.parse(r1.stdout);
   assert.equal(j1.ok, true);
   assert.deepEqual(j1.failures, []);
 
-  const readerBin = join(dir, 'reader');
-  const c2 = spawnSync('swiftc', ['-Onone', '-parse-as-library', READER_SWIFT, '-o', readerBin], { encoding: 'utf8', timeout: 300_000 });
-  assert.equal(c2.status, 0, c2.stderr || c2.stdout);
-  const r2 = spawnSync(readerBin, ['--self-test'], { encoding: 'utf8', timeout: 30_000 });
+  const c2 = compileCachedSwift({
+    name: 'gemini-ax-reader',
+    sources: [READER_SWIFT],
+    flags: ['-Onone', '-parse-as-library'],
+    productionDistPath: READER_DIST
+  });
+  assert.equal(c2.ok, true, c2.stderr || c2.stdout || c2.reason);
+  const r2 = spawnSync(c2.binaryPath, ['--self-test'], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(r2.status, 0, r2.stderr || r2.stdout);
   const j2 = JSON.parse(r2.stdout);
   assert.equal(j2.ok, true);

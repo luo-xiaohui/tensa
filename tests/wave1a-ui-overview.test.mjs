@@ -324,37 +324,6 @@ test('OverviewSubagents filters archived extraConvRows, excludes host-native fro
     assert.deepEqual(openedDrafts.at(-1), { tab: 'workspace', sessionId: 'need-auth', draft: { backend: 'codex' } });
   });
 
-  // Abort error banner + armedAbort reset on convId change
-  store.state.sessions = [
-    makeRow('managed-run', { status: 'running', latestRunStatus: 'running', hasActiveRun: true, latestRunId: 'run-m1' })
-  ];
-  tree = renderOv();
-  const abortBtn1 = findAll(tree, n => n.props.className === 'asub-ov-abort')[0];
-  abortBtn1.props.onClick({ stopPropagation: () => {} }); // arm
-  tree = renderOv();
-  assert.equal(findAll(tree, n => n.props.className === 'asub-ov-abort')[0].props['data-armed'], 'true');
-
-  // Switch conversation -> armedAbort resets
-  currentConv = 'conv-2';
-  renderOv();
-  flushEffects();
-  currentConv = 'conv-1';
-  tree = renderOv();
-  flushEffects();
-  assert.equal(findAll(tree, n => n.props.className === 'asub-ov-abort')[0].props['data-armed'], undefined, 'armedAbort resets on convId change');
-
-  // Arm + confirm -> runs.abort rejects -> dismissible alert rendered
-  findAll(renderOv(), n => n.props.className === 'asub-ov-abort')[0].props.onClick({ stopPropagation: () => {} });
-  findAll(renderOv(), n => n.props.className === 'asub-ov-abort')[0].props.onClick({ stopPropagation: () => {} });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(abortCalls, ['run-m1']);
-  tree = renderOv();
-  const errBanner = byId(tree, 'agysub-ov-abort-error');
-  assert.ok(errBanner);
-  assert.match(textOf(errBanner), /守护进程拒绝中止/);
-  findAll(errBanner, n => n.type === 'button')[0].props.onClick();
-  assert.equal(byId(renderOv(), 'agysub-ov-abort-error'), null, 'abort error alert can be dismissed');
-
   // Swept history filters out hidden archived rows
   store.state.sessions = [makeRow('done-a', { updatedAt: 100 })];
   tree = renderOv();

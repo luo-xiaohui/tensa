@@ -1,3 +1,5 @@
+import { t } from '../../i18n/ui.mjs';
+
 /**
  * Authenticated Sidecar HTTP & SSE API client.
  * - Host AUX_PANE mode uses Antigravity's `window.sidecar.fetch` (injects X-Sidecar-Token cleanly).
@@ -73,7 +75,7 @@ export async function initAuthSession() {
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.token) {
           clearConsoleToken();
-          return { ok: false, error: data.error || `令牌交换失败 (HTTP ${res.status})` };
+          return { ok: false, error: data.error || t`令牌交换失败 (HTTP ${res.status})` };
         }
         memoryConsoleToken = data.token;
         try { sessionStorage.setItem(CONSOLE_TOKEN_STORAGE_KEY, data.token); } catch {}
@@ -81,10 +83,10 @@ export async function initAuthSession() {
       }
     }
   } catch (err) {
-    return { ok: false, error: err?.message || '令牌交换异常' };
+    return { ok: false, error: err?.message || t('令牌交换异常') };
   }
   if (isStandaloneConsole() && !getConsoleToken()) {
-    return { ok: false, error: '未检测到工作台会话令牌，请按 ⌘ 空格搜索「Tensa」或在终端运行 tensa open 重新打开工作台。' };
+    return { ok: false, error: t('按 ⌘ 空格，搜索 Tensa 打开') };
   }
   return { ok: true, standalone: isStandaloneConsole() };
 }

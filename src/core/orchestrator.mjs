@@ -18,7 +18,10 @@ import { codexAuthPath, createCodexAccountFingerprinter, watchCodexAuth } from '
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { CLI_QUOTA_SYNC, CODEX_ACCOUNT_SYNC, LIMITS, TERMINAL_RUN_STATUSES, getDataPaths } from '../shared/constants.mjs';
+import {
+  ACTIVE_BACKENDS, CLI_QUOTA_SYNC, CODEX_ACCOUNT_SYNC, GEMINI_QUOTA_TIMEOUT_MS, QUOTA_REFRESH_INTERVAL_MS,
+  LIMITS, TERMINAL_RUN_STATUSES, getDataPaths
+} from '../shared/constants.mjs';
 import { ModelWindowRegistry } from '../shared/context-window.mjs';
 import { kernelProcessInfo, readProcessStartTime } from '../shared/peer-auth.mjs';
 import { assertRunNotAborted, within } from '../shared/process-group.mjs';
@@ -56,7 +59,7 @@ export class Orchestrator {
       onReminderFire: ({ backend }) => this.desktopNotifier?.notify({
         status: 'quota_reset_reminder', backend, sessionId: 'quota-reminder:' + backend, title: backend
       }),
-      accountBackends: ['codex', 'claude', 'agy']
+      accountBackends: ACTIVE_BACKENDS
     });
     this.modelWindows = new ModelWindowRegistry(paths.modelWindowsJson);
     this.worktrees = new WorktreeManager(paths);
@@ -121,20 +124,37 @@ export class Orchestrator {
     this.codexAuthWatch = null;
     const accountSync = codexAccountSync === undefined ? (persistQuotaState ? {} : null) : codexAccountSync || null;
     if (accountSync) this._startCodexAccountSync(accountSync);
-    // Gemini reports no quota to sync, only which account is signed in.
     this.geminiAccount = geminiAccount === undefined
       ? (persistQuotaState && codexAccountSync === undefined ? createGeminiAccountReader() : null) : geminiAccount || null;
     this.accountReaders = accountReaders ?? (persistQuotaState && codexAccountSync === undefined
       ? { claude: createClaudeAccountReader(), agy: createAgyAccountReader() } : {});
     this.quotaSyncs = this.codexQuotaSync ? { codex: this.codexQuotaSync } : {};
-    for (const [backend, reader] of this.codexQuotaSync ? Object.entries(this.accountReaders) : []) {
+    const readers = this.codexQuotaSync ? { ...this.accountReaders } : {};
+    if (this.geminiAccount) readers['gemini-desktop'] = this.geminiAccount;
+    for (const [backend, reader] of Object.entries(readers)) {
+      const desktop = backend === 'gemini-desktop';
       if (typeof this.backends[backend]?.readAccountLimits !== 'function') continue;
       const enabled = () => this.settingsStore?.get?.()?.platforms?.[backend]?.enabled !== false;
       const sync = this.quotaSyncs[backend] = new AccountQuotaSync({
-        guard: this.quotaGuard, backend, logger: this.logger, isEnabled: enabled, now: accountSync.now,
-        timing: { ...CLI_QUOTA_SYNC, ...accountSync.timing }, startupDelayMs: accountSync.startupDelayMs ?? CODEX_ACCOUNT_SYNC.STARTUP_PROBE_DELAY_MS,
+        guard: this.quotaGuard, backend, logger: this.logger, isEnabled: enabled, now: accountSync?.now,
+        // The quota is in a window of its own, so Gemini can be asked while it works. Only a run nobody can account for
+        // may still be at its controls.
+        isBusy: () => desktop && this.isolatedSlotsByBackend.get(backend) > 0,
+        timing: desktop ? { PROBE_TIMEOUT_MS: GEMINI_QUOTA_TIMEOUT_MS, AUTO_PROBE_INTERVAL_MS: QUOTA_REFRESH_INTERVAL_MS }
+          : { ...CLI_QUOTA_SYNC, ...accountSync.timing },
+        startupDelayMs: accountSync?.startupDelayMs ?? CODEX_ACCOUNT_SYNC.STARTUP_PROBE_DELAY_MS,
         readAccount: () => reader.read(),
-        probeLimits: opts => this.backends[backend].readAccountLimits(this.settingsStore?.get?.(), opts)
+        probeLimits: opts => {
+          if (desktop) {
+            const quota = this.quotaGuard.rateLimits.get(backend);
+            opts.allowOpen = opts.reason === 'manual' || opts.reason === 'before-run';
+            // A dispatch does not wait for the others at the controls, and somebody who pressed the button goes first.
+            opts.waitMs = opts.reason === 'before-run' ? 0 : 15_000;
+            opts.routine = opts.reason !== 'manual';
+            opts.fresh = opts.reason === 'before-run' && sync.now() - quota?.updatedAt < QUOTA_REFRESH_INTERVAL_MS;
+          }
+          return this.backends[backend].readAccountLimits(this.settingsStore?.get?.(), opts);
+        }
       });
       if (enabled()) sync.check({ force: true, reason: 'startup' });
     }
@@ -153,9 +173,11 @@ export class Orchestrator {
     });
     const probeLimits = opts.probeLimits || (probeOpts => {
       const adapter = this.backends.codex;
-      return typeof adapter?.readAccountLimits === 'function'
-        ? adapter.readAccountLimits(this.settingsStore?.get?.(), probeOpts)
-        : { ok: false, code: 'not-supported' };
+      if (typeof adapter?.readAccountLimits !== 'function') return { ok: false, code: 'not-supported' };
+      if (!['manual', 'before-run'].includes(probeOpts.reason)) {
+        probeOpts.hasPriorUse = () => queries.hasCodexHistory(this);
+      }
+      return adapter.readAccountLimits(this.settingsStore?.get?.(), probeOpts);
     });
     this.quotaSwitch = new QuotaAwaitSwitch(this, opts);
     this.codexQuotaSync = new AccountQuotaSync({
@@ -191,6 +213,7 @@ export class Orchestrator {
 
   checkBackendAccount(backend, opts = {}) {
     if (backend === 'codex') return this.codexQuotaSync?.check(opts) ?? null;
+    if (backend === 'gemini-desktop' && this.quotaSyncs[backend]) return this.quotaSyncs[backend].check(opts);
     const reading = (backend === 'gemini-desktop' ? this.geminiAccount : this.accountReaders?.[backend])?.read() ?? null;
     // Once an account was known, an unreadable file means "unsure", and a limit must not be filed under that account.
     if ((reading || this.quotaGuard.currentAccountFp(backend)) && this.quotaSyncs?.[backend]) return this.quotaSyncs[backend].check(opts);
@@ -379,7 +402,7 @@ export class Orchestrator {
   getSlotSummary() { return slotOps.getSlotSummary(this); }
   _isolateSlot(runId, backend, isolated = true, sessionId = '', reason = 'cancel_unconfirmed') {
     slotOps._isolateSlot(this, runId, backend, isolated, sessionId, reason);
-    if (!isolated && backend === 'codex') this.codexQuotaSync?.onBackendIdle();
+    if (!isolated && (backend === 'codex' || backend === 'gemini-desktop')) this.quotaSyncs[backend]?.onBackendIdle();
   }
   acquireSlot(signal, backend = '') { return slotOps.acquireSlot(this, signal, backend); }
   releaseSlot(backend = '') { return slotOps.releaseSlot(this, backend); }
@@ -391,7 +414,7 @@ export class Orchestrator {
     for (const adapter of Object.values(this.backends)) adapter?.onSettingsUpdated?.(settings);
   }
 
-  list(params = {}) { return queries.list(this, params); }
+  list(params = {}, options) { return queries.list(this, params, options); }
   getPlatformSummary() { return queries.getPlatformSummary(this); }
   getBackendCapabilities(catalog) { return queries.getBackendCapabilities(this, catalog); }
   getModelCatalog(options) { return queries.getModelCatalog(this, options); }
@@ -406,8 +429,10 @@ export class Orchestrator {
   clearBackendCooldown(backend = '') { return queries.clearBackendCooldown(this, backend); }
   knownProbes() { return queries.knownProbes(this); }
   probeBackends(params = {}) { return queries.probeBackends(this, params); }
-  _probeBackends(forceRefresh = false) { return queries._probeBackends(this, forceRefresh); }
+  _probeBackends(forceRefresh = false, active) { return queries._probeBackends(this, forceRefresh, active); }
   archiveSession(params) { return queries.archiveSession(this, params); }
+  renameSession(params) { return queries.renameSession(this, params); }
+  deleteSession(params) { return queries.deleteSession(this, params); }
   clearFinishedSessions(params = {}) { return queries.clearFinishedSessions(this, params); }
 
   _reserve(operation, params) { return followUps._reserve(this, operation, params); }
@@ -732,7 +757,7 @@ export class Orchestrator {
       // when non-ephemeral so unestablished or ephemeral Turn 1 runs never look resumable in SQLite).
       const persistedBackendSessionId = isResume ? existingSession.backendSessionId : '';
       const launchBackendSessionId = isResume
-        ? existingSession.backendSessionId
+        ? (backend === 'agy' ? persistedBackendSessionId.trim() : persistedBackendSessionId)
         : (backend === 'claude' && params.ephemeral !== true ? randomUUID() : '');
 
       let startCtx;
@@ -1249,14 +1274,26 @@ export class Orchestrator {
 
         runEntry.startedAtMs = Date.now();
         runEntry.status = 'running';
-        await this.db.call('recordProcessLaunch', {
-          runId: ctx.runId,
-          pid: null,
-          pgid: null,
-          procStartTime: '',
-          status: 'running'
-        }).catch(() => {});
+        for (const attempt of [1, 2]) {
+          try {
+            await this.db.call('recordProcessLaunch', {
+              runId: ctx.runId, pid: null, pgid: null, procStartTime: '', status: 'running'
+            });
+            break;
+          } catch (err) {
+            this.logger?.warn('process_launch_record_failed', { runId: ctx.runId, attempt, code: err?.code || 'db-error' });
+            if (attempt === 2) throw err;
+            await delay(50);
+            assertRunNotAborted(abortController.signal);
+          }
+        }
         assertRunNotAborted(abortController.signal);
+        // Only a run admitted to a slot may open Settings. Recheck the account after the wait.
+        const desktopSync = ctx.backend === 'gemini-desktop' && this.quotaSyncs[ctx.backend];
+        if (desktopSync) {
+          await within(desktopSync.requestProbe({ reason: 'before-run' }), GEMINI_QUOTA_TIMEOUT_MS).catch(() => {});
+          assertRunNotAborted(abortController.signal);
+        }
         // Bind reports to the same live reading as the final cooldown decision.
         const reading = this.checkBackendAccount(ctx.backend, { force: true, reason: 'launch' });
         runEntry.accountFp = reading

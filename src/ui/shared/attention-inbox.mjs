@@ -1,3 +1,5 @@
+import { legacyResetLabel } from '../../i18n/legacy.mjs';
+import { t } from '../../i18n/ui.mjs';
 import { coolsModel, geminiModelLabel, otherGeminiModel } from '../../shared/gemini-models.mjs';
 import { BACKEND_LABEL, getEffectiveStatus } from './status-meta.mjs';
 
@@ -99,9 +101,9 @@ function inboxTone(s, lastViewedMap, now) {
 function badge({ attentionCount, unreadCount, runningCount }) {
   const tone = attentionCount ? 'attention' : unreadCount ? 'unread' : runningCount ? 'running' : '';
   const title = [
-    attentionCount && `${attentionCount} 个需处理`,
-    unreadCount && `${unreadCount} 个已结束未读`,
-    runningCount && `${runningCount} 个运行中`
+    attentionCount && t`${attentionCount} 个需处理`,
+    unreadCount && t`${unreadCount} 个已结束未读`,
+    runningCount && t`${runningCount} 个运行中`
   ].filter(Boolean).join(' · ');
   return { tone, count: attentionCount || unreadCount || runningCount, title };
 }
@@ -137,7 +139,7 @@ export function formatIdleBadge(idleMs, backend) {
   const desktop = backend === 'gemini-desktop';
   if (!Number.isFinite(idleMs) || idleMs < (desktop ? 120_000 : 90_000)) return null;
   return {
-    text: `静默 ${Math.max(1, Math.floor(idleMs / 60_000))}m`,
+    text: t`静默 ${Math.max(1, Math.floor(idleMs / 60_000))}m`,
     tone: idleMs >= (desktop ? 360_000 : 300_000) ? 'warn' : 'muted',
     idleMs
   };
@@ -179,8 +181,9 @@ export function normalizeQuotaDisplayMode(mode) {
 
 function formatQuotaWindow(w, mode, compact = false) {
   const prefix = w.label ? w.label + ' ' : '';
-  if (mode === 'used') return `${prefix}已用 ${quotaUsedPercent(w.usedPercent)}%`;
-  return `${prefix}${compact ? '剩' : '剩余'} ${100 - quotaUsedPercent(w.usedPercent)}%`;
+  const used = quotaUsedPercent(w.usedPercent);
+  if (mode === 'used') return prefix + t`已用 ${used}%`;
+  return prefix + (compact ? t`剩 ${100 - used}%` : t`剩余 ${100 - used}%`);
 }
 
 export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displayMode = 'remaining' } = {}) {
@@ -189,8 +192,9 @@ export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displa
   for (const [backend, health] of Object.entries(backendHealth || {})) {
     const name = BACKEND_LABEL[backend] || backend;
     if (isActiveCooldown(health, now)) {
-      const label = name + (health.model ? ' ' + geminiModelLabel(health.model) : '') + (health.resetLabel ? ' 冷却至 ' + health.resetLabel : ' 冷却中');
-      pills.push({ backend, label, detail: health.model ? `${label} · 可以换 ${geminiModelLabel(otherGeminiModel(health.model))}，或切换账号` : `${label} · 切号后点击前往设置解除冷却或设置到点提醒`, tone: 'warn', stale: false, expired: false });
+      const target = health.model ? `${name} ${geminiModelLabel(health.model)}` : name;
+      const label = health.resetLabel ? t`${target} 冷却至 ${legacyResetLabel(health.resetLabel, t)}` : t`${target} 冷却中`;
+      pills.push({ backend, label, detail: health.model ? t`${label} · 可以换 ${geminiModelLabel(otherGeminiModel(health.model))}，或切换账号` : t`${label} · 切号后点击前往设置解除冷却或设置到点提醒`, tone: 'warn', stale: false, expired: false });
       continue;
     }
     const syncState = health?.quotaSync?.state || '';
@@ -198,31 +202,31 @@ export function formatQuotaHealthPills(backendHealth, now = Date.now(), { displa
     const lastProbeAt = Number(health?.quotaSync?.lastProbeAt || 0);
     const recentlySwitched = switchedAt > 0 && (!lastProbeAt || switchedAt >= lastProbeAt);
     if (syncState === 'probing') {
-      const label = recentlySwitched ? `${name} 切号刷新中…` : `${name} 同步额度中…`;
-      const detail = recentlySwitched ? '检测到账号切换，正在刷新额度…' : '正在同步额度…';
+      const label = recentlySwitched ? t`${name} 切号刷新中…` : t`${name} 同步额度中…`;
+      const detail = recentlySwitched ? t('检测到账号切换，正在刷新额度…') : t('正在同步额度…');
       pills.push({ backend, label, detail, tone: 'muted', stale: false, expired: false, syncState });
       continue;
     }
     if (syncState === 'deferred-busy') {
-      const label = `${name} 任务结束后同步额度`;
-      const detail = recentlySwitched ? '检测到账号切换，将在当前任务结束后同步额度' : '将在当前任务结束后同步额度';
+      const label = t`${name} 任务结束后同步额度`;
+      const detail = recentlySwitched ? t('检测到账号切换，将在当前任务结束后同步额度') : t('将在当前任务结束后同步额度');
       pills.push({ backend, label, detail, tone: 'muted', stale: false, expired: false, syncState });
       continue;
     }
     const { windows, peak, stale, expired, warning } = quotaWindows(health?.quota, now);
     if (!windows.length) {
       if (switchedAt > 0) {
-        const label = `${name} 刚切号，待同步额度`;
+        const label = t`${name} 刚切号，待同步额度`;
         const detail = syncState === 'error'
-          ? '切号后额度同步失败，可点击「刷新额度」重试'
-          : '检测到账号切换，暂无新账号额度缓存，可点击「刷新额度」同步';
+          ? t('切号后额度同步失败，可点击「刷新额度」重试')
+          : t('检测到账号切换，暂无新账号额度缓存，可点击「刷新额度」同步');
         pills.push({ backend, label, detail, tone: 'muted', stale: false, expired: false, syncState: syncState || 'pending-first-run' });
       }
       continue;
     }
-    const detail = windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') + (stale ? ' · 较早的数据' : '');
+    const detail = windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') + (stale ? t(' · 较早的数据') : '');
     const pillWindow = windows.find(w => w.id === 'primary' || w.label === '5h') || peak;
-    const label = expired ? `${name} 额度参考` : `${name} ${formatQuotaWindow(pillWindow, mode, true)}`;
+    const label = expired ? t`${name} 额度参考` : `${name} ${formatQuotaWindow(pillWindow, mode, true)}`;
     pills.push({ backend, label, detail, tone: warning ? 'warn' : 'muted', stale, expired });
   }
   return pills;
@@ -233,13 +237,13 @@ export function describeBackendTrafficLight({ backend, model = '', profile, stat
   const health = status?.backendHealth?.[backend];
   const probe = probes?.[backend];
   if (!backend || profile?.enabled === false) {
-    return { tone: 'err', label: '当前未就绪', detail: '后端未启用' };
+    return { tone: 'err', label: t('当前未就绪'), detail: t('后端未启用') };
   }
   if (probe?.available === false) {
-    return { tone: 'err', label: '当前未就绪', detail: probe.error || probe.reason || probe.message || '探测不可用' };
+    return { tone: 'err', label: t('当前未就绪'), detail: probe.error || probe.reason || probe.message || t('探测不可用') };
   }
   if (isActiveCooldown(health, now) && coolsModel(health, backend, model)) {
-    return { tone: 'warn', label: health.model ? `${geminiModelLabel(health.model)} 冷却中` : '冷却中', detail: health.resetLabel ? `预计 ${health.resetLabel} 恢复` : '' };
+    return { tone: 'warn', label: health.model ? t`${geminiModelLabel(health.model)} 冷却中` : t('冷却中'), detail: health.resetLabel ? t`预计 ${legacyResetLabel(health.resetLabel, t)} 恢复` : '' };
   }
 
   // status.get reports held slots by backend and a separate shared ceiling.
@@ -250,34 +254,34 @@ export function describeBackendTrafficLight({ backend, model = '', profile, stat
   const globalFull = slots?.max > 0 && slots.held >= slots.max;
   if (backendFull || globalFull) {
     const count = backendFull ? `${active}/${max}` : `${slots.held}/${slots.max}`;
-    return { tone: 'warn', label: `槽位已满 ${count} · 将排队`, detail: backendFull ? '后端槽位' : '全局槽位' };
+    return { tone: 'warn', label: t`槽位已满 ${count} · 将排队`, detail: backendFull ? t('后端槽位') : t('全局槽位') };
   }
   const tier = profile?.quotaTier;
-  const quota = tier === 'scarce' ? ' · 稀缺额度' : tier === 'abundant' ? ' · 额度充裕' : '';
+  const quota = tier === 'scarce' ? t(' · 稀缺额度') : tier === 'abundant' ? t(' · 额度充裕') : '';
   const count = max > 0 ? ` ${active}/${max}` : '';
   const syncState = health?.quotaSync?.state || '';
   const switchedAt = Number(health?.account?.switchedAt || 0);
   const lastProbeAt = Number(health?.quotaSync?.lastProbeAt || 0);
   const recentlySwitched = switchedAt > 0 && (!lastProbeAt || switchedAt >= lastProbeAt);
   if (syncState === 'probing') {
-    return { tone: 'ok', label: `就绪${count}`, detail: recentlySwitched ? '切号刷新中…' : '同步额度中…' };
+    return { tone: 'ok', label: t`就绪${count}`, detail: recentlySwitched ? t('切号刷新中…') : t('同步额度中…') };
   }
   if (syncState === 'deferred-busy') {
-    return { tone: 'ok', label: `就绪${count}`, detail: '任务结束后同步额度' };
+    return { tone: 'ok', label: t`就绪${count}`, detail: t('任务结束后同步额度') };
   }
   if (health?.quota) {
     const { windows, stale, warning, peak } = quotaWindows(health.quota, now);
     if (windows.length && peak) {
       if (warning) return {
-        tone: 'warn', label: `就绪 · ${formatQuotaWindow(peak, mode, mode === 'remaining')}${count}`,
-        detail: peak.resetLabel ? `预计 ${peak.resetLabel} 重置` : ''
+        tone: 'warn', label: t`就绪 · ${formatQuotaWindow(peak, mode, mode === 'remaining')}${count}`,
+        detail: peak.resetLabel ? t`预计 ${legacyResetLabel(peak.resetLabel, t)} 重置` : ''
       };
-      return { tone: 'ok', label: `就绪${count}`,
-        detail: stale ? '额度数据较早' : windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') };
+      return { tone: 'ok', label: t`就绪${count}`,
+        detail: stale ? t('额度数据较早') : windows.map(w => formatQuotaWindow(w, mode, false)).join(' · ') };
     }
   }
   if (switchedAt > 0) {
-    return { tone: tier === 'scarce' ? 'warn' : 'ok', label: `就绪${quota}${count}`, detail: '刚切号，待同步额度' };
+    return { tone: tier === 'scarce' ? 'warn' : 'ok', label: t`就绪${quota}${count}`, detail: t('刚切号，待同步额度') };
   }
-  return { tone: tier === 'scarce' ? 'warn' : 'ok', label: `就绪${quota}${count}`, detail: '' };
+  return { tone: tier === 'scarce' ? 'warn' : 'ok', label: t`就绪${quota}${count}`, detail: '' };
 }

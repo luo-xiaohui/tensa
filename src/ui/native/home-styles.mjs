@@ -34,11 +34,11 @@ ${P} .asub-side-brand button{display:inline-flex;align-items:center;gap:8px;heig
 ${P} .asub-side-brand .asub-return-host{gap:3px;margin-left:auto;font-size:12px;font-weight:400;white-space:nowrap;color:var(--muted-foreground)}
 ${P} .asub-side-brand button:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)}
 /* Native settings can be narrower than the host viewport. Keep both exits reachable
-   while the section list scrolls horizontally. */
+   and show every section: the list wraps instead of running out of view. */
 @container asub-page (max-width:920px){
   ${P} .asub-settings-layout{flex-direction:column}
   ${P} .asub-settings-layout .asub-settings-side{display:flex;flex-direction:row;align-items:center;width:100%;padding:0 8px;border:0}
-  ${P} .asub-settings-layout .asub-settings-side nav{flex-direction:row;min-width:0;overflow-x:auto;margin:0;scrollbar-width:none}
+  ${P} .asub-settings-layout .asub-settings-side nav{flex-flow:row wrap;min-width:0;margin:0}
   ${P} .asub-settings-layout .asub-side-item{width:auto;white-space:nowrap}
   ${P} .asub-settings-layout :is(.asub-side-brand button:first-child,.asub-side-label,.asub-side-foot,.asub-settings-tabs){display:none}
 }
@@ -61,6 +61,7 @@ ${P} .asub-side-filters :is(.asub-hist-hosts,.asub-hist-filters [role=group]){di
 ${P} .asub-side-filters :is(.asub-hist-hosts,.asub-hist-filters) button{flex:none;height:26px;min-height:26px;padding:0 9px;border:1px solid var(--asub-hairline);border-radius:6px;background:var(--card,var(--background));color:var(--muted-foreground);font-size:12px;font-weight:500;box-shadow:none}
 ${P} .asub-side-filters :is(.asub-hist-hosts,.asub-hist-filters) button:hover{border-color:var(--asub-border-strong);background:var(--asub-hover);color:var(--foreground)}
 ${P} .asub-side-filters :is(.asub-hist-hosts,.asub-hist-filters) button[aria-pressed=true]{border-color:var(--asub-border-strong);background:var(--asub-selected);color:var(--foreground)}
+${P} .asub-side-filters .asub-ws-side-clear{margin-left:-8px}
 ${P} .asub-side-filters .asub-hist-footer{margin-top:2px;padding-top:8px;border-color:var(--asub-hairline-soft,var(--asub-hairline))}
 ${SHELL} .asub-hist-scroll{margin:0 -8px;padding:0 8px 12px;scrollbar-gutter:auto}
 /* Antigravity hides native scrollbars and draws its own. Setting scrollbar-width there would bring the native one back beside it. */
@@ -68,9 +69,9 @@ ${SHELL} .asub-hist-scroll{margin:0 -8px;padding:0 8px 12px;scrollbar-gutter:aut
 ${SHELL} .asub-hist-results{gap:8px}
 ${SHELL} .asub-ws-side-head{align-items:baseline;min-height:0;padding-right:8px}
 ${SHELL} .asub-ov-group-head{padding:8px 10px 4px;font-size:12px;font-weight:500;letter-spacing:0;text-transform:none;color:var(--muted-foreground)}
-${SHELL} .asub-hist-item{border-radius:9px;background:transparent}
+${SHELL} .asub-hist-item{position:relative;border-radius:9px;background:transparent}
 ${SHELL} .asub-hist-item::before{display:none}
-${SHELL} .asub-hist-item:hover{background:color-mix(in srgb,var(--foreground) 4.5%,transparent)}
+${SHELL} .asub-hist-item:hover,${SHELL} .asub-hist-item[data-menu-open=true]{background:color-mix(in srgb,var(--foreground) 4.5%,transparent)}
 ${SHELL} .asub-hist-item[data-active=true]{background:var(--asub-selected)}
 ${SHELL} .asub-hist-row .asub-ov-row{min-height:0;padding:7px 10px;border-radius:9px;background:transparent}
 ${SHELL} .asub-hist-copy{gap:2px}
@@ -78,8 +79,35 @@ ${SHELL} .asub-ov-row-title{font-size:13px;font-weight:450;line-height:18px;colo
 ${SHELL} :is(.asub-hist-item[data-active=true],.asub-hist-item[data-running=true]) .asub-ov-row-title{font-weight:550;color:var(--foreground)}
 ${SHELL} .asub-hist-side .asub-hist-meta{gap:5px;font-size:11px;line-height:15px}
 ${SHELL} .asub-hist-side .asub-hist-exec{color:inherit}
+${SHELL} .asub-row-more-btn{position:absolute;right:6px;bottom:4px;z-index:2;display:grid;place-items:center;width:24px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted-foreground);opacity:0;pointer-events:none;cursor:pointer;transition:opacity .1s ease,background-color .1s ease,color .1s ease}
+${SHELL} :is(.asub-hist-item:hover,.asub-hist-item:focus-within,.asub-hist-item[data-menu-open=true],.asub-hist-side[data-kbd-nav=true] .asub-hist-item[data-kbd-active=true]) .asub-row-more-btn{opacity:1;pointer-events:auto}
+${SHELL} :is(.asub-hist-item:hover,.asub-hist-item:focus-within,.asub-hist-item[data-menu-open=true],.asub-hist-side[data-kbd-nav=true] .asub-hist-item[data-kbd-active=true]):not([data-renaming=true]) :is(.asub-hist-time,.asub-idle-badge){opacity:0}
+${SHELL} .asub-row-more-btn:is(:hover,:focus-visible,[aria-expanded=true]){background:color-mix(in srgb,var(--foreground) 8%,transparent);color:var(--foreground);outline:0}
+${SHELL} .asub-row-more-btn:focus-visible{outline:1.5px solid var(--asub-focus);outline-offset:1px}
+${SHELL} .asub-rename-input{display:block;width:100%;height:18px;margin:0;padding:0 5px;border:1px solid var(--asub-border-strong);border-radius:5px;background:var(--background);color:var(--foreground);font:inherit;font-size:13px;font-weight:450;line-height:18px;outline:0;box-sizing:border-box}
+${SHELL} .asub-rename-input:focus{border-color:var(--asub-focus,var(--primary))}
+.asub-row-menu{position:fixed;z-index:80;inset:auto;margin:0;overflow:visible;min-width:196px;max-width:256px;padding:5px;border:1px solid var(--asub-hairline);border-radius:10px;background:var(--popover,var(--card,var(--background)));color:var(--foreground);box-shadow:var(--asub-float-outline,0 0 0 0 transparent),var(--asub-shadow-lg);box-sizing:border-box;display:flex;flex-direction:column;gap:1px;outline:0}
+${P} .asub-row-menu-item{display:flex;align-items:center;gap:9px;width:100%;min-height:30px;padding:5px 9px;border:0;border-radius:7px;background:transparent;color:var(--foreground);font:inherit;font-size:13px;font-weight:450;line-height:1.3;text-align:left;cursor:pointer;box-sizing:border-box}
+${P} .asub-row-menu-item:is(:hover,:focus-visible):not([aria-disabled=true]){outline:0;background:color-mix(in srgb,var(--foreground) 7%,transparent)}
+${P} .asub-row-menu-item .asub-line-icon{color:var(--muted-foreground)}
+${P} .asub-row-menu-item[data-danger=true],${P} .asub-row-menu-item[data-danger=true] .asub-line-icon{color:var(--error,#dc2626)}
+${P} .asub-row-menu-item[data-danger=true][data-armed=true]{background:color-mix(in srgb,var(--error,#dc2626) 12%,transparent);font-weight:500}
+${P} .asub-row-menu-item[aria-disabled=true]{opacity:.42;cursor:not-allowed}
+.asub-row-menu-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.asub-row-menu-kbd{flex:none;margin-left:12px;font:inherit;font-size:11px;color:var(--muted-foreground);opacity:.78}
+.asub-row-menu-div{height:1px;margin:4px 6px;background:var(--asub-hairline-soft,var(--asub-hairline))}
+${SHELL} .asub-undo-bar{flex:none;display:flex;align-items:center;gap:8px;margin:0 0 6px;padding:7px 10px;border:1px solid var(--asub-hairline);border-radius:9px;background:var(--card,var(--background));box-shadow:0 2px 10px rgb(0 0 0 / .08);font-size:12px;color:var(--foreground)}
+${SHELL} .asub-undo-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+${SHELL} .asub-undo-btn{flex:none;padding:2px 6px;border:0;border-radius:5px;background:transparent;color:var(--primary);font:inherit;font-size:12px;font-weight:550;cursor:pointer}
+${SHELL} .asub-undo-btn:hover{background:color-mix(in srgb,var(--primary) 10%,transparent)}
+${SHELL} .asub-archived-back{font-weight:550}
+${SHELL} .asub-archived-back .asub-line-icon{color:var(--foreground)}
 ${P} .asub-side-foot{position:relative;display:flex;align-items:center;flex:none;margin:0 -8px;padding:8px;border-top:1px solid var(--asub-hairline-soft,var(--asub-hairline))}
+${SHELL} .asub-side-foot{flex-direction:column;align-items:stretch;gap:2px}
+${SHELL} .asub-side-foot-row{position:relative;display:flex;align-items:center;width:100%}
+${SHELL} .asub-side-count{margin-left:5px;font-weight:450;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 ${P} .asub-side-status{position:absolute;right:18px;display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted-foreground);pointer-events:none}
+${SHELL} .asub-side-foot-row .asub-side-status{right:10px}
 
 /* --- Home --- */
 .asub-home{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;padding:32px 24px 40px;box-sizing:border-box;container:asub-home/inline-size}
@@ -155,12 +183,21 @@ ${P} :is(.asub-side-item,.asub-side-brand button,.asub-side-filter,.asub-pick-bt
   .asub-home-head{gap:10px;margin-bottom:20px}
   ${P} .asub-home-head h1{font-size:15px}
   .asub-home-brand{gap:10px;font-size:27px}
-  .asub-home-hint{visibility:hidden;width:0;padding:0}
-  .asub-home-bar{flex-wrap:wrap;row-gap:6px}
-  .asub-home-bar .asub-pick{flex:0 1 auto;max-width:100%}
+  .asub-home-hint{display:none}
+  .asub-home-bar .asub-pick:first-child{flex:none;max-width:45%}
   ${P} .asub-home :is(.asub-pick,.asub-pick-btn){max-width:100%}
   ${P} .asub-home-send{margin-left:auto}
   .asub-home-note{overflow-wrap:anywhere}
+}
+@container asub-home (max-width:320px){
+  .asub-home-bar{flex-wrap:wrap;row-gap:6px}
+  .asub-home-bar .asub-pick:nth-child(2){flex:1 1 calc(100% - 40px)}
+}
+@container asub-home (max-width:360px){
+  ${P} .asub-home-list button{height:auto;flex-wrap:wrap;padding:8px 10px;gap:2px 8px}
+  .asub-home-list-title{flex:1 0 calc(100% - 26px)}
+  .asub-home-list-status{padding-left:22px}
+  .asub-home-list-time{min-width:0;margin-left:auto}
 }
 .asub-tpl-menu{display:flex;flex-direction:column;min-width:0}
 .asub-tpl-list{max-height:300px;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:2px}

@@ -169,7 +169,76 @@ func blockingWindow(_ role: String, _ subrole: String, _ ident: String) -> Bool 
     ident == "open-panel" || [role, subrole].contains { ["axdialog", "axsheet", "axsystemdialog"].contains($0.lowercased()) }
 }
 
-func geminiInventory(_ pid: pid_t, deadline: DispatchTime, using fn: AXUIElementGetWindowFn?) -> GeminiInventory {
+// The title changes with the settings page. Look only in the window chrome, never down a chat history.
+func isSettingsWindow<E>(_ window: E, read: (E) throws -> (String, String, [E])) rethrows -> Bool {
+    var queue = [window]
+    var i = 0
+    while i < queue.count && i < 128 {
+        let (id, role, children) = try read(queue[i])
+        if id == "settings_search_field" { return true }
+        if id == "new_chat_button" || id.hasPrefix("chat-input-mode-") || id.hasPrefix("sidebar.conversation.") { return false }
+        if role != "AXOutline" && role != "AXWebArea" && role != "AXRow" { queue += children }
+        i += 1
+    }
+    return false
+}
+
+// AXWindows lists the windows of the current desktop only, and the main window only counts while it was the last one in use.
+// A full-screen Gemini drops out of both once its settings window was used. It still answers under its own element number.
+typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+typealias ElementForTokenFn = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
+let spacesOfWindow: ((Int) -> Int)? = {
+    guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+          let main = dlsym(sky, "CGSMainConnectionID"), let copy = dlsym(sky, "CGSCopySpacesForWindows") else { return nil }
+    let connection = unsafeBitCast(main, to: (@convention(c) () -> Int32).self)()
+    let spaces = unsafeBitCast(copy, to: SpacesForWindowsFn.self)
+    return { (spaces(connection, 7, [$0] as CFArray)?.takeRetainedValue() as? [Any])?.count ?? 0 }
+}()
+let elementForToken: ElementForTokenFn? = {
+    guard let h = dlopen(nil, RTLD_LAZY), let s = dlsym(h, "_AXUIElementCreateWithRemoteToken") else { return nil }
+    return unsafeBitCast(s, to: ElementForTokenFn.self)
+}()
+
+/// Main-sized windows that are off screen yet still belong to a desktop. A closed window belongs to none.
+func otherDesktopWindowIds(_ rows: [[String: Any]], pid: pid_t, spaces: (Int) -> Int) -> Set<UInt32> {
+    Set(rows.compactMap { row in
+        guard row[kCGWindowOwnerPID as String] as? pid_t == pid, row[kCGWindowLayer as String] as? Int == 0,
+              row[kCGWindowIsOnscreen as String] as? Bool != true,
+              let bounds = row[kCGWindowBounds as String] as? [String: Double],
+              (bounds["Width"] ?? 0) >= 480, (bounds["Height"] ?? 0) >= 360,
+              let id = row[kCGWindowNumber as String] as? Int, id > 0, spaces(id) > 0 else { return nil }
+        return UInt32(id)
+    })
+}
+
+func elementToken(_ pid: pid_t, _ number: UInt64) -> Data {
+    var token = Data()
+    withUnsafeBytes(of: pid) { token.append(contentsOf: $0) }
+    withUnsafeBytes(of: Int32(0)) { token.append(contentsOf: $0) }
+    withUnsafeBytes(of: Int32(0x636f636f)) { token.append(contentsOf: $0) }
+    withUnsafeBytes(of: number) { token.append(contentsOf: $0) }
+    return token
+}
+
+func otherDesktopWindows(_ pid: pid_t, windowId: (AXUIElement) -> UInt32?) -> [AXUIElement] {
+    guard let spaces = spacesOfWindow, let make = elementForToken,
+          let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+    var wanted = otherDesktopWindowIds(rows, pid: pid, spaces: spaces)
+    var found: [AXUIElement] = []
+    let end = Date().addingTimeInterval(0.15)
+    var number: UInt64 = 0
+    while !wanted.isEmpty && number < 10_000 && Date() < end {
+        defer { number += 1 }
+        guard let element = make(elementToken(pid, number) as CFData)?.takeRetainedValue() else { continue }
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
+              role as? String == kAXWindowRole, let id = windowId(element), wanted.remove(id) != nil else { continue }
+        found.append(element)
+    }
+    return found
+}
+
+func geminiInventory(_ pid: pid_t, deadline: DispatchTime, using fn: AXUIElementGetWindowFn?, session: LiveAXSession) -> GeminiInventory {
     let app = AXUIElementCreateApplication(pid)
     var result = GeminiInventory()
     func read(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -189,16 +258,20 @@ func geminiInventory(_ pid: pid_t, deadline: DispatchTime, using fn: AXUIElement
     if raw != nil && !(raw is [AXUIElement]) { result.complete = false }
     all += [single(kAXMainWindowAttribute), single(kAXFocusedWindowAttribute)].compactMap { $0 }
     var ids: [UInt32?] = []
-    for w in all {
+    func take(_ w: AXUIElement) {
         var owner: pid_t = 0
         guard prepareAX(w, until: deadline), AXUIElementGetPid(w, &owner) == .success, owner == pid else {
             result.complete = false
-            continue
+            return
         }
         let id = resolveWindowId(w, using: fn)
-        if result.windows.indices.contains(where: { sameAXWindow(CFEqual(result.windows[$0], w), pid, ids[$0], owner, id) }) { continue }
+        if result.windows.indices.contains(where: { sameAXWindow(CFEqual(result.windows[$0], w), pid, ids[$0], owner, id) }) { return }
         let subrole = read(w, kAXSubroleAttribute) as? String ?? ""
-        if subrole.lowercased() == "axtooltip" { continue }
+        if subrole.lowercased() == "axtooltip" { return }
+        if isSettingsWindow(w, read: { el in
+            let node = session.batch(el)
+            return (node.identifier, node.role, node.children)
+        }) { return }
         result.windows.append(w)
         ids.append(id)
         if read(w, kAXMinimizedAttribute) as? Bool != false { result.blocked = true }
@@ -216,6 +289,10 @@ func geminiInventory(_ pid: pid_t, deadline: DispatchTime, using fn: AXUIElement
             }
         }
         if role.isEmpty || subrole.isEmpty { result.complete = false }
+    }
+    all.forEach(take)
+    if result.windows.isEmpty {
+        otherDesktopWindows(pid, windowId: { resolveWindowId($0, using: fn) }).forEach(take)
     }
     return result
 }
@@ -1108,7 +1185,7 @@ enum CLI {
             }.map(\.processIdentifier)
         }
         let session = LiveAXSession(deadline: deadline)
-        let inventories = pids.map { geminiInventory($0, deadline: deadline, using: getWindowIdFn) }
+        let inventories = pids.map { geminiInventory($0, deadline: deadline, using: getWindowIdFn, session: session) }
         let windows = inventories.flatMap { $0.windows }
         let blocked = inventories.contains { $0.blocked }
         let tree = AXTree(
@@ -1163,6 +1240,14 @@ enum CLI {
                 self.selectedRows = selectedRows; self.selected = selected
             }
         }
+        let settings = MockNode("AXWindow", attrs: [kAXTitleAttribute: "General"], children: [
+            MockNode("AXTextField", attrs: [kAXIdentifierAttribute: "settings_search_field"])
+        ])
+        let chat = MockNode("AXWindow", children: [MockNode("AXOutline")])
+        let windows = [settings, chat].filter { window in
+            !isSettingsWindow(window) { ($0.attrs[kAXIdentifierAttribute] ?? "", $0.role, $0.children) }
+        }
+        check(windows.count == 1 && windows[0] === chat, "settings-excluded")
         func makeTree(breaker: AXCircuitBreaker? = nil) -> AXTree<MockNode> {
             AXTree<MockNode>(
                 text: { node, key in

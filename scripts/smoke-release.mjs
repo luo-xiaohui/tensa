@@ -14,7 +14,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { PLUGIN_VERSION } from '../src/shared/constants.mjs';
+import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { verifyUdsSocketPeer } from '../src/shared/peer-auth.mjs';
+import { getDataPaths, PLUGIN_VERSION } from '../src/shared/constants.mjs';
 import { removeStagingDir } from '../src/cli/transaction.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -35,6 +39,7 @@ function cleanEnv(fakeHome) {
       delete env[key];
     }
   }
+  delete env.NODE_BIN;
   env.HOME = fakeHome;
   env.NO_COLOR = '1';
   return env;
@@ -72,7 +77,56 @@ function findOrBuildTarball(baseDir) {
   return abs;
 }
 
-const rawBase = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'tensa-release-smoke-'));
+// Use the real peer verifier with a private socket. A terminal shell is the
+// client's parent, just as when a user runs ~/.local/bin/tensa wait.
+async function smokeWait(cliLink, currentLink, env, dir) {
+  const data = join(dir, 'd');
+  const paths = getDataPaths(data);
+  mkdirSync(paths.runtimeDir, { recursive: true, mode: 0o700 });
+  const stdout = join(dir, 'wait.out');
+  const stderr = join(dir, 'wait.err');
+  const sockets = new Set();
+  let peer;
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    const lines = createInterface({ input: socket });
+    lines.on('line', async line => {
+      const msg = JSON.parse(line);
+      if (msg.type === 'hello') {
+        peer = await verifyUdsSocketPeer(socket);
+        socket.write(JSON.stringify({ type: 'hello_ack', ok: peer.ok, role: peer.role, capabilities: { watchV1: true } }) + '\n');
+      } else if (peer?.role === 'cli-wait' && msg.method === 'runs.watch') {
+        socket.end(JSON.stringify({ id: msg.id, ok: true, result: { reason: 'snapshot' } }) + '\n');
+      }
+    });
+  });
+  const saved = process.env.TENSA_PLUGIN_ROOT;
+  process.env.TENSA_PLUGIN_ROOT = currentLink;
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(paths.daemonSock, resolve));
+    // The verifier rejects a Node test runner as an ancestor of a terminal.
+    // Keep a standalone /bin/sh alive until its foreground command exits.
+    runStrict('/bin/sh', ['-c',
+      '( /bin/sleep 0.2; "$1" wait run_smoke --json >"$2" 2>"$3"; echo $? > "$4" ) </dev/null >/dev/null 2>&1 &',
+      'smoke', cliLink, stdout, stderr, join(dir, 'exit')], {
+      env: { HOME: env.HOME, PATH: env.PATH, TENSA_DATA_DIR: data }, cwd: dir, label: 'wait-shell'
+    });
+    for (let i = 0; i < 300 && !existsSync(join(dir, 'exit')); i++) await delay(50);
+    assert.equal(peer?.ok, true, peer?.reason || 'wait did not authenticate');
+    assert.equal(peer.role, 'cli-wait');
+    assert.equal(readFileSync(join(dir, 'exit'), 'utf8').trim(), '0', readFileSync(stderr, 'utf8'));
+    assert.equal(JSON.parse(readFileSync(stdout, 'utf8')).reason, 'snapshot');
+  } finally {
+    if (saved === undefined) delete process.env.TENSA_PLUGIN_ROOT;
+    else process.env.TENSA_PLUGIN_ROOT = saved;
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  }
+}
+
+// A socket below it may have no more than 103 characters in its path.
+const rawBase = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'tensa-smoke-'));
 // Resolve real physical path (critical on macOS where /tmp -> /private/tmp).
 const workBase = realpathSync(rawBase);
 
@@ -120,7 +174,7 @@ try {
     assert.ok(existsSync(installScript), 'root install.sh must exist');
     runStrict('/bin/sh', [installScript, '--tarball', tarballPath, '--sha256', tarballSha, '--skip-setup'], {
       cwd: workBase,
-      env,
+      env: { ...env, NODE_BIN: process.execPath },
       label: 'install.sh-offline'
     });
 
@@ -138,6 +192,8 @@ try {
     assert.equal(lstatSync(versionDirReal).mode & 0o222, 0, 'installed version directory must be frozen read-only');
 
     // 3. CLI symlink invocation (~/.local/bin/tensa --version --json)
+    env.PATH = '/usr/bin:/bin';
+    assert.notEqual(spawnSync('/bin/sh', ['-c', 'command -v node'], { env }).status, 0);
     const vCli = runStrict(cliLink, ['--version', '--json'], {
       cwd: workBase,
       env,
@@ -145,6 +201,8 @@ try {
     });
     assert.equal(vCli.stderr.trim(), '', 'cli symlink --version --json must emit empty stderr');
     assert.equal(JSON.parse(vCli.stdout).version, PLUGIN_VERSION);
+
+    if (!values['skip-native-check']) await smokeWait(cliLink, currentLink, env, workBase);
 
     // 4. current/bin/tensa.mjs --version --json
     const vCurrentBin = runStrict(process.execPath, [join(currentLink, 'bin/tensa.mjs'), '--version', '--json'], {

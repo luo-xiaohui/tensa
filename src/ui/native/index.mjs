@@ -1,3 +1,4 @@
+import { getUiLocale, setHostLocale, subscribeUiLocale, t, watchSystemLanguages } from '../../i18n/ui.mjs';
 /**
  * Entrypoint for agy-subagents Native Antigravity UI v7.
  * Reuses Powertools' native React host architecture: subagents live attached to the current main
@@ -70,11 +71,11 @@ export function isOwnMutation(record) {
 }
 
 const SURFACE_META = Object.freeze({
-  'sidebar-nav': { label: '侧栏入口', compact: true },
-  'overview-subagents': { label: 'Tensa 概览', compact: false },
-  'aux-tab': { label: 'Tensa 标签', compact: true },
-  'aux-pane': { label: 'Tensa 工作台', compact: false },
-  'subagents-page': { label: 'Tensa 页面', compact: false }
+  'sidebar-nav': { get label() { return t('侧栏入口'); }, compact: true },
+  'overview-subagents': { get label() { return t('Tensa 概览'); }, compact: false },
+  'aux-tab': { get label() { return t('Tensa 标签'); }, compact: true },
+  'aux-pane': { get label() { return t('Tensa 工作台'); }, compact: false },
+  'subagents-page': { get label() { return t('Tensa 页面'); }, compact: false }
 });
 
 /**
@@ -97,7 +98,7 @@ export function createSurfaceErrorBoundary(R, h = R?.createElement) {
     }
 
     static getDerivedStateFromError(error) {
-      return { error: error || new Error('组件渲染异常') };
+      return { error: error || new Error(t('组件渲染异常')) };
     }
 
     componentDidCatch(error, info) {
@@ -111,7 +112,7 @@ export function createSurfaceErrorBoundary(R, h = R?.createElement) {
         const surface = this.props.surface || 'surface';
         const label = this.props.label || 'Tensa';
         const compact = this.props.compact === true;
-        const msg = this.state.error?.message ? String(this.state.error.message) : '渲染异常';
+        const msg = this.state.error?.message ? String(this.state.error.message) : t('渲染异常');
         return h(compact ? 'span' : 'div', {
           className: compact ? 'asub-err-boundary is-compact' : 'asub-err-boundary',
           role: 'alert',
@@ -124,14 +125,14 @@ export function createSurfaceErrorBoundary(R, h = R?.createElement) {
             className: 'asub-err-boundary-msg',
             title: msg,
             style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }
-          }, compact ? `${label}异常` : `${label}加载失败：${msg}`),
+          }, compact ? t`${label}异常` : t`${label}加载失败：${msg}`),
           h('button', {
             type: 'button',
             className: 'asub-err-boundary-retry',
             'data-testid': 'agysub-error-boundary-retry',
             onClick: this.handleRetry,
             style: { flexShrink: 0, padding: '2px 8px', borderRadius: '6px', border: '1px solid var(--border, currentColor)', background: 'transparent', color: 'inherit', fontSize: '12px', cursor: 'pointer' }
-          }, '重试')
+          }, t('重试'))
         );
       }
       return h(R.Fragment, { key: this.state.resetCount }, this.props.children);
@@ -235,6 +236,12 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     return Math.max(360, Math.min(Math.round(Number(w) || 520), maxW));
   };
   const roots = new Map(); // key -> { root, mount, parent, sig, kind }
+  setHostLocale(document.documentElement?.lang || '');
+  const stopLanguages = watchSystemLanguages(window);
+  const stopLocale = subscribeUiLocale(() => {
+    for (const { mount } of roots.values()) mount.lang = getUiLocale().locale;
+    store.emit();
+  });
   let disposed = false;
   let auxWidthPx = 520;
   try {
@@ -263,7 +270,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
   function renderRoot(key, parent, beforeNode, providerAnchor, renderFn, kind, sig, configureMount) {
     if (!parent || disposed) return null;
     const renderSurface = () => {
-      const meta = SURFACE_META[kind] || { label: '子智能体', compact: false };
+      const meta = SURFACE_META[kind] || { label: t('子代理'), compact: false };
       return adapter.wrapWithProviders(
         h(SurfaceErrorBoundary, { surface: kind, label: meta.label, compact: meta.compact }, renderFn()),
         providerAnchor || parent
@@ -300,6 +307,7 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
       roots.delete(key);
     }
     const mountEl = document.createElement(kind === 'aux-tab' ? 'span' : 'div');
+    mountEl.lang = getUiLocale().locale;
     mountEl.dataset.agysubRoot = kind;
     if (typeof configureMount === 'function') configureMount(mountEl);
     if (beforeNode && beforeNode.parentElement === parent) {
@@ -382,9 +390,9 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     if (!auxDocCleanup) {
       const onDocClick = e => {
         if (!store.state.auxSelected) return;
-        const t = e.target;
-        if (!t?.closest || t.closest('[data-testid="agysub-overview-panel"]')) return;
-        if (t.closest('[data-testid^="overview-panel-row-"], [data-testid="subagent-group-collapsible"] button')) {
+        const target = e.target;
+        if (!target?.closest || target.closest('[data-testid="agysub-overview-panel"]')) return;
+        if (target.closest('[data-testid^="overview-panel-row-"], [data-testid="subagent-group-collapsible"] button')) {
           store.state.auxSelected = false;
           syncAuxConvState();
           mount();
@@ -617,9 +625,9 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
 
     const hasConvReturn = /^\/c\//.test(store.state.returnPath || '');
     const returnConvId = parseConversationIdFromPath(store.state.returnPath || '');
-    const backLabel = hasConvReturn ? '返回对话' : '返回宿主';
+    const backLabel = hasConvReturn ? t('返回对话') : t('返回宿主');
     const ok = store.state.daemonReady && !store.state.reconnecting;
-    const status = { ok, text: ok ? '已连接' : store.state.reconnecting ? '正在重连' : '正在连接' };
+    const status = { ok, connecting: !ok, text: ok ? t('已连接') : store.state.reconnecting ? t('正在重连') : t('正在连接') };
     const isWorkspace = mode === 'workspace';
     const backGuardRef = R.useRef(null);
     const pendingExitRef = R.useRef(null);
@@ -690,18 +698,18 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     };
     const unconfirmedDrafts = nativeSubmission.unconfirmed();
 
-    return h('div', { className: 'asub-page', 'data-testid': 'agysub-page', 'data-page-mode': mode },
+    return h('div', { className: 'asub-page', lang: getUiLocale().locale, 'data-testid': 'agysub-page', 'data-page-mode': mode },
       isWorkspace && !newRunOpen && unconfirmedDrafts.length > 0 && h('div', {
         className: 'asub-receipts',
         role: 'status',
         'data-testid': 'agysub-native-receipts'
       },
-        h('span', null, '派发未确认，请先检查会话。'),
+        h('span', null, t('派发未确认，请先检查会话。')),
         ...unconfirmedDrafts.map((draft, i) => h('button', {
           key: i,
           type: 'button',
           onClick: () => setNewRunDraft(draft)
-        }, `恢复填写 · ${BACKEND_LABEL[draft.backend] || '默认后端'} · ${String(draft.prompt || '').slice(0, 28)}`))
+        }, t`恢复填写 · ${BACKEND_LABEL[draft.backend] || t('默认后端')} · ${String(draft.prompt || '').slice(0, 28)}`))
       ),
       h('div', { className: 'asub-page-content' },
         isWorkspace
@@ -973,12 +981,6 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
   mo.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('popstate', scheduleMount);
 
-  // Clean up any legacy v5 isolated-world or removed inline badge DOM nodes if present
-  try {
-    document.getElementById('agysub-cdp-overlay')?.remove?.();
-    document.querySelectorAll('[data-agysub-root="overview-card"], [data-agysub-root="sidebar-conv-badge"]').forEach(n => n.remove());
-  } catch {}
-
   mount();
   void store.loadStatus().catch(() => {});
 
@@ -1030,6 +1032,8 @@ globalThis.__agysubBootNativeUi = function bootNativeUi({ declaredNames = [], ac
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (auxRetryTimer) { clearTimeout(auxRetryTimer); auxRetryTimer = null; }
     if (overviewUnmountTimer) { clearTimeout(overviewUnmountTimer); overviewUnmountTimer = null; }
+    stopLocale();
+    stopLanguages();
     mo.disconnect();
     window.removeEventListener('popstate', scheduleMount);
     if (auxTabBarCleanup) { try { auxTabBarCleanup(); } catch {} auxTabBarCleanup = null; }

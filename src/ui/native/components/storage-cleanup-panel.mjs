@@ -1,17 +1,19 @@
+import { displayRpcError } from '../../../i18n/legacy.mjs';
+import { getUiLocale, t } from '../../../i18n/ui.mjs';
 import {
   fmtBytes, needsForce, safeItem, selectable, stateLabels, storageDetail,
   storageSegments, supportsStorage, UPGRADE_NOTICE
 } from '../../shared/diagnostics-model.mjs';
 
-const CLEANUP_CODE_LABELS = Object.freeze({
-  E_WORKTREE_ACTIVE: '会话运行中，无法清理',
-  E_WORKTREE_ISOLATED: '槽位隔离保护中，无法清理',
-  E_WORKTREE_DIRTY_CONFIRM_REQUIRED: '存在未合并改动，需确认强制清理',
-  E_WORKTREE_SCAN: '目录状态异常或冲突，已跳过',
-  E_BACKUP_PROTECTED: '受保护的日常或主库文件，已跳过',
-  E_PATH_ESCAPE: '路径超出允许范围，已拦截',
-  E_CLEANUP_BUSY: '已有清理任务正在执行，请稍后重试',
-  E_CLEANUP_LIMIT: '超出单次批量清理数量上限'
+const cleanupCodeLabels = () => ({
+  E_WORKTREE_ACTIVE: t('会话运行中，无法清理'),
+  E_WORKTREE_ISOLATED: t('槽位隔离保护中，无法清理'),
+  E_WORKTREE_DIRTY_CONFIRM_REQUIRED: t('存在未合并改动，需确认强制清理'),
+  E_WORKTREE_SCAN: t('目录状态异常或冲突，已跳过'),
+  E_BACKUP_PROTECTED: t('受保护的日常或主库文件，已跳过'),
+  E_PATH_ESCAPE: t('路径超出允许范围，已拦截'),
+  E_CLEANUP_BUSY: t('已有清理任务正在执行，请稍后重试'),
+  E_CLEANUP_LIMIT: t('超出单次批量清理数量上限')
 });
 
 const SR_ONLY_STYLE = {
@@ -24,11 +26,11 @@ const SR_ONLY_STYLE = {
 };
 
 function formatIssueReason(entry) {
-  if (!entry || typeof entry !== 'object') return '未知原因';
+  if (!entry || typeof entry !== 'object') return t('未知原因');
   const msg = typeof entry.message === 'string' ? entry.message.trim() : '';
-  if (msg) return msg;
+  if (msg) return displayRpcError(msg, t, entry.code);
   const code = typeof entry.code === 'string' ? entry.code.trim() : '';
-  return CLEANUP_CODE_LABELS[code] || code || '未知原因';
+  return cleanupCodeLabels()[code] || code || t('未知原因');
 }
 
 function buildResultNotice(result = {}) {
@@ -116,11 +118,11 @@ export function createStorageCleanupPanel({ R, h, store }) {
         'data-testid': 'agysub-storage-result'
       },
       h('div', { className: 'asub-storage-result-summary' },
-        h('span', { className: 'asub-storage-result-stat' }, '已释放 ' + fmtBytes(notice.freedBytesTotal)),
+        h('span', { className: 'asub-storage-result-stat' }, t`已释放 ${fmtBytes(notice.freedBytesTotal)}`),
         h('span', { className: 'asub-storage-result-sep', 'aria-hidden': true }, ' · '),
-        h('span', { className: 'asub-storage-result-stat' }, '跳过 ' + notice.skipped.length + ' 项'),
+        h('span', { className: 'asub-storage-result-stat' }, t`跳过 ${notice.skipped.length} 项`),
         h('span', { className: 'asub-storage-result-sep', 'aria-hidden': true }, ' · '),
-        h('span', { className: 'asub-storage-result-stat' }, '失败 ' + notice.failed.length + ' 项'),
+        h('span', { className: 'asub-storage-result-stat' }, t`失败 ${notice.failed.length} 项`),
         issues.length > 0 && h('span', { 'aria-hidden': true, style: SR_ONLY_STYLE }, ' · ')
       ),
       issues.length > 0 && h('ul', {
@@ -168,13 +170,13 @@ export function createStorageCleanupPanel({ R, h, store }) {
         }
       };
       return h('div', { className: 'asub-storage-confirm', role: 'group', 'data-testid': 'agysub-storage-confirmation' },
-        h('span', null, '将永久删除 ' + rows.length + ' 项，' + fmtBytes(rows.reduce((sum, row) => sum + (Number.isFinite(row.bytes) ? row.bytes : 0), 0))),
+        h('span', null, t`将永久删除 ${rows.length} 项，${fmtBytes(rows.reduce((sum, row) => sum + (Number.isFinite(row.bytes) ? row.bytes : 0), 0))}`),
         dirty && h('label', null,
           h('input', { type: 'checkbox', checked: agreed, disabled: busy, 'data-testid': 'agysub-storage-force',
             onChange: e => setPending(prev => (prev ? { ...prev, agreed: e.target.checked } : null)) }),
-          batch ? '包含未合并改动，确认强制清理' : '我确认放弃未合并改动'),
-        button('确认删除', 'confirm', remove, busy || (dirty && !agreed), { 'data-danger': true }),
-        button('取消', 'cancel', () => setPending(null), busy));
+          batch ? t('包含未合并改动，确认强制清理') : t('我确认放弃未合并改动')),
+        button(t('确认删除'), 'confirm', remove, busy || (dirty && !agreed), { 'data-danger': true }),
+        button(t('取消'), 'cancel', () => setPending(null), busy));
     }
 
     function group(key, title) {
@@ -190,22 +192,22 @@ export function createStorageCleanupPanel({ R, h, store }) {
       return h('div', { className: 'asub-storage-group', 'data-testid': 'agysub-storage-' + key },
         h('div', { className: 'asub-storage-line' },
           h('strong', null, title + ' · ' + rows.length),
-          rows.length > 0 && button('全选安全项', key + '-safe', () => choose(rows.filter(safeItem).slice(0, limit).map(row => row.id)),
+          rows.length > 0 && button(t('全选安全项'), key + '-safe', () => choose(rows.filter(safeItem).slice(0, limit).map(row => row.id)),
             busy || !rows.some(safeItem)),
-          rows.length > 0 && picked.length > 0 && button('取消选择', key + '-clear', () => choose([]), busy),
-          rows.length > 0 && button('清理所选（' + picked.length + '）', key + '-batch', () => ask(key, picked, true), busy || !picked.length)),
+          rows.length > 0 && picked.length > 0 && button(t('取消选择'), key + '-clear', () => choose([]), busy),
+          rows.length > 0 && button(t`清理所选（${picked.length}）`, key + '-batch', () => ask(key, picked, true), busy || !picked.length)),
         rows.length === 0 && h('div', {
           className: 'asub-storage-empty',
           'data-testid': 'agysub-storage-' + key + '-empty'
-        }, '暂无可清理项'),
-        rows.length > limit && h('small', null, '每次最多选择 ' + limit + ' 项'),
+        }, t('暂无可清理项')),
+        rows.length > limit && h('small', null, t`每次最多选择 ${limit} 项`),
         confirmBar(key),
         ...rows.map(row => {
           const checked = selected.includes(row.id);
           const name = row.dirName || row.name;
           return h('div', { key: row.id, className: 'asub-storage-entry', 'data-testid': 'agysub-storage-row-' + row.id },
             h('div', { className: 'asub-storage-line' },
-              h('input', { type: 'checkbox', 'aria-label': '选择 ' + name, checked,
+              h('input', { type: 'checkbox', 'aria-label': t`选择 ${name}`, checked,
                 disabled: busy || !selectable(row) || (!checked && picked.length >= limit),
                 onChange: e => {
                   setPending(null);
@@ -216,7 +218,7 @@ export function createStorageCleanupPanel({ R, h, store }) {
                 h('small', null, storageDetail(row))),
               h('span', { className: 'asub-daemon-chip', 'data-tone': needsForce(row) ? 'warn' : undefined },
                 stateLabels[row.state || row.kind] || row.state || row.kind),
-              button('清理', 'delete-' + row.id, () => ask(row.id, [row], false), busy || !selectable(row))),
+              button(t('清理'), 'delete-' + row.id, () => ask(row.id, [row], false), busy || !selectable(row))),
             confirmBar(row.id));
         }));
     }
@@ -228,22 +230,23 @@ export function createStorageCleanupPanel({ R, h, store }) {
             key: name,
             style: { flex: bytes || 0, backgroundColor: segColor(idx, color) }
           })))
-        : h('div', { className: 'asub-storage-empty', 'data-testid': 'agysub-storage-empty' }, '当前暂无可统计占用'),
+        : h('div', { className: 'asub-storage-empty', 'data-testid': 'agysub-storage-empty' }, t('当前暂无可统计占用')),
       h('div', { className: 'asub-storage-legend' }, ...segments.map(([name, bytes, color], idx) =>
         h('span', { key: name }, h('i', { style: { backgroundColor: segColor(idx, color) } }), name + ' ' + fmtBytes(bytes)))),
-      store.hostScoped ? h('div', {role:'status'}, '显示后台最近一次统计。清理列表和操作在工作台。')
-        : !supported ? h('div', { role: 'status' }, UPGRADE_NOTICE) :
+      h('small', { 'data-testid': 'agysub-storage-backup-note' }, t('超过 7 天的日常备份会自动清理；独立工作区和升级前的旧备份要手动清理。原项目目录不受影响，但强制清理独立工作区会丢掉其中未合并的改动。')),
+      store.hostScoped ? h('div', {role:'status'}, t('显示后台最近一次统计。清理列表和操作在工作台。'))
+        : !supported ? h('div', { role: 'status' }, displayRpcError(UPGRADE_NOTICE, t)) :
         h(R.Fragment, null,
           h('div', { className: 'asub-storage-line' },
-            !focused && button(open ? '收起清理列表' : '展开清理列表', 'expand', () => {
+            !focused && button(open ? t('收起清理列表') : t('展开清理列表'), 'expand', () => {
               reset();
               setExpanded(!open);
             }, busy, { 'aria-expanded': open }),
-            open && button('重新统计', 'refresh', () => load(true), busy),
-            busy && h('span', { role: 'status' }, '处理中…'),
-            !busy && open && inventory && h('small', null, '统计于 ' + new Date(inventory.scannedAt).toLocaleTimeString('zh-CN'))),
+            open && button(t('重新统计'), 'refresh', () => load(true), busy),
+            busy && h('span', { role: 'status' }, t.in('清理状态', '处理中…')),
+            !busy && open && inventory && h('small', null, t`统计于 ${new Date(inventory.scannedAt).toLocaleTimeString(getUiLocale().locale)}`)),
           renderNotice(),
-          open && inventory && group('worktrees', 'Worktrees'),
-          open && inventory && group('backups', '升级前的旧备份')));
+          open && inventory && group('worktrees', t.in('磁盘清理', '独立工作区')),
+          open && inventory && group('backups', t('升级前的旧备份'))));
   };
 }

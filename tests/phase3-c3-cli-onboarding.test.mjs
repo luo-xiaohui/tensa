@@ -73,7 +73,7 @@ function fixture(t) {
   const link = join(home, '.gemini/config/plugins/tensa');
   const state = join(paths.stateDir, 'install-integrations-v1.json');
   const manifest = join(paths.stateDir, 'universal-install.json');
-  const env = { PATH: '', HOME: home, TENSA_DATA_DIR: paths.root };
+  const env = { PATH: '', HOME: home, TENSA_DATA_DIR: paths.root, TENSA_LANG: 'zh-CN' };
   let loaded = false;
   const options = {
     home, paths, env, platform: 'darwin', pluginRoot, probeAbi: () => 1,
@@ -138,11 +138,11 @@ test('Claude hook supports dry-run, Stop opt-in, status, idempotence and exact r
   assert.deepEqual(JSON.parse(read(settings)).hooks.UserPromptSubmit.at(-1).hooks, [{ command: 'later' }]);
 });
 
-test('first install and empty --auto return 64 without writes, conflicts return 2', async t => {
+test('bare install asks for selection and empty --auto installs a usable Workbench', async t => {
   const { cli, home } = fixture(t);
   const before = readdirSync(home);
-  for (const args of [[], ['--auto']]) {
-    const result = await cli('install', ...args);
+  {
+    const result = await cli('install');
     assert.equal(result.exitCode, 64);
     assert.equal(result.data.selectionRequired, true);
     assert.equal(result.data.recommendedCommands[0], 'tensa install --auto');
@@ -150,6 +150,11 @@ test('first install and empty --auto return 64 without writes, conflicts return 
   for (const flag of ['--service-only', '--claude', '--antigravity'])
     assert.equal((await cli('install', '--auto', flag)).exitCode, 2);
   assert.deepEqual(readdirSync(home), before);
+  const empty = await cli('install', '--auto');
+  assert.equal(empty.exitCode, 0);
+  assert.deepEqual(empty.data.clients, []);
+  assert.equal(empty.data.serviceLoaded, true);
+  assert.ok(existsSync(join(home, 'Applications/Tensa.app/Contents/MacOS/Tensa')));
 });
 
 function clients(home) {
@@ -253,7 +258,7 @@ test('doctor prints all diagnostic groups and plain badges for NO_COLOR and redi
     configs: { antigravity: { registered: true } }, runtime: { unreachable: true },
     macAgentHost: { hostMode: 'auto', endpoint: 'present', deployed: true, probe: { status: 'passive' } },
     nativeHelper: { ok: false, reason: 'missing' }, checks: [{ id: 'service-health', required: true, status: 'fail' }] };
-  for (const opts of [{ isTTY: true, env: { NO_COLOR: '1' } }, { isTTY: false }]) {
+  for (const opts of [{ isTTY: true, env: { NO_COLOR: '1', TENSA_LANG: 'zh-CN' } }, { isTTY: false, env: { TENSA_LANG: 'zh-CN' } }]) {
     const text = formatDoctorResult(report, { home: '/tmp/home', ...opts });
     for (const part of ['安装模式', '~/current', '/bin/claude', 'codex', 'agy', 'Antigravity', 'antigravity', 'claudeHook',
       'macAgentHost', 'mode=auto', 'endpoint=present', 'bridge=', 'probe=passive', 'nativeHelper', 'missing',
@@ -266,7 +271,7 @@ test('CLI errors hide stack by default and print redacted frames only to debug s
   const { options } = fixture(t);
   const stderr = stream();
   const err = new CliError('EACCES', 'private');
-  assert.match(formatCliError(err, { stderr, env: {} }), /权限/);
+  assert.match(formatCliError(err, { stderr, env: { TENSA_LANG: 'zh-CN' } }), /权限/);
   assert.equal(stderr.text, '');
   formatCliError(err, { stderr, debug: true });
   assert.match(stderr.text, /\bat /);
@@ -383,14 +388,15 @@ for (const pinned of [false, true]) test('legacy delegation preserves ' + (pinne
   const old = join(base, 'versions/1.1.1');
   put(join(old, 'bin/tensa.mjs'), 'process.exit(42)');
   symlinkSync(old, join(base, 'current'));
-  put(join(home, 'Library/LaunchAgents/io.tensa.daemon.plist'), 'fixture');
+  put(join(home, 'Library/LaunchAgents/io.tensa.daemon.plist'),
+    '<plist version="1.0"><dict><key>ProgramArguments</key><array><string>' + process.execPath + '</string></array></dict></plist>');
   mkdirSync(dirname(link), { recursive: true });
   const target = pinned ? join(base, 'versions/1.0.0') : pluginRoot;
   put(join(target, 'mine'), 'keep');
   symlinkSync(target, link);
   const ino = lstatSync(link).ino, targetIno = statSync(target).ino;
   const result = spawnSync('/bin/sh', [join(root, 'install.sh'), '--tarball', ...archive(home, '1.2.0').slice(1)], {
-    env: { HOME: home, PATH: dirname(process.execPath) + ':/usr/bin:/bin:/usr/sbin:/sbin' }, encoding: 'utf8'
+    env: { HOME: home, TENSA_LANG: 'zh-CN', PATH: dirname(process.execPath) + ':/usr/bin:/bin:/usr/sbin:/sbin' }, encoding: 'utf8'
   });
   if (process.platform === 'darwin') {
     assert.equal(result.status, 1, result.stderr);
@@ -815,10 +821,10 @@ test('install and doctor use LaunchAgent PATH, discard identity and show only ch
   const first = await output('install', '--auto');
   assert.doesNotMatch(first, /建议执行 export PATH/);
   delete options.env.TENSA_FIRST_SETUP;
-  assert.match(first, /重开.*Claude Code.*Codex.*Antigravity/);
-  assert.match(first, /系统设置.*隐私与安全性.*辅助功能.*node/);
-  assert.match(first, /tensa hook install --claude/);
-  assert.match(first, /下一步.*只读.*tensa open.*试跑/s);
+  assert.match(first, /重开.*Claude Code.*(?:Codex|ChatGPT).*Antigravity/);
+  assert.doesNotMatch(first, /hook install|辅助功能|PATH|登录|变更文件/);
+  assert.match(first, /tensa(?:\.mjs')? open/);
+  assert.ok(first.trim().split('\n').length <= 5);
   missing(settings);
   missing(join(home, 'wrong'));
   const plist = read(join(home, 'Library/LaunchAgents/io.tensa.daemon.plist'));
@@ -834,9 +840,9 @@ test('install and doctor use LaunchAgent PATH, discard identity and show only ch
   assert.deepEqual(doc.data.loginChecks, again.data.loginChecks);
   assert.equal(doc.data.loginChecks.claude.loggedIn, true);
   assert.equal(doc.data.loginChecks.codex.loggedIn, false);
-  for (const text of [first, await output('doctor')]) {
+  for (const text of [await output('install','--auto','--verbose'), await output('doctor')]) {
     assert.match(text, /Claude.*已登录/);
-    assert.match(text, /Codex.*未登录.*codex login/);
+    assert.match(text, /Codex.*未登录.*codex.? login/);
     assert.match(text, /Gemini.*没有找到登录记录/);
   }
   assert.doesNotMatch(JSON.stringify(doc) + gunzipSync(readFileSync(bundle)).toString(), /discard-|discard@/);
@@ -878,43 +884,35 @@ function onlineInstaller(t) {
     while [ "$2" != -o ]; do shift; done
     cp "$HOME/\${1##*/}" "$3"`);
   const run = (extra = {}, ...args) => spawnSync('/bin/sh', [join(root, 'install.sh'), ...args], {
-    env: { HOME: home, SHELL: '/bin/zsh', TENSA_RELEASE_BASE_URL: base, NODE_BIN: process.execPath,
+    env: { HOME: home, SHELL: '/bin/zsh', TENSA_LANG: 'zh-CN', TENSA_RELEASE_BASE_URL: base, NODE_BIN: process.execPath,
       PATH: join(home, 'fake') + ':/usr/bin:/bin:/usr/sbin:/sbin', ...extra }, encoding: 'utf8'
   });
   return { home, run, path, sha256 };
 }
 
-function verifyPathCommand(home, output, shell, file) {
-  const line = output.split('\n').find(line => line.includes('>>'));
-  const path = join(home, file);
-  missing(path);
-  put(path, '# existing configuration');
-  const run = spawnSync(shell, [...(shell === '/bin/zsh' ? ['-f'] : ['--noprofile', '--norc']), '-c', line + ' && command -v tensa'], {
-    env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8'
-  });
-  assert.equal(run.stdout.trim(), join(home, '.local/bin/tensa'), run.stderr);
-  assert.match(read(path), /^# existing configuration\nexport PATH="\$HOME\/\.local\/bin:\$PATH"\n$/);
-}
-
-test('install.sh defaults to setup only on first online install, handles no clients and preserves errors',
+test('install.sh defaults to setup only on first online install, resumes interrupted setup and preserves errors',
   { skip: process.platform !== 'darwin' }, t => {
     const connected = onlineInstaller(t).run();
     assert.equal(connected.status, 0, connected.stderr);
     assert.match(connected.stdout, /setup=install --auto/);
     const { run, home } = onlineInstaller(t);
-    const first = run({ SETUP_EXIT: '64' });
+    const interrupted = run({ SETUP_EXIT: '5' });
+    assert.equal(interrupted.status, 5, interrupted.stderr);
+    const intent = join(getTensaHomeDir(home), 'first-setup.json');
+    assert.equal(JSON.parse(read(intent)).phase, 'published');
+    const first = run();
     assert.equal(first.status, 0, first.stderr);
     assert.match(first.stdout, /setup=install --auto/);
-    assert.match(first.stdout, /下一步.*install --auto/s);
-    assert.match(first.stdout, />>.*\.zshrc/);
-    verifyPathCommand(home, first.stdout, '/bin/zsh', '.zshrc');
+    missing(intent);
+    missing(join(home, '.zshrc'));
+    assert.doesNotMatch(first.stdout, />>|export PATH/);
     const repeat = run();
     assert.equal(repeat.status, 0, repeat.stderr);
     assert.doesNotMatch(repeat.stdout, /setup=/);
     assert.equal(onlineInstaller(t).run({ SETUP_EXIT: '5' }).status, 5);
   });
 
-test('install.sh leaves CI, skip-setup and offline installs alone and prints a shell-specific PATH command',
+test('install.sh leaves CI, skip-setup and offline installs alone and never suggests changing shell startup files',
   { skip: process.platform !== 'darwin' }, t => {
     for (const mode of ['CI', 'skip', 'offline']) {
       const { run, path, sha256, home } = onlineInstaller(t);
@@ -922,8 +920,11 @@ test('install.sh leaves CI, skip-setup and offline installs alone and prints a s
       const result = run(mode === 'CI' ? { CI: 'true', SHELL: '/bin/bash' } : { SHELL: '/opt/homebrew/bin/fish' }, ...args);
       assert.equal(result.status, 0, result.stderr);
       assert.doesNotMatch(result.stdout, /setup=/);
-      assert.match(result.stdout, mode === 'CI' ? />>.*\.bash_profile/ : /fish_add_path.*\.local\/bin/);
-      if (mode === 'CI') verifyPathCommand(home, result.stdout, '/bin/bash', '.bash_profile');
+      assert.doesNotMatch(result.stdout, />>|fish_add_path|export PATH/);
+      const intent = join(getTensaHomeDir(home), 'first-setup.json');
+      if (mode === 'offline') assert.equal(JSON.parse(read(intent)).auto,false);
+      else missing(intent);
+      if (mode !== 'skip') assert.match(result.stdout, /~\/.local\/bin\/tensa install --auto/);
       missing(join(home, '.config/fish/config.fish'));
     }
   });
@@ -1123,4 +1124,390 @@ test('review: legacy upgrader delegates suspended hooks to new manager, which ex
   assert.deepEqual([read(settings), read(state)], before);
   assert.equal(snapshot.length, 2);
   for (const item of snapshot) assert.equal(item.before, read(item.path));
+});
+
+test('opening the Workbench uses stdout, graphical session, first setup and explicit switches', async t => {
+  const { deps } = fixture(t);
+  for (const [first, isTTY, gui, extra, flags, expected] of [
+    [true, true, true, {}, [], true],
+    [false, true, true, {}, [], false],
+    [true, false, true, {}, [], false],
+    [true, true, false, {}, [], false],
+    ...['CI','SSH_CONNECTION','SSH_TTY','CLAUDECODE','CODEX_THREAD_ID','TENSA_SUBAGENT_RUN_ID'].map(
+      key => [true, true, true, { [key]: '1' }, [], false]),
+    [true, true, true, {}, ['--no-open'], false],
+    [false, false, false, { CI: '1' }, ['--open'], true],
+    [true, true, true, {}, ['--dry-run','--open'], false]
+  ]) {
+    const calls = [];
+    const stdout = stream();
+    const result = await runCli(['install','--auto', ...flags], {
+      ...deps, isTTY, stdout, stderr: stream(), graphical: () => gui,
+      env: { ...deps.env, TENSA_FIRST_SETUP: first ? '1' : '', ...extra },
+      manage: async ([action]) => { calls.push(action); return { installed: true }; }
+    });
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(calls, expected ? ['--install','--open'] : ['--install']);
+  }
+  assert.equal((await runCli(['install','--open','--no-open'], { ...deps, stderr: stream() })).exitCode, 2);
+});
+
+test('two concurrent config edits are remerged, a third stops and preserves the latest bytes', async t => {
+  for (const count of [2, 3]) {
+    const { cli, home, manifest } = fixture(t);
+    const config = join(home, '.claude.json');
+    put(config, '{}');
+    let edits = 0;
+    const original = fs.writeFileSync;
+    fs.writeFileSync = function (path, ...rest) {
+      const res = original(path, ...rest);
+      if (typeof path === 'string' && path.startsWith(config + '.') && edits < count)
+        original(config, JSON.stringify({ concurrent: ++edits }));
+      return res;
+    };
+    syncBuiltinESMExports();
+    let result;
+    try { result = await cli('install', '--claude'); }
+    finally { fs.writeFileSync = original; syncBuiltinESMExports(); }
+    assert.equal(edits, count);
+    assert.equal(JSON.parse(read(config)).concurrent, count);
+    if (count === 3) {
+      assert.equal(result.data.code, 'config-changed');
+      missing(manifest);
+    } else {
+      assert.equal(result.exitCode, 0, result.data.error);
+      assert.ok(JSON.parse(read(config)).mcpServers.tensa);
+      await cli('uninstall');
+      assert.equal(read(config), '{"concurrent":2}');
+    }
+  }
+});
+
+function firstSetupFixture(t) {
+  const f = fixture(t);
+  const base = getTensaHomeDir(f.home);
+  const target = join(base, 'versions/1.5.0');
+  const intent = join(base, 'first-setup.json');
+  const id = 'fee7165a-3ffc-4026-832a-133482d2b9ba';
+  mkdirSync(dirname(target), { recursive: true });
+  fs.renameSync(f.pluginRoot, target);
+  symlinkSync(target, join(base, 'current'));
+  f.options.pluginRoot = f.deps.pluginRoot = target;
+  put(intent, JSON.stringify({ auto: true, id, phase: 'published' }));
+  put(join(target, '.tensa-release.json'), JSON.stringify({ setupId: id }));
+  put(join(f.home, '.claude.json'), '{"mine":1}');
+  return { ...f, target, intent };
+}
+
+test('SIGKILL before the manifest is published resumes owned files and refuses identical replacements', async t => {
+  for (const replace of [false, true]) {
+    const { options, home, target, intent, manifest, cli } = firstSetupFixture(t);
+    const config = join(home, '.claude.json');
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', [
+      "import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';",
+      "import {manage} from './src/cli/manager.mjs';",
+      "const rename = fs.renameSync; fs.renameSync = (from,to) => {",
+      "  if(to === process.env.MANIFEST) process.kill(process.pid, 'SIGKILL');",
+      "  return rename(from,to); }; syncBuiltinESMExports();",
+      "await manage(['--install','--auto'], { platform:'darwin', pluginRoot:process.env.TARGET,",
+      "  systemApplications:process.env.TARGET, probeAbi:()=>1, detectBin:()=>null, ctl:()=>{throw Error('inactive')} });"
+    ].join('\n')], {
+      cwd: root, encoding: 'utf8', env: { ...options.env, TARGET: target, MANIFEST: manifest }
+    });
+    assert.equal(child.signal, 'SIGKILL', child.stderr);
+    assert.equal(JSON.parse(read(intent)).phase, 'writing');
+    assert.ok(JSON.parse(read(config)).mcpServers.tensa);
+    missing(manifest);
+    if (replace) {
+      put(config + '.new', read(config));
+      fs.renameSync(config + '.new', config);
+      assert.equal((await cli('install','--auto')).data.code, 'unmanaged-client-entry');
+      assert.ok(existsSync(intent));
+      missing(manifest);
+      continue;
+    }
+    const resumed = await cli('install','--auto');
+    assert.equal(resumed.exitCode, 0, resumed.data.error);
+    missing(intent);
+    const installed = JSON.parse(read(manifest));
+    assert.ok(installed.firstInstalledAt > 0 && installed.clientsChangedAt.claude > 0);
+    assert.equal(installed.runtime.kind, 'external');
+    assert.equal(installed.runtime.node, process.execPath);
+    assert.equal((await cli('install','--auto')).exitCode, 0);
+    assert.deepEqual(JSON.parse(read(manifest)), installed);
+    assert.equal((await cli('uninstall')).exitCode, 0);
+    assert.equal(read(config), '{"mine":1}');
+  }
+});
+
+test('a managed runtime blocks rollback and offline downgrade to an old Node-dependent CLI', async t => {
+  const { home, paths, manifest } = fixture(t);
+  const node = join(getTensaHomeDir(home), 'runtime/bin/node');
+  put(manifest, JSON.stringify({ runtime: { kind: 'managed', node, version: '24.24.0' } }));
+  const options = { home, dataDir: paths.root, dryRun: true, applyServiceUpgrade: assert.fail };
+  put(join(getTensaHomeDir(home), 'versions/1.4.0/bin/tensa.mjs'), '#!/usr/bin/env node\n');
+  const rollback = await rollbackRelease({ ...options, toVersion: '1.4.0' });
+  assert.equal(rollback.code, 'managed-runtime-required');
+  const [, fromTarball, , expectedSha256] = archive(home, '1.4.0');
+  await assert.rejects(upgradeRelease({ ...options, fromTarball, expectedSha256 }), { code: 'managed-runtime-required' });
+});
+
+test('legacy install keeps the service Node and changes only timestamps for edited apps', async t => {
+  const { home, manifest, cli } = fixture(t);
+  await cli('install','--claude');
+  const doc = JSON.parse(read(manifest));
+  delete doc.runtime;
+  put(manifest, JSON.stringify(doc));
+  assert.equal((await cli('install','--codex')).exitCode, 0);
+  const next = JSON.parse(read(manifest));
+  assert.equal(next.runtime.node, process.execPath);
+  assert.equal(next.runtime.kind, 'external');
+  assert.equal(next.firstInstalledAt, undefined);
+  assert.equal(next.clientsChangedAt.claude, doc.clientsChangedAt.claude);
+  assert.ok(next.clientsChangedAt.codex);
+});
+
+test('installer stops on a bad hash, tries the mirror only for network failures and stays offline with --tarball',
+  { skip: process.platform !== 'darwin' }, t => {
+    const { home, run, path, sha256 } = onlineInstaller(t);
+    const log = join(home, 'requests');
+    const script = join(home, 'fake/curl');
+    put(script, [
+      '#!/bin/sh',
+      'while [ "$2" != -o ]; do shift; done',
+      'echo "$1" >> "$HOME/requests"',
+      'case "$1" in',
+      '  https://nodejs.org/*) if [ "$MODE" = bad ]; then echo broken > "$3"; else exit 7; fi ;;',
+      '  https://npmmirror.com/*) exit 28 ;;',
+      '  *) cp "$HOME/${1##*/}" "$3" ;;',
+      'esac'
+    ].join('\n'));
+    const plain = { NODE_BIN: '', PATH: join(home, 'fake') + ':' + dirname(process.execPath) + ':/usr/bin:/bin' };
+    const name = 'node-v24.24.0-darwin-' + process.arch + '.tar.xz';
+    const bad = run({ ...plain, MODE: 'bad' });
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /校验失败/);
+    assert.equal(read(log).trim(), 'https://nodejs.org/dist/v24.24.0/' + name);
+    missing(join(getTensaHomeDir(home), 'runtime'));
+    rmSync(log);
+    put(join(home, name), 'bad offline archive');
+    const offline = run(plain, '--tarball', path, '--sha256', sha256);
+    assert.equal(offline.status, 1);
+    assert.match(offline.stderr, /校验失败/);
+    missing(log);
+    rmSync(join(home, name));
+    const offlineLocal = run(plain, '--tarball', path, '--sha256', sha256);
+    assert.equal(offlineLocal.status, 0, offlineLocal.stderr);
+    missing(log);
+    // Exercise first download independently of the deferred offline installation.
+    removeStagingDir(getTensaHomeDir(home));
+    const fallback = run(plain);
+    assert.equal(fallback.status, 0, fallback.stderr);
+    assert.deepEqual(read(log).split('\n').slice(0, 2), [
+      'https://nodejs.org/dist/v24.24.0/' + name,
+      'https://npmmirror.com/mirrors/node/v24.24.0/' + name
+    ]);
+    assert.equal(JSON.parse(read(join(getTensaHomeDir(home), 'current/.tensa-release.json'))).runtime.kind, 'external');
+    assert.equal(readdirSync(getTensaHomeDir(home)).some(n => n.startsWith('.install.')), false);
+  });
+
+test('installed shell launcher and Antigravity honor the recorded binary with an empty PATH',
+  { skip: process.platform !== 'darwin' }, t => {
+    const { home, manifest, options } = fixture(t);
+    const fake = join(home, 'stale node/node');
+    put(fake, '#!/bin/sh\nexit 12\n');
+    put(manifest, JSON.stringify({ runtime: { node: process.execPath, kind: 'external', version: process.versions.node } }));
+    const env = { ...options.env, PATH: '', TENSA_NODE: fake };
+    const link = join(home, 'with spaces/tensa');
+    mkdirSync(dirname(link));
+    symlinkSync(join(root, 'bin/tensa.mjs'), link);
+    const version = spawnSync('./tensa', ['--version','--json'], { cwd: dirname(link), env, encoding: 'utf8' });
+    assert.equal(version.status, 0, version.stderr);
+    assert.ok(JSON.parse(version.stdout).version);
+    const node = spawnSync('/bin/sh', [join(root, 'scripts/run-node.sh'), '-p', 'process.execPath'], { env, encoding: 'utf8' });
+    assert.equal(node.stdout.trim(), process.execPath);
+    const wait = spawnSync(link, ['wait','run_test','--json'], { env, encoding: 'utf8' });
+    assert.equal(wait.status, 4, wait.stderr);
+    assert.equal(JSON.parse(wait.stdout).reason, 'daemon-unavailable');
+  });
+
+test('the service, app, MCP and requested hooks keep the recorded Node across reinstall and upgrade', async t => {
+  const { managedNodePath, readRuntimeRecord } = await import('../src/shared/managed-runtime.mjs');
+  const { options, home, manifest, cli, settings, paths } = firstSetupFixture(t);
+  const node = managedNodePath(home);
+  mkdirSync(dirname(node), { recursive: true });
+  fs.copyFileSync(process.execPath, node, fs.constants.COPYFILE_FICLONE);
+  options.env.NODE_BIN = node;
+  put(join(options.pluginRoot, 'dist/codex-hook.mjs'), '// test');
+  put(join(home, '.codex/config.toml'), 'model = "fixture"\n');
+  const first = await cli('install', '--auto');
+  assert.equal(first.exitCode, 0, first.data.error);
+  const record = readRuntimeRecord({ home, dataDir: paths.root });
+  assert.deepEqual(record, { kind: 'managed', node: fs.realpathSync(node), version: process.versions.node });
+  delete options.env.NODE_BIN;
+  const at = JSON.parse(read(manifest)).firstInstalledAt;
+  assert.equal((await cli('hook','install','--claude')).exitCode, 0);
+  assert.equal((await cli('hook','install','--codex')).exitCode, 0);
+  const changed = JSON.parse(read(manifest)).clientsChangedAt;
+  assert.equal((await cli('install','--auto')).exitCode, 0);
+  assert.equal((await cli('upgrade')).exitCode, 0);
+  for (const path of [join(home, 'Library/LaunchAgents/io.tensa.daemon.plist'),
+    join(home, 'Applications/Tensa.app/Contents/Info.plist'), settings, join(home, '.codex/hooks.json'),
+    join(home, '.claude.json'), join(home, '.codex/config.toml')]) assert.ok(read(path).includes(node), path);
+  const next = JSON.parse(read(manifest));
+  assert.equal(next.firstInstalledAt, at);
+  assert.deepEqual(next.clientsChangedAt, changed);
+  assert.deepEqual(next.runtime, record);
+  put(manifest, '{');
+  assert.equal(readRuntimeRecord({ home, dataDir: paths.root }), null);
+});
+
+test('reinstall with current and a legacy service uses its Node without any download',
+  { skip: process.platform !== 'darwin' }, t => {
+    const { home, run, path, sha256 } = onlineInstaller(t);
+    const base = getTensaHomeDir(home);
+    const version = join(base, 'versions/1.4.0');
+    put(join(version, 'bin/tensa.mjs'), 'console.log(JSON.stringify([process.execPath,process.argv[2]]))');
+    symlinkSync(version, join(base, 'current'));
+    put(join(home, 'Library/LaunchAgents/io.tensa.daemon.plist'),
+      '<plist version="1.0"><dict><key>ProgramArguments</key><array><string>' + process.execPath + '</string></array></dict></plist>');
+    put(join(home, 'fake/curl'), '#!/bin/sh\ntouch "$HOME/network"; exit 7');
+    const result = run({ NODE_BIN: '' }, '--tarball', path, '--sha256', sha256);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [process.execPath, 'upgrade']);
+    missing(join(home, 'network'));
+    missing(join(base, 'runtime'));
+    missing(join(base, 'first-setup.json'));
+  });
+
+test('G1 external record survives deleting a Homebrew Cellar version and stale records defer only to other records', {skip:process.platform!=='darwin'}, async t => {
+  const { home, cli, manifest, options } = firstSetupFixture(t);
+  const bin = join(home,'brew/bin/node');
+  const cellar = v => join(home,'brew/Cellar/node',v,'bin/node');
+  for (const v of ['24.2.0','24.10.0']) put(cellar(v), '#!/bin/sh\nexec "' + process.execPath + '" "$@"\n');
+  mkdirSync(dirname(bin),{recursive:true});
+  symlinkSync(cellar('24.2.0'),bin);
+  options.env.NODE_BIN = bin;
+  assert.equal((await cli('install','--auto')).exitCode,0);
+  rmSync(bin);
+  symlinkSync(cellar('24.10.0'),bin);
+  rmSync(dirname(dirname(cellar('24.2.0'))),{recursive:true});
+  const record = JSON.parse(read(manifest));
+  assert.equal(record.runtime.node,bin);
+  delete options.env.NODE_BIN;
+  const launch = () => spawnSync('/bin/sh',[join(root,'scripts/run-node.sh'),'-p','process.execPath'],
+    {encoding:'utf8',env:{...options.env,PATH:dirname(process.execPath)}});
+  assert.equal(launch().status,0);
+  record.runtime.node = cellar('24.2.0');
+  put(manifest,JSON.stringify(record));
+  assert.equal(launch().status,0);
+  assert.equal((await cli('upgrade')).exitCode,0);
+  assert.equal(JSON.parse(read(manifest)).runtime.node,bin);
+  rmSync(bin);
+  assert.equal(launch().status,127);
+});
+
+test('G1 installer falls back from deleted Cellar runtime to service Node', {skip:process.platform!=='darwin'}, t => {
+  const {home,run,path,sha256} = onlineInstaller(t);
+  const args = ['--tarball',path,'--sha256',sha256];
+  assert.equal(run({},...args).status,0);
+  put(join(home,'Library/Application Support/Tensa/state/universal-install.json'),JSON.stringify({runtime:{node:join(home,'Cellar/old/bin/node')}}));
+  put(join(home,'Library/LaunchAgents/io.tensa.daemon.plist'),JSON.stringify({ProgramArguments:[process.execPath]}));
+  const result = run({NODE_BIN:''},...args);
+  assert.equal(result.status,0,result.stderr);
+});
+
+test('G4 launcher exits after 40 links even when invoked by a shell with a cyclic $0', t => {
+  const {home} = fixture(t);
+  const link = join(home,'loop');
+  symlinkSync(link,link);
+  const child = spawnSync('/bin/sh',['-c',read(join(root,'bin/tensa.mjs')).split('\n\n')[0],link],{timeout:4000});
+  assert.equal(child.status,1);
+});
+
+test('G5 resume only empty or owned interrupted launcher directories', async t => {
+  for (const kind of ['empty','temp','foreign','link']) {
+    const {home,cli,intent} = firstSetupFixture(t);
+    const dir = join(home,'Applications/Tensa.app/Contents');
+    mkdirSync(dir,{recursive:true});
+    put(intent,JSON.stringify({...JSON.parse(read(intent)),phase:'writing'}));
+    if(kind==='temp') put(join(dir,'Info.plist.9c782205-1765-4345-aa4a-9492ec21f118'),'');
+    if(kind==='foreign') put(join(dir,'mine'),'mine');
+    if(kind==='link') symlinkSync(home,join(dir,'Resources'));
+    const result = await cli('install','--auto');
+    assert.equal(result.exitCode,['foreign','link'].includes(kind)?1:0,kind);
+  }
+});
+
+test('G6 prune only expired abandoned installer workspaces', {skip:process.platform!=='darwin'}, t => {
+  const {home,run,path,sha256} = onlineInstaller(t);
+  const base = getTensaHomeDir(home);
+  for (const [name,pid] of [['dead01',99999999],['live01',process.pid],['new001',99999999]]) {
+    const dir = join(base,'.install.'+name);
+    put(join(dir,'.pid'),String(pid));
+    fs.chmodSync(dir,0o700);
+    if(name!=='new001') fs.utimesSync(dir,1,1);
+  }
+  symlinkSync(home,join(base,'.install.link01'));
+  assert.equal(run({},'--tarball',path,'--sha256',sha256).status,0);
+  missing(join(base,'.install.dead01'));
+  for(const name of ['live01','new001','link01']) assert.ok(existsSync(join(base,'.install.'+name)));
+});
+
+test('G7 switching interrupted automatic setup to offline explains how to resume', {skip:process.platform!=='darwin'}, t => {
+  const {home,run,path,sha256} = onlineInstaller(t);
+  assert.equal(run({SETUP_EXIT:'5'}).status,5);
+  const intent = join(getTensaHomeDir(home),'first-setup.json');
+  const before = read(intent);
+  const retry = run({},'--tarball',path,'--sha256',sha256);
+  assert.match(retry.stderr,/--auto/);
+  assert.notEqual(retry.status,0);
+  assert.equal(read(intent),before);
+});
+
+test('G8 find_node chooses the newest usable nvm version numerically', t => {
+  const {home} = fixture(t);
+  for(const v of ['24.10.0','24.12.0','25.0.0']) put(join(home,'.nvm/versions/node/v'+v,'bin/node'),'#!/bin/sh\nexit '+Number(v.startsWith('25')));
+  const script = read(join(root,'install.sh')).split('  usable_node()')[1].split('  read_field()')[0];
+  const result = spawnSync('/bin/sh',['-c','usable_node()'+script.replace('/opt/homebrew/bin/node /usr/local/bin/node','')+'find_node'],{env:{HOME:home,PATH:'/usr/bin:/bin'},encoding:'utf8'});
+  assert.match(result.stdout,/v24\.12\.0\/bin\/node$/);
+});
+
+test('G9 offline two-step first install records its date exactly once', {skip:process.platform!=='darwin'}, async t => {
+  const {home,run,path,sha256} = onlineInstaller(t);
+  assert.equal(run({},'--tarball',path,'--sha256',sha256).status,0);
+  const f = fixture(t);
+  const paths = getDataPaths(join(home,'data'),{home});
+  const pluginRoot = join(getTensaHomeDir(home),'current');
+  const options = {...f.options,home,paths,pluginRoot,env:{HOME:home,PATH:''},verifyHelper:()=>true};
+  const install = () => manage(['--install','--auto'],options);
+  await install();
+  const date = () => JSON.parse(read(join(paths.stateDir,'universal-install.json'))).firstInstalledAt;
+  const first = date();
+  assert.ok(first>0);
+  await install();
+  assert.equal(date(),first);
+});
+
+test('G1 offline release metadata preserves a stable external link across a simulated brew upgrade', {skip:process.platform!=='darwin'}, t=>{
+  const {home,run,path,sha256}=onlineInstaller(t);
+  const stable=join(home,'brew/bin/node');
+  const publish=version=>{
+    const file=join(home,'brew/Cellar/node',version,'bin/node');
+    mkdirSync(dirname(file),{recursive:true});
+    fs.copyFileSync(process.execPath,file,fs.constants.COPYFILE_FICLONE);
+    mkdirSync(dirname(stable),{recursive:true});
+    rmSync(stable,{force:true});
+    symlinkSync(file,stable);
+  };
+  publish('24.2.0');
+  const installed=run({NODE_BIN:stable},'--tarball',path,'--sha256',sha256);
+  assert.equal(installed.status,0,installed.stderr);
+  publish('24.3.0');
+  rmSync(join(home,'brew/Cellar/node/24.2.0'),{recursive:true});
+  const metadata=JSON.parse(read(join(getTensaHomeDir(home),'current/.tensa-release.json')));
+  assert.equal(metadata.runtime.node,stable);
+  const launch=spawnSync('/bin/sh',[join(root,'scripts/run-node.sh'),'-p','process.execPath'],{env:{HOME:home,PATH:''},encoding:'utf8'});
+  assert.equal(launch.status,0,launch.stderr);
+  assert.equal(launch.stdout.trim(),fs.realpathSync(stable));
 });

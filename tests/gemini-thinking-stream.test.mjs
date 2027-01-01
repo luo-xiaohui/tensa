@@ -16,9 +16,8 @@ import { createGeminiSelectedConversationReader, createGeminiThinkingReader, Gem
 import { EventBus } from '../src/core/event-bus.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { resolveStepDisplay } from '../src/ui/shared/status-meta.mjs';
-import React from 'react';
-import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import { buildRunSegments } from '../src/ui/native/shared.mjs';
+import { compileCachedSwift, resolveSwiftc } from './helpers/swift-cache.mjs';
 
 const snapshot = (...steps) => ({ ok: true, matched: true, expanded: true, steps });
 const collapsed = thinkingTitle => ({ ...snapshot(), expanded: false, thinkingTitle });
@@ -481,38 +480,8 @@ test('auto-continue and idle-nudge messages share the resumed turn tag', async t
   assert.deepEqual(fixture.events.at(-1).payload.steps, ['Initial', 'Continued', 'Nudged']);
 });
 
-test('Shared v7 web and native process cards respect single-line, multiline and user collapse state', () => {
-  const {renderThinkingSeg} = createWorkspaceView({
-    UI: {R:React, h:React.createElement, Icon:() => null}, Widgets:{}, store:{state:{}}, adapter:{web:true}
-  });
-  const expandedThinking = {};
-  const ctx = {
-    openedThinkingKeys:new Set(),
-    toggleExpandedThinking(runId,key,open) {
-      assert.equal(runId,'run');
-      expandedThinking[key]=open;
-    }
-  };
-  const render = ev => renderThinkingSeg({key:ev.itemId || 'step',ev,disp:resolveStepDisplay(ev)},
-    {run:{runId:'run'},ctx,expandedThinking});
+test('resolveStepDisplay formats Gemini process steps and Claude/Codex thinking metadata', () => {
   const { stream, events } = createStream();
-  stream.update(snapshot('One line'));
-  const staticRow = render(events.at(-1));
-  assert.equal(staticRow.type,'div');
-  assert.equal(staticRow.props.className,'asub-think-static');
-  assert.match(staticRow.props.children.props.children,/One line/);
-  stream.update(snapshot('First line\nSecond line'));
-  const multiLine=render(events.at(-1));
-  assert.equal(multiLine.type,'details');
-  assert.equal(multiLine.props.open,true);
-  assert.equal(multiLine.props['data-kind'],'process');
-  const [summary,body]=multiLine.props.children;
-  assert.match(summary.props.children[0].props.children,/过程/);
-  assert.deepEqual(body.props.children.map(row=>row.props.children),['First line','Second line']);
-  summary.props.onClick({preventDefault(){}});
-  assert.equal(render(events.at(-1)).props.open,undefined);
-  render(events.at(-1)).props.children[0].props.onClick({preventDefault(){}});
-  assert.equal(render(events.at(-1)).props.open,true);
   stream.update(snapshot('First line\nSecond line', 'Latest'));
   assert.equal(resolveStepDisplay(events.at(-1)).summaryText, 'Latest (2 步)');
 
@@ -521,10 +490,6 @@ test('Shared v7 web and native process cards respect single-line, multiline and 
   const claudeDisp = resolveStepDisplay(claudeThinking);
   assert.equal(claudeDisp.pillLabel, '思考');
   assert.equal(claudeDisp.defaultOpen, false);
-  const claudeCard=render(claudeThinking);
-  assert.equal(claudeCard.type,'details');
-  assert.equal(claudeCard.props['data-kind'],'thinking');
-  assert.equal(claudeCard.props.open,undefined);
 });
 
 const cli = fileURLToPath(new URL('../dist/gemini-ax-reader', import.meta.url));
@@ -568,18 +533,17 @@ test('compiled Swift CLI handles help, invalid arguments, an unmatched tag and a
 test('Swift scanner covers collapsed and multiple disclosures, continued turns and long narrow windows with mock AX nodes', {
   skip: process.platform !== 'darwin', timeout: 330_000
 }, t => {
-  const swiftc = existsSync('/usr/bin/swiftc') ? '/usr/bin/swiftc' : 'swiftc';
-  if (spawnSync(swiftc, ['--version'], { timeout: 10_000 }).status !== 0) return t.skip('swiftc unavailable');
-  const dir = mkdtempSync(join(tmpdir(), 'agy-ax-fixture-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const binary = join(dir, 'fixture');
+  if (!resolveSwiftc()) return t.skip('swiftc unavailable');
   const source = fileURLToPath(new URL('../src/backends/gemini-desktop/ax-thinking-reader.swift', import.meta.url));
   const fixture = fileURLToPath(new URL('./fixtures/gemini-ax-thinking.swift', import.meta.url));
-  const compile = spawnSync(swiftc, ['-Onone', '-parse-as-library', '-D', 'AX_THINKING_FIXTURE', '-module-cache-path',
-    join(dir, 'swift-cache'), source, fixture, '-o', binary], { timeout: 300_000, encoding: 'utf8' });
+  const compile = compileCachedSwift({
+    name: 'gemini-ax-thinking-fixture',
+    sources: [source, fixture],
+    flags: ['-Onone', '-parse-as-library', '-D', 'AX_THINKING_FIXTURE']
+  });
   assert.ifError(compile.error);
-  assert.equal(compile.status, 0, compile.stderr);
-  const res = spawnSync(binary, [], { timeout: 3000, encoding: 'utf8' });
+  assert.equal(compile.ok, true, compile.stderr || compile.reason);
+  const res = spawnSync(compile.binaryPath, [], { timeout: 3000, encoding: 'utf8' });
   assert.ifError(res.error);
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /Gemini AX fixture checks passed/);

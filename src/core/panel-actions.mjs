@@ -1,3 +1,4 @@
+import { ACTIVE_BACKENDS } from '../shared/constants.mjs';
 import { panelReads, panelWrites } from '../shared/panel-contract.mjs';
 import { quotaSyncState } from '../shared/quota-display.mjs';
 import { publicBackendHealth } from './orchestrator-queries.mjs';
@@ -44,7 +45,7 @@ export async function panelStatus(orch, ownerKey) {
   const quotaOverview = {};
   const backendHealth = await scopedHealth(orch, ownerKey, backends, quotaOverview);
   return { hostKind: ownerKey, supportedMethods: [...panelReads, ...panelWrites], quotaSwitches,
-    refreshableBackends: backends.filter(id => ['codex', 'claude', 'agy'].includes(id)),
+    refreshableBackends: backends.filter(id => ACTIVE_BACKENDS.includes(id)),
     backendHealth, quotaOverview };
 }
 
@@ -184,8 +185,8 @@ export async function panelAction(orch, scoped) {
     }
     case 'backend.refreshQuota': {
       if (!(await orch.db.call('panelBackends', {ownerKey})).includes(backend)) deny();
-      const { ok, code, error } = await orch.refreshBackendQuota({ backend, force: true });
-      return { ok, code, ...(error && { error: '刷新额度失败，请稍后重试。' }) };
+      const { ok, code, error, skipped, deferred, throttled } = await orch.refreshBackendQuota({ backend, force: true });
+      return { ok, code, ...((skipped || deferred || throttled) && { skipped: true }), ...(error && { error: '刷新额度失败，请稍后重试。' }) };
     }
     case 'backend.scheduleQuotaReminder':
     case 'backend.cancelQuotaReminder': {

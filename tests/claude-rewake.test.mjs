@@ -9,6 +9,7 @@ import { build } from 'esbuild';
 import { runClaudeRewake } from '../src/cli/claude-hook.mjs';
 import { hookStatus, mergeClaudeHooks, removeRewake, validateIntegrations } from '../src/cli/integrations.mjs';
 import { createClaudeNotifications, wakeAt } from '../src/core/claude-notifications.mjs';
+import { dispatchFollowUp, enqueue, _dispatchFollowUp, _scheduleFollowUp } from '../src/core/orchestrator-steer.mjs';
 import { hostResult } from '../src/core/host-scope.mjs';
 import { DbClient } from '../src/db/client.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
@@ -36,12 +37,13 @@ async function fixture(t, now = Date.now) {
   configure();
   install(now() - 1000);
   const switching = new Set();
-  const store = createClaudeNotifications({ paths, db, timing, settingsPath, now, isAwaitingSwitch: id => switching.has(id) });
+  const open = () => createClaudeNotifications({ paths, db, timing, settingsPath, now, isAwaitingSwitch: id => switching.has(id) });
+  const store = open();
   const finish = async (id, status = 'completed') => {
     sql.prepare('UPDATE runs SET status=?, ended_at=? WHERE run_id=?').run(status, now(), id);
     await store.onTerminal(id);
   };
-  return { paths, db, sql, run, finish, store, install, manifest, configure, switching };
+  return { paths, db, sql, run, finish, store, open, install, manifest, configure, switching };
 }
 const wait = store => store.waitClaim({ conversationId: 'a' });
 const ids = lease => [...lease.summary.matchAll(/^(r\d+) /gm)].map(m => m[1]);
@@ -97,8 +99,7 @@ test('results taken early, retried after a quota pause, older than the hook or o
   run('old', 'completed', 'a', Date.now() - 5000);
   run('r1', 'running'); run('r9', 'completed', 'b');
   let waiting = wait(store);
-  await finish('r1');
-  await store.markRetrieved(['r1']);
+  await Promise.all([finish('r1'), store.markRetrieved(['r1'])]);
   assert.equal(await waiting, null);
   run('r2', 'paused_quota', 'a', Date.now() - 500);
   run('r3', 'running');
@@ -106,6 +107,12 @@ test('results taken early, retried after a quota pause, older than the hook or o
   waiting = wait(store);
   await finish('r3');
   assert.deepEqual(ids(await waiting), ['r3']);
+  // The main agent itself went on in the same session, without the button that leaves a receipt.
+  run('r4', 'paused_quota', 'a', Date.now() - 500);
+  run('r5', 'running');
+  waiting = wait(store);
+  await finish('r5');
+  assert.deepEqual(ids(await waiting), ['r3', 'r5']);
 });
 
 test('a held run counts as running until it is released', async t => {
@@ -199,7 +206,7 @@ test('a dropped connection ends the wait without a lease', async t => {
 });
 
 test('only a session that stays open and has the hook is told to end its turn', async t => {
-  const { store, install, run, configure } = await fixture(t);
+  const { store, open, install, run, configure } = await fixture(t);
   install(1000);
   const context = { conversationId: 'a', entrypoint: 'claude-desktop', startedAt: 2000 };
   assert.equal(await store.canWake(context), true);
@@ -218,6 +225,7 @@ test('only a session that stays open and has the hook is told to end its turn', 
   const waiting = store.waitClaim({ conversationId: 'a' }, () => gone);
   gone = true; store.lookAgain(); await waiting;
   assert.equal(await store.canWake({ ...context, startedAt: 500 }), true, 'it has waited before');
+  assert.equal(await open().canWake({ ...context, startedAt: 500 }), true, 'also after the service restarted');
   const peer = { hostKind: 'claude', ownerKey: 'claude' };
   const armed = (method, result, can = true) => hostResult(peer, method, result, {}, can).wakeArmed;
   assert.equal(armed('subagent_run', { status: 'queued' }), true);
@@ -238,6 +246,7 @@ test('the hook wakes with exit code 2, survives a restart and otherwise stays si
       createClient: () => ({ close() {}, async connect() {
         const step = steps[Math.min(calls.length, steps.length - 1)];
         calls.push(step);
+        if (step === 'denied') throw Object.assign(Error(), { code: 'peer-denied' });
         if (step === 'down') throw Object.assign(Error(), { code: 'daemon-unavailable' });
         return { capabilities: { claudeRewakeV1: step !== 'old' } };
       }, async request(method) {
@@ -250,7 +259,9 @@ test('the hook wakes with exit code 2, survives a restart and otherwise stays si
   };
   assert.deepEqual(await play(['lease']), { code: 2, out: ['done\n'], calls: ['lease'] });
   assert.equal((await play(['stop', 'down', 'down', 'lease'])).code, 2);
-  for (const steps of [['down'], ['old'], ['nothing']]) assert.deepEqual(await play(steps), { code: 0, out: [], calls: steps });
+  assert.equal((await play(['down', 'lease'])).code, 2);
+  assert.deepEqual(await play(['down']), { code: 0, out: [], calls: Array(10).fill('down') });
+  for (const steps of [['old'], ['nothing'], ['denied']]) assert.deepEqual(await play(steps), { code: 0, out: [], calls: steps });
   for (const steps of [['stop', 'down'], ['stop']]) {
     const offline = await play(steps);
     assert.equal(offline.code, 0);
@@ -302,4 +313,128 @@ test('a long last answer does not silence the hook', async t => {
   });
   assert.equal(child.status, 0, child.stderr);
   assert.match(child.stdout, /connecting/);
+});
+
+test('a queued receipt promises a wake-up only while the item can still start', async t => {
+  const { db } = await fixture(t);
+  const orch = queueOrchestrator(db);
+  const request = { operation: 'enqueue', sessionId: 'sa', idempotencyKey: 'key', prompt: 'private' };
+  const send = async () => hostResult({ hostKind: 'claude' }, 'subagent_run', await dispatchFollowUp(orch, request), request, true);
+  const first = await send();
+  assert.equal(first.wakeArmed, true, 'the hook follows a queued item');
+  await _dispatchFollowUp(orch, 'sa');
+  const paused = await send();
+  assert.ok(paused.queued.deduplicated);
+  assert.equal(paused.wakeArmed, false);
+  assert.equal(paused.wakeFallbackReason, 'backend-quota-cooldown');
+  assert.doesNotMatch(JSON.stringify(paused), /private/);
+});
+
+function queueOrchestrator(db, store) {
+  const orch = {
+    db, enqueue: args => enqueue(orch, args), _reserve: async () => () => {}, reserveCodexThread: async () => () => {},
+    _scheduleFollowUp() {}, _releaseWakeTransfer() {}, eventBus: { notifyFollowUpChange: () => store?.lookAgain() },
+    async _runRequest() { throw Object.assign(Error('private'), { code: 'backend-quota-cooldown' }); }
+  };
+  return orch;
+}
+
+test('replaying a queued request after archive no longer promises a wake-up', async t => {
+  const { db, store } = await fixture(t);
+  const orch = queueOrchestrator(db);
+  const request = { operation: 'enqueue', sessionId: 'sa', idempotencyKey: 'key', prompt: 'follow' };
+  const caller = { conversationId: 'a', entrypoint: 'claude-desktop', startedAt: Date.now() };
+  const send = async () => {
+    const result = await dispatchFollowUp(orch, request);
+    return hostResult({ hostKind: 'claude' }, 'subagent_run', result, request, await store.canWake(caller, result));
+  };
+  assert.equal((await send()).wakeArmed, true);
+  await db.call('setSessionArchived', { sessionId: 'sa', archived: true });
+  const replay = await send();
+  assert.equal(replay.queued.deduplicated, true);
+  assert.equal(replay.wakeArmed, false);
+  assert.equal(await wait(store), null);
+});
+
+for (const code of ['cwd-write-conflict', 'backend-quota-cooldown']) test(`${code} pauses the queue in order, wakes Claude once and never leaves it waiting`, { timeout: 3000 }, async t => {
+  const { db, store, run } = await fixture(t);
+  const orch = queueOrchestrator(db, store);
+  const { queued } = await orch.enqueue({ sessionId: 'sa', prompt: 'first', permission: 'workspace-exec' });
+  await orch.enqueue({ sessionId: 'sa', prompt: 'second', permission: 'read-only' });
+  const context = { conversationId: 'a', entrypoint: 'cli', startedAt: Date.now() };
+  assert.equal(await store.canWake(context, { sessionId: 'sa' }), true);
+  const attempts = [];
+  Object.assign(orch, {
+    activeSessionRuns: new Map(), startingSessionRuns: new Set(), worktreeOpsInFlight: new Set(), followUpDrains: new Map(),
+    _scheduleFollowUp: id => _scheduleFollowUp(orch, id),
+    _dispatchFollowUp: id => _dispatchFollowUp(orch, id),
+    async _runRequest({ prompt }) { attempts.push(prompt); throw Object.assign(Error('busy'), { code }); }
+  });
+  orch._scheduleFollowUp('sa');
+  await until(() => !orch.followUpDrains.size);
+  assert.deepEqual(attempts, ['first'], 'the second may build on the first');
+  const failure = await wait(store);
+  assert.ok(failure.summary.includes(`queueItemId=${queued.item.itemId}`));
+  await store.ack({ conversationId: 'a', leaseId: failure.leaseId });
+  assert.equal(await wait(store), null, 'the item behind the paused one is not on its way');
+  assert.equal(await store.canWake(context, { sessionId: 'sa' }), false);
+  run('r9', 'running');
+  assert.equal(await store.canWake(context, { sessionId: 'sa' }), true, 'an active run still reports');
+});
+
+test('Stop between enqueue and dispatch gets the launch failure once and never hangs on a paused queue', { timeout: 3000 }, async t => {
+  const { db, store } = await fixture(t);
+  const orch = queueOrchestrator(db, store);
+  const { queued } = await orch.enqueue({ sessionId: 'sa', prompt: 'private' });
+  const pending = wait(store);
+  // The worker processes the first wait snapshot before this read.
+  await db.call('getQueuedFollowUp', { sessionId: 'sa' });
+  await _dispatchFollowUp(orch, 'sa');
+  const lease = await pending;
+  assert.match(lease.summary, /backend-quota-cooldown/);
+  assert.ok(lease.summary.includes(queued.item.itemId));
+  assert.match(lease.summary, /enqueue_resume/);
+  assert.doesNotMatch(lease.summary, /private/);
+  assert.equal(await store.waitClaim({ conversationId: 'b' }), null);
+  await store.ack({ conversationId: 'a', leaseId: lease.leaseId });
+  assert.equal(await wait(store), null);
+});
+
+test('an ordinary hint after a successful continuation skips the previous pause', async t => {
+  const { run, store } = await fixture(t);
+  run('r1', 'paused_quota', 'a', Date.now() - 500);
+  run('r2', 'completed');
+  const lease = await wait(store);
+  assert.deepEqual(ids(lease), ['r2']);
+  await store.ack({ conversationId: 'a', leaseId: lease.leaseId });
+  assert.equal(await store.claim({ conversationId: 'a' }), null);
+});
+
+test('a waiting hook follows the item into a real run, and replay after retrieval stays quiet', { timeout: 3000 }, async t => {
+  const { db, store, finish } = await fixture(t);
+  const orch = queueOrchestrator(db, store);
+  const request = { sessionId: 'sa', prompt: 'follow', commandId: 'key' };
+  await orch.enqueue(request);
+  const pending = wait(store);
+  orch._runRequest = async (params, key, digest, queuedFollowUpRevision, queuedFollowUpItemId) => db.call('acceptRun', {
+    session: { sessionId: params.sessionId, backend: 'codex', permission: 'read-only' },
+    run: { runId: 'r1', promptFull: params.prompt, permission: 'read-only' },
+    isResume: true, queuedFollowUpRevision, queuedFollowUpItemId
+  });
+  await _dispatchFollowUp(orch, 'sa');
+  await finish('r1');
+  const lease = await pending;
+  assert.deepEqual(ids(lease), ['r1']);
+  await store.ack({ conversationId: 'a', leaseId: lease.leaseId });
+  const replay = await orch.enqueue(request);
+  const context = { conversationId: 'a', entrypoint: 'cli', startedAt: Date.now() };
+  assert.equal(await store.canWake(context, { runIds: [replay.runId] }), false);
+  assert.equal(await wait(store), null);
+});
+
+test('a stopped queue does not keep Stop waiting or suggest resuming it', { timeout: 3000 }, async t => {
+  const { db, store } = await fixture(t);
+  await queueOrchestrator(db, store).enqueue({ sessionId: 'sa', prompt: 'do not send' });
+  await db.call('pauseFollowUpsOnStop', { sessionId: 'sa' });
+  assert.equal(await wait(store), null);
 });

@@ -1,4 +1,5 @@
-import { joinTask } from '../shared/template-contract.mjs';
+import { matchesQuotaTarget } from '../shared/quota-receipt.mjs';
+import { joinTask } from '../shared/task.mjs';
 import { readIsolation } from '../shared/memory-isolation.mjs';
 import { handoffStorage } from './handoff.mjs';
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
@@ -12,12 +13,12 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { ensurePrivateDir, LIMITS, QUOTA_FOLLOW_UP_MESSAGE, TERMINAL_RUN_STATUSES, isMigrationBackupName, parseDailyBackupDay } from '../shared/constants.mjs';
 import { boundEventPayload, boundEventPayloadJson } from '../shared/event-bounds.mjs';
-import { STATUS_PHASES, statusPhaseForRunStatus } from '../shared/status-phase.mjs';
+import { LIVE_RUN_STATUSES, STATUS_PHASES, statusPhaseForRunStatus } from '../shared/status-phase.mjs';
 import { redactText } from '../shared/redact.mjs';
 import { CURRENT_SCHEMA_VERSION, PROMPT_FULL_MAX_CHARS, runMigrations } from './schema.mjs';
 
 const ordinaryEvent = row => row.type !== 'compact_boundary' && !row.item_id.startsWith('compact_boundary:') && !isReservedSystemEvent({ id: row.item_id, type: row.type });
-const LIVE_RUN_STATUS_SQL = "'queued', 'starting', 'running', 'cancelling'";
+const LIVE_RUN_STATUS_SQL = LIVE_RUN_STATUSES.map(status => `'${status}'`).join(', ');
 const ACTIVE_RUN_STATUS_SQL = `${LIVE_RUN_STATUS_SQL}, 'cancel_unconfirmed'`;
 const STALE_TERMINAL_STATUS_RE = /^(?:正在中止|正在停止|等待并发|正在启动|Gemini 仍在运行)/;
 
@@ -414,7 +415,7 @@ function transaction(write) {
     db.exec('COMMIT');
     return result;
   } catch (err) {
-    db.exec('ROLLBACK');
+    try { db.exec('ROLLBACK'); } catch {}
     throw err;
   }
 }
@@ -974,6 +975,64 @@ function writeOutput(runId, safeText) {
 
 const verificationStore = verificationStorage({ stmt, transaction, writeOutput });
 const handoffStore = handoffStorage({ stmt });
+
+// Keep full prompts out of single-run and session detail payloads.
+const RUN_SELECT = `
+  SELECT r.run_id, r.session_id, r.turn, r.backend, r.status, r.prompt_summary, r.permission,
+         r.clamped_from, r.overridden_json, r.has_images, r.settings_version, r.pid, r.pgid, r.proc_start_time,
+         r.final_text, r.output_bytes, r.output_state, r.error_code, r.error_message, r.last_seq,
+         r.created_at, r.started_at, r.ended_at,
+         LENGTH(r.prompt_full) AS prompt_full_len, r.prompt_chars,
+         s.role AS session_role, s.start_fingerprint_json,
+         (SELECT payload_json FROM events WHERE run_id = r.run_id AND item_id = 'status_line') AS status_line,
+         (SELECT COUNT(*) FROM events WHERE run_id = r.run_id AND type IN ('tool_call', 'tool_call_update')) AS tool_count,
+         (SELECT COUNT(*) FROM events WHERE run_id = r.run_id
+            AND item_id >= 'compact_boundary:' AND item_id < 'compact_boundary;') AS compact_count
+  FROM runs r
+  LEFT JOIN sessions s ON s.session_id = r.session_id`;
+
+function runDetail(row, usageRow, { wakeTransfer, includeWakeHold } = {}) {
+  return {
+    runId: row.run_id,
+    ...(row.overridden_json && JSON.parse(row.overridden_json)._route),
+    ...(row.overridden_json?.includes('"_verification"') && verificationStore.fields(row.run_id)),
+    sessionId: row.session_id,
+    turn: row.turn,
+    backend: row.backend,
+    ...rowIsolation(row),
+    role: row.session_role || '',
+    ...(wakeTransfer && { wakeTransfer }),
+    ...(includeWakeHold && { wakeHeld: !!stmt('SELECT 1 FROM session_wake_holds WHERE from_run_id=?').get(row.run_id) }),
+    status: row.status,
+    promptSummary: row.prompt_summary,
+    // The preview is a 500-char cut: the full prompt is fetched on demand via `runs.prompt`
+    promptTruncated: Number(row.prompt_chars || 0) > String(row.prompt_summary || '').length
+      || Number(row.prompt_full_len || 0) > String(row.prompt_summary || '').length,
+    promptChars: Math.max(Number(row.prompt_chars || 0), String(row.prompt_summary || '').length),
+    permission: row.permission,
+    clampedFrom: row.clamped_from,
+    overridden: publicOverrides(row.overridden_json),
+    hasImages: Boolean(row.has_images),
+    settingsVersion: row.settings_version,
+    pid: row.pid,
+    pgid: row.pgid,
+    procStartTime: row.proc_start_time,
+    finalText: row.final_text,
+    outputBytes: row.output_bytes,
+    outputState: row.output_state || 'full',
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    lastSeq: row.last_seq,
+    statusLine: resolveStoredStatusLine(row.status_line, row.status),
+    compactCount: row.compact_count,
+    toolCount: row.tool_count,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    usage: normalizeUsageRow(usageRow)
+  };
+}
+
 const handlers = {
   readGoalSource: handoffStore.readGoalSource,
   readSessionOrigin: handoffStore.readSessionOrigin,
@@ -1041,14 +1100,17 @@ const handlers = {
       FROM sessions s INDEXED BY idx_sessions_conv JOIN runs r ON r.session_id = s.session_id
       WHERE s.owner_key = ? AND s.conversation_id = ? AND r.ended_at >= ?
       AND r.status IN (${statuses.map(() => '?').join(',')})
+      AND NOT EXISTS (SELECT 1 FROM quota_retry_receipts q WHERE q.source_run_id = r.run_id)
+      AND (r.status <> 'paused_quota' OR NOT EXISTS (
+        SELECT 1 FROM runs n WHERE n.session_id = r.session_id AND n.turn > r.turn))
       AND NOT EXISTS (SELECT 1 FROM session_wake_holds h WHERE h.from_run_id = r.run_id)
       AND NOT EXISTS (SELECT 1 FROM run_links l WHERE l.from_run_id = r.run_id)
       ORDER BY r.ended_at DESC, r.run_id DESC LIMIT ?`)
       .all(ownerKey, conversationId, sinceMs, ...statuses, Math.max(1, Math.trunc(limit)));
   },
 
-  /** Runs of a conversation that will still report something, and paused runs that a retry has replaced. */
-  conversationRunState({ ownerKey, conversationId }) {
+  // acceptRun consumes the item and inserts its run in one transaction. An item behind one that paused the queue is not on its way.
+  conversationRunState({ ownerKey, conversationId, sinceMs = 0 }) {
     const statuses = [...TERMINAL_RUN_STATUSES];
     const { live } = stmt(`SELECT COUNT(*) AS live
       FROM sessions s INDEXED BY idx_sessions_conv JOIN runs r ON r.session_id = s.session_id
@@ -1056,10 +1118,15 @@ const handlers = {
       AND (r.status NOT IN (${statuses.map(() => '?').join(',')})
         OR EXISTS (SELECT 1 FROM session_wake_holds h WHERE h.from_run_id = r.run_id))`)
       .get(ownerKey, conversationId, ...statuses);
-    const retried = stmt(`SELECT q.source_run_id AS runId FROM quota_retry_receipts q
-      JOIN runs r ON r.run_id = q.source_run_id JOIN sessions s ON s.session_id = r.session_id
-      WHERE s.owner_key = ? AND s.conversation_id = ?`).all(ownerKey, conversationId).map(row => row.runId);
-    return { live, retried };
+    const queue = stmt(`SELECT q.session_id AS sessionId, q.item_id AS itemId, q.revision, q.updated_at AS endedAt,
+        json_extract(q.error_json, '$.code') AS code
+      FROM sessions s INDEXED BY idx_sessions_conv JOIN queued_follow_up_items q USING (session_id)
+      WHERE s.owner_key = ? AND s.conversation_id = ? AND s.status <> 'archived'
+        AND CASE WHEN q.error_json IS NULL THEN NOT EXISTS (SELECT 1 FROM queued_follow_up_items p
+            WHERE p.session_id = q.session_id AND json_extract(p.error_json, '$.code') IN ('backend-quota-cooldown', 'cwd-write-conflict'))
+          ELSE q.updated_at >= ? AND code NOT IN ('steer-sending', 'delivery-unknown', 'stopped-by-user', 'isolation-manually-released') END`)
+      .all(ownerKey, conversationId, sinceMs);
+    return { live, queued: queue.some(item => !item.code), failures: queue.filter(item => item.code) };
   },
 
   resolveWaitRuns({ runIds }) {
@@ -1219,47 +1286,29 @@ const handlers = {
       }
 
       if (quotaRetry && quotaRetry.sourceRunId) {
-        const existingReceipt = stmt(`
-          SELECT q.source_run_id, q.source_session_id, q.target_run_id, q.target_session_id, q.request_digest,
-                 r.status AS target_status, r.backend AS target_backend, r.turn AS target_turn,
-                 r.permission AS target_permission, r.clamped_from AS target_clamped_from,
-                 r.overridden_json AS target_overridden_json, s.start_fingerprint_json, s.worktree_path AS target_worktree_path
-          FROM quota_retry_receipts q
-          LEFT JOIN runs r ON r.run_id = q.target_run_id
-          LEFT JOIN sessions s ON s.session_id = q.target_session_id
-          WHERE q.source_run_id = ?
-        `).get(quotaRetry.sourceRunId);
-        if (existingReceipt) {
-          const liveRowStatus = existingReceipt.target_status || 'unknown';
-          if (existingReceipt.request_digest === (quotaRetry.requestDigest || '')) {
-            const isolation = rowIsolation(existingReceipt);
+        const receipt = handlers.getQuotaRetryReceipt(quotaRetry);
+        if (receipt) {
+          const { targetRunId: runId, targetSessionId: sessionId, status } = receipt;
+          if (receipt.requestDigest === (quotaRetry.requestDigest || '') &&
+              matchesQuotaTarget(receipt, quotaRetry.sourceSessionId, isResume ? session.sessionId : '', forkParentSessionId)) {
             db.exec('COMMIT');
             return {
-              deduplicated: true,
-              runId: existingReceipt.target_run_id,
-              sessionId: existingReceipt.target_session_id,
-              status: liveRowStatus,
+              deduplicated: true, runId, sessionId, status,
               response: {
-                ...isolation,
-                runId: existingReceipt.target_run_id,
-                sessionId: existingReceipt.target_session_id,
-                backend: existingReceipt.target_backend || session.backend,
-                turn: existingReceipt.target_turn ?? 1,
-                status: liveRowStatus,
-                effectivePermission: existingReceipt.target_permission || run.permission,
-                ...(existingReceipt.target_worktree_path ? { worktreePath: existingReceipt.target_worktree_path } : {}),
-                ...(existingReceipt.target_clamped_from ? { clampedFrom: existingReceipt.target_clamped_from } : {}),
-                ...(existingReceipt.target_overridden_json ? { overridden: publicOverrides(existingReceipt.target_overridden_json) } : {})
+                ...readIsolation(receipt, receipt.backend),
+                runId, sessionId, status,
+                backend: receipt.backend || session.backend,
+                turn: receipt.turn,
+                effectivePermission: receipt.permission || run.permission,
+                ...(receipt.worktreePath ? { worktreePath: receipt.worktreePath } : {}),
+                ...(receipt.clampedFrom ? { clampedFrom: receipt.clampedFrom } : {}),
+                ...(receipt.overridden ? { overridden: receipt.overridden } : {})
               }
             };
           }
           const err = new Error('A quota retry already exists for this source run with different parameters.');
           err.code = 'quota-retry-conflict';
-          err.conflict = {
-            runId: existingReceipt.target_run_id,
-            sessionId: existingReceipt.target_session_id,
-            status: liveRowStatus
-          };
+          err.conflict = { runId, sessionId, status };
           throw err;
         }
       }
@@ -1275,7 +1324,7 @@ const handlers = {
 
       // Atomic fork parent check inside BEGIN IMMEDIATE
       if (forkParentSessionId) {
-        const parentRow = db.prepare('SELECT session_id, status FROM sessions WHERE session_id = ?').get(forkParentSessionId);
+        const parentRow = stmt('SELECT session_id, status FROM sessions WHERE session_id = ?').get(forkParentSessionId);
         if (!parentRow) {
           const err = new Error(`Parent session "${forkParentSessionId}" not found.`);
           err.code = 'session-not-found';
@@ -1286,7 +1335,7 @@ const handlers = {
           err.code = 'session-busy';
           throw err;
         }
-        const activeParentRun = db.prepare("SELECT run_id FROM runs WHERE session_id = ? AND status IN ('queued','running','cancelling','cancel_unconfirmed') LIMIT 1").get(forkParentSessionId);
+        const activeParentRun = stmt("SELECT run_id FROM runs WHERE session_id = ? AND status IN ('queued','running','cancelling','cancel_unconfirmed') LIMIT 1").get(forkParentSessionId);
         if (activeParentRun) {
           const err = new Error(`Parent session "${forkParentSessionId}" has an active run (${activeParentRun.run_id}).`);
           err.code = 'session-busy';
@@ -1306,7 +1355,7 @@ const handlers = {
         if (!consumed) queueError('queue-changed', 'The queued follow-up changed before dispatch.');
       }
 
-      const existingSession = stmt('SELECT session_id, status, turn_count FROM sessions WHERE session_id = ?').get(session.sessionId);
+      const existingSession = stmt('SELECT session_id, status, turn_count, title FROM sessions WHERE session_id = ?').get(session.sessionId);
       let assignedTurn = run.turn || 1;
 
       if (existingSession) {
@@ -1316,7 +1365,7 @@ const handlers = {
           err.code = 'session-busy';
           throw err;
         }
-        const activeRun = db.prepare("SELECT run_id FROM runs WHERE session_id = ? AND status IN ('queued','running','cancelling','cancel_unconfirmed') LIMIT 1").get(session.sessionId);
+        const activeRun = stmt("SELECT run_id FROM runs WHERE session_id = ? AND status IN ('queued','running','cancelling','cancel_unconfirmed') LIMIT 1").get(session.sessionId);
         if (activeRun) {
           const err = new Error(`Session "${session.sessionId}" already has an active run (${activeRun.run_id}).`);
           err.code = 'session-busy';
@@ -1329,10 +1378,10 @@ const handlers = {
         }
         assignedTurn = Number(existingSession.turn_count || 0) + 1;
         stmt("UPDATE worktrees SET review_summary = '' WHERE session_id = ?").run(session.sessionId);
-        db.prepare(`
+        stmt(`
           UPDATE sessions
           SET status = 'running', latest_status_phase = 'running', permission = ?, turn_count = ?, updated_at = ?,
-              title = COALESCE(NULLIF(?, ''), title),
+              title = COALESCE(NULLIF(title, ''), NULLIF(?, ''), title),
               backend_session_id = COALESCE(NULLIF(?, ''), backend_session_id)
           WHERE session_id = ?
         `).run(
@@ -1350,7 +1399,7 @@ const handlers = {
           throw err;
         }
         assignedTurn = 1;
-        db.prepare(`
+        stmt(`
           INSERT INTO sessions (
             session_id, backend, role, title, conversation_id, owner_key, cwd, effective_cwd,
             model, effort, permission, backend_session_id, start_fingerprint_json,
@@ -1426,7 +1475,7 @@ const handlers = {
       if (lineage && !origin && !isResume) handoffStore.lineage(run.runId, lineage);
       if (run.verificationPlan) verificationStore.planRun(run.runId, run.verificationPlan, run.status);
       if (worktree) {
-        db.prepare(`
+        stmt(`
           INSERT OR REPLACE INTO worktrees (
             session_id, repo_common_dir, source_cwd, worktree_path, branch_name,
             base_sha, base_mode, snapshot_ref, snapshot_hash, status, created_at, updated_at
@@ -1448,7 +1497,7 @@ const handlers = {
       }
 
       upsertSearchDoc(session.sessionId, {
-        title: session.title || session.role || session.sessionId,
+        title: existingSession?.title || session.title || session.role || session.sessionId,
         summary: run.promptSummary || ''
       });
 
@@ -1466,7 +1515,7 @@ const handlers = {
       };
 
       if (idempotencyKey) {
-        db.prepare(`
+        stmt(`
           INSERT INTO idempotency_keys (key, operation, request_digest, session_id, run_id, response_json, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(
@@ -1897,8 +1946,10 @@ const handlers = {
     if (session.worktree) {
       session.readonlyReview = session.permission === 'read-only' && Boolean(handoffStore.readSessionOrigin({ sessionId }));
     }
-    const runRows = stmt('SELECT run_id FROM runs WHERE session_id = ? ORDER BY turn ASC').all(sessionId);
-    const runs = runRows.map(r => handlers.getRun({ runId: r.run_id })).filter(Boolean);
+    const runRows = stmt(`${RUN_SELECT} WHERE r.session_id = ? ORDER BY r.turn ASC`).all(sessionId);
+    const metrics = stmt('SELECT * FROM usage_metrics WHERE session_id = ?').all(sessionId);
+    const byRun = new Map(metrics.map(row => [row.run_id, row]));
+    const runs = runRows.map(row => runDetail(row, byRun.get(row.run_id)));
     const latest = runs.at(-1);
     const contextRun = runs.findLast(run => run.usage?.contextWindow != null || run.usage?.contextTokens != null
       || run.usage?.compactWindow != null || run.usage?.compactSource === 'disabled' || run.usage?.contextCleared);
@@ -1911,18 +1962,7 @@ const handlers = {
   },
 
   getRun({ runId, includeWakeTransfer = false, includeWakeHold = false }) {
-    // Explicit columns: the (up to 64KB) `prompt_full` is never loaded for list / detail payloads
-    const row = stmt(`
-      SELECT r.run_id, r.session_id, r.turn, r.backend, r.status, r.prompt_summary, r.permission,
-             r.clamped_from, r.overridden_json, r.has_images, r.settings_version, r.pid, r.pgid, r.proc_start_time,
-             r.final_text, r.output_bytes, r.output_state, r.error_code, r.error_message, r.last_seq,
-             r.created_at, r.started_at, r.ended_at,
-             LENGTH(r.prompt_full) AS prompt_full_len, r.prompt_chars,
-             s.role AS session_role, s.start_fingerprint_json
-      FROM runs r
-      LEFT JOIN sessions s ON s.session_id = r.session_id
-      WHERE r.run_id = ?
-    `).get(runId);
+    const row = stmt(`${RUN_SELECT} WHERE r.run_id = ?`).get(runId);
     if (!row) return null;
     let wakeTransfer;
     if (includeWakeTransfer) {
@@ -1933,53 +1973,12 @@ const handlers = {
       if (link || transfer.reboundWakeBatches.length) wakeTransfer = transfer;
     }
     const usageRow = stmt('SELECT * FROM usage_metrics WHERE run_id = ?').get(runId) || null;
-    const statusLineRow = stmt("SELECT payload_json FROM events WHERE run_id = ? AND item_id = 'status_line'").get(runId);
-    const toolCountRow = stmt("SELECT COUNT(*) AS c FROM events WHERE run_id = ? AND type IN ('tool_call', 'tool_call_update')").get(runId);
-    return {
-      runId: row.run_id,
-      ...(row.overridden_json && JSON.parse(row.overridden_json)._route),
-      ...(row.overridden_json?.includes('"_verification"') && verificationStore.fields(row.run_id)),
-      sessionId: row.session_id,
-      turn: row.turn,
-      backend: row.backend,
-      ...rowIsolation(row),
-      role: row.session_role || '',
-      ...(wakeTransfer && { wakeTransfer }),
-      ...(includeWakeHold && { wakeHeld: !!stmt('SELECT 1 FROM session_wake_holds WHERE from_run_id=?').get(runId) }),
-      status: row.status,
-      promptSummary: row.prompt_summary,
-      // The preview is a 500-char cut: the full prompt is fetched on demand via `runs.prompt`
-      promptTruncated: Number(row.prompt_chars || 0) > String(row.prompt_summary || '').length
-        || Number(row.prompt_full_len || 0) > String(row.prompt_summary || '').length,
-      promptChars: Math.max(Number(row.prompt_chars || 0), String(row.prompt_summary || '').length),
-      permission: row.permission,
-      clampedFrom: row.clamped_from,
-      overridden: publicOverrides(row.overridden_json),
-      hasImages: Boolean(row.has_images),
-      settingsVersion: row.settings_version,
-      pid: row.pid,
-      pgid: row.pgid,
-      procStartTime: row.proc_start_time,
-      finalText: row.final_text,
-      outputBytes: row.output_bytes,
-      outputState: row.output_state || 'full',
-      errorCode: row.error_code,
-      errorMessage: row.error_message,
-      lastSeq: row.last_seq,
-      statusLine: resolveStoredStatusLine(statusLineRow?.payload_json, row.status),
-      compactCount: stmt(`SELECT COUNT(*) AS c FROM events WHERE run_id = ?
-        AND item_id >= 'compact_boundary:' AND item_id < 'compact_boundary;'`).get(runId).c,
-      toolCount: Number(toolCountRow?.c || 0),
-      createdAt: row.created_at,
-      startedAt: row.started_at,
-      endedAt: row.ended_at,
-      usage: normalizeUsageRow(usageRow)
-    };
+    return runDetail(row, usageRow, { wakeTransfer, includeWakeHold });
   },
 
   /** Full (redacted, ≤ PROMPT_FULL_MAX_CHARS) task prompt of one run; legacy rows fall back to the preview. */
   getRunPrompt({ runId }) {
-    const row = db.prepare('SELECT run_id, prompt_summary, prompt_full, prompt_chars, requires_original, overridden_json FROM runs WHERE run_id = ?').get(String(runId || ''));
+    const row = stmt('SELECT run_id, prompt_summary, prompt_full, prompt_chars, requires_original, overridden_json FROM runs WHERE run_id = ?').get(String(runId || ''));
     if (!row) return null;
     const preview = String(row.prompt_summary || '');
     const full = String(row.prompt_full || '');
@@ -2012,10 +2011,12 @@ const handlers = {
       WHERE q.source_run_id = ?
     `).get(id);
     if (!row) return null;
+    const fingerprint = JSON.parse(row.start_fingerprint_json ?? '{}');
     return {
       sourceRunId: row.source_run_id,
       sourceSessionId: row.source_session_id,
-      ...rowIsolation(row),
+      ...readIsolation(fingerprint, row.target_backend),
+      forkedFrom: fingerprint.forkedFrom,
       targetRunId: row.target_run_id,
       targetSessionId: row.target_session_id,
       requestDigest: row.request_digest,
@@ -2068,7 +2069,7 @@ const handlers = {
   },
 
   getSessionPriorUsageTotals({ sessionId }) {
-    const row = db.prepare(`
+    const row = stmt(`
       SELECT
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -2311,6 +2312,24 @@ const handlers = {
       ORDER BY s.updated_at DESC, s.session_id DESC
     `;
     const rows = (q ? db.prepare(listSql) : stmt(listSql)).all(...params, cap + 1, offsetFallback);
+    // The first history page says how many sessions there are in all, whatever is loaded.
+    const total = history && !cursorStr ? db.prepare(
+      `SELECT COUNT(*) AS n FROM sessions s ${joinSearch} ${status === 'archived' ? where : (where ? `${where} AND s.status != 'archived'` : "WHERE s.status != 'archived'")}`
+    ).get(...params).n : null;
+    let archivedTotal = null;
+    if (!cursorStr) {
+      const archivedClauses = ["status = 'archived'"];
+      const archivedParams = [];
+      if (typeof ownerKey === 'string') {
+        archivedClauses.push('owner_key = ?');
+        archivedParams.push(ownerKey);
+      }
+      if (conversationId) {
+        archivedClauses.push('conversation_id = ?');
+        archivedParams.push(conversationId);
+      }
+      archivedTotal = stmt(`SELECT COUNT(*) AS n FROM sessions WHERE ${archivedClauses.join(' AND ')}`).get(...archivedParams).n;
+    }
 
     const hasMore = rows.length > cap;
     const sliced = hasMore ? rows.slice(0, cap) : rows;
@@ -2370,7 +2389,9 @@ const handlers = {
           updatedAt: r.updated_at
         };
       }),
-      nextCursor: hasMore && lastRow ? `${lastRow.updated_at}:${lastRow.session_id}` : null
+      nextCursor: hasMore && lastRow ? `${lastRow.updated_at}:${lastRow.session_id}` : null,
+      ...(total !== null && { total }),
+      ...(archivedTotal !== null && { archivedTotal })
     };
   },
 
@@ -2444,7 +2465,7 @@ const handlers = {
     }
 
     if (section === 'steps') {
-      const rows = db.prepare(`
+      const rows = stmt(`
         SELECT item_id, seq, updated_seq, type, status, payload_json, created_at, updated_at
         FROM events
         WHERE run_id = ?
@@ -2481,7 +2502,7 @@ const handlers = {
 
     if (section === 'tool') {
       if (!itemId) return { found: false, error: 'itemId is required for section="tool".' };
-      const row = db.prepare('SELECT * FROM events WHERE run_id = ? AND item_id = ?').get(runId, itemId);
+      const row = stmt('SELECT * FROM events WHERE run_id = ? AND item_id = ?').get(runId, itemId);
       if (!row || !ordinaryEvent(row)) return { found: false, error: `Tool item "${itemId}" not found.` };
       const serialized = JSON.stringify({
         itemId: row.item_id,
@@ -2537,7 +2558,7 @@ const handlers = {
       const review = ['cleaned', 'merged'].includes(status) ? null : parseWorktreeReview(before);
       const landed = landing || parseWorktreeLanding(before);
       const summary = review || landed ? JSON.stringify({ ...review, ...(landed && { landing: landed }) }) : '';
-      db.prepare(`
+      stmt(`
         UPDATE worktrees
         SET status = ?,
             snapshot_ref = COALESCE(?, snapshot_ref),
@@ -2547,7 +2568,7 @@ const handlers = {
         WHERE session_id = ?
       `).run(status, snapshotRef, snapshotHash, summary, now, sessionId);
       if (status === 'cleaned') {
-        db.prepare("UPDATE sessions SET status = 'archived', updated_at = ? WHERE session_id = ?")
+        stmt("UPDATE sessions SET status = 'archived', updated_at = ? WHERE session_id = ?")
           .run(now, sessionId);
       }
       db.exec('COMMIT');
@@ -2583,8 +2604,31 @@ const handlers = {
     `).all();
   },
 
+  listPendingWorktrees({ ownerKey = '', conversationId = '' }) {
+    if (typeof ownerKey !== 'string') return [];
+    const filter = typeof conversationId === 'string' ? conversationId.trim() : '';
+    const rows = stmt(`
+      SELECT w.session_id, w.status, w.worktree_path, w.branch_name, w.review_summary, w.updated_at, s.conversation_id
+      FROM worktrees w JOIN sessions s ON s.session_id = w.session_id
+      WHERE w.status != 'cleaned' AND s.owner_key = ?
+      ORDER BY w.updated_at DESC, w.rowid ASC
+    `).iterate(ownerKey);
+    const pending = [];
+    for (const row of rows) {
+      if (filter && row.conversation_id?.trim() !== filter) continue;
+      const review = parseWorktreeReview(row.review_summary);
+      pending.push({
+        sessionId: row.session_id, status: row.status, worktreePath: row.worktree_path, branchName: row.branch_name,
+        files: review?.files ?? null, additions: review?.additions ?? null, deletions: review?.deletions ?? null,
+        updatedAt: row.updated_at
+      });
+      if (pending.length === 20) break;
+    }
+    return pending;
+  },
+
   listActiveWorktrees() {
-    return db.prepare("SELECT * FROM worktrees WHERE status != 'cleaned'").all();
+    return stmt("SELECT * FROM worktrees WHERE status != 'cleaned'").all();
   },
 
   /**
@@ -2708,6 +2752,65 @@ const handlers = {
     }
     const cleaned = cleanupBackupArtifacts(backupsDir);
     return { ok: true, backupPath: dest, cleaned };
+  },
+
+  renameSession({ sessionId, title }) {
+    const safeId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!safeId) throw Object.assign(new Error('sessionId is required.'), { code: 'invalid-params' });
+    const rawTitle = typeof title === 'string' ? title.trim() : '';
+    if (!rawTitle) throw Object.assign(new Error('Title cannot be empty.'), { code: 'invalid-title' });
+    if (rawTitle.length > 200) throw Object.assign(new Error('Title cannot exceed 200 characters.'), { code: 'invalid-title' });
+    const safeTitle = redactText(rawTitle).slice(0, 200);
+    return transaction(() => {
+      const row = stmt('SELECT session_id FROM sessions WHERE session_id = ?').get(safeId);
+      if (!row) throw Object.assign(new Error('Session not found.'), { code: 'session-not-found' });
+      stmt('UPDATE sessions SET title = ? WHERE session_id = ?').run(safeTitle, safeId);
+      upsertSearchDoc(safeId, { title: safeTitle });
+      return { ok: true, sessionId: safeId, title: safeTitle };
+    });
+  },
+
+  deleteSession({ sessionId }) {
+    const safeId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!safeId) throw Object.assign(new Error('sessionId is required.'), { code: 'invalid-params' });
+    return transaction(() => {
+      const row = stmt('SELECT session_id, status, worktree_path FROM sessions WHERE session_id = ?').get(safeId);
+      if (!row) throw Object.assign(new Error('Session not found.'), { code: 'session-not-found' });
+      const activeRun = stmt(`SELECT 1 FROM runs WHERE session_id = ? AND status IN (${ACTIVE_RUN_STATUS_SQL}) LIMIT 1`).get(safeId);
+      if (['queued', 'starting', 'running', 'cancelling', 'cancel_unconfirmed'].includes(row.status) || activeRun) {
+        throw Object.assign(new Error('Cannot delete a session while a run is active.'), { code: 'session-active' });
+      }
+      const hasQueued = stmt('SELECT 1 FROM queued_follow_up_items WHERE session_id = ? LIMIT 1').get(safeId);
+      if (hasQueued) {
+        throw Object.assign(new Error('Cannot delete a session with queued follow-ups.'), { code: 'session-has-queued-follow-ups' });
+      }
+      const uncleanedWorktree = stmt("SELECT 1 FROM worktrees WHERE session_id = ? AND status NOT IN ('cleaned', 'archived') LIMIT 1").get(safeId);
+      const cleanedWorktree = row.worktree_path
+        ? stmt("SELECT 1 FROM worktrees WHERE session_id = ? AND status IN ('cleaned', 'archived') LIMIT 1").get(safeId)
+        : null;
+      if (uncleanedWorktree || (row.worktree_path && !cleanedWorktree)) {
+        throw Object.assign(new Error('Clean up the worktree before deleting this session.'), { code: 'session-has-worktree' });
+      }
+      const runIds = stmt('SELECT run_id FROM runs WHERE session_id = ?').all(safeId).map(r => r.run_id);
+      stmt('DELETE FROM follow_up_receipts WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM queued_follow_up_items WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM steer_deliveries WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM session_wake_holds WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM run_links WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM quota_retry_receipts WHERE source_session_id = ? OR target_session_id = ?').run(safeId, safeId);
+      stmt('DELETE FROM idempotency_keys WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM worktrees WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM search_docs WHERE session_id = ?').run(safeId);
+      for (const runId of runIds) {
+        stmt('DELETE FROM events WHERE run_id = ?').run(runId);
+        stmt('DELETE FROM output_chunks WHERE run_id = ?').run(runId);
+        stmt('DELETE FROM run_links WHERE from_run_id = ? OR to_run_id = ?').run(runId, runId);
+        stmt('DELETE FROM quota_retry_receipts WHERE source_run_id = ? OR target_run_id = ?').run(runId, runId);
+      }
+      stmt('DELETE FROM runs WHERE session_id = ?').run(safeId);
+      stmt('DELETE FROM sessions WHERE session_id = ?').run(safeId);
+      return { ok: true, sessionId: safeId, deleted: true };
+    });
   },
 
   setSessionArchived({ sessionId, archived, expectedRunId = '' }) {
@@ -2864,7 +2967,7 @@ const handlers = {
       db.exec('COMMIT');
       return { ok: true, batch };
     } catch (err) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch {}
       throw err;
     }
   },
@@ -2926,7 +3029,7 @@ const handlers = {
       db.exec('COMMIT');
       return { ok: true };
     } catch (err) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch {}
       throw err;
     }
   },
@@ -2985,10 +3088,25 @@ const handlers = {
       FROM runs r LEFT JOIN usage_metrics u ON u.run_id = r.run_id
       ${safeHostKind ? 'JOIN sessions s ON s.session_id = r.session_id' : ''}
       WHERE ${[range, ...clauses].join(' AND ')}`;
-    const samples = normalizedDays === 0
+    const orphanClauses = ['r.run_id IS NULL', 'u.updated_at BETWEEN ? AND ?'];
+    const orphanParams = [sinceMs, untilMs];
+    if (safeBackend) {
+      orphanClauses.push('u.backend = ?');
+      orphanParams.push(safeBackend);
+    }
+    const orphanSample = !safeHostKind ? ` UNION ALL
+      SELECT u.session_id AS sid, u.backend AS backend, u.model AS model,
+        u.updated_at AS ts,
+        MAX(0,COALESCE(u.input_tokens,0)) AS inp, MAX(0,COALESCE(u.cache_read_tokens,0)) AS cached,
+        MAX(0,COALESCE(u.cache_create_tokens,0)) AS created, MAX(0,COALESCE(u.output_tokens,0)) AS out,
+        MAX(0,COALESCE(u.thinking_tokens,0)) AS thinking, u.cost_usd AS cost, u.cache_ttl LIKE '%1h%' AS longcache, TRIM(u.usage_source) AS source,
+        'completed' AS status, 0 AS dur
+      FROM usage_metrics u LEFT JOIN runs r ON r.run_id = u.run_id
+      WHERE ${orphanClauses.join(' AND ')}` : '';
+    const samples = (normalizedDays === 0
       ? sample('COALESCE(u.updated_at, r.ended_at, r.started_at, r.created_at) BETWEEN ? AND ?')
       : sample('u.updated_at BETWEEN ? AND ?') + ' UNION ALL ' +
-        sample('COALESCE(r.ended_at, r.started_at, r.created_at) BETWEEN ? AND ? AND u.run_id IS NULL');
+        sample('COALESCE(r.ended_at, r.started_at, r.created_at) BETWEEN ? AND ? AND u.run_id IS NULL')) + orphanSample;
 
     // Materialize the filtered projection once. Fetch titles and host metadata
     // only for the few sessions selected by SQLite.
@@ -3045,7 +3163,7 @@ const handlers = {
         COALESCE(NULLIF(l.model,''),s.model,''), COALESCE(NULLIF(s.owner_key,''),'antigravity'), l.backend,
         l.place, l.overall, NULL, l.durationMs, NULL, NULL, NULL, NULL, NULL, NULL
       FROM ranked l JOIN sessions s ON s.session_id=l.sid WHERE l.place <= 10 OR l.overall <= 10
-    `).all(...params, ...(normalizedDays === 0 ? [] : params));
+    `).all(...params, ...(normalizedDays === 0 ? [] : params), ...(!safeHostKind ? orphanParams : []));
 
     const ratio = r => computeCacheHitRatio(r.inputTokens, r.cacheReadTokens, r.cacheCreateTokens);
     const summary = r => ({

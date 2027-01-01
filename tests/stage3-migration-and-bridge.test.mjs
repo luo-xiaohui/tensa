@@ -740,3 +740,20 @@ test('Stage 3 Slice 2 regressions: .migration-tx.json crash-resume, dual-lock co
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('migration refuses dangling target links and leaves the link and original intact', async t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { legacyDir } = createLegacyFixture(tmp);
+  for (const name of ['gemini', 'gemini/note.txt']) {
+    const newDataDir = join(tmp, 'new-' + name.length);
+    const link = join(newDataDir, name);
+    mkdirSync(join(link, '..'), { recursive: true });
+    symlinkSync('missing', link);
+    await assert.rejects(migrateLegacyToTensa({ legacyDataDir: legacyDir, newDataDir, home: tmp }),
+      { code: 'unsafe-migration-target' });
+    assert.equal(readlinkSync(link), 'missing');
+    assert.equal(readFileSync(join(legacyDir, 'gemini/note.txt'), 'utf8'), 'gemini-data');
+    assert.ok(!existsSync(join(newDataDir, 'state/migration.done')));
+  }
+});

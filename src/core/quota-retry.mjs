@@ -1,3 +1,4 @@
+import { matchesQuotaTarget } from '../shared/quota-receipt.mjs';
 import { QUOTA_PAUSE_CODES } from '../shared/status-phase.mjs';
 import { MEMORY_SOURCE, hasBlindPath, readIsolation, resolveIsolation } from '../shared/memory-isolation.mjs';
 import { normalizeVerifyCommands } from '../shared/verification-contract.mjs';
@@ -41,6 +42,7 @@ export function isAccountRecoveryFailure(run) {
 }
 
 function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sourceSession, params, retryMode }) {
+  const sessionId = String(params.sessionId || '').trim();
   const cwdRaw = params?.cwd || sourceSession?.cwd || '';
   const normalizedCwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? resolve(cwdRaw.trim()) : '';
   return createHash('sha256').update(JSON.stringify({
@@ -49,8 +51,8 @@ function computeQuotaRetryDigest({ operation, sourceRunId, sourceSessionId, sour
     sourceSessionId,
     ...(params.handoffSourceRunId && { handoffSourceRunId: params.handoffSourceRunId }),
     backend: String(params?.backend || sourceSession?.backend || ''),
-    ...(params?.sessionId && params.model === '' && { clearModel: true }),
-    ...(params?.sessionId && params.effort === '' && { clearEffort: true }),
+    ...(sessionId && params.model === '' && { clearModel: true }),
+    ...(sessionId && params.effort === '' && { clearEffort: true }),
     model: String(params?.model || ''),
     effort: String(params?.effort || ''),
     permission: String(params?.permission || ''),
@@ -267,7 +269,11 @@ export async function resolveQuotaRetry(orch, operation, params = {}) {
 
   const existing = await orch.db.call('getQuotaRetryReceipt', { sourceRunId: lockSourceRunId });
   if (existing) {
-    if (existing.requestDigest === requestDigest && (!isolation.memoryIsolated || existing.memoryIsolated)) {
+    const target = String(params.sessionId || '').trim();
+    const matches = operation === 'fork'
+      ? target && matchesQuotaTarget(existing, lockSourceSessionId, '', target)
+      : matchesQuotaTarget(existing, lockSourceSessionId, target, '');
+    if (matches && existing.requestDigest === requestDigest && (!isolation.memoryIsolated || existing.memoryIsolated)) {
       return {
         isQuotaRetry: true,
         deduplicated: true,

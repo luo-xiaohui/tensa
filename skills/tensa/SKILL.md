@@ -30,8 +30,8 @@ description: >-
 ### 3. Session Lifecycle (`resume` vs `fresh` vs `fork`)
 Decide in priority order (correctness, isolation, and clean assumptions beat cache reuse):
 1. Need independent blind review, an author-to-verifier role switch, or to discard stale/wrong assumptions -> **`fresh`** (omit `sessionId`).
-2. Changing backend, `cwd`, model, creating a new `worktree`, or changing `agy` permissions (Claude and Codex allow in-place permission changes on `resume` within `permissionCeiling`, automatically disabling inherited `allowWebSearch` when upgrading `read-only` to writable; `agy` requires `fresh` for model or permission changes) -> **`fresh`**.
-3. Exploring an alternative branch from shared context on a completed, non-worktree Claude or Codex session that has a recorded backend session ID -> **`subagent_fork`** (asynchronous: omit `waitMs`, then pass the returned `runId` to `subagent_wait`).
+2. Changing backend, `cwd`, model, creating a new `worktree`, or changing `agy` permissions (Claude, Codex, and Gemini Desktop allow in-place permission changes on `resume` within `permissionCeiling`, automatically disabling inherited `allowWebSearch` when upgrading `read-only` to writable; `agy` requires `fresh` for model or permission changes) -> **`fresh`**.
+3. Exploring an alternative branch from shared context on a completed, non-worktree Claude or Codex session that has a recorded backend session ID -> **`subagent_fork`** (asynchronous: omit `waitMs`, pass the returned `runId` to `subagent_wait` only if `wakeArmed` is not true).
 4. Same goal, same module, same role, and compatible permissions -> **`resume`** (pass `sessionId`).
 
 **Soft checkpoints** (inspect `turnCount` and `contextWindow.usedPercent` from `subagent_list` when present):
@@ -42,7 +42,7 @@ Decide in priority order (correctness, isolation, and clean assumptions beat cac
 ### 4. Escalation Ladder & 2-Round Breaker
 - **L1 (`read-only` discovery/planning)**: Architecture tradeoffs, risk discovery, or read-only planning—deliver grounded evidence, options, and tradeoffs.
 - **L2 (`read-only` patch-backed review — default for code correctness)**: Require every blocking (`P0`/`P1`) finding to include `file:line`, trigger/root cause, minimal exact fix/patch sketch, and a regression verification method (separating blockers from optional improvements) so fixes do not devolve into guesswork.
-- **L3 (`workspace-exec`, plus `worktree: true` for parallel/high-risk edits)**: When a defect boundary is clear, a reviewer already holds root-cause context for a complex state machine, or a fix fails one re-check, require an exact copy-ready patch or delegate direct implementation and test verification instead of bouncing patches manually. On Claude/Codex, you can upgrade a completed `read-only` session directly on `resume` within `permissionCeiling` (inherited `allowWebSearch` is automatically disabled; crossing `read-only` may rebuild prompt cache), use `subagent_fork` when you want to keep the original read-only branch intact (no `worktree` param), or start a `fresh` `subagent_run` seeded with the root-cause brief when `worktree: true` isolation is needed; the main agent reviews `subagent_read(diff)` and closes via `worktree_apply`(`cleanupAfter: true`) or `worktree_cleanup`; escalate to the user only for conflicts or discard decisions.
+- **L3 (`workspace-exec`, plus `worktree: true` on Claude, Codex or agy for parallel/high-risk edits)**: When a defect boundary is clear, a reviewer already holds root-cause context for a complex state machine, or a fix fails one re-check, require an exact copy-ready patch or delegate direct implementation and test verification instead of bouncing patches manually. On Claude/Codex, you can upgrade a completed `read-only` session directly on `resume` within `permissionCeiling` (inherited `allowWebSearch` is automatically disabled; crossing `read-only` may rebuild prompt cache), use `subagent_fork` when you want to keep the original read-only branch intact (no `worktree` param), or start a `fresh` `subagent_run` seeded with the root-cause brief when `worktree: true` isolation is needed; the main agent reviews `subagent_read(diff)` and closes via `worktree_apply`(`cleanupAfter: true`) or `worktree_cleanup`; escalate to the user only for conflicts or discard decisions.
 - **2-Round Breaker**: Track fix-and-recheck loops on the **same blocker + same strategy**. After **1 failed re-check**, require an exact copy-ready patch or escalate to L3. After **2 unresolved rounds**, **stop repeating the same loop** and switch strategy: (a) delegate L3 fix + tests to the root-cause owner, (b) start a `fresh` diagnosis from current code and failure evidence, (c) isolate a minimal failing repro first, or (d) escalate product/permission tradeoffs to the user without lowering acceptance bars.
 
 ### 5. Re-Check Contract (`Fresh-Read` Rule)
@@ -66,9 +66,9 @@ Every `resume` re-check prompt must include 4 items so the reviewer never reason
 
 ## CLI wait and optional Claude Code hooks
 
-Use `tensa wait <runId...> --watch --json` for event-driven status updates on 1–16 known runs. Progress goes to stderr and one final JSON object to stdout. Check each status even on exit 0. Use `--mode any` for the first result or `--timeout 0` for a snapshot. Ctrl-C stops only the wait. Retrieve output through `subagent_wait` or `subagent_read`.
+Use `~/.local/bin/tensa wait <runId...> --watch --json` (or `tensa wait ...` when `~/.local/bin` is in `PATH`) for event-driven status updates on 1–16 known runs. Progress goes to stderr and one final JSON object to stdout. Check each status even on exit 0. Use `--mode any` for the first result or `--timeout 0` for a snapshot. Ctrl-C stops only the wait. Retrieve output through `subagent_wait` or `subagent_read`.
 
-Optionally configure Claude Code's UserPromptSubmit hook to run `node "/absolute/path/to/dist/claude-hook.mjs"` with the daemon's Node runtime. It summarizes pending results for this conversation. Stop is silent by default. Set `TENSA_CLAUDE_STOP_BLOCK=1` on an optional Stop hook to request one blocking reminder.
+`~/.local/bin/tensa hook install --claude` adds two optional hooks: one names finished runs when the user writes again, the other wakes an idle conversation when its runs are done (`wakeArmed: true`). `--stop-hook` asks for one blocking reminder instead. `~/.local/bin/tensa hook install --codex` names finished runs after Codex's next tool call. Install them only when the user asks.
 
 ## 1. Backend Selection & Coexistence
 
@@ -85,7 +85,8 @@ Use `tensa_core` (`subagent_*`) for all external subagent delegation across supp
 
 ### `subagent_list`
 List sessions with keyset pagination, CJK hybrid search, prompt-cache hit ratios, wakeup capability, and optional backend probes.
-- Parameters: `{ conversationId?, status?, backend?, query?, cursor?, limit?: 1..100, probe?: boolean }`
+- Parameters: `{ conversationId?, status?, backend?, query?, cursor?, limit?: 1..100, probe?: boolean, panel?: boolean }`
+- `panel: true` only opens the panel for the person and returns no list. Use it when they ask to see the panel.
 - Use `probe: true` when diagnosing CLI availability, `mac-agent-host` health, or Gemini Desktop readiness. `modelCatalog.agy` uses the cached `agy models` list when available and the bundled list on discovery failure.
 - Output health metadata includes `backendHealth.codex.account` (redacted `fp8` fingerprint, `mode`, and `switchedAt`) and `quotaSync` (live automatic quota synchronization status across account switches).
 
@@ -107,7 +108,7 @@ Launch a new subagent session or continue an existing `sessionId`.
 ### `subagent_wait`
 Await one or more `runIds` (`mode: "all"` default or `"any"`) and arm a single coalesced reactive wakeup.
 - Parameters: `{ runIds: string[], mode?: "all"|"any", waitMs?, maxChars?, notifyOnComplete? }`
-- For `input_required`, review the untrusted `blocker` questions, options and `requestedImages` with the user. Keep permission decisions in the host approval flow.
+- For `input_required`, review the untrusted `blocker` questions, options and `blocker.requestedImages` with the user. Keep permission decisions in the host approval flow.
 - Cancelling a `subagent_wait` call **only cancels waiting**; underlying subagent runs continue uninterrupted.
 
 ### `subagent_fork`
@@ -129,16 +130,14 @@ Idempotently cancel an active run by `runId`.
 - Parameters: `{ runId, pauseQueue? }`. `pauseQueue: true` also holds queued follow-ups until `enqueue_resume`; by default the next one starts.
 - Returns truthful cancellation state: `cancelling`, `interrupted` (confirmed dead/drained), or `cancel_unconfirmed` (process exit unconfirmed — concurrency slot stays isolated until confirmed dead).
 
-Claude and Codex hosts use subagent_wait (any or all, default 240000 ms) for asynchronous runs. Keep host approvals in effect. The following native wakeup procedure applies only to Antigravity.
-
-## 3. Parallel Fan-Out & Zero-Polling Wakeup Protocol
+## 3. Parallel Fan-Out & Waiting / Wakeup Protocol
 
 When running 2+ subagents in parallel (for example, 3-party code review with Claude + Codex + Gemini Desktop):
 1. Call `subagent_run` for each agent with `waitMs: 0` (and explicit `cwd`, `role`, `permission`, `idempotencyKey` if retriable).
-2. Group all returned `runId`s into one `subagent_wait({ runIds, mode: "all", waitMs: 0, notifyOnComplete: true })` call.
-3. Inspect the wakeup result:
-   - **`wakeArmed: true`**: **Stop calling tools and end your turn immediately.** Antigravity will deliver a `<SYSTEM_MESSAGE>` automatically when the batch completes.
-   - **`wakeArmed: false`**: Do **not** poll in a tight loop. Set a single Antigravity `schedule` timer (e.g., 90–120s) and re-check with `subagent_wait({ runIds, waitMs: 0 })` when the timer fires.
+2. Check each returned `wakeArmed` first. For `wakeArmed: true` (including Claude Code with its wake hook), skip blocking waits and polling. Finish your own work and end your turn once all pending runs have wakeups.
+3. In a mixed batch, put only pending runs without `wakeArmed: true` in `runIds`.
+   - **Claude, Codex, and `agy`** (default blocking wait `240000` ms) — call `subagent_wait({ runIds, mode: "all" })` once (or use `mode: "any"`). Keep host approvals in effect.
+   - **Antigravity** (default wait `30000` ms) — call `subagent_wait({ runIds, mode: "all", waitMs: 0, notifyOnComplete: true })`. If `wakeArmed: true`, end your turn and expect a `<SYSTEM_MESSAGE>`. If `wakeArmed: false`, set a single Antigravity `schedule` timer (e.g., 90–120s) and re-check with `subagent_wait({ runIds, waitMs: 0 })` when it fires.
 
 ## 4. Permission Tiers & Resume Transition Matrix
 
@@ -153,18 +152,19 @@ Effective permission is clamped by `min(globalCeiling, platformCeiling)`.
 
 - **Resume permission transition**:
   - Omitting `permission` on resume keeps the session's saved tier within the current ceiling in **Tensa** settings.
-  - On **Codex**, in-place permission changes (`read-only` / `workspace-exec` / `full-access`, excluding unsupported `workspace-write`) are allowed on `resume` within `permissionCeiling` (upgrading out of `read-only` automatically disables inherited `allowWebSearch`; explicit `allowWebSearch: true` on a writable turn is still rejected). Use `subagent_fork` if you want to keep the original read-only thread untouched.
-  - On **agy**, use a new session to change permission tiers. In `read-only`, set `allowWebSearch: true` to allow URL reads. Worktrees use a sibling of the protected plugin data directory.
   - On **Claude**, in-place permission changes (`read-only` / `workspace-write` / `workspace-exec` / `full-access`) are allowed on `resume` within `permissionCeiling` (crossing `read-only` automatically disables inherited `allowWebSearch` and may rebuild prompt cache). Use `subagent_fork` when preserving the original read-only branch matters. In-flight `steer` remains permission-locked.
+  - On **Codex**, in-place permission changes (`read-only` / `workspace-exec` / `full-access`, excluding unsupported `workspace-write`) are allowed on `resume` within `permissionCeiling` (upgrading out of `read-only` automatically disables inherited `allowWebSearch`; explicit `allowWebSearch: true` on a writable turn is still rejected). Use `subagent_fork` if you want to keep the original read-only thread untouched.
+  - On **Gemini Desktop**, in-place permission changes are allowed on `resume` within `permissionCeiling` (enforced via prompt policy).
+  - On **agy**, use a new session to change permission tiers. In `read-only`, set `allowWebSearch: true` to allow URL reads. Worktrees use a sibling of the protected plugin data directory.
 
 ## 5. Git Worktree Isolation & Main-Agent Lifecycle
 
-Pass `worktree: true` on `subagent_run` when delegating parallel edits or unverified changes in a Git repository:
+Only Claude, Codex and `agy` support Git worktrees. Use one of these backends with `worktree: true` on `subagent_run` when delegating parallel edits or unverified changes in a Git repository:
 - **`worktreeBase: "head"`** (default for clean repos): creates an isolated branch `tensa/<shortId>` from `HEAD`.
 - **`worktreeBase: "snapshot"`**: carries dirty tracked changes from the source repo into the worktree and pins the baseline tree (`refs/tensa-init/<shortId>`) so sealed diffs capture **only** the subagent's own deltas.
 - **`includeUntracked`**: explicitly allowlists specific untracked source files to copy safely (symlink traversal & `COPYFILE_EXCL` guarded).
 - **Strict isolation**: `effectiveCwd` switches to `${PLUGIN_DATA}/worktrees/<sessionId>/` (default `~/Library/Application Support/Tensa/worktrees/<sessionId>/`); the source repository is off-limits to the subagent.
-- **Main-agent closed-loop landing & cleanup**: After inspecting the diff via `subagent_read({ runId, section: "diff" })`, the main agent owns closing the loop—either apply and clean up via `subagent_run({ operation: "worktree_apply", sessionId, cleanupAfter: true })`, or clean up after manual integration via `subagent_run({ operation: "worktree_cleanup", sessionId })`. Do not leave stale worktrees behind for the user to clean manually. The session detail's `Worktree` button remains available if the user wants to inspect diffs directly.
+- **Main-agent closed-loop landing & cleanup**: After inspecting the diff via `subagent_read({ runId, section: "diff" })`, the main agent owns closing the loop—either apply and clean up via `subagent_run({ operation: "worktree_apply", sessionId, expectedSnapshotHash, expectedTargetHead, expectedTargetRef, cleanupAfter: true })` (bind the reviewed diff's `snapshotHash`, `targetHead`, and `targetRef` to guard against drift), or clean up after manual integration via `subagent_run({ operation: "worktree_cleanup", sessionId })` (pass `force: true`, `expectedSnapshotHash`, and `expectedCleanupHash` only when discarding unmerged changes). Do not leave stale worktrees behind for the user to clean manually. The session detail's `Worktree` button remains available if the user wants to inspect diffs directly.
 
 ### Optional verification after a run
 
@@ -196,15 +196,15 @@ read-only sandbox. Omit `allowWebSearch` for local review. Reuse an
 
 ## 6. Gemini Desktop Guardrails & Deadlock Recovery
 
-The built-in Node.js 24 `mac-agent-host` provides 18 tools without Python. For setup, run `tensa install --gemini-host` or check Settings → **Gemini.app MCP 扩展接入配置** to copy the stable bridge command and its single read-only directory. Use `tensa doctor` for passive checks and `tensa doctor --gemini-host` for a read-only bridge probe.
+The built-in Node.js 24 `mac-agent-host` provides 18 tools without Python. For setup, run `~/.local/bin/tensa install --gemini-host` (or `tensa install --gemini-host`) or open Settings → Backends → Gemini Desktop → **Local tools** (**本机工具**), which can prefill Gemini's connector form. Use `~/.local/bin/tensa doctor` for passive checks and `~/.local/bin/tensa doctor --gemini-host` for a read-only bridge probe.
 
-Prevent split-brain during migration. With a legacy host installed, `auto` selects `external`. Verify the built-in host separately as `@mac-agent-host-next`, matching `platforms.gemini-desktop.hostConnectorId` to that ID and setting `hostMode` to `builtin` while idle. Keep each run and its delivery on one host. Wait for confirmed completion or drain before switching or retrying.
+If a legacy external host is also installed, `auto` selects `external`; test the built-in host separately as `@mac-agent-host-next` (`hostConnectorId` + `hostMode: "builtin"` while idle) and never switch hosts mid-run.
 
-For Gemini Desktop, proactively include the exact images needed for a visual request in the first call. No folder setup is needed. Use explicit image files, or a relative subfolder ending in / such as shots/ only when the task covers all its visible top-level images (up to 32 in batches of 8 when automatic image delivery is enabled, no recursion). Never initiate a new folder grant. On input_required with requested_images, verify each untrusted name and its relevance to the original request. If already authorized, resume the same session with only those explicit files in images and a fresh idempotencyKey. Do not broaden scope, auto-forward paths or retry a repeated request.
+For Gemini Desktop, proactively include the exact images needed for a visual request in the first call. No folder setup is needed. Use explicit image files, or a relative subfolder ending in / such as shots/ only when the task covers all its visible top-level images (up to 32 in batches of 8 when automatic image delivery is enabled, no recursion). Never initiate a new folder grant. On `input_required` with `blocker.requestedImages`, verify each untrusted name and its relevance to the original request. If already authorized, resume the same session with only those explicit files in images and a fresh idempotencyKey. Do not broaden scope, auto-forward paths or retry a repeated request.
 
-- **File access**: By default Gemini opens the workspace with its own file tools when the user has already authorized a folder that contains it (Settings → **可以访问的文件夹**: `workspace`, `home` or `off`). Images are then viewed in place and screenshots it makes during the task need no `input_required` round. Otherwise the turn runs through `mac-agent-host` with pasted images. You pass `cwd` and `images` the same way in both cases. Read-only turns use the host unless the user opted in. With that opt-in Gemini's tools can still write, so a completed read-only turn may end with a `[Tensa]` note listing workspace changes: check them, they may come from another agent. Prefer a `cwd` inside the user's projects over a new folder for each task, and never ask Gemini to request folder access. Only the user can authorize a folder, in the Tensa workbench, next to that setting. It is optional, runs still work without it.
+- **File access**: New installs relay files in the background (`folderAccess: "off"`). If the user chose direct folder access in Settings → Backends → Gemini Desktop and authorized a folder that contains the workspace (`workspace` or `home`), Gemini opens it with its own file tools. Images are then viewed in place and screenshots it makes during the task need no `input_required` round. Otherwise the turn runs through `mac-agent-host` with pasted images. You pass `cwd` and `images` the same way in both cases. Read-only turns use the host unless the user opted in. With that opt-in Gemini's tools can still write, so a completed read-only turn may end with a `[Tensa]` note listing workspace changes: check them, they may come from another agent. Prefer a `cwd` inside the user's projects over a new folder for each task, and never ask Gemini to request folder access. Only the user can authorize a folder, in the Tensa workbench, next to that setting. It is optional, runs still work without it.
 - **Native Driver**: The built-in macOS Accessibility native Swift driver (`dist/gemini-native-driver`) fully covers desktop read/write, model switching, bounded visible sidebar navigation, background image paste, and connecting/disconnecting already-authorized folders.
-- **Launch & Network Preflight (`launchGuards`)**: By default, the plugin launches `/Applications/Gemini.app` directly. Optional launch and network guardrails are enforced only when explicitly configured under `platforms.gemini-desktop.launchGuards` (`launcherAppPath`, `requireTunPrefix`, `timezoneFile`). When a custom `launcherAppPath` is configured, never bypass it to bare-launch `/Applications/Gemini.app`.
+- **Launch & Network Preflight (`launchGuards`)**: By default, the plugin opens the installed Gemini (`/Applications` or `~/Applications`) directly. Most users have no launcher. Optional launch and network guardrails are enforced only when explicitly configured under `platforms.gemini-desktop.launchGuards` (`launcherAppPath`, `requireTunPrefix`, `timezoneFile`). When a custom `launcherAppPath` is configured, never bypass it to bare-launch `/Applications/Gemini.app`.
 - **Deadlock Self-Recovery**: If a **plugin-launched** `Gemini.app` instance hits the known cold-start `NSSpellChecker` AB-BA deadlock, the driver confirms it via two non-blocking `/usr/bin/sample` checks 2s apart, verifies process start-time identity (no PID reuse), re-checks configured `launchGuards` preflight, and cold-restarts via the configured launcher (or `/Applications/Gemini.app` by default).
 - **User-Opened Instance Safety**: If a **pre-existing** user-opened `Gemini.app` is detected as deadlocked, the plugin refuses to `SIGKILL` it and returns `code: "gemini-deadlock-detected"` — ask the user to quit and relaunch via their configured launcher (or `/Applications/Gemini.app`).
 

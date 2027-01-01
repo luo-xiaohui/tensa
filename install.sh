@@ -8,20 +8,79 @@ set -eu
 #   sh install.sh --tarball /path/to/tensa-v1.0.0-darwin-arm64.tar.gz --sha256 <64-hex>
 
 main() {
+  umask 077
   REPO="${TENSA_RELEASE_REPO:-luo-xiaohui/tensa}"
   VERSION=""
   TARBALL=""
   EXPECTED_SHA256=""
   INSTALL_BASE="$HOME/.local/share/tensa"
   BIN_DIR="$HOME/.local/bin"
+  unset TENSA_FIRST_SETUP TENSA_OFFLINE_INSTALL
   AUTO=0
+  VERBOSE=0
+  OPEN_MODE=""
   SKIP_SETUP=0
   MIN_NODE_MAJOR=24
   MIN_NODE_MINOR=2
   WORK_DIR=""
 
+  norm_lang() {
+    case "${1:-}" in
+      [Zz][Hh]|[Zz][Hh][-_]*) printf 'zh-CN' ;;
+      [Ee][Nn]|[Ee][Nn][-_]*) printf 'en' ;;
+      *) return 1 ;;
+    esac
+  }
+
+  read_settings_lang() {
+    _data_dir="${TENSA_DATA_DIR:-$HOME/Library/Application Support/Tensa}"
+    _sf="$_data_dir/state/settings.json"
+    [ -f "$_sf" ] && [ -r "$_sf" ] || return 0
+    _node_probe="$(command -v node 2>/dev/null || true)"
+    if [ -n "$_node_probe" ] && [ -x "$_node_probe" ]; then
+      "$_node_probe" -e '
+        const fs = require("node:fs");
+        try {
+          const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) process.exit(0);
+          const v = raw.global && typeof raw.global === "object" ? raw.global.uiLanguage : undefined;
+          if (typeof v === "string" && v.trim()) process.stdout.write(v.trim());
+          else process.stdout.write("zh-CN");
+        } catch {}
+      ' "$_sf" 2>/dev/null || true
+      return 0
+    fi
+    if grep -q '"uiLanguage"' "$_sf" 2>/dev/null; then
+      _raw="$(sed -n 's/.*"uiLanguage"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_sf" | head -n 1)"
+      printf '%s' "$_raw"
+    elif grep -q '{' "$_sf" 2>/dev/null; then
+      printf 'zh-CN'
+    fi
+  }
+
+  detect_lang() {
+    norm_lang "${TENSA_LANG:-}" && return 0
+    norm_lang "$(read_settings_lang)" && return 0
+    _saw_non_c=0
+    for _env_val in "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do
+      case "$_env_val" in
+        ''|[Cc]|[Cc].*|[Pp][Oo][Ss][Ii][Xx]) continue ;;
+      esac
+      _saw_non_c=1
+      norm_lang "$_env_val" && return 0
+    done
+    if [ "$_saw_non_c" -eq 0 ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+      _apple="$(defaults read -g AppleLanguages 2>/dev/null | sed -n 's/^[[:space:]]*"\{0,1\}\([A-Za-z][A-Za-z0-9_-]*\)"\{0,1\},\{0,1\}[[:space:]]*$/\1/p' | head -n 1 || true)"
+      norm_lang "$_apple" && return 0
+    fi
+    printf 'en'
+  }
+
+  INSTALL_LANG="$(detect_lang)"
+
   usage() {
-    cat <<'EOF'
+    if [ "$INSTALL_LANG" = "zh-CN" ]; then
+      cat <<'EOF'
 Tensa 安装脚本（macOS 版本化目录布局）
 
 用法:
@@ -33,23 +92,57 @@ Tensa 安装脚本（macOS 版本化目录布局）
   --tarball <path>      离线安装本地发版压缩包（必须同时提供 --sha256）
   --sha256 <hex>        发版包 SHA-256 校验值（64 位十六进制）
   --repo <owner/repo>   GitHub 仓库（默认 luo-xiaohui/tensa）
+  --open / --no-open    安装后打开或不打开工作台
+  --verbose             显示安装详情
   --auto                安装完成后接入检测到的客户端（首次在线安装默认启用，CI 除外）
-  --skip-setup          仅完成版本落盘、软链与冒烟，不打印交互引导（已有托管服务时仍走事务升级）
+  --skip-setup          只装文件并自检，不接入应用、不显示引导（已有托管服务时仍走事务升级）
   -h, --help            显示此帮助信息
 EOF
+    else
+      cat <<'EOF'
+Tensa installer (macOS versioned layout)
+
+Usage:
+  curl -fsSL https://github.com/luo-xiaohui/tensa/releases/latest/download/install.sh | sh
+  sh install.sh [--version <ver>] [--tarball <path> --sha256 <hex>] [options]
+
+Options:
+  --version <ver>       Install a specific version (for example 1.0.0 or v1.0.0)
+  --tarball <path>      Install offline from a local release archive (requires --sha256)
+  --sha256 <hex>        Release archive SHA-256 checksum (64 hex characters)
+  --repo <owner/repo>   GitHub repository (default: luo-xiaohui/tensa)
+  --open / --no-open    Open or skip the Workbench after setup
+  --verbose             Show installation details
+  --auto                Connect detected clients after install (default on first online install outside CI)
+  --skip-setup          Install and check the files only: connect no apps, show no setup guidance (existing managed installs still upgrade transactionally)
+  -h, --help            Show this help message
+EOF
+    fi
   }
 
   fail() {
-    printf '[tensa install] 错误: %s\n' "$1" >&2
-    exit "${2:-1}"
+    if [ "$INSTALL_LANG" = "zh-CN" ]; then
+      printf '[tensa install] 错误: %s\n' "$1" >&2
+    else
+      printf '[tensa install] Error: %s\n' "$2" >&2
+    fi
+    exit "${3:-1}"
   }
 
   info() {
-    printf '[tensa install] %s\n' "$1"
+    if [ "$INSTALL_LANG" = "zh-CN" ]; then
+      printf '[tensa install] %s\n' "$1"
+    else
+      printf '[tensa install] %s\n' "$2"
+    fi
   }
 
   warn() {
-    printf '[tensa install] 警告: %s\n' "$1" >&2
+    if [ "$INSTALL_LANG" = "zh-CN" ]; then
+      printf '[tensa install] 警告: %s\n' "$1" >&2
+    else
+      printf '[tensa install] Warning: %s\n' "$2" >&2
+    fi
   }
 
   cleanup() {
@@ -59,38 +152,50 @@ EOF
   }
 
   trap 'rc=$?; trap - EXIT; cleanup; exit "$rc"' EXIT
+  trap 'trap - EXIT; cleanup; exit 129' HUP
   trap 'trap - EXIT; cleanup; exit 130' INT
   trap 'trap - EXIT; cleanup; exit 143' TERM
 
   if [ "${TENSA_HOME+x}" = x ] || [ "${TENSA_BIN_DIR+x}" = x ]; then
-    fail "当前版本不支持环境变量 TENSA_HOME 或 TENSA_BIN_DIR，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
+    fail \
+      "当前版本不支持环境变量 TENSA_HOME 或 TENSA_BIN_DIR，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" \
+      "TENSA_HOME and TENSA_BIN_DIR are not supported in this version; install paths are fixed at ~/.local/share/tensa and ~/.local/bin." \
+      2
   fi
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --version)
-        [ "$#" -ge 2 ] || fail "--version 需要提供版本号" 2
+        [ "$#" -ge 2 ] || fail "--version 需要提供版本号" "--version requires a version number" 2
         VERSION="$2"
         shift 2
         ;;
       --tarball)
-        [ "$#" -ge 2 ] || fail "--tarball 需要提供文件路径" 2
+        [ "$#" -ge 2 ] || fail "--tarball 需要提供文件路径" "--tarball requires a file path" 2
         TARBALL="$2"
         shift 2
         ;;
       --sha256)
-        [ "$#" -ge 2 ] || fail "--sha256 需要提供 64 位 SHA-256" 2
+        [ "$#" -ge 2 ] || fail "--sha256 需要提供 64 位 SHA-256" "--sha256 requires a 64-character hex digest" 2
         EXPECTED_SHA256="$2"
         shift 2
         ;;
       --repo)
-        [ "$#" -ge 2 ] || fail "--repo 需要提供 owner/repo" 2
+        [ "$#" -ge 2 ] || fail "--repo 需要提供 owner/repo" "--repo requires owner/repo" 2
         REPO="$2"
         shift 2
         ;;
       --install-base|--bin-dir)
-        fail "当前版本不支持自定义 ${1}，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" 2
+        fail \
+          "当前版本不支持自定义 ${1}，安装路径固定为 ~/.local/share/tensa 与 ~/.local/bin。" \
+          "Custom ${1} is not supported in this version; install paths are fixed at ~/.local/share/tensa and ~/.local/bin." \
+          2
         ;;
+      --verbose) VERBOSE=1; shift ;;
+      --open|--no-open)
+        [ -z "$OPEN_MODE" ] || [ "$OPEN_MODE" = "$1" ] || fail "请只选一种打开方式。" "Choose either --open or --no-open." 2
+        OPEN_MODE="$1"
+        shift ;;
       --auto)
         AUTO=1
         shift
@@ -104,114 +209,310 @@ EOF
         exit 0
         ;;
       *)
-        fail "未知参数: ${1}（使用 --help 查看用法）" 2
+        fail "未知参数: ${1}（使用 --help 查看用法）" "Unknown option: ${1} (run with --help for usage)" 2
         ;;
     esac
   done
 
+  if [ "$OPEN_MODE" = --open ] && [ "$SKIP_SETUP" -eq 1 ]; then
+    fail "要打开工作台，请去掉 --skip-setup。" "Remove --skip-setup to open the Workbench." 2
+  fi
   if [ "$AUTO" -eq 1 ] && [ "$SKIP_SETUP" -eq 1 ]; then
-    fail "--auto 与 --skip-setup 互斥" 2
+    fail "--auto 与 --skip-setup 互斥" "--auto and --skip-setup cannot be used together" 2
   fi
 
   # 1. Platform, macOS version (>= 14.0) & architecture preflight
   OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
   if [ "$OS_NAME" != "Darwin" ]; then
-    fail "Tensa 桌面托管安装目前仅支持 macOS（当前平台: ${OS_NAME}）。Linux 支持纯 JS 构建、可移植测试、status、doctor 与 update-check。" 69
+    fail \
+      "Tensa 桌面托管安装目前仅支持 macOS（当前平台: ${OS_NAME}）。Linux 支持纯 JS 构建、可移植测试、status、doctor 与 update-check。" \
+      "Tensa managed desktop installation is only supported on macOS (current platform: ${OS_NAME}). Linux supports JS builds, portable tests, status, doctor, and update-check." \
+      69
   fi
 
   MACOS_VER="$(/usr/bin/sw_vers -productVersion 2>/dev/null || true)"
   MACOS_MAJOR="${MACOS_VER%%.*}"
   case "$MACOS_MAJOR" in
-    ''|*[!0-9]*) fail "无法解析当前 macOS 版本（需要 macOS 14.0 及以上，实际: ${MACOS_VER:-unknown}）。" 69 ;;
+    ''|*[!0-9]*)
+      fail \
+        "无法解析当前 macOS 版本（需要 macOS 14.0 及以上，实际: ${MACOS_VER:-unknown}）。" \
+        "Could not parse the current macOS version (requires macOS 14.0 or later, found: ${MACOS_VER:-unknown})." \
+        69
+      ;;
   esac
   if [ "$MACOS_MAJOR" -lt 14 ]; then
-    fail "Tensa 需要 macOS 14.0 及以上版本（当前版本: ${MACOS_VER}）。" 69
+    fail \
+      "Tensa 需要 macOS 14.0 及以上版本（当前版本: ${MACOS_VER}）。" \
+      "Tensa requires macOS 14.0 or later (current version: ${MACOS_VER})." \
+      69
   fi
 
   RAW_ARCH="$(uname -m 2>/dev/null || echo unknown)"
   case "$RAW_ARCH" in
     arm64|aarch64) ARCH="arm64" ;;
-    x86_64) ARCH="x64" ;;
-    *) fail "不支持的 CPU 架构: ${RAW_ARCH}（仅支持 arm64 与 x86_64）" 69 ;;
+    x86_64)
+      ARCH="x64"
+      if [ "$(/usr/sbin/sysctl -in hw.optional.arm64 2>/dev/null || true)" = 1 ]; then ARCH="arm64"; fi ;;
+    *)
+      fail \
+        "不支持的 CPU 架构: ${RAW_ARCH}（仅支持 arm64 与 x86_64）" \
+        "Unsupported CPU architecture: ${RAW_ARCH} (only arm64 and x86_64 are supported)" \
+        69
+      ;;
   esac
   PLATFORM_KEY="darwin-${ARCH}"
 
   if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
-    fail "无效的仓库名: $REPO" 2
+    fail "无效的仓库名: $REPO" "Invalid repository name: $REPO" 2
   fi
   if [ -n "$VERSION" ]; then
     VERSION="${VERSION#v}"
     if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
-      fail "无效的版本号: $VERSION" 2
+      fail "无效的版本号: $VERSION" "Invalid version number: $VERSION" 2
     fi
   fi
   if [ -n "$EXPECTED_SHA256" ]; then
     EXPECTED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')"
     if ! printf '%s' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
-      fail "无效的 --sha256（需 64 位十六进制）" 2
+      fail "无效的 --sha256（需 64 位十六进制）" "Invalid --sha256 (expected 64 hex characters)" 2
     fi
   fi
   if [ -n "$TARBALL" ] && [ -z "$EXPECTED_SHA256" ]; then
-    fail "离线安装 --tarball 必须同时提供 --sha256 进行完整性校验" 2
+    fail \
+      "离线安装 --tarball 必须同时提供 --sha256 进行完整性校验" \
+      "Offline install with --tarball requires --sha256 for integrity verification" \
+      2
   fi
 
-  # 2. Locate Node.js >= 24.2.0
+  # Keep temporary files on the destination volume for an atomic directory rename.
+  EXISTING_CURRENT="$INSTALL_BASE/current"
+  LAUNCH_AGENT_NEW="$HOME/Library/LaunchAgents/io.tensa.daemon.plist"
+  LAUNCH_AGENT_OLD="$HOME/Library/LaunchAgents/local.agy-subagents.plist"
+  DATA_DIR="${TENSA_DATA_DIR:-${AGY_SUBAGENTS_DATA_DIR:-$HOME/Library/Application Support/Tensa}}"
+  RECORD="$DATA_DIR/state/universal-install.json"
+  INTENT="$INSTALL_BASE/first-setup.json"
+  SERVICE=""
+  if [ -f "$LAUNCH_AGENT_NEW" ]; then SERVICE="$LAUNCH_AGENT_NEW"
+  elif [ -f "$LAUNCH_AGENT_OLD" ]; then SERVICE="$LAUNCH_AGENT_OLD"; fi
+  if [ "$OPEN_MODE" = --open ] && [ -z "$SERVICE" ]; then AUTO=1; fi
+  FIRST_SETUP=0
+  DEFER_SETUP=0
+  if [ -L "$INTENT" ]; then
+    fail "请检查并移走 $INTENT 的链接后重试。" "Check and move the link at $INTENT before retrying."
+  fi
+  if [ "$SKIP_SETUP" = 0 ] && { [ -f "$INTENT" ] || { [ ! -e "$EXISTING_CURRENT" ] && [ ! -L "$EXISTING_CURRENT" ] &&
+      [ -z "$SERVICE" ] && [ ! -e "$RECORD" ] && [ ! -e "$DATA_DIR/state/service.json" ] &&
+      [ ! -e "$HOME/.gemini/antigravity/plugin_data/agy-subagents/state/universal-install.json" ]; }; }; then
+    if [ "$AUTO" = 1 ]; then
+      FIRST_SETUP=1
+    elif [ -f "$INTENT" ] && [ "$(/usr/bin/plutil -extract auto raw -o - "$INTENT" 2>/dev/null || true)" = false ]; then
+      DEFER_SETUP=1
+    elif [ -n "$TARBALL" ]; then
+      [ ! -f "$INTENT" ] || fail "上次首装尚未完成。请加 --auto 继续安装。" "First setup is unfinished. Retry with --auto to continue."
+      DEFER_SETUP=1
+    elif [ -z "${CI:-}" ]; then
+      FIRST_SETUP=1
+    fi
+  fi
+
+  check_dir() {
+    mkdir -p "$1" && _probe="$(mktemp -d "$1/.tensa-check.XXXXXX")" && rmdir "$_probe" ||
+      fail "无法写入 $1。请检查文件夹权限和可用空间后重试。" "Cannot write to $1. Check folder permissions and available space, then try again."
+  }
+  check_dir "$INSTALL_BASE"
+  check_dir "$INSTALL_BASE/versions"
+  check_dir "$BIN_DIR"
+  if [ "$FIRST_SETUP" -eq 1 ] || [ "$AUTO" -eq 1 ] || [ -n "$SERVICE" ]; then
+    check_dir "$DATA_DIR/state"
+    check_dir "$HOME/Library/LaunchAgents"
+  fi
+  WORK_DIR="$(mktemp -d "$INSTALL_BASE/.install.XXXXXX")"
+  chmod 700 "$WORK_DIR"
+  printf '%s\n' "$$" > "$WORK_DIR/.pid"
+  # Reap private workspaces only after a day and after the installer exits.
+  for old in "$INSTALL_BASE"/.install.??????; do
+    [ -d "$old" ] && [ ! -L "$old" ] && [ -O "$old" ] || continue
+    [ "$(/usr/bin/stat -f %Lp "$old")" = 700 ] || continue
+    modified=$(/usr/bin/stat -f %m "$old") || continue
+    [ $(($(date +%s) - modified)) -gt 86400 ] || continue
+    if [ -e "$old/.pid" ]; then
+      [ -f "$old/.pid" ] && [ ! -L "$old/.pid" ] || continue
+      pid=$(cat "$old/.pid") || continue
+      case "$pid" in ''|*[!0-9]*) continue ;; esac
+      kill -0 "$pid" 2>/dev/null && continue
+    fi
+    rm -rf "$old" || true
+  done
+
+  compute_sha256() {
+    /usr/bin/shasum -a 256 "$1" | awk '{print tolower($1)}'
+  }
+
+  usable_node() {
+    [ -f "$1" ] && [ -x "$1" ] &&
+      "$1" -e "const [maj,min]=process.versions.node.split('.').map(Number); process.exit(maj > $MIN_NODE_MAJOR || (maj === $MIN_NODE_MAJOR && min >= $MIN_NODE_MINOR) ? 0 : 1)" >/dev/null 2>&1
+  }
   find_node() {
-    for cand in \
-      "${NODE_BIN:-}" \
-      "$(command -v node 2>/dev/null || true)" \
-      "/opt/homebrew/bin/node" \
-      "/usr/local/bin/node"; do
-      if [ -n "$cand" ] && [ -x "$cand" ]; then
-        if "$cand" -e "const [maj, min] = process.versions.node.split('.').map(Number); process.exit(maj > $MIN_NODE_MAJOR || (maj === $MIN_NODE_MAJOR && min >= $MIN_NODE_MINOR) ? 0 : 1);" >/dev/null 2>&1; then
-          printf '%s' "$cand"
-          return 0
-        fi
+    for cand in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node; do
+      if usable_node "$cand"; then printf '%s' "$cand"; return 0; fi
+    done
+    nvm_root="${NVM_DIR:-$HOME/.nvm}/versions/node"
+    for version in $(
+      for dir in "$nvm_root"/v*; do printf '%s\n' "${dir##*/}"; done |
+        grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | cut -c2- | sort -t. -k1,1nr -k2,2nr -k3,3nr
+    ); do
+      cand="$nvm_root/v$version/bin/node"
+      if usable_node "$cand"; then printf '%s' "$cand"; return 0; fi
+    done
+    return 1
+  }
+  read_field() {
+    [ -f "$1" ] && [ ! -L "$1" ] && /usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null
+  }
+  # Verify the offline payload before publishing its companion runtime.
+  LOCAL_TARBALL=""
+  if [ -n "$TARBALL" ]; then
+    [ -f "$TARBALL" ] || fail "请检查本地安装包的路径 $TARBALL" "Check the path to the local archive $TARBALL" 2
+    LOCAL_TARBALL="$WORK_DIR/offline-release.tar.gz"
+    cp "$TARBALL" "$LOCAL_TARBALL" || fail "请检查安装包的读取权限和可用空间。" "Check read access to the archive and free space."
+    chmod 600 "$LOCAL_TARBALL"
+    [ "$(compute_sha256 "$LOCAL_TARBALL")" = "$EXPECTED_SHA256" ] ||
+      fail "安装包 SHA-256 校验失败。请重新下载并核对校验值。" "Archive SHA-256 verification failed. Download the archive again and check its checksum."
+  fi
+
+  NODE_VERSION=24.24.0
+  NODE_ROOT="node-v$NODE_VERSION-$PLATFORM_KEY"
+  NODE_ARCHIVE="$NODE_ROOT.tar.xz"
+  case "$ARCH" in
+    arm64) NODE_SHA=b44dda7ea8b483f634fc68905757ce3f75f20a52467d748a12dfc364eb605960 ;;
+    x64) NODE_SHA=9f749d88dc6e897408052afabe47634f9543b3f79a1e019324cbc8adba4c4862 ;;
+  esac
+  MANAGED_NODE="$INSTALL_BASE/runtime/bin/node"
+  fetch_node() {
+    for origin in https://nodejs.org/dist https://npmmirror.com/mirrors/node; do
+      if curl -q -fsL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 180 \
+          "$origin/v$NODE_VERSION/$NODE_ARCHIVE" -o "$WORK_DIR/node.tar.xz"; then
+        return 0
+      else
+        case "$?" in
+          5|6|7|16|18|22|28|35|52|55|56|92) ;;
+          *) fail "下载失败，请检查网络、证书和可用空间后重试。" "Download failed. Check your connection, certificates and free space, then retry." ;;
+        esac
       fi
     done
     return 1
   }
-
-  NODE_EXE="$(find_node || true)"
-  if [ -z "$NODE_EXE" ]; then
-    fail "未找到满足要求的 Node.js（需要 >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0）。请先安装或升级 Node.js 24.2+ 后重试。" 1
-  fi
-  NODE_VER="$("$NODE_EXE" -p 'process.versions.node')"
-  # The native addon has to match Node, which can be an Intel build on Apple Silicon.
-  ARCH="$("$NODE_EXE" -p 'process.arch')"
-  case "$ARCH" in
-    arm64|x64) PLATFORM_KEY="darwin-${ARCH}" ;;
-    *) fail "不支持的 Node.js 架构: ${ARCH}（仅支持 arm64 与 x64）" 69 ;;
-  esac
-  info "环境预检通过: macOS ($PLATFORM_KEY), Node.js v$NODE_VER ($NODE_EXE)"
-
-  # 3. Private temp workspace
-  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tensa-install.XXXXXX")"
-  chmod 700 "$WORK_DIR"
-
-  compute_sha256() {
-    if command -v shasum >/dev/null 2>&1; then
-      shasum -a 256 "$1" | awk '{print tolower($1)}'
-    else
-      "$NODE_EXE" -e "const fs=require('node:fs'),c=require('node:crypto');console.log(c.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))" "$1"
-    fi
+  publish_node() {
+    [ "$(compute_sha256 "$WORK_DIR/node.tar.xz")" = "$NODE_SHA" ] ||
+      fail "$NODE_ARCHIVE 校验失败，安装已停止。请从 nodejs.org 重新下载。" "$NODE_ARCHIVE failed SHA-256 verification. Download it again from nodejs.org."
+    _stage="$WORK_DIR/$NODE_ROOT"
+    /usr/bin/tar -xf "$WORK_DIR/node.tar.xz" -C "$WORK_DIR" "$NODE_ROOT/bin/node" "$NODE_ROOT/LICENSE" &&
+      [ -f "$_stage/LICENSE" ] && [ -f "$_stage/bin/node" ] && [ ! -L "$_stage/bin/node" ] &&
+      [ "$("$_stage/bin/node" -p 'process.versions.node+"-"+process.arch')" = "$NODE_VERSION-$ARCH" ] ||
+      fail "无法解开 $NODE_ARCHIVE。请检查可用空间后重试。" "Could not unpack $NODE_ARCHIVE. Check free space and try again."
+    chmod 700 "$_stage" "$_stage/bin" "$_stage/bin/node"
+    printf '%s\n' "$NODE_SHA" > "$_stage/archive.sha256"
+    compute_sha256 "$_stage/bin/node" > "$_stage/node.sha256"
+    [ ! -e "$INSTALL_BASE/runtime" ] && [ ! -L "$INSTALL_BASE/runtime" ] && mv "$_stage" "$INSTALL_BASE/runtime" ||
+      fail "无法保存运行文件。请检查 $INSTALL_BASE/runtime 后重试。" "Cannot save the runtime. Check $INSTALL_BASE/runtime and try again."
+    NODE_EXE="$MANAGED_NODE"
   }
 
-  # 4. Acquire & verify tarball
-  LOCAL_TARBALL=""
-  if [ -n "$TARBALL" ]; then
-    [ -f "$TARBALL" ] || fail "本地压缩包不存在: $TARBALL" 2
-    # Copy into private temp dir to avoid external mutation between checks (Node also re-hashes in memory).
-    LOCAL_TARBALL="$WORK_DIR/offline-release.tar.gz"
-    cp "$TARBALL" "$LOCAL_TARBALL"
-    chmod 600 "$LOCAL_TARBALL"
-    ACTUAL_SHA="$(compute_sha256 "$LOCAL_TARBALL")"
-    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA256" ]; then
-      fail "SHA-256 校验失败: 期望 ${EXPECTED_SHA256}，实际 ${ACTUAL_SHA}" 1
+  NODE_EXE="${NODE_BIN:-}"
+  if [ -z "$NODE_EXE" ] && { [ -n "$SERVICE" ] || [ -f "$RECORD" ]; } &&
+     { [ -e "$EXISTING_CURRENT" ] || [ -L "$EXISTING_CURRENT" ]; }; then
+    NODE_EXE="$(read_field "$RECORD" runtime.node || true)"
+    case "$NODE_EXE" in /*/node) usable_node "$NODE_EXE" || NODE_EXE="" ;; *) NODE_EXE="" ;; esac
+    if [ -z "$NODE_EXE" ]; then NODE_EXE="$(read_field "$SERVICE" ProgramArguments.0 || true)"; fi
+    case "$NODE_EXE" in
+      /*/node) ;;
+      *) fail "找不到原有的 Node。请用 NODE_BIN 指定原来的路径后重试。" "Cannot locate the previous Node. Set NODE_BIN to its path and try again." ;;
+    esac
+  elif [ -z "$NODE_EXE" ] && [ -f "$INTENT" ] && [ -L "$EXISTING_CURRENT" ]; then
+    NODE_EXE="$(read_field "$EXISTING_CURRENT/.tensa-release.json" runtime.node || true)"
+    case "$NODE_EXE" in /*/node) ;; *) NODE_EXE="" ;; esac
+  fi
+  if [ -z "$NODE_EXE" ] && [ -f "$MANAGED_NODE" ] && [ ! -L "$MANAGED_NODE" ] &&
+     [ ! -L "$INSTALL_BASE/runtime" ] && [ ! -L "$INSTALL_BASE/runtime/bin" ] &&
+     [ -f "$INSTALL_BASE/runtime/archive.sha256" ] &&
+     [ "$(cat "$INSTALL_BASE/runtime/archive.sha256")" = "$NODE_SHA" ] &&
+     [ -f "$INSTALL_BASE/runtime/node.sha256" ] &&
+     [ "$(compute_sha256 "$MANAGED_NODE")" = "$(cat "$INSTALL_BASE/runtime/node.sha256")" ]; then
+    NODE_EXE="$MANAGED_NODE"
+  fi
+  if [ -z "$NODE_EXE" ]; then
+    if [ -n "$TARBALL" ]; then
+      _side="$(dirname "$TARBALL")/$NODE_ARCHIVE"
+      if [ -f "$_side" ]; then
+        cp "$_side" "$WORK_DIR/node.tar.xz" || fail "请检查 $_side 的读取权限。" "Check read access to $_side."
+        publish_node
+      fi
+    else
+      info "正在准备运行文件…" "Preparing Tensa…"
+      if fetch_node; then publish_node; fi
     fi
-    info "离线发版包 SHA-256 校验通过"
-  else
-    command -v curl >/dev/null 2>&1 || fail "未找到 curl，无法在线下载发版包" 1
+    if [ -z "$NODE_EXE" ]; then
+      NODE_EXE="$(find_node || true)"
+      [ -n "$NODE_EXE" ] || fail \
+        "请将 $NODE_ARCHIVE 和 Tensa 安装包放在同一目录，用 --tarball 和 --sha256 离线安装，或先安装 Node 24.2+。" \
+        "Place $NODE_ARCHIVE beside the Tensa archive and retry offline with --tarball and --sha256, or install Node 24.2+."
+    fi
+  fi
+  usable_node "$NODE_EXE" || fail "无法运行 $NODE_EXE。请恢复它，或用 NODE_BIN 指定 Node 24.2+ 后重试。" "Cannot run $NODE_EXE. Restore it or set NODE_BIN to Node 24.2+ and retry."
+  # Match stableNodePath before the JS bundle is available.
+  NODE_EXE="$("$NODE_EXE" -p '
+    const fs = require("node:fs");
+    const real = fs.realpathSync(process.execPath);
+    ["/opt/homebrew/bin/node", "/usr/local/bin/node", process.argv[1]].find(p => {
+      try { return p.startsWith("/") && p.endsWith("/node") && fs.realpathSync(p) === real; }
+      catch { return false; }
+    }) || process.execPath' "$NODE_EXE")"
+  if [ -n "${NODE_BIN:-}" ]; then export NODE_BIN="$NODE_EXE"; fi
+  NODE_VER="$("$NODE_EXE" -p 'process.versions.node')"
+  ARCH="$("$NODE_EXE" -p 'process.arch')"
+  case "$ARCH" in
+    arm64|x64) PLATFORM_KEY="darwin-$ARCH" ;;
+    *) fail "请使用 arm64 或 x64 版 Node。" "Use an arm64 or x64 Node build." 69 ;;
+  esac
+  if [ "$VERBOSE" -eq 1 ]; then info "Node $NODE_VER ($NODE_EXE)" "Node $NODE_VER ($NODE_EXE)"; fi
+  if [ -n "$TARBALL" ]; then export TENSA_OFFLINE_INSTALL=1; fi
+  if [ "$FIRST_SETUP" -eq 1 ] || [ "$DEFER_SETUP" = 1 ]; then
+    export TENSA_FIRST_SETUP=1
+    if [ ! -f "$INTENT" ]; then
+      automatic=true
+      if [ "$DEFER_SETUP" = 1 ]; then automatic=false; fi
+      printf '{"phase":"preparing","id":"%s","auto":%s}\n' "$(/usr/bin/uuidgen)" "$automatic" > "$WORK_DIR/intent"
+      chmod 600 "$WORK_DIR/intent"
+      ln "$WORK_DIR/intent" "$INTENT" || fail "请稍后重新安装。" "Another installation started. Retry in a moment."
+    fi
+  elif [ "$SKIP_SETUP" -eq 1 ] && [ -f "$INTENT" ]; then
+    if [ "$(read_field "$INTENT" phase || true)" = writing ]; then
+      fail "上次安装正在写入应用配置。请去掉 --skip-setup 重试。" "Setup was interrupted while saving app settings. Retry without --skip-setup."
+    fi
+    rm -f "$INTENT"
+  fi
+
+  setup_apps() {
+    set -- install --auto
+    if [ "$VERBOSE" -eq 1 ]; then set -- "$@" --verbose; fi
+    if [ -n "$OPEN_MODE" ]; then set -- "$@" "$OPEN_MODE"; fi
+    "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" "$@" || return $?
+    rm -f "$INTENT"
+  }
+
+  # A verified first setup can have published the service plist before its
+  # manifest. Finish that exact build before asking an upgrader to own it.
+  if [ "$FIRST_SETUP" -eq 1 ] && [ -x "$EXISTING_CURRENT/bin/tensa.mjs" ] &&
+     [ -L "$EXISTING_CURRENT" ] && [ -L "$BIN_DIR/tensa" ] &&
+     [ "$(read_field "$INTENT" id || true)" = "$(read_field "$EXISTING_CURRENT/.tensa-release.json" setupId || echo missing)" ] &&
+     [ -z "$VERSION" ] && [ -z "$TARBALL" ]; then
+    setup_apps
+    return 0
+  fi
+
+  # 4. Acquire the online release
+  if [ -z "$TARBALL" ]; then
+    command -v curl >/dev/null 2>&1 || fail "未找到 curl，无法在线下载发版包" "curl not found; cannot download release archive" 1
     if [ -n "${TENSA_RELEASE_BASE_URL:-}" ]; then
       BASE_URL="${TENSA_RELEASE_BASE_URL%/}"
     elif [ -n "$VERSION" ]; then
@@ -222,16 +523,17 @@ EOF
 
     MANIFEST_FILE="$WORK_DIR/release-manifest.json"
     CHECKSUMS_FILE="$WORK_DIR/checksums.sha256"
-    info "正在获取发布清单: ${BASE_URL}/release-manifest.json"
+    [ "$VERBOSE" -eq 0 ] || info "正在检查版本…" "Checking the version…"
     if [ -n "${TENSA_RELEASE_BASE_URL:-}" ]; then
-      curl -fsSL --max-time 60 "${BASE_URL}/release-manifest.json" -o "$MANIFEST_FILE" || fail "下载 release-manifest.json 失败" 1
-      curl -fsSL --max-time 60 "${BASE_URL}/checksums.sha256" -o "$CHECKSUMS_FILE" || fail "下载 checksums.sha256 失败" 1
+      curl -fsSL --max-time 60 "${BASE_URL}/release-manifest.json" -o "$MANIFEST_FILE" || fail "下载版本信息失败。请检查网络后重试。" "Check your connection and retry downloading release information." 1
+      curl -fsSL --max-time 60 "${BASE_URL}/checksums.sha256" -o "$CHECKSUMS_FILE" || fail "下载校验文件失败。请检查网络后重试。" "Check your connection and retry downloading the checksums." 1
     else
-      curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 "${BASE_URL}/release-manifest.json" -o "$MANIFEST_FILE" || fail "下载 release-manifest.json 失败，请检查网络或版本号" 1
-      curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 "${BASE_URL}/checksums.sha256" -o "$CHECKSUMS_FILE" || fail "下载 checksums.sha256 失败" 1
+      curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 "${BASE_URL}/release-manifest.json" -o "$MANIFEST_FILE" || fail "下载 release-manifest.json 失败，请检查网络或版本号" "Failed to download release-manifest.json; check your network or version" 1
+      curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 "${BASE_URL}/checksums.sha256" -o "$CHECKSUMS_FILE" || fail "下载校验文件失败。请检查网络后重试。" "Check your connection and retry downloading the checksums." 1
     fi
 
-    META_ENV="$("$NODE_EXE" - "$MANIFEST_FILE" "$CHECKSUMS_FILE" "$PLATFORM_KEY" "$VERSION" "$EXPECTED_SHA256" <<'NODE'
+    if [ "$VERBOSE" -eq 1 ]; then exec 3>&2; else exec 3>/dev/null; fi
+    META_ENV="$("$NODE_EXE" - "$MANIFEST_FILE" "$CHECKSUMS_FILE" "$PLATFORM_KEY" "$VERSION" "$EXPECTED_SHA256" 2>&3 <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 const [manifestPath, checksumsPath, platformKey, requestedVersion, overrideSha] = process.argv.slice(2);
@@ -276,47 +578,42 @@ if (!/^[0-9a-f]{64}$/.test(expectedSha) || sumSha !== expectedSha) {
 if (overrideSha && overrideSha !== expectedSha) throw new Error('--sha256 disagrees with release manifest');
 process.stdout.write([manifest.version, asset.file, asset.url, expectedSha].join('\t'));
 NODE
-    )" || fail "校验发布清单失败" 1
+    )" || fail "版本信息校验失败，请核对版本号后重新下载。" "Verify the version number and download the release again." 1
 
+    exec 3>&-
     VERSION="$(printf '%s' "$META_ENV" | cut -f1)"
     ASSET_FILE="$(printf '%s' "$META_ENV" | cut -f2)"
     ASSET_URL="$(printf '%s' "$META_ENV" | cut -f3)"
     EXPECTED_SHA256="$(printf '%s' "$META_ENV" | cut -f4)"
 
     LOCAL_TARBALL="$WORK_DIR/$ASSET_FILE"
-    info "正在下载 Tensa v${VERSION} (${PLATFORM_KEY})..."
+    info \
+      "正在下载 Tensa v${VERSION} (${PLATFORM_KEY})..." \
+      "Downloading Tensa v${VERSION} (${PLATFORM_KEY})..."
     if [ -n "${TENSA_RELEASE_BASE_URL:-}" ]; then
-      curl -fsSL --max-time 300 "$ASSET_URL" -o "$LOCAL_TARBALL" || fail "下载发版包失败: $ASSET_URL" 1
+      curl -fsSL --max-time 300 "$ASSET_URL" -o "$LOCAL_TARBALL" || fail "下载失败。请检查网络后重试，或用 --tarball 离线安装。" "Check your connection and try again, or install offline with --tarball." 1
     else
-      curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "$ASSET_URL" -o "$LOCAL_TARBALL" || fail "下载发版包失败: $ASSET_URL" 1
+      curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "$ASSET_URL" -o "$LOCAL_TARBALL" || fail "下载失败。请检查网络后重试，或用 --tarball 离线安装。" "Check your connection and try again, or install offline with --tarball." 1
     fi
     chmod 600 "$LOCAL_TARBALL"
     ACTUAL_SHA="$(compute_sha256 "$LOCAL_TARBALL")"
     if [ "$ACTUAL_SHA" != "$EXPECTED_SHA256" ]; then
-      fail "下载包 SHA-256 校验失败: 期望 ${EXPECTED_SHA256}，实际 ${ACTUAL_SHA}" 1
+      fail \
+        "下载包 SHA-256 校验失败: 期望 ${EXPECTED_SHA256}，实际 ${ACTUAL_SHA}" \
+        "Downloaded archive SHA-256 mismatch: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA}" \
+        1
     fi
-    info "SHA-256 校验通过: $ACTUAL_SHA"
+    [ "$VERBOSE" -eq 0 ] || info "SHA-256 校验通过: $ACTUAL_SHA" "SHA-256 verified: $ACTUAL_SHA"
   fi
 
   # 5. Check plugin ownership before handing an existing managed installation to
   # transactional upgrade using the exact verified archive and SHA-256 (never bypass via --skip-setup,
   # and never use `exec` so EXIT trap still cleans up WORK_DIR).
-  EXISTING_CURRENT="$INSTALL_BASE/current"
-  LAUNCH_AGENT_NEW="$HOME/Library/LaunchAgents/io.tensa.daemon.plist"
-  LAUNCH_AGENT_OLD="$HOME/Library/LaunchAgents/local.agy-subagents.plist"
-  # Decide before the bootstrap creates current. An existing service can also
-  # belong to a development checkout or a pre-versioned installation.
-  FIRST_SETUP=0
-  if [ -z "$TARBALL" ] && [ -z "${CI:-}" ] && [ "$SKIP_SETUP" -eq 0 ] && [ "$AUTO" -eq 0 ] &&
-     [ ! -e "$EXISTING_CURRENT" ] && [ ! -L "$EXISTING_CURRENT" ] &&
-     [ ! -f "$LAUNCH_AGENT_NEW" ] && [ ! -f "$LAUNCH_AGENT_OLD" ]; then
-    FIRST_SETUP=1
-  fi
   if [ -x "$EXISTING_CURRENT/bin/tensa.mjs" ] && { [ -f "$LAUNCH_AGENT_NEW" ] || [ -f "$LAUNCH_AGENT_OLD" ]; }; then
     # Older transaction engines replace any symlink, including user installations.
     PLUGIN_LINK="$HOME/.gemini/config/plugins/tensa"
     if [ -L "$PLUGIN_LINK" ]; then
-      "$NODE_EXE" - "$PLUGIN_LINK" "$INSTALL_BASE" <<'NODE' || fail "已保留 Antigravity 外部软链，升级已停止。请先备份并移走 ~/.gemini/config/plugins/tensa 后重试。" 1
+      "$NODE_EXE" - "$PLUGIN_LINK" "$INSTALL_BASE" <<'NODE' || fail "已保留 Antigravity 外部软链，升级已停止。请先备份并移走 ~/.gemini/config/plugins/tensa 后重试。" "Preserved external Antigravity symlink; upgrade stopped. Back up and move ~/.gemini/config/plugins/tensa, then try again." 1
 const fs = require('node:fs'), path = require('node:path');
 const [link, base] = process.argv.slice(2);
 const dest = path.resolve(path.dirname(link), fs.readlinkSync(link));
@@ -327,14 +624,26 @@ if (!fs.lstatSync(versions).isDirectory() ||
     !fs.statSync(dest).isDirectory()) process.exit(1);
 NODE
     fi
-    info "检测到已安装的 Tensa 托管服务，交由内置事务升级引擎安全切换（复用已校验归档）..."
+    if [ "$FIRST_SETUP" -eq 1 ]; then
+      if [ "$(read_field "$INTENT" id || true)" = "$(read_field "$EXISTING_CURRENT/.tensa-release.json" setupId || echo missing)" ]; then
+        setup_apps
+        if [ "$(read_field "$EXISTING_CURRENT/.tensa-release.json" sha256 || true)" = "$EXPECTED_SHA256" ]; then return 0; fi
+        AUTO=0
+        unset TENSA_FIRST_SETUP
+      else
+        fail "安装记录和当前版本不匹配。请先检查安装目录。" "Setup belongs to another build. Check your installation directory."
+      fi
+    fi
+    info "正在更新 Tensa…" "Updating Tensa…"
     if [ -n "$VERSION" ]; then
       "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" upgrade --from "$LOCAL_TARBALL" --version "$VERSION" --sha256 "$EXPECTED_SHA256"
     else
       "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" upgrade --from "$LOCAL_TARBALL" --sha256 "$EXPECTED_SHA256"
     fi
     if [ "$AUTO" -eq 1 ]; then
-      "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" install --auto
+      setup_apps
+    elif [ "$OPEN_MODE" = --open ]; then
+      "$NODE_EXE" "$EXISTING_CURRENT/bin/tensa.mjs" open
     fi
     return 0
   fi
@@ -346,7 +655,7 @@ NODE
   # - Write .tensa-release.json ({ sha256, treeSha256, minSchemaVersion }) matching updater.mjs
   # - Freeze version dir (0555/0444), atomically swap current & owned CLI symlink
   # - Post-swap smoke test through installed symlink with automatic rollback on failure
-  BOOTSTRAP_OUT="$("$NODE_EXE" - "$LOCAL_TARBALL" "$INSTALL_BASE" "$BIN_DIR" "$VERSION" "$EXPECTED_SHA256" "$NODE_EXE" <<'NODE'
+  BOOTSTRAP_OUT="$(TENSA_INSTALL_VERBOSE="$VERBOSE" TENSA_INSTALL_LANG="$INSTALL_LANG" "$NODE_EXE" - "$LOCAL_TARBALL" "$INSTALL_BASE" "$BIN_DIR" "$VERSION" "$EXPECTED_SHA256" "$NODE_EXE" <<'NODE'
 const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -357,6 +666,7 @@ const [tarballPath, installBaseRaw, binDirRaw, expectedVersion, expectedSha256, 
 const installBase = path.resolve(installBaseRaw);
 const binDir = path.resolve(binDirRaw);
 const METADATA_FILE = '.tensa-release.json';
+const isZh = process.env.TENSA_INSTALL_LANG === 'zh-CN';
 
 function octal(field) {
   const s = field.toString('latin1');
@@ -445,9 +755,10 @@ function replaceLinkAtomic(linkPath, target) {
   fs.symlinkSync(target, tmp);
   try { fs.renameSync(tmp, linkPath); } finally { fs.rmSync(tmp, { force: true }); }
 }
-function runCliSmoke(binPath, expectedVer) {
-  const res = spawnSync(nodeExe, [binPath, '--version', '--json'], {
+function runCliSmoke(binPath, expectedVer, direct = false) {
+  const res = spawnSync(direct ? binPath : nodeExe, [...(direct ? [] : [binPath]), '--version', '--json'], {
     encoding: 'utf8',
+    ...(direct && { env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin', TENSA_DATA_DIR: process.env.TENSA_DATA_DIR } }),
     timeout: 15000
   });
   if (res.error) throw new Error(`CLI smoke spawn failed: ${res.error.message}`);
@@ -530,7 +841,7 @@ const versionsDir = path.join(installBase, 'versions');
 fs.mkdirSync(versionsDir, { recursive: true, mode: 0o700 });
 fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
 
-const stageDir = path.join(versionsDir, `.stage-${process.pid}-${crypto.randomUUID()}`);
+const stageDir = path.join(path.dirname(tarballPath), `.stage-${process.pid}-${crypto.randomUUID()}`);
 fs.mkdirSync(stageDir, { mode: 0o700 });
 let backupDir = null;
 let backupMoved = false;
@@ -594,6 +905,16 @@ try {
     throw new Error('Archive dist/build-manifest.json missing valid minSchemaVersion');
   }
 
+  const entry = fs.readFileSync(path.join(stageDir, 'bin/tensa.mjs'), 'utf8');
+  const standalone = entry.startsWith('#!/bin/sh\n') && entry.includes('exec /bin/sh');
+  const managed = fs.realpathSync(process.execPath) === path.join(fs.realpathSync(installBase), 'runtime/bin/node');
+  if (managed && !standalone) {
+    process.stderr.write(isZh ? '请安装支持自带 Node 的新版 Tensa。\n' : 'Choose a Tensa release with managed Node support.\n');
+    throw Error('Missing runtime launcher');
+  }
+  const runtime = { kind: managed ? 'managed' : 'external', node: managed ? process.execPath : nodeExe, version: process.versions.node };
+  const intentPath = path.join(installBase, 'first-setup.json');
+  const intent = process.env.TENSA_FIRST_SETUP === '1' ? JSON.parse(fs.readFileSync(intentPath, 'utf8')) : null;
   // Pre-publish CLI smoke test inside staging BEFORE swapping any symlinks or replacing versions/<ver>
   runCliSmoke(path.join(stageDir, 'bin', 'tensa.mjs'), resolvedVersion);
 
@@ -601,7 +922,7 @@ try {
   const treeSha256 = treeDigest(stageDir);
   fs.writeFileSync(
     path.join(stageDir, METADATA_FILE),
-    JSON.stringify({ sha256: actualSha, treeSha256, minSchemaVersion }) + '\n',
+    JSON.stringify({ sha256: actualSha, treeSha256, minSchemaVersion, runtime, setupId: intent?.id }) + '\n',
     { mode: 0o600 }
   );
   freezeVersionDir(stageDir);
@@ -639,14 +960,23 @@ try {
     cliLinked = true;
     publishedCli = true;
   } else if (cliSt.isSymbolicLink()) {
-    cliConflict = `保留了现有的非 Tensa 软链 ${cliLink} -> ${fs.readlinkSync(cliLink)}`;
+    cliConflict = isZh
+      ? `保留了现有的非 Tensa 软链 ${cliLink} -> ${fs.readlinkSync(cliLink)}`
+      : `Preserved existing non-Tensa symlink ${cliLink} -> ${fs.readlinkSync(cliLink)}`;
   } else {
-    cliConflict = `保留了现有的非 Tensa 文件 ${cliLink}`;
+    cliConflict = isZh
+      ? `保留了现有的非 Tensa 文件 ${cliLink}`
+      : `Preserved existing non-Tensa file ${cliLink}`;
   }
 
   // Final post-swap smoke test through installed symlink (rolls back completely on failure)
   const smokeBin = cliLinked ? cliLink : desiredCliTarget;
-  runCliSmoke(smokeBin, resolvedVersion);
+  runCliSmoke(smokeBin, resolvedVersion, standalone);
+  if (intent) {
+    const temp = intentPath + '.' + crypto.randomUUID();
+    fs.writeFileSync(temp, JSON.stringify({ ...intent, phase: 'published' }), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, intentPath);
+  }
 
   // Inspect PATH and shadowing for accurate next-step guidance
   const canonical = p => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
@@ -693,25 +1023,32 @@ try {
   } catch (re) { rollbackErrors.push('versionDir: ' + (re?.message || re)); }
   try { removeDirSafe(stageDir); } catch {}
   if (rollbackErrors.length) {
-    process.stderr.write(`[tensa install] 警告: 自动回滚未完全成功: ${rollbackErrors.join('; ')}\n`);
+    process.stderr.write(isZh
+      ? `[tensa install] 警告: 自动回滚未完全成功: ${rollbackErrors.join('; ')}\n`
+      : `[tensa install] Warning: Automatic rollback was incomplete: ${rollbackErrors.join('; ')}\n`);
   }
-  throw err;
+  if (process.env.TENSA_INSTALL_VERBOSE === "1") throw err;
+  process.exit(1);
 }
 // Post-commit best-effort backup cleanup completely outside rollback try/catch
 if (backupMoved && backupDir) {
   try { removeDirSafe(backupDir); } catch (cleanupErr) {
-    process.stderr.write(`[tensa install] 警告: 清理旧版本备份目录失败 (${backupDir}): ${cleanupErr?.message || cleanupErr}\n`);
+    process.stderr.write(isZh
+      ? `[tensa install] 警告: 清理旧版本备份目录失败 (${backupDir}): ${cleanupErr?.message || cleanupErr}\n`
+      : `[tensa install] Warning: Failed to remove old version backup (${backupDir}): ${cleanupErr?.message || cleanupErr}\n`);
   }
 }
 NODE
-  )" || fail "解压落盘、校验或原子切换软链失败（详见上方错误与回滚状态）" 1
+  )" || fail \
+    "安装失败。请检查可用空间，重新下载安装包再试。" \
+    "Installation failed. Check free space, then download the installer and try again." \
+    1
 
   META_LINES="$("$NODE_EXE" - "$BOOTSTRAP_OUT" <<'NODE'
 const o = JSON.parse(process.argv[2]);
 const sq = String.fromCharCode(39);
 const shQuote = s => sq + String(s).split(sq).join(sq + '\\' + sq + sq) + sq;
-const usableBare = o.cliLinked && o.pathConfigured && !o.shadowedBy;
-const cmdHint = usableBare ? 'tensa' : shQuote(o.smokeBin);
+const cmdHint = o.cliLinked ? '~/.local/bin/tensa' : shQuote(o.smokeBin);
 console.log([
   o.version,
   o.currentLink,
@@ -735,60 +1072,26 @@ NODE
   CMD_HINT="$(printf '%s' "$META_LINES" | cut -f8)"
 
   if [ -n "$CLI_CONFLICT" ]; then
-    warn "$CLI_CONFLICT"
+    warn "$CLI_CONFLICT" "$CLI_CONFLICT"
   fi
   if [ -n "$SHADOWED_BY" ]; then
-    warn "PATH 中更靠前的位置存在同名命令: ${SHADOWED_BY}（已遮蔽 ${CLI_LINK}）"
+    warn \
+      "PATH 中更靠前的位置存在同名命令: ${SHADOWED_BY}（已遮蔽 ${CLI_LINK}）" \
+      "Another 'tensa' command appears earlier in PATH: ${SHADOWED_BY} (shadowing ${CLI_LINK})"
   fi
 
-  info "Tensa v${INSTALLED_VER} 已安装至 ${INSTALL_BASE}/versions/${INSTALLED_VER}"
-  info "当前版本软链: ${CURRENT_LINK}"
-  if [ "$CLI_LINKED" = "1" ]; then
-    info "CLI 软链已就绪: ${CLI_LINK} -> ${CURRENT_LINK}/bin/tensa.mjs"
+  if [ "$VERBOSE" -eq 1 ]; then
+    info "Tensa v$INSTALLED_VER 已安装至 $CURRENT_LINK" "Installed Tensa v$INSTALLED_VER at $CURRENT_LINK"
   fi
-
-  SETUP_RC=0
-  if [ "$FIRST_SETUP" -eq 1 ]; then
-    TENSA_FIRST_SETUP=1 "$NODE_EXE" "$CURRENT_LINK/bin/tensa.mjs" install --auto || {
-      SETUP_RC=$?
-      # 64 is the CLI's "no client selected" result. The verified CLI is installed.
-      if [ "$SETUP_RC" -eq 64 ]; then
-        SETUP_RC=0
-        info "下一步：安装 Claude Code、Codex、Claude 桌面应用或 Antigravity 后，运行 $CMD_HINT install --auto"
-        info "只用工作台可以运行 $CMD_HINT install --service-only"
-      fi
-    }
-  elif [ "$AUTO" -eq 1 ]; then
-    "$NODE_EXE" "$CURRENT_LINK/bin/tensa.mjs" install --auto || SETUP_RC=$?
-  elif [ "$SKIP_SETUP" -eq 0 ]; then
-    info "下一步建议："
-    printf '  1. 注册服务与客户端：  %s install --auto\n' "$CMD_HINT"
-    printf '  2. 仅启动后台守护进程：%s install --service-only\n' "$CMD_HINT"
-    printf '  3. 运行环境自检：      %s doctor\n' "$CMD_HINT"
+  if [ "$FIRST_SETUP" -eq 1 ] || [ "$AUTO" -eq 1 ]; then
+    setup_apps
+  else
+    info "Tensa v$INSTALLED_VER 已安装。" "Installed Tensa v$INSTALLED_VER."
+    if [ "$SKIP_SETUP" -eq 0 ]; then
+      info "接入应用并启动服务  $CMD_HINT install --auto" "Connect apps and start the service  $CMD_HINT install --auto"
+      info "只启动服务  $CMD_HINT install --service-only" "Start just the service  $CMD_HINT install --service-only"
+    fi
   fi
-
-  if [ "$CLI_LINKED" = "1" ] && { [ "$PATH_CONFIGURED" != "1" ] || [ -n "$SHADOWED_BY" ]; }; then
-    warn "请复制以下命令，让当前和新开的终端都能找到 tensa（先做这步，再运行上面的 tensa 命令）"
-    USER_SHELL="${SHELL:-/bin/zsh}"
-    case "${USER_SHELL##*/}" in
-      fish) printf '%s\n' '  fish_add_path --move "$HOME/.local/bin"' ;;
-      *)
-        case "${USER_SHELL##*/}" in
-          zsh) RC=.zshrc ;;
-          bash)
-            # A new .bash_profile would hide an existing .profile.
-            RC=.bash_profile
-            for f in .bash_profile .bash_login .profile; do
-              if [ -f "$HOME/$f" ]; then RC=$f; break; fi
-            done ;;
-          *) RC=.profile ;;
-        esac
-        PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
-        printf '%s\n' "  printf '\n%s\n' '$PATH_LINE' >> ~/$RC && $PATH_LINE"
-        ;;
-    esac
-  fi
-  return "$SETUP_RC"
 }
 
 main "$@"

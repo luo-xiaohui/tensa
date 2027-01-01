@@ -34,7 +34,7 @@ function host(t, innerWidth = 1280, settingsStub) {
   const globals = {
     innerWidth, React: R, ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) }, createFileRoute() {},
     localStorage: { getItem: k => memory.get(k) ?? null, setItem: (k, v) => memory.set(k, v) },
-    window: { addEventListener() {}, removeEventListener() {} },
+    window: { navigator: { languages: ['zh-CN'] }, addEventListener() {}, removeEventListener() {} },
     document: {
       body: { firstElementChild: { __reactFiber$test: { tag: 10, memoizedProps: { value: router } } } },
       head: { appendChild() {} }, createElement: () => ({ dataset: {}, style: {}, remove() {} }), getElementById: () => null,
@@ -160,19 +160,12 @@ test('quota click overrides the last settings section only for explicit health n
   assert.equal(button(byId(render(), 'agysub-settings-index'), '运行状态').props['aria-current'], 'page');
 });
 
-test('Overview ring displays actual usage and colors by unrounded, capped compact-window usage', t => {
-  const base = Date.now() - 300_000;
-  const { Widgets, overview } = surfaces(t, [96.6, 123, -1, undefined].map((usedTokens, i) =>
-    row(String(i), { updatedAt: base - i * 1000, contextWindow: { usedPercent: 36, compactWindow: 100, usedTokens } })));
-  const seen = [];
-  const ring = Widgets.SubagentContextRing;
-  Widgets.SubagentContextRing = props => { seen.push(props); return ring(props); };
-  overview();
-  assert.deepEqual(seen.map(p => p.warningPct), [96.6, 100, 36, 36]);
-  for (const p of seen) {
-    assert.equal(p.pct, 36);
-    assert.equal(p.color, contextColor(p.warningPct));
-  }
+test('Overview leaves the context and stopping to the session', t => {
+  const { overview } = surfaces(t, [row('s', { contextWindow: { usedPercent: 36, compactWindow: 100, usedTokens: 96 }, cacheHitRatio: .5 })]);
+  const item = byClass(overview(), 'asub-ov-row-wrap')[0];
+  assert.equal(byClass(item, 'asub-context-ring').length + byClass(item, 'asub-ov-abort').length, 0);
+  assert.equal(findAll(item, n => n.type === 'button').length, 1);
+  assert.ok(byClass(item, 'asub-model-pill').length);
 });
 
 test('Overview gives user actions room and names Gemini switching before click', async t => {
@@ -247,24 +240,37 @@ test('public navigation waits for the settings guard except for in-page health n
   assert.equal(api.getSnapshot().fullPageTab, 'workspace');
 });
 
-test('Overview and Workspace use the same raw warning thresholds and ring colors', t => {
+test('the session uses the raw warning thresholds and ring colors', t => {
   for (const ratio of [59.5, 59.99, 60, 79.5, 79.99, 80, 100, 123]) {
     const contextWindow = { usedTokens: Math.round(ratio * 100), maxTokens: 20000, compactWindow: 10000,
       usedPercent: Math.round(ratio / 2) };
-    const { Widgets, overview } = surfaces(t, [row('s', { contextWindow })]);
+    const { Widgets } = surfaces(t, [row('s', { contextWindow })]);
     const summary = useUsageSummary({ useMemo: fn => fn() }, { runs: [], session: { contextWindow } });
     const expected = contextColor(ratio);
     assert.equal(contextColor(summary.warningPct), expected);
-    assert.equal(byClass(overview(), 'asub-context-ring')[0].props.style.color, expected);
     assert.equal(Widgets.SubagentContextRing({ pct: summary.cwPct, warningPct: summary.warningPct }).props.style.color, expected);
   }
 });
 
-test('input required hides secondary metrics and unsupported Gemini uses the view action', t => {
+test('unsupported Gemini uses the view action', t => {
   const { overview, store } = surfaces(t, [row('gem', { backend: 'gemini-desktop', status: 'input_required', cacheHitRatio: .5 })]);
   store.supportsMethod = () => false;
   const item = byClass(overview(), 'asub-ov-row-wrap')[0];
   assert.equal(item.props['data-needs-action'], 'true');
   assert.ok(button(item, '查看并处理'));
-  assert.match(NATIVE_STYLES, /\[data-needs-action=true\].*asub-ov-cache.*asub-context-ring.*display:none/);
+});
+
+test('native language event updates the current session without changing the host document', t => {
+  const { api, render } = host(t);
+  api.openFullPage({ tab: 'workspace', sessionId: 'same' });
+  assert.equal(byId(render(), 'agysub-page').props.lang, 'zh-CN');
+  globalThis.__agysubNativePush({ kind: 'ui_language', uiLanguage: 'en', settingsVersion: 2 });
+  const page = render();
+  assert.equal(byId(page, 'agysub-page').props.lang, 'en');
+  assert.ok(button(page, 'Settings'));
+  assert.equal(textOf(byId(page, 'agysub-page-back')), 'Back to chat');
+  assert.equal(api.getSnapshot().fullPageSessionId, 'same');
+  assert.equal(document.documentElement?.lang, undefined);
+  globalThis.__agysubNativePush({ kind: 'ui_language', uiLanguage: 'auto', settingsVersion: 3 });
+  assert.ok(button(render(), '设置'));
 });

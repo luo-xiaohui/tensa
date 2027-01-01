@@ -12,8 +12,9 @@ import {
 import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import { basename, isAbsolute, join } from 'node:path';
+import { GEMINI_APP_PATH } from '../../shared/gemini-app.mjs';
 
-export const GEMINI_APP_PATH = '/Applications/Gemini.app';
+export { GEMINI_APP_PATH };
 export const GEMINI_INFO_PLIST = join(GEMINI_APP_PATH, 'Contents', 'Info.plist');
 export const DEFAULT_LAUNCHER_APP = GEMINI_APP_PATH;
 export const DEFAULT_AI_TZ_FILE = '';
@@ -122,7 +123,7 @@ function launcherNotFoundError(launcherAppPath, detail = '') {
     : 'Gemini.app';
   const suffix = detail ? ` (${detail})` : '';
   const err = new Error(
-    `Gemini launcher (${name}) not found at ${launcherAppPath}${suffix}; verify launchGuards.launcherAppPath or install Gemini.app.`
+    `Gemini launcher (${name}) not found at ${launcherAppPath}${suffix}; install Gemini, or check the launcher path if one is set.`
   );
   err.code = 'launcher-not-found';
   return err;

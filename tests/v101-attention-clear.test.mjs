@@ -68,3 +68,15 @@ test('the broom of the finished group leaves sessions that need attention alone'
   assert.equal(isEmbeddedSweptRow(row('quota', 'paused_quota'), 0, { quota: 'run_quota' }), true);
   assert.equal(isEmbeddedSweptRow(row('quota', 'paused_quota', { latestRunId: 'run_2' }), 0, { quota: 'run_quota' }), false);
 });
+
+test('attention IDs must be strings on disk and in dismissal requests', async t => {
+  const f = router(t, () => [row('a', 'auth_required')]);
+  writeFileSync(join(f.stateDir, 'attention-dismissed.json'), JSON.stringify([['a', ['r'], Date.now()]]));
+  const rpc = f.boot();
+  assert.equal((await f.list(rpc))[0].attentionDismissedRunId, undefined);
+  for (const item of [{ sessionId: 1, runId: 'r' }, { sessionId: 'a', runId: ['r'] }]) {
+    const result = await rpc.invoke({ method: 'sessions.dismissAttention', params: { items: [item] } });
+    assert.equal(result.code, 'invalid-params');
+  }
+  assert.equal(f.pushes(), 0);
+});

@@ -115,6 +115,7 @@ for (const fault of ['paste-no-effect', 'clipboard-changed', 'unknown', 'cancel'
     const driver = native;
     await assert.rejects(driver.dispatchNewTask({ text:'task', images:[{}, {}], signal:controller.signal }), {
       code:'composer-cleanup-required', pastedCount:fault === 'unknown' ? 0 : 1,
+      ...(fault === 'unknown' && { pasteState: 'unknown' }),
       uiMutated:true, fallbackSafe:false, causeCode:fault === 'cancel' ? 'ABORT_ERR' : fault
     });
     assert.deepEqual(calls, fault === 'paste-no-effect'

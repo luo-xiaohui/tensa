@@ -1,3 +1,4 @@
+import { GEMINI_APP_PATH } from './gemini-app.mjs';
 import {foldersOverlap} from './relay-folders.mjs';
 import {canRegisterRelay, pathProblem} from './relay-path.mjs';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -95,7 +96,7 @@ export function resolveGeminiLaunchGuards(settings, { home = homedir() } = {}) {
     return s.startsWith('~/') ? join(home, s.slice(2)) : s;
   };
   const rawLauncher = typeof guards?.launcherAppPath === 'string' ? guards.launcherAppPath.trim() : '';
-  const launcherAppPath = expandHome(rawLauncher) || '/Applications/Gemini.app';
+  const launcherAppPath = expandHome(rawLauncher) || GEMINI_APP_PATH;
   const requireTunPrefix = typeof guards?.requireTunPrefix === 'string' ? guards.requireTunPrefix.trim() : '';
   const timezoneFile = expandHome(guards?.timezoneFile);
   return {
@@ -131,6 +132,7 @@ export function startBackendWatchdog({ hardTimeoutMs, idleTimeoutMs }, onTimeout
 export function createDefaultSettings() {
   return {
     version: 1,
+    defaultBackendChosen: false,
     global: {
       defaultBackend: 'codex',
       defaultPermission: 'workspace-exec',
@@ -139,6 +141,7 @@ export function createDefaultSettings() {
       maxConcurrent: 6,
       showHostNativeSubagents: true,
       desktopNotifications: 'blockers',
+      uiLanguage: 'auto',
       quotaDisplayMode: 'remaining',
       showResumeCommand: false,
       theme: 'system',
@@ -284,6 +287,9 @@ export function validateSettings(candidate) {
   const defaults = createDefaultSettings();
   assertOnlyKnownKeys(candidate, defaults, 'settings', errors);
 
+  if (candidate.defaultBackendChosen !== undefined && typeof candidate.defaultBackendChosen !== 'boolean') {
+    errors.push('defaultBackendChosen must be a boolean.');
+  }
   const g = candidate.global;
   if (!isPlainObject(g)) {
     errors.push('Missing global settings object.');
@@ -309,6 +315,9 @@ export function validateSettings(candidate) {
     }
     if (!['blockers', 'attention', 'all', 'off'].includes(g.desktopNotifications)) {
       errors.push('global.desktopNotifications must be blockers, attention, all or off.');
+    }
+    if (!['auto', 'zh-CN', 'en'].includes(g.uiLanguage)) {
+      errors.push('global.uiLanguage must be auto, zh-CN or en.');
     }
     if (!['remaining', 'used'].includes(g.quotaDisplayMode)) {
       errors.push('global.quotaDisplayMode must be remaining or used.');
@@ -733,6 +742,7 @@ export class SettingsStore {
       }
       const merged = {
         version: Number.isInteger(raw.version) && raw.version >= 1 ? raw.version : defaults.version,
+        defaultBackendChosen: raw.defaultBackendChosen ?? (raw.global.defaultBackend != null && raw.global.defaultBackend !== defaults.global.defaultBackend),
         global: pickKnownKeys(raw.global, defaults.global),
         platforms: Object.fromEntries(BACKENDS.map(backend => [
           backend, pickKnownKeys(raw.platforms[backend], defaults.platforms[backend])
@@ -741,6 +751,8 @@ export class SettingsStore {
       };
       // Files written before 1.0.1 relied on this default. Tightening it must not change a working install.
       if (!Object.hasOwn(raw.global, 'permissionCeiling')) merged.global.permissionCeiling = LEGACY_PERMISSION_CEILING;
+      // The interface was Chinese only up to 1.4.0. An upgrade must not switch it because the system is in English.
+      if (!Object.hasOwn(raw.global, 'uiLanguage')) merged.global.uiLanguage = 'zh-CN';
       for (const backend of ACTIVE_BACKENDS) {
         if (!Object.hasOwn(raw.platforms[backend] || {}, 'permissionCeiling')) merged.platforms[backend].permissionCeiling = LEGACY_PERMISSION_CEILING;
       }
@@ -841,7 +853,7 @@ export class SettingsStore {
   /**
    * Memory-authoritative CAS update. Rejects version mismatch or invalid configs.
    */
-  update(patch, expectedVersion) {
+  update(patch, expectedVersion, { automatic = false } = {}) {
     if (Number(expectedVersion) !== Number(this.current.version)) {
       const err = new Error(`Settings CAS version conflict: expected ${expectedVersion}, current is ${this.current.version}.`);
       err.code = 'settings-version-conflict';
@@ -928,6 +940,7 @@ export class SettingsStore {
         next.worktree[k] = v;
       }
     }
+    if (!automatic && Object.hasOwn(patch.global || {}, 'defaultBackend')) next.defaultBackendChosen = true;
     normalizeDeprecatedSettings(next);
     const check = validateSettings(next);
     if (!check.ok) {

@@ -5,6 +5,61 @@ Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/histo
 
 ## [Unreleased]
 
+## [1.5.0] - 2027-01-01
+
+A new Mac needs no Node any more: one command installs Tensa and a sample runs in one click. Tensa speaks English, every session has a menu, the archive has a list of its own, and the quota of Gemini Desktop is shown. Also fixes what several rounds of review by several agents turned up.
+
+### Added
+- **Bundled official Node.js 24.24.0 runtime.** `install.sh` downloads and verifies (SHA-256) an Apple-notarized Node.js 24.24.0 runtime (~28 MB) into `~/.local/share/tensa/runtime/bin/node`, so new users no longer need to pre-install Node.js and existing Node installations on the Mac are left untouched. Existing Tensa users keep their current Node runtime on upgrade.
+- **First-run onboarding checklist and one-click read-only trial.** The workbench home page shows a compact setup checklist (up to 4 rows) with a one-click read-only trial task and a **Grant access** button for Gemini Accessibility that opens System Settings directly and rechecks when you return.
+- **ChatGPT desktop app bundled Codex fallback.** Tensa detects the `codex` CLI bundled inside `ChatGPT.app` as a subagent backend when no standalone `codex` is installed.
+- **Crash-resumable first install.** Rerunning `install.sh` after an interruption resumes without re-connecting skipped or uninstalled apps, checks writability before downloading, and cleans up temporary files on exit.
+- **A menu on every session of the workbench**, behind the three dots that appear under the pointer or with a right click: pin, rename, fork, copy the working directory, archive and delete. Deleting takes a second click, cannot be undone, keeps the usage statistics and leaves your files and the history of each app alone. Sessions that run, wait in a queue or still have a worktree are not deleted.
+- **Archived sessions have a list of their own**, chosen under the filter button next to the search, with search, filters and **Restore**. Archiving can be undone for six seconds.
+- **The panel in Claude and Codex also lists what runs in your other chats**, in a group of its own under **This chat**. Opening one keeps the panel on this chat.
+- **Gemini Desktop shows its five-hour and weekly quota.** Before a new task or follow-up, or when you click **Refresh quota**, Tensa opens Gemini Settings if it is closed. Gemini comes forward for a moment, then the window stays in the background, where later checks read it without a change of focus. While you use the settings yourself they are left alone.
+- **English and Simplified Chinese everywhere**: the workbench, the panels in Claude, Codex and Antigravity, the command line, the installer and notifications. Switch it under **Settings → Defaults → Language**; open pages change at once and keep unsaved input. New installs follow the system language. Installs that already exist stay in Chinese until the language is switched. The command line also obeys `TENSA_LANG`. Titles, prompts, replies, paths and commands are never translated.
+- **The README exists in both languages** with screenshots of each.
+- **The panel can be opened from the side panel of any Codex conversation**: **+ → More tools → Tensa**. It no longer takes scrolling back to its card. Restart Codex once after the update.
+- **An optional button in Claude** above the message box brings the panel to the end of the conversation, also while Claude is working. With the permission rule from the README it takes no model request. The press itself leaves only the panel in view.
+
+### Changed
+- **Works without editing `PATH` or `~/.zshrc`.** The `tensa` launcher locates its own Node runtime, and copyable commands in the UI now use `~/.local/bin/tensa` (via `status.cliCommand`) when owned by Tensa or the shell-quoted entry path otherwise. First interactive installs also open the workbench automatically (controllable with `--open` / `--no-open`) and print a 3–5 line summary.
+- **Managed-Node rollback guard.** Installations using the bundled Node runtime refuse rolling back to `<= 1.4.0` releases that predate the self-locating launcher.
+- **The overview in Antigravity is down to the name, the status and the model.** The ring for the context and the stop button are in the session.
+- **The settings fit into a 300 px panel.** The six sections are a small grid instead of a row that ran out of the panel, there is one way back, and the quota bars stand two by two.
+- **The settings are lined up.** On every page text starts on one line, and states, buttons and folding arrows sit on the right. The boxes inside the Gemini card are plain rows now.
+- **"Finished" stays in the side list** when all finished sessions are put away, with the switch for the history next to it.
+- **Lists and sessions open faster.** The overview query takes 11 ms instead of 39 on a database with a few hundred sessions. The two interface bundles are about 107 KB smaller each.
+- Icon buttons show their name at once in a light bubble above them. The details of a quota bar wait until the pointer has rested there for a second. Purple is gone. File names in tables no longer break in the middle.
+- Chinese texts call subagents 子代理 throughout.
+- Three quota bars stand in one row in a narrow panel. Only four take two rows.
+- The panel starts in the chosen language instead of showing the language of the host for a moment.
+- A panel without any session no longer shows a box for follow-ups.
+- Command line: shorter help, errors that say what to run next, and `tensa wait` prints the status of every run when it times out. If it never got a status, it says so.
+
+### Fixed
+- **Claude in the desktop app can end its turn again.** Its conversations share one connection that does not say which of them is calling, so Tensa told Claude to wait although the hook would have woken it.
+- **A follow-up that could not start**, for example because the backend was out of quota, now wakes Claude with the reason instead of leaving it waiting.
+- **The panel refreshes quota readings every 10 minutes**, including Codex.
+- **The quota of Gemini is read while Gemini works.** Both the timer and **Refresh quota** used to wait for the last task to end, which with long tasks left the figures an hour old.
+- **Gemini recovers from a freeze without a launcher.** It used to ask for one in the settings. A launcher is optional everywhere, and Gemini is also found in `~/Applications`.
+- **A full-screen Gemini, or one on another desktop, is found** while its settings window is open, also when it is busy with several tasks. Tasks failed with "the main window cannot be seen", and the self-check blamed the accessibility permission.
+- **Local tools that are not available** no longer show a tick.
+- **Archiving a session leaves it**, back to the home page or the list. An archived one says **Restore** in words.
+- **The button in Claude opens the panel on this chat again, and faster.** The press was not recognised as coming from this chat, which cost most of a second and left only the list of all chats. Old quotas are asked for a few seconds later, when the panel is there.
+- **The scroll bar of the panel in Claude and Codex** no longer covers the times and marks on the right.
+- **Load more sessions** no longer shows in the panel when only put-away sessions are left. They are under **Show history**.
+- **The history opens with its newest 60 sessions every time.** What was loaded beyond that is dropped when it is folded away or another list is shown.
+- **"Finished" counts all finished sessions**, not only those loaded so far.
+- **Settings changed in two windows** are merged. Only when both changed the same value does Tensa ask.
+- **A lost reply** no longer creates a second fork or trial run after the page was reloaded, and a refused dispatch during a cooldown is no longer shown as unconfirmed.
+- **A quota pause that the main agent already continued** in the same session no longer wakes it.
+- **"Not all Gemini windows are visible" while the window was right there.** The small label that macOS shows when the pointer rests on a toolbar button is a window too, and Tensa took it for a broken one. It is now recognized. Should the list still be incomplete before anything was sent, Tensa tries once more.
+- When Gemini may already hold a pasted picture that was not sent, the message says so.
+- The banner that offers to fill in an unsent message is now kept per conversation.
+- Storage cleanup states plainly that a forced cleanup of a worktree discards its unmerged changes.
+
 ## [1.4.0] - 2026-12-31
 
 The panels in Claude and Codex can now do what the workbench does, a paused task goes on after an account switch, and finished subagents can wake Claude or remind Codex. Includes the fixes of a full review by several agents.

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { toRpcErrorReply } from '../src/ui/web/panel-api.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -348,7 +349,7 @@ test('P0-1: OverviewSubagents handles 0 -> 2 -> 0 session transitions in real Re
         conversationId: 'conv-1',
         backend: 'claude',
         model: 'claude-sonnet-4-6',
-        title: '代码审查子智能体',
+        title: '代码审查子代理',
         status: 'running',
         latestRunId: 'run-1',
         latestRunStatus: 'running',
@@ -359,7 +360,7 @@ test('P0-1: OverviewSubagents handles 0 -> 2 -> 0 session transitions in real Re
         conversationId: 'conv-1',
         backend: 'codex',
         model: 'gpt-5.4',
-        title: '测试补全子智能体',
+        title: '测试补全子代理',
         status: 'completed',
         latestRunId: 'run-2',
         latestRunStatus: 'completed',
@@ -374,8 +375,8 @@ test('P0-1: OverviewSubagents handles 0 -> 2 -> 0 session transitions in real Re
     assert.equal(panels.length, 1, 'OverviewSubagents renders section once sessions arrive');
     const rows = queryAll(container, el => el.className === 'asub-ov-row');
     assert.equal(rows.length, 2, 'renders both scoped sessions');
-    assert.ok(container.textContent.includes('代码审查子智能体'));
-    assert.ok(container.textContent.includes('测试补全子智能体'));
+    assert.ok(container.textContent.includes('代码审查子代理'));
+    assert.ok(container.textContent.includes('测试补全子代理'));
 
     // 3. Transition 2 -> 0 sessions -> auto-hides cleanly without Hooks error
     store.state.sessions = [];
@@ -419,7 +420,7 @@ test('P0-1: SurfaceErrorBoundary catches child render errors, isolates siblings,
         h('div', { 'data-testid': 'host-shell' },
           h(SurfaceErrorBoundary, {
             surface: 'overview-subagents',
-            label: '子智能体概览',
+            label: '子代理概览',
             onError: () => { caughtErrors += 1; }
           }, h(FlakySurface)),
           h('div', { 'data-testid': 'sibling-surface' }, '宿主其他面板不受影响')
@@ -431,7 +432,7 @@ test('P0-1: SurfaceErrorBoundary catches child render errors, isolates siblings,
     const alertEl = queryAll(container, el => el.getAttribute('data-testid') === 'agysub-error-boundary-overview-subagents')[0];
     assert.ok(alertEl, 'renders compact fallback alert for the failed surface');
     assert.equal(alertEl.getAttribute('role'), 'alert');
-    assert.ok(alertEl.textContent.includes('子智能体概览'));
+    assert.ok(alertEl.textContent.includes('子代理概览'));
     assert.ok(alertEl.textContent.includes('Simulated React #310 crash'));
 
     // Sibling surface must remain completely untouched
@@ -615,12 +616,13 @@ test('P0-6 & P0-9: Web RPC preserves all structured conflict fields end-to-end a
     'ignoredFilesTruncated',
     'targetDirtyCount'
   ]) {
-    assert.ok(mainSrc.includes(field), `src/ui/web/main.mjs passes through ${field}`);
+    assert.ok(Object.hasOwn(toRpcErrorReply({}), field), `the web transport passes through ${field}`);
   }
   assert.ok(
     mainSrc.includes('function resolveOpenCommand')
-      && mainSrc.includes("'tensa settings'")
-      && mainSrc.includes("'tensa open'")
+      && !mainSrc.includes("'tensa settings'")
+      && !mainSrc.includes("'tensa open'")
+      && mainSrc.includes("trustedCliCommand(cliCmd)")
       && !mainSrc.includes('config/plugins/agy-subagents'),
     'src/ui/web/main.mjs uses tensa CLI for openCommand without hardcoded plugin path'
   );

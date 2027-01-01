@@ -120,8 +120,8 @@ test('every code the Gemini drivers can give is a known category', () => {
   for (const name of ['native-driver', 'native-media', 'native-attach', 'window-state', 'ax-parsers', 'memory-pasteboard'])
     for (const m of read(name + '.mjs').matchAll(/code: ?['"]([a-z]+(?:-[a-z]+)+)['"]/g)) found.add(m[1]);
   assert.ok(found.size > 60, 'the scan still finds the codes');
-  // Only the stop command gives these, and it never fails a run by itself.
-  const elsewhere = new Set(['empty-text', 'not-selected', 'stop-selection-unconfirmed', 'stop-unconfirmed', 'stop-unknown']);
+  // Only the stop command and the quota reading give these, and neither fails a run by itself.
+  const elsewhere = new Set(['settings-open-failed', 'empty-text', 'not-selected', 'stop-selection-unconfirmed', 'stop-unconfirmed', 'stop-unknown']);
   assert.deepEqual([...found].filter(code => !elsewhere.has(code) && failureFields({ causeCode: code }).causeCode === 'other'), []);
 });
 
@@ -398,4 +398,22 @@ test('cancelling a resumed turn while preflight fails never stops the previous r
   assert.equal((await cancellation).desktopStopProof?.kind, 'not-submitted');
   assert.equal(stops, 0);
   assert.equal(out.result.status, 'interrupted');
+});
+
+test('uncertain image paste never asks to clear the conversation draft', () => {
+  const failure = gemini('composer-cleanup-required', evidence('not-sent', { textWritten: true, rollbackVerified: false }));
+  assert.match(failure.next, /只移除本次任务留下的附件/);
+  assert.doesNotMatch(failure.next, /清空/);
+  assert.equal(failure.retrySafe, false);
+});
+
+test('Gemini cleanup after writing text names both leftovers only on confirmed non-delivery', () => {
+  const failed = extra => gemini('composer-cleanup-required', evidence('not-sent', { stage: 'send', attachmentCount: 2, ...extra }));
+  const result = failed({ textWritten: true, rollbackVerified: false });
+  assert.match(result.what, /图片已贴入.*文字和附件/);
+  assert.match(result.next, /只移除本次任务/);
+  assert.equal(result.retrySafe, false);
+  for (const extra of [{}, { textWritten: true, rollbackVerified: true }])
+    assert.doesNotMatch(failed(extra).what, /文字/);
+  assert.doesNotMatch(gemini('composer-cleanup-required', evidence('unknown', { textWritten: true })).what, /没有发出/);
 });

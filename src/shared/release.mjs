@@ -1,12 +1,113 @@
-export const PLUGIN_VERSION = '1.4.0';
+export const PLUGIN_VERSION = '1.5.0';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
   {
+    "version": "1.5.0",
+    "date": "2027-01-01",
+    "summary": "新 Mac 不用先装 Node，一条命令装好就能试跑；界面、命令行和通知支持英文；会话有了“⋯”菜单和归档列表，Gemini 也能看额度。",
+    "en": {
+      "summary": "A new Mac needs no Node: one command installs Tensa and a sample runs in one click. English everywhere, a menu on every session, an archive list, and the quota of Gemini.",
+      "items": [
+        { "type": "feat", "text": "No Node needed: the installer brings Apple-notarized Node of its own, and an interrupted install resumes when you run it again. Existing installs keep their Node." },
+        { "type": "feat", "text": "After a first install the home page shows a short setup list and runs a read-only sample in one click. Without a separate Codex, the one inside the ChatGPT app is used." },
+        { "type": "feat", "text": "English everywhere: the workbench, all panels, the command line, the installer and notifications. Change it under Settings → Defaults → Language. Existing installs stay in Chinese." },
+        { "type": "feat", "text": "Every session in the workbench has a ⋯ menu (or right click): pin, rename, fork, copy the working directory, archive and delete. Deleting takes two clicks, cannot be undone and keeps the usage statistics." },
+        { "type": "feat", "text": "Archived sessions have their own list, under the filter button next to the search, with search and restore. Archiving can be undone for six seconds." },
+        { "type": "feat", "text": "Gemini Desktop shows what is left of its five-hour and weekly quota, also while it works. Gemini comes forward for a second or two before a task or when you refresh." },
+        { "type": "feat", "text": "The panel is easy to find again: an optional button above the message box in Claude, and + → More tools → Tensa in Codex." },
+        { "type": "improve", "text": "Under “This chat”, the panel in Claude and Codex also lists what runs in your other chats." },
+        { "type": "improve", "text": "Settings are lined up and fit a 300 px panel. The overview in Antigravity no longer carries the context ring and the stop button; both are in the session." },
+        { "type": "improve", "text": "The overview and sessions open faster. The command line has shorter help, and its errors name the next command." },
+        { "type": "fix", "text": "Gemini is found when it is full screen, on another desktop, or under the pointer, and it recovers from a freeze without a launcher." },
+        { "type": "fix", "text": "Claude in the desktop app can end its turn again and is woken when the work is done, also when a queued follow-up could not start." },
+        { "type": "fix", "text": "“Finished” shows the real total, the history always starts with the newest 60, and archiving a session leaves it." },
+        { "type": "fix", "text": "Settings changed in two windows are merged, and a lost reply no longer causes a second fork or trial run." }
+      ]
+    },
+    "items": [
+      {
+        "type": "feat",
+        "text": "安装不用先装 Node：脚本自带苹果公证过的官方 Node，装到一半断了再跑一遍就能接着装。老用户升级仍用原来的 Node。"
+      },
+      {
+        "type": "feat",
+        "text": "首次安装后，首页有一份简短的上手清单，还能一键试跑一个只读示例。没单独装 Codex 时，可以用 ChatGPT 桌面应用自带的那份。"
+      },
+      {
+        "type": "feat",
+        "text": "支持英文：工作台、各端侧栏、命令行、安装脚本和通知都能切换，在“设置 → 默认策略 → 语言”里改，立刻生效。已有安装保持中文。"
+      },
+      {
+        "type": "feat",
+        "text": "工作台的每条会话有了“⋯”菜单（也可以右键）：置顶、重命名、分叉、复制工作目录、归档和删除。删除要点两次，不能恢复，用量统计会保留。"
+      },
+      {
+        "type": "feat",
+        "text": "已归档的会话有单独的列表，在搜索框旁的筛选里打开，能搜索和恢复。归档后 6 秒内可以撤销。"
+      },
+      {
+        "type": "feat",
+        "text": "Gemini 桌面端也显示 5 小时和 7 天的剩余额度，任务运行中也会更新。派任务前或手动刷新时，Gemini 会到前台一两秒。"
+      },
+      {
+        "type": "feat",
+        "text": "面板关掉后更好找回：Claude 输入框上方多了可选的打开按钮，Codex 在“＋ → 更多工具 → Tensa”里打开。"
+      },
+      {
+        "type": "improve",
+        "text": "Claude 和 Codex 侧栏的“本对话”下面，会列出其他对话正在运行的任务。"
+      },
+      {
+        "type": "improve",
+        "text": "设置页文字和按钮对齐，300 像素宽的侧栏也放得下。Antigravity 概览去掉了上下文圈和停止按钮，进会话里看。"
+      },
+      {
+        "type": "improve",
+        "text": "概览和会话打开更快。命令行帮助更短，报错会写下一步该运行什么。"
+      },
+      {
+        "type": "fix",
+        "text": "Gemini 全屏、在别的桌面，或鼠标停在它的按钮上时，不再误报找不到窗口。没有启动器也能从卡死中恢复。"
+      },
+      {
+        "type": "fix",
+        "text": "Claude 桌面应用派完任务可以直接结束这一轮，做完后再被叫醒。排队的追问没能开始时，也会叫醒它并说明原因。"
+      },
+      {
+        "type": "fix",
+        "text": "“已结束”显示真实总数，历史每次都从最新的 60 条开始。归档后不再停在原来的会话。"
+      },
+      {
+        "type": "fix",
+        "text": "两个窗口同时改设置会合并。丢了回执也不会重复分叉或重复试跑。"
+      }
+    ]
+  },
+  {
     "version": "1.4.0",
     "date": "2026-12-31",
     "summary": "侧栏能直接操作，额度用完切号后自动继续，子任务做完能叫醒 Claude、提醒 Codex；新增任务模板，并修复一轮全面审查查出的问题。",
+    "en": {
+      "summary": "Full panel controls in Claude and Codex, auto-resume after switching accounts, Claude wake-up and Codex reminders, task templates, and fixes from a multi-agent review.",
+      "items": [
+        { "type": "feat", "text": "The panels in Claude and Codex now support full task actions: switching accounts, changing models, answering questions, steering, handing off, applying changes, and starting new tasks. Settings stay read-only in panels." },
+        { "type": "feat", "text": "Added “Auto-wake Claude on completion” (Settings → Defaults, off by default): Claude can stop after delegating and resume automatically once subagents finish, batching concurrent completions." },
+        { "type": "feat", "text": "Added “Notify Codex during work” (Settings → Defaults, off by default): Codex receives finished run IDs, statuses, and retrieval instructions after its next tool call. Trust it once in Codex with /hooks." },
+        { "type": "feat", "text": "Click “Switch account” on a quota banner to auto-resume that task once you switch accounts (Claude, Codex, Gemini, and Antigravity CLI). When Neon hits its limit, you can continue with Helium in the same chat." },
+        { "type": "feat", "text": "Remaining quota is now shown for Claude and Antigravity CLI as well, with thin quota bars in the overview, panels, and home page." },
+        { "type": "feat", "text": "Added task templates on the home page (including built-in “Cross-review”) to save and reuse backend, model, permission, and instructions, plus post-task verification commands in the new task form." },
+        { "type": "feat", "text": "First-time online installs now connect detected clients automatically and report sign-in status, apps to reopen, and a suggested first check." },
+        { "type": "improve", "text": "Quieter UI across all views: status uses a spinner, check mark, or exclamation mark; quota exhaustion fits on one line; usage tables are sortable; archiving requires a second click." },
+        { "type": "improve", "text": "Gemini Desktop retries once automatically if it cannot read the window before anything is typed, and delivery reminders name the exact tool to use." },
+        { "type": "fix", "text": "Switching host chats no longer leaves the panel on the previous chat’s session or carries over an unfinished draft." },
+        { "type": "fix", "text": "Fixed duplicate task dispatches when a template refresh overlapped submission." },
+        { "type": "fix", "text": "Fixed Neon and Helium cooldowns clearing each other and estimated reset times overwriting exact ones." },
+        { "type": "fix", "text": "Fixed stale Codex quota readings, busy Macs being misreported as signed out, and active runs being marked silent." },
+        { "type": "fix", "text": "Fixed partial upgrades getting stuck instead of rolling back cleanly." }
+      ]
+    },
     "items": [
       {
         "type": "feat",
@@ -70,6 +171,18 @@ export const RELEASES = [
     "version": "1.3.4",
     "date": "2026-12-30",
     "summary": "同时跑多个 Gemini 桌面端任务时，每个任务都能看到执行步骤；修好“记忆隔离＋带图”的任务，并修掉一轮逐模块检查查出的 33 处小问题。",
+    "en": {
+      "summary": "See steps from parallel Gemini Desktop tasks, fix memory-isolated runs with images, and resolve 33 smaller issues from a module-by-module review.",
+      "items": [
+        { "type": "feat", "text": "Added “Cycle through parallel tasks” in Gemini Desktop settings (off by default): periodically visits each running chat every 10–600 seconds to sync its steps into the timeline while you are not using Gemini." },
+        { "type": "improve", "text": "Each Gemini progress update now appears as its own timeline entry, and the status line notes the last reported step when live steps are not visible." },
+        { "type": "fix", "text": "Typing right after Gemini opens a new chat no longer fails after a second; Tensa yields and retries once you pause." },
+        { "type": "fix", "text": "Memory-isolated Gemini Desktop runs with images now work using private temporary copies without connecting any folder." },
+        { "type": "fix", "text": "Improved secret redaction on long streamed lines and quoted cookies, and fixed misclassified Claude quota/sign-in errors and non-repo git errors." },
+        { "type": "fix", "text": "Missing worktrees can now be cleaned up while keeping unmerged commits on their branch, and finished tasks stop counting as running immediately." },
+        { "type": "fix", "text": "Polished hover corners, beta history spacing, usage range switches, keyboard focus outlines, damaged-settings recovery, and uninstall cleanup." }
+      ]
+    },
     "items": [
       {
         "type": "feat",
@@ -117,6 +230,16 @@ export const RELEASES = [
     "version": "1.3.3",
     "date": "2026-12-30",
     "summary": "修复首轮失败重试与新开预填丢失原对话归属和自动唤醒，新增 Gemini 桌面端键鼠活跃放锁退避重试与额度耗尽 30 秒切号唤醒缓冲，并全面打磨重试按钮文案、Overview 顶部统一展开/收起、可展开插话条、设置页更新排布及 KeepAlive 升级稳定性。",
+    "en": {
+      "summary": "Preserve chat ownership and wake-ups on retries, add lock-free backoff when you are typing during Gemini sends, add a 30-second quota-switch grace window, and polish recovery buttons.",
+      "items": [
+        { "type": "feat", "text": "When Gemini Desktop sees active keyboard or mouse input during a send, it releases the UI lock and backs off automatically (up to 75 seconds) across new tasks, replies, and image follow-ups." },
+        { "type": "feat", "text": "Added a 30-second grace window before waking the main chat on quota pauses so switching accounts and resuming in place avoids wasting a main-agent turn." },
+        { "type": "improve", "text": "Clearer recovery buttons (“Edit & retry”, “Change settings & retry”, “Escalate & retry”), top-right Overview expand/collapse, expandable steer pills, and cleaner Settings footer order." },
+        { "type": "fix", "text": "Turn-1 retries and prefilled reruns now keep their original conversation link and wake-up behavior, and unsent Turn-1 failures skip unnecessary handoff summaries." },
+        { "type": "fix", "text": "Hardened KeepAlive daemon upgrades against SQLite lock races and ensured busy-service refusals roll back cleanly." }
+      ]
+    },
     "items": [
       {
         "type": "feat",
@@ -144,6 +267,12 @@ export const RELEASES = [
     "version": "1.3.2",
     "date": "2026-12-30",
     "summary": "紧急适配 Gemini 桌面端 Task 模式占位文案变更：即使输入框保持「Ask Gemini」，仍按已选中的 Task 模式按钮（chat-input-mode-assign）准确识别并派发新任务。",
+    "en": {
+      "summary": "Hotfix for Gemini Desktop keeping the “Ask Gemini” placeholder in Task mode.",
+      "items": [
+        { "type": "fix", "text": "Restored Gemini Desktop new-task dispatch when Task mode is selected but the input placeholder stays “Ask Gemini”, while still blocking Chat mode." }
+      ]
+    },
     "items": [
       {
         "type": "fix",
@@ -155,6 +284,16 @@ export const RELEASES = [
     "version": "1.3.1",
     "date": "2026-12-29",
     "summary": "大幅简化 Gemini 桌面端本机工具连接体验（支持老用户零步继承与纯 AX 一键安全预填），将全部会话交接升级为清爽居中弹窗并静默自动压缩场景的提示条，统一收紧全局按钮左对齐排布，同时修复从 Customize 页面派发任务、后台独立空间切换会话重试与续跑感知。",
+    "en": {
+      "summary": "Simpler Gemini Desktop local tool setup with one-click prefill, calmer modal session handoffs, tighter left-aligned action bars, and more reliable Gemini recovery.",
+      "items": [
+        { "type": "feat", "text": "Existing Gemini local-tool setups carry over automatically; new setups get a one-click “Open Gemini and prefill” assistant that fills the connector form while leaving permissions and Connect to you." },
+        { "type": "improve", "text": "Session handoffs now open in a centered modal dialog, and sessions with auto-compact enabled no longer show a yellow banner at 80%+ context." },
+        { "type": "improve", "text": "Tightened action bars across Settings and diagnostics to a consistent left-aligned layout, and the Gemini Space control now shows when a task is running." },
+        { "type": "fix", "text": "Fixed Gemini tasks failing when Gemini was left on Customize or Connectors pages, and added a safe retry for background chat switches." },
+        { "type": "fix", "text": "Waiting for a session now reports when a newer turn has already resumed it from the UI." }
+      ]
+    },
     "items": [
       {
         "type": "feat",
@@ -182,6 +321,16 @@ export const RELEASES = [
     "version": "1.3.0",
     "date": "2026-12-29",
     "summary": "彻底移除外部 cua-driver 依赖并收敛为内置 Swift 原生单驱动架构，新增四端记忆隔离与盲审路径自动升级，同时加固 Gemini 桌面端离屏长历史巡检并修复授权误弹与验证卡片误报。",
+    "en": {
+      "summary": "Converged Gemini Desktop onto the built-in Swift native driver, added 4-backend memory isolation, hardened background sidebar patrol, and fixed false warnings.",
+      "items": [
+        { "type": "feat", "text": "Added memory isolation across Claude, Codex, Antigravity CLI, and Gemini Desktop, with automatic isolation for blind-review and isolated build folders." },
+        { "type": "improve", "text": "Removed the external cua-driver dependency and converged Gemini Desktop onto the built-in macOS Swift driver; older settings migrate automatically." },
+        { "type": "improve", "text": "Hardened offscreen Gemini sidebar scrolling to recheck foreground state before every step and restore scroll position afterward." },
+        { "type": "fix", "text": "Fixed early Gemini prepare failures showing false folder-authorization prompts, and fixed planned or running verification cards showing premature warnings." },
+        { "type": "fix", "text": "Improved cancellation process checks, Unicode chat title parsing, and pre-send failure evidence." }
+      ]
+    },
     "items": [
       {
         "type": "feat",

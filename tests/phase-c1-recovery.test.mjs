@@ -131,7 +131,7 @@ test('an unattributed cooldown cannot be read or used for reminders', async () =
   const service = { db, getBackendHealth: () => ({ [backend]: { state: 'cooldown', lastRunId: '' } }) };
   const status = await panelStatus(service, 'codex');
   assert.deepEqual(status.backendHealth, {});
-  assert.deepEqual(status.refreshableBackends, []);
+  assert.deepEqual(status.refreshableBackends, [session.backend], 'refresh follows the host’s sessions, not the cooldown');
   for (const method of ['backend.scheduleQuotaReminder', 'backend.cancelQuotaReminder'])
     await assert.rejects(panelAction(service, await scope({ method, backend })), { code: 'host-scope-denied' });
 });
@@ -171,7 +171,8 @@ test('quota overview includes enabled foreign accounts but grants no actions', a
     }) };
   const status = await panelStatus(service, 'codex');
   assert.deepEqual(status.backendHealth, {});
-  assert.deepEqual(status.refreshableBackends, []);
+  assert.deepEqual(status.refreshableBackends, [session.backend], 'refresh follows the host’s sessions, not the cooldown');
+  await assert.rejects(panelAction(service, await scope({ method: 'backend.refreshQuota', backend: 'codex' })), { code: 'host-scope-denied' });
   assert.deepEqual(status.quotaOverview, {
     claude: { quota: null, cooldown: null, syncState: 'pending-first-run' },
     codex: { quota, cooldown: null, syncState: 'idle' },

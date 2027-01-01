@@ -6,7 +6,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  formatMacAgentHostSummary,
   geminiChecks,
   healthLabels
 } from '../src/ui/shared/diagnostics-model.mjs';
@@ -107,51 +106,6 @@ test('health labels leave the local tools status to the dedicated check row', ()
   const labels = healthLabels('gemini-desktop', {}, probe, PERMISSION_OPTIONS);
   assert.deepEqual(labels, healthLabels('gemini-desktop', {}, makeBaseGeminiProbe(), PERMISSION_OPTIONS));
   assert.equal(geminiChecks(probe).items.at(-1).action, '去连接');
-});
-
-test('formatMacAgentHostSummary formats mode, port, armed, residency/hot-upgrade, and counts', () => {
-  const keepaliveReady = formatMacAgentHostSummary({
-    ok: true,
-    mode: 'builtin',
-    port: 49211,
-    portMode: 'dynamic',
-    armed: true,
-    persistenceMode: 'conditional-keepalive',
-    upgradeReady: true,
-    activeSessions: 1,
-    activeRuns: 0
-  });
-  assert.match(keepaliveReady, /内置主机/);
-  assert.match(keepaliveReady, /动态端口 49211/);
-  assert.match(keepaliveReady, /已连接桥接/);
-  assert.match(keepaliveReady, /常驻中 · 可热升级/);
-  assert.match(keepaliveReady, /活跃会话 1/);
-  assert.match(keepaliveReady, /活跃任务 0/);
-
-  const keepaliveBusy = formatMacAgentHostSummary({
-    ok: true,
-    mode: 'builtin',
-    port: 47777,
-    portMode: 'fixed',
-    armed: false,
-    persistenceMode: 'conditional-keepalive',
-    upgradeReady: false,
-    activeSessions: 2,
-    activeRuns: 1
-  });
-  assert.match(keepaliveBusy, /固定端口 47777/);
-  assert.match(keepaliveBusy, /未连接桥接/);
-  assert.match(keepaliveBusy, /有进行中任务 · 暂缓热升级/);
-
-  const onDemand = formatMacAgentHostSummary({
-    ok: true,
-    mode: 'external',
-    persistenceMode: 'on-demand',
-    activeSessions: 0,
-    activeRuns: 0
-  });
-  assert.match(onDemand, /外部主机/);
-  assert.match(onDemand, /按需模式/);
 });
 
 test('buildGeminiDiagnostics omits duplicate host chip without overriding existing detail copy', () => {

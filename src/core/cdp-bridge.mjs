@@ -230,7 +230,12 @@ export class CdpTargetSession {
         }
       });
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', event => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          rejectConn(new Error(`CDP WebSocket closed before open (${event.code})`));
+        }
         this.closed = true;
         this.executionContexts.clear();
         for (const p of this.pending.values()) p.reject(new Error('CDP closed'));
@@ -592,7 +597,7 @@ ${bundleCode}
       this._scheduleEventFlush();
       return;
     }
-    if (msg.kind === 'follow_up_changed') {
+    if (msg.kind === 'follow_up_changed' || msg.kind === 'ui_language') {
       this._pushToAll(msg);
       return;
     }
@@ -776,13 +781,15 @@ ${bundleCode}
       if (this.stopped || this.sessions.get(id) !== sess || snapshotRequest !== this.snapshotRevision
           || statusRevision !== this.statusRevision || conversationId !== (sess.overviewConversationId || '')
           || includeArchived !== (sess.includeArchived === true)) return false;
-      const hash = createHash('sha256').update(JSON.stringify(snap)).digest('hex');
+      const serialized = JSON.stringify(snap);
+      const hash = createHash('sha256').update(serialized).digest('hex');
       const inFlight = this.snapshotsInFlight.get(id);
       if (!force && inFlight?.hash === hash) return false;
       if (!force && !inFlight && this.snapshotDeliveries.get(id)?.hash === hash) return true;
       const delivery = { hash, revision };
       this.snapshotsInFlight.set(id, delivery);
-      const payload = JSON.stringify({ ...snap, revision });
+      // The revision changes even when the snapshot content is identical.
+      const payload = `${serialized.slice(0, -1)},"revision":${revision}}`;
       const connectionCheck = sess.actionNonce
         ? ` && globalThis.__agysubNative?.isConnection?.(${JSON.stringify(sess.actionNonce)})`
         : '';

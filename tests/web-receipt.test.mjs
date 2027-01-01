@@ -151,3 +151,58 @@ test('workspace wires unqueued follow-ups and forks through the receipt ledger a
   assert.match(src, /idempotencyKey: `queued_\$\{globalThis\.crypto\.randomUUID\(\)\}`/);
   assert.doesNotMatch(src, /store\.request\('runs\.fork', \{/);
 });
+
+test('same prompt in two host conversations keeps distinct drafts and retry keys across a late reply', async () => {
+  const storage = fakeStorage();
+  const sent = [];
+  let scope = 'claude:privateA';
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const store = { hostScoped: true, request(_, params) {
+    sent.push(params);
+    if (sent.length === 1) { started.resolve(); return first.promise; }
+    if (sent.length === 2) throw lost();
+    return { sessionId: 's', runId: 'r' };
+  } };
+  const make = () => createSubmission(store, { getScope: () => scope,
+    ledger: createWebReceiptLedger({ embedded: true, getStorage: () => storage, location: loc }) });
+  const submit = make();
+  const task = { prompt: 'private task' };
+  const pending = submit(task);
+  await started.promise;
+  scope = 'claude:privateB';
+  first.reject(lost());
+  await assert.rejects(pending);
+  assert.deepEqual(submit.unconfirmed(), []);
+  assert.equal(submit.needsReceipt(task), false);
+  assert.equal(await submit.hasPendingReceipt(task), false);
+  await assert.rejects(submit(task));
+  assert.notEqual(sent[0].idempotencyKey, sent[1].idempotencyKey);
+  scope = 'claude:privateA';
+  assert.deepEqual(submit.unconfirmed(), [task]);
+  assert.equal(await make().hasPendingReceipt(task), true);
+  await submit(task);
+  assert.equal(sent[2].idempotencyKey, sent[0].idempotencyKey);
+  assert.deepEqual(submit.unconfirmed(), []);
+  scope = 'claude:privateB';
+  assert.deepEqual(submit.unconfirmed(), [task]);
+  await make()(task);
+  assert.equal(sent[3].idempotencyKey, sent[1].idempotencyKey);
+  assert.ok(!JSON.stringify([...storage.m]).includes('private'));
+  assert.deepEqual(Object.keys(sent[0]).sort(), ['idempotencyKey', 'prompt']);
+});
+
+test('quota cooldown refuses a fresh dispatch but cannot resolve a lost receipt', async () => {
+  const ledger = createReceiptLedger({ scope: 'cooldown' });
+  const data = { backend: 'codex', prompt: 'check', cwd: '/repo' };
+  let code = 'backend-quota-cooldown';
+  const submit = createSubmission({ request: async () => { throw Object.assign(Error(code), { code }); } }, { ledger });
+  await assert.rejects(submit(data), { code, receiptPending: false });
+  assert.deepEqual(submit.unconfirmed(), []);
+  assert.equal(await submit.hasPendingReceipt(data), false);
+  code = 'outcome-unknown';
+  await assert.rejects(submit(data), { receiptPending: true });
+  code = 'backend-quota-cooldown';
+  await assert.rejects(submit(data), { receiptPending: true });
+  assert.equal(await submit.hasPendingReceipt(data), true);
+});

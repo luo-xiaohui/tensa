@@ -364,3 +364,17 @@ test('workspaces.recent is read-only, caps results and forwards to the owner wit
   });
   assert.deepEqual(body, { workspaces: [{ path: sessions[0].cwd, label: '0', isGit: false }] });
 });
+
+test('C9 trial persists workbench ownership with no native wake',async context=>{
+  const {startTrialRun}=await import('../src/core/onboarding.mjs');
+  const {cwd,db,orchestrator,wakeupManager}=await fixture(context);
+  orchestrator.backends.codex.probe=async()=>({available:true});
+  const {sessionId,runId}=await startTrialRun({orchestrator,dataDir:cwd,settingsStore:orchestrator.settingsStore,
+    checkLoginsFn:async()=>({codex:{loggedIn:true}})});
+  await orchestrator.runPromises.get(runId);
+  const session=await db.call('getSession',{sessionId});
+  assert.equal(session.hostKind,'workbench');
+  assert.equal(session.conversationId,'');
+  assert.equal(wakeupManager.armBatch.mock.callCount(),0);
+  assert.equal(wakeupManager.resolveVerifiedOwner.mock.callCount(),0);
+});

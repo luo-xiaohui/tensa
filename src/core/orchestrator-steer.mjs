@@ -594,7 +594,7 @@ export async function _steer(orch, {
     throw Object.assign(new Error('验收期间请使用 enqueue 排队。'), { code: 'steer-not-ready' });
   }
   if (activeRunId && !session.backendSessionId) {
-    throw Object.assign(new Error('子智能体首轮尚未建立后台会话，请等待 1–2 秒后重试，或使用 enqueue 排队。'), { code: 'steer-not-ready' });
+    throw Object.assign(new Error('子代理首轮尚未建立后台会话，请等待 1–2 秒后重试，或使用 enqueue 排队。'), { code: 'steer-not-ready' });
   }
 
   if (target) {
@@ -765,6 +765,7 @@ export async function _dispatchFollowUp(orch, sessionId) {
         message: err?.code === 'backend-quota-cooldown' ? QUOTA_FOLLOW_UP_MESSAGE : String(err?.message || err)
       });
       orch._releaseWakeTransfer(result.releasedWakeFromRunId);
+      // The follow-ups behind this one may build on its result, so the whole queue waits. conversationRunState knows both codes.
       if (err?.code === 'backend-quota-cooldown' || err?.code === 'cwd-write-conflict') {
         orch.eventBus.notifyFollowUpChange(sessionId);
         return;

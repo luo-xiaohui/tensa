@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 
 import {
   formatMacAgentHostDetails,
-  formatMacAgentHostSummary,
   geminiChecks
 } from '../src/ui/shared/diagnostics-model.mjs';
 import {
@@ -247,12 +246,6 @@ test('diagnostics-model translates geminiChecks semantically and exports structu
     activeRuns: 1,
     bridgePath: '~/.local/share/tensa/bridge.mjs'
   };
-
-  // Legacy concise string summary remains intact
-  const legacySummary = formatMacAgentHostSummary(hostInfo);
-  assert.match(legacySummary, /内置主机/);
-  assert.match(legacySummary, /动态端口 49210/);
-  assert.match(legacySummary, /活跃会话 2/);
 
   // New structured details
   const details = formatMacAgentHostDetails(hostInfo);

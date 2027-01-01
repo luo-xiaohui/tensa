@@ -277,7 +277,7 @@ test('release-info renders restrained Tensa update bar, dismisses hidden version
   assert.ok(!embeddedHtml.includes('agysub-release-update-bar'));
 
   // Settings mode with update available + busy tasks
-  const updateHtml = renderToStaticMarkup(renderReleaseInfo(createElement, { version: '1.0.0' }, undefined, {
+  const updateHtml = renderToStaticMarkup(renderReleaseInfo(createElement, { version: '1.0.0', cliCommand: '~/.local/bin/tensa' }, undefined, {
     updateInfo: {
       ok: true,
       hasUpdate: true,
@@ -295,14 +295,14 @@ test('release-info renders restrained Tensa update bar, dismisses hidden version
   assert.ok(updateHtml.includes('agysub-release-update-bar'));
   assert.ok(updateHtml.includes('当前 v1.0.0 → 最新 v1.2.0'));
   assert.ok(updateHtml.includes('rel="noopener noreferrer"'));
-  assert.ok(updateHtml.includes('tensa upgrade --version 1.2.0'));
+  assert.ok(updateHtml.includes('~/.local/bin/tensa upgrade --version 1.2.0'));
   assert.ok(updateHtml.includes('隐藏此版本'));
   assert.ok(updateHtml.includes('当前有任务运行中，请待结束后再执行'));
   assert.ok(!updateHtml.includes('⚠'));
 
   // Verify copy button passes validated versioned upgrade command
   const copied = [];
-  const tree = renderReleaseInfo(createElement, { version: '1.0.0' }, undefined, {
+  const tree = renderReleaseInfo(createElement, { version: '1.0.0', cliCommand: '~/.local/bin/tensa' }, undefined, {
     updateInfo: {
       ok: true,
       hasUpdate: true,
@@ -332,7 +332,7 @@ test('release-info renders restrained Tensa update bar, dismisses hidden version
   const copyBtn = findButton(tree);
   assert.ok(copyBtn, 'copy upgrade button must exist');
   copyBtn.props.onClick();
-  assert.deepEqual(copied, ['tensa upgrade --version 1.2.0']);
+  assert.deepEqual(copied, ['~/.local/bin/tensa upgrade --version 1.2.0']);
 
   // Unsafe non-https releaseUrl is stripped
   const unsafeLinkHtml = renderToStaticMarkup(renderReleaseInfo(createElement, { version: '1.0.0' }, undefined, {

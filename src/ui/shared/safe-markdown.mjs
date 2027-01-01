@@ -1,3 +1,5 @@
+import { t } from '../../i18n/ui.mjs';
+
 /**
  * Strict text-only Markdown-to-DOM renderer for untrusted subagent outputs.
  * - ZERO raw HTML parsing or insertion.
@@ -35,11 +37,11 @@ function appendInline(parent, text, onExternalLink) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'md-link';
-        btn.textContent = `[外部图片: ${m[2] || url}]`;
+        btn.textContent = t`[外部图片: ${m[2] || url}]`;
         btn.addEventListener('click', () => onExternalLink(url));
         parent.appendChild(btn);
       } else {
-        parent.appendChild(document.createTextNode(`[图片: ${m[2] || '已拦截'}]`));
+        parent.appendChild(document.createTextNode(t`[图片: ${m[2] || t('已拦截')}]`));
       }
     } else if (m[4] !== undefined && m[5] !== undefined) {
       const url = safeUrl(m[5]);
@@ -172,15 +174,15 @@ export function renderSafeMarkdown(rawText, { onExternalLink = () => {}, onCopy 
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'btn btn-ghost btn-sm md-copy-btn';
-      copyBtn.textContent = '复制';
+      copyBtn.textContent = t('复制');
       copyBtn.addEventListener('click', () => {
         const promise = typeof onCopy === 'function'
           ? Promise.resolve(onCopy(codeText))
           : Promise.resolve(navigator.clipboard?.writeText(codeText));
         promise.then(res => {
           if (res === false) return;
-          copyBtn.textContent = '已复制';
-          setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+          copyBtn.textContent = t('已复制');
+          setTimeout(() => { copyBtn.textContent = t('复制'); }, 1200);
         }).catch(() => {});
       });
 

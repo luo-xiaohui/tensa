@@ -380,6 +380,7 @@ test('#11 legacy settings, validation, filters, severity escalation and 60-secon
   delete legacy.global.desktopNotifications;
   writeFileSync(file, JSON.stringify(legacy));
   const settingsStore = new SettingsStore(file);
+  settingsStore.update({ global: { uiLanguage: 'zh-CN' } }, settingsStore.get().version);
   assert.equal(settingsStore.get().global.desktopNotifications, 'blockers');
   const change = desktopNotifications => settingsStore.update({ global: { desktopNotifications } }, settingsStore.get().version);
   assert.throws(() => change('invalid'), /desktopNotifications/);
@@ -441,7 +442,7 @@ test('#11 legacy settings, validation, filters, severity escalation and 60-secon
 
 test('#11 owner observes approval once, terminal failure and a completed multi-run wait after timeout', async t => {
   const { start, sent, orch } = await fixture(t);
-  orch.settingsStore.update({ global: { desktopNotifications: 'attention' } }, orch.settingsStore.get().version);
+  orch.settingsStore.update({ global: { desktopNotifications: 'attention', uiLanguage: 'zh-CN' } }, orch.settingsStore.get().version);
   const a = await start({ title: 'Task A' });
   const b = await start({ title: 'Task B' });
   assert.equal(a.desktopNotificationsManaged, true);

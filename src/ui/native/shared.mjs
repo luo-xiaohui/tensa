@@ -1,3 +1,4 @@
+import { formats, t, useUiLocale } from '../../i18n/ui.mjs';
 /**
  * Shared native React visual widgets & formatters modeled on Powertools' native UI:
  * - Context Window Ring (`SubagentContextRing`)
@@ -9,10 +10,9 @@
 
 import { isReservedSystemEvent } from '../../shared/handoff-contract.mjs';
 import {
-  STATUS_META as sharedStatusMeta,
+  STATUS_META,
   BACKEND_LABEL,
   BACKEND_FULL_LABEL,
-  BACKEND_COLOR_FAMILY,
   getEffectiveStatus,
   resolveStepDisplay,
   stripMarkdownInline,
@@ -24,16 +24,10 @@ import { MODEL_CATALOG, formatModelLabel } from '../../shared/model-catalog.mjs'
 import { fmtMetric } from '../shared/usage-insights-model.mjs';
 import { buildActivityTrace } from './activity-trace.mjs';
 
-const STATUS_META = Object.freeze({
-  ...sharedStatusMeta,
-  cancel_unconfirmed: { ...sharedStatusMeta.cancel_unconfirmed, label: '停止未响应' }
-});
-
 export {
   STATUS_META,
   BACKEND_LABEL,
   BACKEND_FULL_LABEL,
-  BACKEND_COLOR_FAMILY,
   MODEL_CATALOG,
   formatModelLabel,
   getEffectiveStatus,
@@ -43,9 +37,6 @@ export {
   formatToolMetrics
 };
 
-export function backendIconName() {
-  return '';
-}
 
 export function backendShortLabel(backend) {
   return BACKEND_LABEL[backend] || backend || '';
@@ -56,16 +47,18 @@ export function backendFullLabel(backend) {
 }
 
 export const PERMISSION_OPTIONS = [
-  { value: 'read-only', icon: 'visibility', title: '只读', subtitle: '仅读取、搜索与审查，不修改文件。' },
-  { value: 'workspace-write', icon: 'edit', title: '编辑代码', subtitle: '允许在工作区内读写文件，不运行命令（Codex 不支持）。' },
-  { value: 'workspace-exec', icon: 'shield', title: '编辑与命令', subtitle: '允许修改工作区代码并运行终端命令。' },
-  { value: 'full-access', icon: 'warning', title: '完全访问', subtitle: '允许跳过沙箱/权限提示、访问主机文件与网络并执行命令。' }
+  { value: 'read-only', icon: 'visibility', get title() { return t('只读'); }, get subtitle() { return t('仅读取、搜索与审查，不修改文件。'); } },
+  { value: 'workspace-write', icon: 'edit', get title() { return t('编辑代码'); }, get subtitle() { return t('允许在工作区内读写文件，不运行命令（Codex 不支持）。'); },
+    // For places that already know the backend.
+    get brief() { return t('允许在工作区内读写文件，不运行命令。'); } },
+  { value: 'workspace-exec', icon: 'shield', get title() { return t('编辑与命令'); }, get subtitle() { return t('允许修改工作区代码并运行终端命令。'); } },
+  { value: 'full-access', icon: 'warning', get title() { return t('完全访问'); }, get subtitle() { return t('允许跳过沙箱/权限提示、访问主机文件与网络并执行命令。'); } }
 ];
 
 export const PERMISSION_ORDER = ['read-only', 'workspace-write', 'workspace-exec', 'full-access'];
 
 export function permissionBadge(perm) {
-  return PERMISSION_OPTIONS.find(o => o.value === perm)?.title || perm || '只读';
+  return PERMISSION_OPTIONS.find(o => o.value === perm)?.title || perm || t('只读');
 }
 
 /**
@@ -76,7 +69,7 @@ export function checkResumePermissionTransition(backend, previousPermission, nex
     return {
       allowed: false,
       code: 'permission-unsupported',
-      message: 'Codex 仅支持只读、编辑与命令或完全访问。'
+      message: t('Codex 仅支持只读、编辑与命令或完全访问。')
     };
   }
   if (!previousPermission || previousPermission === nextPermission) {
@@ -86,7 +79,7 @@ export function checkResumePermissionTransition(backend, previousPermission, nex
     return {
       allowed: false,
       code: 'permission-transition-requires-new-session',
-      message: 'Antigravity CLI 权限在启动时锁定；如需变更请新建会话。'
+      message: t('Antigravity CLI 权限在启动时锁定；如需变更请新建会话。')
     };
   }
   if (backend === 'claude') {
@@ -94,13 +87,13 @@ export function checkResumePermissionTransition(backend, previousPermission, nex
     const crossesRestricted = !(nonRestricted.has(previousPermission) && nonRestricted.has(nextPermission));
     return {
       allowed: true,
-      ...(crossesRestricted ? { hint: '切换工具权限范围，本轮可能重建缓存' } : {})
+      ...(crossesRestricted ? { hint: t('切换工具权限范围，本轮可能重建缓存') } : {})
     };
   }
   if (backend === 'codex') {
     return {
       allowed: true,
-      hint: '切换权限范围，本轮可能重建缓存'
+      hint: t('切换权限范围，本轮可能重建缓存')
     };
   }
   return { allowed: true };
@@ -124,7 +117,7 @@ export function evaluateTurnPermissionOption({ backend, savedPermission, nextPer
     return {
       allowed: false,
       code: 'permission-unsupported',
-      message: 'Codex 不支持仅编辑代码（无命令）模式。'
+      message: t('Codex 不支持仅编辑代码（无命令）模式。')
     };
   }
   if (ceiling) {
@@ -135,8 +128,8 @@ export function evaluateTurnPermissionOption({ backend, savedPermission, nextPer
         allowed: false,
         code: 'permission-exceeds-ceiling',
         message: nextPermission === savedPermission
-          ? `已超出当前权限上限（${permissionBadge(ceiling)}），续跑将被钳制或拒绝。`
-          : `超出当前权限上限（${permissionBadge(ceiling)}）。`
+          ? t`已超出当前权限上限（${permissionBadge(ceiling)}），续跑将被钳制或拒绝。`
+          : t`超出当前权限上限（${permissionBadge(ceiling)}）。`
       };
     }
   }
@@ -144,7 +137,7 @@ export function evaluateTurnPermissionOption({ backend, savedPermission, nextPer
     return {
       allowed: false,
       code: 'permission-locked-while-running',
-      message: '运行中排队追问沿用当前权限，待本轮结束后可切换。'
+      message: t('运行中排队追问沿用当前权限，待本轮结束后可切换。')
     };
   }
   return checkResumePermissionTransition(backend, savedPermission, nextPermission);
@@ -188,11 +181,11 @@ export function resolveApprovalStatus({ backend = '', running = false, liveStatu
 
 export function formatWindowSourceLabel(source) {
   switch (source) {
-    case 'observed': return '实测上报';
-    case 'persisted': return '历史记录';
-    case 'family-table': return '模型规格表';
-    case 'fallback': return '默认估算';
-    default: return '未上报';
+    case 'observed': return t('实测上报');
+    case 'persisted': return t('历史记录');
+    case 'family-table': return t('模型规格表');
+    case 'fallback': return t('默认估算');
+    default: return t('未上报');
   }
 }
 
@@ -241,7 +234,7 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
       const drop = priorRate.pct - latestPct;
       if (drop > 50) {
         dropPctPoints = drop;
-        dropHint = `较上轮下降 ${Math.round(drop)}%，可能已重建缓存前缀`;
+        dropHint = t`较上轮下降 ${Math.round(drop)}%，可能已重建缓存前缀`;
       }
     }
   }
@@ -260,7 +253,7 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
   if (ttlMs > 0) {
     if (isRunning) {
       ttlStatus = 'active';
-      ttlLabel = '本轮活跃中';
+      ttlLabel = t('本轮活跃中');
       ttlRemainingMs = ttlMs;
     } else {
       const endedAt = Number(latestRun?.endedAt);
@@ -268,7 +261,7 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
         const remaining = endedAt + ttlMs - now;
         if (remaining <= 0) {
           ttlStatus = 'expired';
-          ttlLabel = '可能已过期';
+          ttlLabel = t('可能已过期');
           ttlRemainingMs = 0;
         } else {
           ttlStatus = 'warm';
@@ -277,10 +270,10 @@ export function computeCacheDiagnostics(runs = [], { now = Date.now(), isRunning
           const m = Math.floor(totalSec / 60);
           const s = totalSec % 60;
           ttlLabel = m >= 10
-            ? `约剩 ${m}m`
+            ? t`约剩 ${m}m`
             : m > 0
-              ? `约剩 ${m}m ${s}s`
-              : `约剩 ${s}s`;
+              ? t`约剩 ${m}m ${s}s`
+              : t`约剩 ${s}s`;
         }
       }
     }
@@ -372,13 +365,7 @@ export function formatToolDuration(ms) {
 }
 
 export function fmtRelTime(ts) {
-  const v = Number(ts);
-  if (!Number.isFinite(v) || v <= 0) return '';
-  const diff = Math.max(0, Date.now() - v);
-  if (diff < 60_000) return '刚刚';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  return `${Math.floor(diff / 86_400_000)} 天前`;
+  return formats.relative(ts);
 }
 
 // Keep the physical fill separate from the (possibly earlier) automatic compaction threshold.
@@ -432,38 +419,6 @@ export function toolIconName(name, toolKind = '') {
   return 'build';
 }
 
-export function classifyToolKind(name) {
-  const k = String(name || '').toLowerCase();
-  if (/edit|write|create|delete/.test(k) || isPatchToolName(name)) return 'edit';
-  if (/bash|shell|exec|cmd|run_command|terminal|(?:^|[:/._-])job_(?:start|status|kill|list)\b/.test(k)) return 'terminal';
-  if (/web|fetch|url/.test(k)) return 'web';
-  return 'explore';
-}
-
-export function formatToolGroupTitle(calls, isActive) {
-  if (!calls.length) return isActive ? '正在执行…' : '工具调用';
-  if (isActive) {
-    const lastKind = classifyToolKind(calls[calls.length - 1]?.payload?.name || calls[calls.length - 1]?.type);
-    if (lastKind === 'terminal') return `正在运行命令 (${calls.length})`;
-    if (lastKind === 'edit') return `正在编辑文件 (${calls.length})`;
-    if (lastKind === 'web') return `正在联网搜索 (${calls.length})`;
-    return `正在探索代码 (${calls.length})`;
-  }
-  let explore = 0, terminal = 0, edit = 0, web = 0;
-  for (const ev of calls) {
-    const kind = classifyToolKind(ev?.payload?.name || ev?.type);
-    if (kind === 'terminal') terminal += 1;
-    else if (kind === 'edit') edit += 1;
-    else if (kind === 'web') web += 1;
-    else explore += 1;
-  }
-  const parts = [];
-  if (explore > 0) parts.push(`探索 ${explore} 项`);
-  if (web > 0) parts.push(`搜索 ${web} 项`);
-  if (terminal > 0) parts.push(`运行命令 ${terminal} 次`);
-  if (edit > 0) parts.push(`编辑 ${edit} 项`);
-  return parts.join('，') || `已完成 ${calls.length} 项工具调用`;
-}
 
 /**
  * Group chronological run events into clean visual segments matching Powertools' timeline:
@@ -584,8 +539,8 @@ export function readMdList(lines, from) {
     const line = lines[i];
     if (fence) {
       items.at(-1).push(mdDedent(line, content));
-      const t = line.trim();
-      if (t.length >= fence.length && t === t[0].repeat(t.length) && t[0] === fence[0]) fence = '';
+      const trimmedText = line.trim();
+      if (trimmedText.length >= fence.length && trimmedText === trimmedText[0].repeat(trimmedText.length) && trimmedText[0] === fence[0]) fence = '';
       continue;
     }
     if (!line.trim()) { blanks += 1; continue; }
@@ -735,14 +690,15 @@ export function createSharedWidgets(UI) {
 
   function parseTableAlign(sepRow) {
     return parseTableCells(sepRow).map(cell => {
-      const t = cell.trim();
-      if (t.startsWith(':') && t.endsWith(':')) return 'center';
-      if (t.endsWith(':')) return 'right';
+      const trimmedText = cell.trim();
+      if (trimmedText.startsWith(':') && trimmedText.endsWith(':')) return 'center';
+      if (trimmedText.endsWith(':')) return 'right';
       return 'left';
     });
   }
 
   function FallbackCodeBlock({ lang, code, onCopy: copyCallback }) {
+    useUiLocale(UI.R);
     const [copyState, setCopyState] = UI.R.useState('idle'); // 'idle' | 'copied' | 'failed'
     const timerRef = UI.R.useRef(null);
     UI.R.useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
@@ -768,7 +724,7 @@ export function createSharedWidgets(UI) {
       }
     };
     const copied = copyState === 'copied';
-    const copyLabel = copied ? '已复制' : copyState === 'failed' ? '请手动复制' : '复制';
+    const copyLabel = copied ? t('已复制') : copyState === 'failed' ? t('请手动复制') : t('复制');
     const body = isDiff
       ? h('div', { className: 'asub-md-code-diff' },
           ...code.split('\n').map((ln, li) => {
@@ -787,7 +743,7 @@ export function createSharedWidgets(UI) {
           type: 'button',
           className: 'asub-pre-copy',
           'data-copied': copied ? 'true' : undefined,
-          'aria-label': copied ? '已复制代码' : '复制代码',
+          'aria-label': copied ? t('已复制代码') : t('复制代码'),
           onClick: onCopy
         }, copyLabel)
       ),
@@ -851,8 +807,8 @@ export function createSharedWidgets(UI) {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (inCode) {
-        const t = line.trim();
-        if (t.length >= fenceLen && t[0] === fenceChar && new RegExp(`^\\${fenceChar}{${fenceLen},}$`).test(t)) {
+        const trimmedText = line.trim();
+        if (trimmedText.length >= fenceLen && trimmedText[0] === fenceChar && new RegExp(`^\\${fenceChar}{${fenceLen},}$`).test(trimmedText)) {
           flushCode();
           continue;
         }
@@ -945,15 +901,7 @@ export function createSharedWidgets(UI) {
       : node;
   }
 
-  function BackendMark({ backend, size = 13, running = false }) {
-    const iconName = backendIconName(backend);
-    if (iconName) {
-      return h('span', {
-        className: 'asub-backend-icon',
-        'data-backend': backend,
-        'aria-hidden': true
-      }, h(UI.Icon, { name: iconName, size }));
-    }
+  function BackendMark({ backend, running = false }) {
     return h('span', {
       className: 'asub-backend-dot',
       'data-backend': backend || undefined,
@@ -963,18 +911,13 @@ export function createSharedWidgets(UI) {
   }
 
   function BackendChip({ backend, compact = false, full = false, title }) {
-    const iconName = backendIconName(backend);
     const label = full ? backendFullLabel(backend) : backendShortLabel(backend);
     return h('span', {
       className: 'asub-backend-chip',
       'data-backend': backend || undefined,
-      'data-has-icon': iconName ? 'true' : undefined,
       'data-compact': compact ? 'true' : undefined,
       title: title || backendFullLabel(backend) || undefined
-    },
-      iconName && h(UI.Icon, { name: iconName, size: compact ? 12 : 13, className: 'asub-backend-icon' }),
-      label
-    );
+    }, label);
   }
 
   return { StatusIcon, BackendMark, BackendChip, SubagentContextRing, SubagentSpeedDial, NativeMarkdownView };

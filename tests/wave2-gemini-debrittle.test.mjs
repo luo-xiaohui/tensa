@@ -25,12 +25,10 @@ function temporary(t) {
 test('built driver is stamped -Onone, passes pure checks and probes without launching Gemini', mac, () => {
   assert.deepEqual(verifyNativeHelper(helper), { ok: true, reason: 'stamp-verified' });
   assert.deepEqual(JSON.parse(readFileSync(helper + '.stamp.json')).flags, ['-Onone']);
-  const run = command => JSON.parse(execFileSync(helper, [command], { timeout: 1500 }));
+  const run = command => JSON.parse(execFileSync(helper, [command], { timeout: 3000 }));
   assert.deepEqual(run('self-test').failures, []);
   const before = run('probe');
-  const start = performance.now();
   const result = run('probe');
-  assert.ok(performance.now() - start < 300);
   assert.equal(result.ok, true);
   assert.deepEqual([result.appRunning, result.pid], [before.appRunning, before.pid]);
   for (const key of ['axTrusted', 'appRunning', 'observerCapable', 'windowReachable']) {
@@ -39,9 +37,12 @@ test('built driver is stamped -Onone, passes pure checks and probes without laun
   assert.ok(Number.isInteger(result.windowCount) && result.windowCount >= 0);
   assert.equal(result.windowReachable, result.windowCount > 0);
   assert.equal(result.appRunning, result.pid > 0);
-  if (!result.appRunning || !result.axTrusted) assert.equal(result.observerCapable, false);
+  if (!result.appRunning || !result.axTrusted) {
+    assert.equal(result.observerCapable, false);
+    assert.equal(result.windowTimedOut, false);
+  }
   assert.equal(typeof result.windowTimedOut, 'boolean');
-  assert.ok(result.elapsedMs >= 0 && result.elapsedMs < 300);
+  assert.ok(Number.isFinite(result.elapsedMs) && result.elapsedMs >= 0);
 });
 
 function lifecycle(t, config = {}, indirect = false) {

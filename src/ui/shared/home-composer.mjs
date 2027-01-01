@@ -1,7 +1,13 @@
+import { msg } from '../../i18n/core.mjs';
+import { displayTemplate } from '../../i18n/legacy.mjs';
+import { t, useUiLocale } from '../../i18n/ui.mjs';
 import { createUnifiedModelPicker, shortBackend } from './unified-model-picker.mjs';
 import { renderQuotaStrip } from '../native/components/quota-strip.mjs';
 import { lineIcon } from './line-icon.mjs';
+import { PERMISSION_OPTIONS } from '../native/shared.mjs';
+import { hoverTipEvents, renderHoverTip } from './hover-tip.mjs';
 import { createNewRunForm, dirtyChoice, verifyPanel, verifyToggle, formatRunStartError } from './new-run-dialog.mjs';
+import { createOnboardingChecklist } from './onboarding.mjs';
 import {
   HOST_CHOICES,
   PERMISSION_DESCRIPTIONS,
@@ -11,13 +17,13 @@ import {
   trapTab
 } from '../web/dispatch-form.mjs';
 
-const HOST_SHORT = { workbench: '工作台', antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex' };
-const HOST_NOTE = {
-  workbench: '只在 Tensa 里看得到',
-  antigravity: '也会出现在 Antigravity 里',
-  claude: '也会出现在 Claude 面板的「全部」里',
-  codex: '也会出现在 Codex 面板的「全部」里'
-};
+const hostShort = key => ({ workbench: t('工作台'), antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex' }[key]);
+const hostNote = key => ({
+  workbench: t('只在 Tensa 里看得到'),
+  antigravity: t('也会出现在 Antigravity 里'),
+  claude: t('也会出现在 Claude 面板的「全部」里'),
+  codex: t('也会出现在 Codex 面板的「全部」里')
+}[key]);
 const folderName = path => String(path || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || path;
 const tildePath = path => String(path || '').replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
 
@@ -29,9 +35,20 @@ export function createHomeComposer({ UI, Widgets }) {
   const revisions = new Map();
   const draftBucket = key => (key ? String(key) : '__default__');
   const { UnifiedModelPicker, picker, row, mark } = createUnifiedModelPicker({ UI, Widgets });
+  const OnboardingChecklist = createOnboardingChecklist({ UI });
 
   function HomeComposerInner({ draftKey = '', focusSignal = 0, attention = [], onOpenSession, firstRun, onOpenHealth, ...props }) {
+    useUiLocale(R);
     const { store, pickDirectory } = props;
+    const [onboardingForceShow, setOnboardingForceShow] = R.useState(() => Boolean(store?.state?.onboardingForceShow));
+    const workbench = props.surface === 'web' && !props.embedded && !store.hostScoped;
+    const [onboardingVisible, setOnboardingVisible] = R.useState(workbench);
+    R.useEffect(() => {
+      if (!workbench || typeof store?.subscribe !== 'function') return undefined;
+      const sync = () => setOnboardingForceShow(Boolean(store.state?.onboardingForceShow));
+      sync();
+      return store.subscribe(sync);
+    }, [store, workbench]);
     const bucket = draftBucket(draftKey);
     const prevBucketRef = R.useRef(bucket);
     const [initial] = R.useState(() => savedByKey.get(bucket) || null);
@@ -90,7 +107,7 @@ export function createHomeComposer({ UI, Widgets }) {
         setTemplates(prev => prev?.filter(item => item.id !== tpl.id));
         setConfirmDeleteId('');
       } catch (err) {
-        form.setError(formatRunStartError(err));
+        form.setError({ requestError: err });
       } finally {
         setDeletingId('');
       }
@@ -101,11 +118,11 @@ export function createHomeComposer({ UI, Widgets }) {
       if (savingTemplate || typeof store?.request !== 'function') return;
       const name = saveName.trim();
       if (!name) {
-        setSaveError('请填写模板名称。');
+        setSaveError(msg('请填写模板名称。'));
         return;
       }
       if (name.length > 60) {
-        setSaveError('模板名称最多 60 个字。');
+        setSaveError(msg('模板名称最多 60 个字。'));
         return;
       }
       setSavingTemplate(true);
@@ -166,12 +183,13 @@ export function createHomeComposer({ UI, Widgets }) {
       input.style.height = `${Math.min(Math.max(input.scrollHeight, 76), 320)}px`;
     }, [prompt]);
 
-    const builtinTemplates = templates.filter(t => t.builtin);
-    const userTemplates = templates.filter(t => !t.builtin);
+    const builtinTemplates = templates.filter(tpl => tpl.builtin);
+    const userTemplates = templates.filter(tpl => !tpl.builtin);
     const ready = Boolean(prompt.trim() && cwd.trim()) && !pending && !picking && !effectiveLoadingConfig
       && !form.templateBusy && profile.enabled && props.canSubmit !== false && !verifyError && !needsWorktreeBaseChoice;
 
     function renderTemplateItem(tpl, close) {
+      const shown = displayTemplate(tpl, t);
       const isConfirming = confirmDeleteId === tpl.id;
       const isActive = activeTemplate?.id === tpl.id;
       return h('div', { key: tpl.id, className: 'asub-tpl-item' },
@@ -180,14 +198,14 @@ export function createHomeComposer({ UI, Widgets }) {
           className: 'asub-pick-row asub-tpl-main',
           role: 'menuitemradio',
           'aria-checked': isActive ? 'true' : 'false',
-          'aria-label': tpl.name,
+          'aria-label': shown.name,
           'data-testid': `agysub-template-item-${tpl.id}`,
           disabled: form.resolving || pending || Boolean(deletingId),
           onClick: () => { void form.selectTemplate(tpl, close); }
         },
           h('span', { className: 'asub-pick-copy' },
-            h('span', { className: 'asub-pick-title' }, tpl.name),
-            tpl.whenToUse && h('small', null, tpl.whenToUse)
+            h('span', { className: 'asub-pick-title' }, shown.name),
+            shown.whenToUse && h('small', null, shown.whenToUse)
           ),
           isActive && lineIcon(h, 'check', 15)
         ),
@@ -195,37 +213,37 @@ export function createHomeComposer({ UI, Widgets }) {
           type: 'button',
           className: 'asub-tpl-del',
           ref: el => { if (deleteOrigin.current === tpl.id) el?.focus?.({ preventScroll: true }); },
-          'aria-label': `删除模板 ${tpl.name}`,
+          'aria-label': t`删除模板 ${tpl.name}`,
           'data-testid': `agysub-template-delete-${tpl.id}`,
-          title: '删除模板',
+          ...hoverTipEvents,
           disabled: Boolean(deletingId) || form.resolving || pending,
           onClick: e => {
             e?.stopPropagation?.();
             form.setError('');
             setConfirmDeleteId(tpl.id);
           }
-        }, lineIcon(h, 'trash', 14)),
-        !tpl.builtin && isConfirming && h('div', { className: 'asub-tpl-confirm', role: 'group', 'aria-label': '确认删除模板' },
+        }, lineIcon(h, 'trash', 14), renderHoverTip(h, t('删除模板'))),
+        !tpl.builtin && isConfirming && h('div', { className: 'asub-tpl-confirm', role: 'group', 'aria-label': t('确认删除模板') },
           h('button', {
             type: 'button',
             className: 'asub-tpl-confirm-btn',
-            'aria-label': `确认删除模板 ${tpl.name}`,
+            'aria-label': t`确认删除模板 ${tpl.name}`,
             'data-testid': `agysub-template-delete-confirm-${tpl.id}`,
             disabled: Boolean(deletingId) || form.resolving || pending,
             onClick: e => {
               e?.stopPropagation?.();
               void handleConfirmDelete(tpl);
             }
-          }, deletingId === tpl.id ? '删除中…' : '确认删除'),
+          }, deletingId === tpl.id ? t('删除中…') : t('确认删除')),
           h('button', {
             type: 'button',
             className: 'asub-tpl-cancel-btn', ref: deleteFocus,
-            'aria-label': '取消删除',
+            'aria-label': t('取消删除'),
             onClick: e => {
               e?.stopPropagation?.();
               setConfirmDeleteId('');
             }
-          }, '取消')
+          }, t('取消'))
         )
       );
     }
@@ -234,14 +252,32 @@ export function createHomeComposer({ UI, Widgets }) {
       h('div', { className: 'asub-home-col' },
         h('div', { className: 'asub-home-head' },
           h('div', { className: 'asub-home-brand' }, h(UI.Icon, { name: 'subagents', size: 36 }), h('span', null, 'Tensa')),
-          h('h1', null, '派什么任务？')),
+          h('h1', null, t('派什么任务？'))),
+        workbench && h(OnboardingChecklist, {
+          store,
+          forceShow: onboardingForceShow,
+          onDismiss: () => {
+            if (store?.state?.onboardingForceShow) {
+              store.state.onboardingForceShow = false;
+              store.emit?.();
+            }
+          },
+          onTrialStarted: res => {
+            if (store?.state?.onboardingForceShow) {
+              store.state.onboardingForceShow = false;
+              store.emit?.();
+            }
+            if (res?.sessionId) onOpenSession?.(res.sessionId);
+          },
+          onVisibilityChange: setOnboardingVisible
+        }),
         h('form', {
-          ref: el => { form.formRef.current = el; }, className: 'asub-home-card', noValidate: true, 'aria-label': '新建任务',
+          ref: el => { form.formRef.current = el; }, className: 'asub-home-card', noValidate: true, 'aria-label': t('新建任务'),
           onSubmit: e => { e.preventDefault(); void form.handleSubmit(); }
         },
           h('textarea', {
-            ref: promptInputRef, className: 'asub-home-input', name: 'prompt', rows: 3, value: prompt, 'aria-label': '任务内容',
-            placeholder: '描述任务，例如：只读检查登录流程，列出可能的漏洞',
+            ref: promptInputRef, className: 'asub-home-input', name: 'prompt', rows: 3, value: prompt, 'aria-label': t('任务内容'),
+            placeholder: t('描述任务，例如：只读检查登录流程，列出可能的漏洞'),
             onChange: e => form.editPrompt(e.target.value),
             onKeyDown: e => {
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing && !e.nativeEvent?.isComposing && e.keyCode !== 229 && !e.repeat) {
@@ -253,10 +289,10 @@ export function createHomeComposer({ UI, Widgets }) {
           h('div', { className: 'asub-home-bar' },
             templatesEnabled && picker({
               testId: 'agysub-home-template', triggerRef: templateTrigger, onClose: () => setConfirmDeleteId(''),
-              ariaLabel: activeTemplate ? `模板：${activeTemplate.name}` : '模板',
+              ariaLabel: activeTemplate ? t`模板：${displayTemplate(activeTemplate, t).name}` : t('模板'),
               icon: lineIcon(h, 'bookmark', 15),
               width: 320,
-              label: activeTemplate ? `模板：${activeTemplate.name}` : '模板'
+              label: activeTemplate ? t`模板：${displayTemplate(activeTemplate, t).name}` : t('模板')
             }, close => h('div', {
               className: 'asub-tpl-menu',
               onKeyDown: e => {
@@ -267,24 +303,24 @@ export function createHomeComposer({ UI, Widgets }) {
                 }
               }
             },
-              h('div', { className: 'asub-tpl-list', role: 'menu', 'aria-label': '模板列表' },
+              h('div', { className: 'asub-tpl-list', role: 'menu', 'aria-label': t('模板列表') },
                 builtinTemplates.length > 0 && h('div', { className: 'asub-tpl-section' },
-                  h('span', { className: 'asub-tpl-section-title' }, '内置'),
+                  h('span', { className: 'asub-tpl-section-title' }, t('内置')),
                   ...builtinTemplates.map(tpl => renderTemplateItem(tpl, close))
                 ),
                 h('div', { className: 'asub-tpl-section' },
-                  h('span', { className: 'asub-tpl-section-title' }, '我的模板'),
-                  form.templates === false ? h('button', { type: 'button', className: 'asub-pick-row', onClick: form.retryTemplates }, '重新加载模板')
+                  h('span', { className: 'asub-tpl-section-title' }, t('我的模板')),
+                  form.templates === false ? h('button', { type: 'button', className: 'asub-pick-row', onClick: form.retryTemplates }, t('重新加载模板'))
                   : userTemplates.length > 0
                     ? userTemplates.map(tpl => renderTemplateItem(tpl, close))
-                    : h('p', { className: 'asub-pick-status' }, !form.templates ? '正在加载模板…' : '还没有自定义模板。')
+                    : h('p', { className: 'asub-pick-status' }, !form.templates ? t('正在加载模板…') : t('还没有自定义模板。'))
                 ),
                 h('button', {
                   type: 'button',
                   className: 'asub-pick-row',
                   role: 'menuitemradio',
                   'aria-checked': !activeTemplate ? 'true' : 'false',
-                  'aria-label': '不用模板',
+                  'aria-label': t('不用模板'),
                   'data-testid': 'agysub-template-clear',
                   onClick: () => {
                     form.clearTemplate();
@@ -292,7 +328,7 @@ export function createHomeComposer({ UI, Widgets }) {
                     close();
                   }
                 },
-                  h('span', { className: 'asub-pick-copy' }, h('span', { className: 'asub-pick-title' }, '不用模板')),
+                  h('span', { className: 'asub-pick-copy' }, h('span', { className: 'asub-pick-title' }, t('不用模板'))),
                   !activeTemplate && lineIcon(h, 'check', 15)
                 )
               ),
@@ -300,7 +336,7 @@ export function createHomeComposer({ UI, Widgets }) {
                 h('button', {
                   type: 'button',
                   className: 'asub-pick-row',
-                  'aria-label': '把当前设置存为模板',
+                  'aria-label': t('把当前设置存为模板'),
                   'data-testid': 'agysub-template-save-open', disabled: form.resolving || !form.templates,
                   onClick: () => {
                     setConfirmDeleteId('');
@@ -311,78 +347,80 @@ export function createHomeComposer({ UI, Widgets }) {
                   }
                 },
                   lineIcon(h, 'plus', 15),
-                  h('span', { className: 'asub-pick-copy' }, h('span', { className: 'asub-pick-title' }, '把当前设置存为模板…'))
+                  h('span', { className: 'asub-pick-copy' }, h('span', { className: 'asub-pick-title' }, t('把当前设置存为模板…')))
                 )
               )
             )),
             h(UnifiedModelPicker, { form }),
-            props.embedded ? h('span', {className:'asub-home-hint'}, '归属 ' + (HOST_SHORT[hostKind] || '本宿主')) : picker({
-              testId: 'agysub-home-host', disabled: form.lockHost, ariaLabel: '归属平台', icon: lineIcon(h, 'layers', 15), width: 300,
-              label: `归属 ${HOST_SHORT[hostKind] || hostKind}`
-            }, close => h('div', { role: 'menu', 'aria-label': '归属平台' }, ...HOST_CHOICES.map(c => row({
-              key: c.key, active: c.key === hostKind, title: HOST_SHORT[c.key], note: HOST_NOTE[c.key],
+            props.embedded ? h('span', { className: 'asub-home-hint' }, t`归属 ${hostShort(hostKind) || t('本宿主')}`) : picker({
+              testId: 'agysub-home-host', disabled: form.lockHost, ariaLabel: t('归属平台'), icon: lineIcon(h, 'layers', 15), width: 300,
+              label: t`归属 ${hostShort(hostKind) || hostKind}`
+            }, close => h('div', { role: 'menu', 'aria-label': t('归属平台') }, ...HOST_CHOICES.map(c => row({
+              key: c.key, active: c.key === hostKind, title: hostShort(c.key), note: hostNote(c.key),
               onClick: () => { form.chooseHost(c.key); close(); }
             })))),
-            h('span', { className: 'asub-home-hint', 'aria-hidden': true }, pending ? '派发中…' : '⌘↵'),
-            h('button', { type: 'submit', className: 'asub-home-send', disabled: !ready, title: '派发（⌘↵）', 'aria-label': pending ? '派发中' : '派发' },
-              lineIcon(h, 'send', 17)))),
+            h('span', { className: 'asub-home-hint', 'aria-hidden': true }, pending ? t('派发中…') : '⌘↵'),
+            h('button', { type: 'submit', className: 'asub-home-send', disabled: !ready, ...hoverTipEvents, 'aria-label': pending ? t('派发中') : t('派发') },
+              lineIcon(h, 'send', 17), renderHoverTip(h, t('派发（⌘↵）'))))),
         h('div', { className: 'asub-home-context' },
           picker({
-            testId: 'agysub-home-cwd', ariaLabel: '工作目录', title: cwd || undefined, icon: lineIcon(h, 'folder', 15), width: 340,
-            label: cwd ? folderName(cwd) : '选择工作目录'
+            testId: 'agysub-home-cwd', ariaLabel: t('工作目录'), title: cwd || undefined, icon: lineIcon(h, 'folder', 15), width: 340,
+            label: cwd ? folderName(cwd) : t('选择工作目录')
           }, close => h(R.Fragment, null,
-            recentWorkspaces.length > 0 && h('div', { role: 'menu', 'aria-label': '最近的目录' }, ...recentWorkspaces.map(w => row({
+            recentWorkspaces.length > 0 && h('div', { role: 'menu', 'aria-label': t('最近的目录') }, ...recentWorkspaces.map(w => row({
               key: w.path, active: w.path === cwd.trim(), title: w.label, note: tildePath(w.path),
               onClick: () => { form.chooseCwd(w.path); close(); }
             }))),
-            pickDirectory && row({ key: 'pick', title: picking ? '选择中…' : '选择文件夹…', icon: lineIcon(h, 'plus', 15), disabled: picking,
+            pickDirectory && row({ key: 'pick', title: picking ? t('选择中…') : t('选择文件夹…'), icon: lineIcon(h, 'plus', 15), disabled: picking,
               onClick: () => { close(); void form.handlePickDirectory(); } }),
             h('input', {
-              ref: form.cwdInputRef, className: 'asub-pick-input', value: cwd, placeholder: '或输入完整路径，/Users/…', 'aria-label': '工作目录路径',
+              ref: form.cwdInputRef, className: 'asub-pick-input', value: cwd, placeholder: t('或输入完整路径，/Users/…'), 'aria-label': t('工作目录路径'),
               onChange: e => form.chooseCwd(e.target.value),
               onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); close(); } }
             }))),
           picker({
-            testId: 'agysub-home-permission', ariaLabel: '权限', icon: lineIcon(h, 'shield', 15), width: 300,
+            testId: 'agysub-home-permission', ariaLabel: t('权限'), icon: h(UI.Icon, { name: PERMISSION_OPTIONS.find(o => o.value === effectivePermission)?.icon || 'shield', size: 15 }), width: 300,
             disabled: form.lockedPermSupported,
             tone: effectivePermission === 'full-access' ? 'warn' : '', label: PERMISSION_LABELS[effectivePermission] || effectivePermission
           }, close => h(R.Fragment, null,
-            h('div', { role: 'menu', 'aria-label': '权限' }, ...profile.options.map(key => row({
+            h('div', { role: 'menu', 'aria-label': t('权限') }, ...profile.options.map(key => row({
               key, active: key === effectivePermission, title: PERMISSION_LABELS[key] || key, note: PERMISSION_DESCRIPTIONS[key],
               tone: key === 'full-access' ? 'warn' : '', onClick: () => { form.choosePermission(key); close(); }
             }))),
             h('p', { className: 'asub-pick-status' }, form.permissionNote))),
           h('button', {
-            type: 'button', className: 'asub-pick-btn', 'aria-pressed': worktree, title: WORKTREE_DESCRIPTION, 'data-testid': 'agysub-home-worktree',
-            'aria-label': '独立 Worktree', disabled: !form.canWorktree,
+            type: 'button', className: 'asub-pick-btn', 'aria-pressed': worktree, title: t.group('worktree', WORKTREE_DESCRIPTION), 'data-testid': 'agysub-home-worktree',
+            'aria-label': t('独立工作区'), disabled: !form.canWorktree,
             onClick: () => form.toggleWorktree(!worktree)
-          }, lineIcon(h, 'branch', 15), h('span', { className: 'asub-pick-label' }, '独立 Worktree')),
+          }, lineIcon(h, 'branch', 15), h('span', { className: 'asub-pick-label' }, t('独立工作区'))),
           verifyToggle(h, form, lineIcon(h, 'terminal', 15)),
           form.showWebSearch && h('button', {
-            type: 'button', className: 'asub-pick-btn', 'aria-pressed': form.allowWebSearch, title: '允许联网检索', 'aria-label': '联网',
+            type: 'button', className: 'asub-pick-btn', 'aria-pressed': form.allowWebSearch, title: t('允许联网检索'), 'aria-label': t.in('新建任务', '联网'),
             onClick: () => form.toggleWebSearch(!form.allowWebSearch)
-          }, lineIcon(h, 'globe', 15), h('span', { className: 'asub-pick-label' }, '联网')),
+          }, lineIcon(h, 'globe', 15), h('span', { className: 'asub-pick-label' }, t.in('新建任务', '联网'))),
           form.showLinkConv && h('button', {
-            type: 'button', className: 'asub-pick-btn', 'aria-pressed': form.linkConversation, title: '完成后可以通知当前对话', 'aria-label': '关联到当前对话',
+            type: 'button', className: 'asub-pick-btn', 'aria-pressed': form.linkConversation, title: t('完成后可以通知当前对话'), 'aria-label': t('关联到当前对话'),
             onClick: () => form.toggleLinkConversation(!form.linkConversation)
-          }, h('span', { className: 'asub-pick-label' }, '关联到当前对话'))),
+          }, h('span', { className: 'asub-pick-label' }, t('关联到当前对话')))),
         form.lockHost && h('p', {
           className: 'asub-home-note',
           role: 'status',
           'data-testid': 'agysub-template-lock-note'
-        }, '跨家审查已锁定只读权限并隔离记忆。', !form.lockBackend && '没有主代理，按默认后端选，可切换后端。'),
+        }, !form.lockBackend
+          ? t('跨家审查已锁定只读权限并隔离记忆。没有主代理，按默认后端选，可切换后端。')
+          : t('跨家审查已锁定只读权限并隔离记忆。')),
         dirtyChoice(h, form),
         verifyPanel(h, form),
         (traffic.tone !== 'ok' && !effectiveLoadingConfig) && h('p', { className: 'asub-home-note', 'data-tone': traffic.tone, role: 'status' },
           `${shortBackend(backend)} ${traffic.label}${traffic.detail ? ` · ${traffic.detail}` : ''}`,
           form.canClearBackendCooldown && h('button', {
             type: 'button', disabled: form.clearingCooldown, onClick: () => { void form.handleClearBackendCooldown(); }
-          }, form.clearingCooldown ? '解除中…' : '已切号，解除冷却')),
-        form.matchedReceipt && h('p', { className: 'asub-home-note', role: 'status' }, '与上次未确认的请求相同，派发会复用同一请求，不会重复创建。'),
+          }, form.clearingCooldown ? t('解除中…') : t('已切号，解除冷却'))),
+        form.matchedReceipt && h('p', { className: 'asub-home-note', role: 'status' }, t('与上次未确认的请求相同，派发会复用同一请求，不会重复创建。')),
         error && h('p', { className: 'asub-home-note', 'data-tone': 'err', role: 'alert' }, error),
-        firstRun && h('p', { className: 'asub-home-note' }, '第一次用？', h('button', { type: 'button', 'data-testid': 'agysub-ws-trial-run', onClick: firstRun }, '试跑一次（只读）')),
-        attention.length > 0 && h('section', { className: 'asub-home-list', 'aria-label': '需要你处理' },
-          h('h2', null, '需要你处理'),
+        firstRun && !onboardingVisible && h('p', { className: 'asub-home-note' }, t('第一次用？'), h('button', { type: 'button', 'data-testid': 'agysub-ws-trial-run', onClick: firstRun }, t('试跑一次（只读）'))),
+        attention.length > 0 && h('section', { className: 'asub-home-list', 'aria-label': t('需处理') },
+          h('h2', null, t('需处理')),
           ...attention.slice(0, 4).map(item => h('button', { key: item.id, type: 'button', onClick: () => onOpenSession?.(item.id) },
             mark(item.backend), h('span', { className: 'asub-home-list-title' }, item.title),
             item.status && h('span', { className: 'asub-home-list-status', 'data-tone': item.tone || undefined }, item.status),
@@ -398,7 +436,7 @@ export function createHomeComposer({ UI, Widgets }) {
           className: 'asub-dialog-card asub-tpl-modal',
           role: 'dialog',
           'aria-modal': 'true',
-          'aria-label': '把当前设置存为模板',
+          'aria-label': t('把当前设置存为模板'),
           'data-testid': 'agysub-save-template-modal',
           noValidate: true,
           onKeyDown: e => {
@@ -412,61 +450,61 @@ export function createHomeComposer({ UI, Widgets }) {
           onSubmit: handleSaveTemplate
         },
           h('header', { className: 'asub-dialog-head' },
-            h('h2', null, '把当前设置存为模板'),
+            h('h2', null, t('把当前设置存为模板')),
             h('button', {
               type: 'button',
               className: 'asub-dialog-close',
-              'aria-label': '关闭',
+              'aria-label': t('关闭'),
               disabled: savingTemplate,
               onClick: () => setSaveModalOpen(false)
             }, '×')
           ),
           h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, '名称'),
+            h('span', { className: 'asub-form-label' }, t('名称')),
             h('input', {
               name: 'templateName',
               required: true,
               maxLength: 60,
               value: saveName,
-              placeholder: '例如：上线前安全巡检（最多 60 字）',
+              placeholder: t('例如：上线前安全巡检（最多 60 字）'),
               onChange: e => setSaveName(e.target.value)
             })
           ),
           h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, '什么时候用'),
+            h('span', { className: 'asub-form-label' }, t('什么时候用')),
             h('input', {
               name: 'whenToUse',
               maxLength: 200,
               value: saveWhen,
-              placeholder: '简短说明适用场景（可选，最多 200 字）',
+              placeholder: t('简短说明适用场景（可选，最多 200 字）'),
               onChange: e => setSaveWhen(e.target.value)
             })
           ),
           h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, '附加要求'),
+            h('span', { className: 'asub-form-label' }, t('附加要求')),
             h('textarea', {
               name: 'instructions',
               rows: 4,
               maxLength: 4000,
               value: saveInstructions,
-              placeholder: '派发时会自动加在任务内容前面（可选，最多 4000 字）',
+              placeholder: t('派发时会自动加在任务内容前面（可选，最多 4000 字）'),
               onChange: e => setSaveInstructions(e.target.value)
             })
           ),
-          saveError && h('p', { className: 'err', role: 'alert' }, saveError),
+          saveError && h('p', { className: 'err', role: 'alert' }, t.render(saveError)),
           h('footer', { className: 'asub-dialog-foot' },
             h('button', {
               type: 'button',
-              'aria-label': '取消',
+              'aria-label': t('取消'),
               disabled: savingTemplate,
               onClick: () => setSaveModalOpen(false)
-            }, '取消'),
+            }, t('取消')),
             h('button', {
               type: 'submit',
               className: 'primary',
-              'aria-label': '保存模板',
+              'aria-label': t('保存模板'),
               disabled: savingTemplate
-            }, savingTemplate ? '保存中…' : '保存模板')
+            }, savingTemplate ? t('保存中…') : t('保存模板'))
           )
         )
       )

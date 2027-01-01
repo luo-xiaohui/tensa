@@ -20,7 +20,6 @@ import { matchesHistoryFilters } from '../src/ui/native/history.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { verificationNotice } from '../src/ui/native/components/verification-result.mjs';
 import { describeHistoryStatus } from '../src/ui/native/components/workspace-helpers.mjs';
-import { classifyStatusLane } from '../src/ui/shared/status-meta.mjs';
 
 const ok = cmd('console.log(42)');
 const mark = cmd("require('fs').writeFileSync('launched','1')");
@@ -122,7 +121,6 @@ test('P1-04 cancelled is terminal in an isolated import, EventBus, wait, storage
   assert.equal(statusPhaseForRunStatus(result.status), 'error');
   assert.equal(orch.eventBus.runStates.get(runId), 'cancelled');
   const [row] = await sessions(db, 'attention');
-  assert.equal(classifyStatusLane(row), 'attention');
   assert.equal(matchesHistoryFilters(row, '', 'attention'), true);
   assert.equal(matchesHistoryFilters(store.state.sessions[0], '', 'attention'), true);
   assert.equal(store.state.activeRuns, 0);

@@ -161,8 +161,9 @@ test('SQLite v8 indexed ranges count unique boundaries across turns, hide live a
   const raw = new DatabaseSync(paths.stateDb);
   t.after(() => raw.close());
   const sql = readFileSync(new URL('../src/db/worker.mjs', import.meta.url), 'utf8')
-    .match(/SELECT COUNT\(\*\) AS c FROM events WHERE run_id = \?\s+AND item_id >= 'compact_boundary:' AND item_id < 'compact_boundary;'/)[0];
-  assert.match(raw.prepare('EXPLAIN QUERY PLAN ' + sql).get('x').detail, /COVERING INDEX.*run_id=.*item_id>.*item_id</);
+    .match(/const RUN_SELECT = `([^`]+)`/)[1];
+  const plan = raw.prepare('EXPLAIN QUERY PLAN ' + sql + ' WHERE r.session_id = ? ORDER BY r.turn ASC').all('s');
+  assert.ok(plan.some(row => /COVERING INDEX.*run_id=.*item_id>.*item_id</.test(row.detail)), JSON.stringify(plan));
   assert.ok(STATUS_PHASES.has('compacting'));
   for (const status of ['running','starting']) assert.equal(statusPhaseForRunStatus(status, 'compacting'), 'compacting');
   const sessionId = 's', permission = 'read-only';

@@ -39,12 +39,13 @@ export function useHistory(R, store, { enabled, query, hostKind, conversationId,
     busy.current = true;
     const base = append ? current : null;
     // Never coerce undefined -> [] before first response arrives (prevents 3-frame blank flash on filter switch)
-    setPage({key, rows:current?.rows, cursor:current?.cursor, cursors:current?.cursors, revision:current?.revision, pending:true});
+    setPage({key, rows:current?.rows, cursor:current?.cursor, cursors:current?.cursors, revision:current?.revision, total:current?.total, head:current?.head, pending:true});
     try {
       let cursor = base?.cursor || '';
       const rows = new Map((base?.rows || []).map(row => [row.sessionId,row]));
       const count = append ? 1 : depth.current.count;
       const seen = new Set(append ? base?.cursors : []);
+      let head = base?.head;
       for (let i=0; i<count; ++i) {
         seen.add(cursor);
         const res = await store.request('sessions.list', {
@@ -53,14 +54,17 @@ export function useHistory(R, store, { enabled, query, hostKind, conversationId,
         });
         if (generation.current !== id) return;
         if (!Array.isArray(res?.sessions) || (res.nextCursor && seen.has(res.nextCursor))) throw Error();
+        if (!cursor && Number.isInteger(res.archivedTotal)) store.setArchivedTotal?.(res.archivedTotal);
         for (const row of res.sessions) rows.set(row.sessionId,row);
         cursor = res.nextCursor;
+        head ||= {rows:res.sessions, cursor, cursors:new Set(['']), total:res.total};
         if (!cursor) break;
       }
       depth.current.count=seen.size;
-      const next = {key,rows:[...rows.values()],cursor,cursors:seen,revision};
+      const next = {key,rows:[...rows.values()],cursor,cursors:seen,revision,total:head.total,head};
+      // Coming back to this list later starts from its first page again.
       cacheRef.current.delete(key);
-      cacheRef.current.set(key, next);
+      cacheRef.current.set(key, {key,revision,...head,head});
       if (cacheRef.current.size > 12) {
         const oldest = cacheRef.current.keys().next().value;
         if (oldest !== undefined) cacheRef.current.delete(oldest);
@@ -76,6 +80,8 @@ export function useHistory(R, store, { enabled, query, hostKind, conversationId,
           cursor: staleCache ? undefined : current?.cursor,
           cursors: staleCache ? undefined : current?.cursors,
           revision: staleCache ? undefined : current?.revision,
+          total: staleCache ? undefined : current?.total,
+          head: staleCache ? undefined : current?.head,
           error: err?.message || '未收到有效的会话列表'
         });
       }
@@ -92,13 +98,16 @@ export function useHistory(R, store, { enabled, query, hostKind, conversationId,
     return ()=>{ if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } generation.current++; busy.current=false; };
   },[enabled,key,revision,retry]);
   const showHostNative = store?.state?.settings?.global?.showHostNativeSubagents !== false;
-  const archivedIds = !archived && Array.isArray(store?.state?.sessions)
-    ? new Set(store.state.sessions.filter(s => s?.status === 'archived').map(s => s.sessionId))
+  const liveById = Array.isArray(store?.state?.sessions)
+    ? new Map(store.state.sessions.map(s => [s.sessionId, s]))
     : null;
   const visibleRows = current?.rows
     ? current.rows.filter(r => {
         if (!showHostNative && r?.origin === 'host-native') return false;
-        if (archivedIds && archivedIds.has(r?.sessionId)) return false;
+        if (store?.isDeletedLocally?.(r?.sessionId)) return false;
+        const live = liveById?.get(r?.sessionId);
+        if (!archived && live && (live.status === 'archived' || live.archived === true)) return false;
+        if (archived && live && live.status !== 'archived' && live.archived !== true) return false;
         return true;
       })
     : current?.rows;
@@ -107,6 +116,15 @@ export function useHistory(R, store, { enabled, query, hostKind, conversationId,
     pending:enabled && (!current || current.pending),
     error:current?.error,
     cursor:current?.cursor,
+    total:current?.total,
+    // Back to the first page, for a list that is folded away.
+    reset(){
+      if (depth.current.count<2 && !busy.current) return;
+      depth.current.count=1;
+      if (current?.head) setPage({key,revision:current.revision,...current.head,head:current.head});
+      // A page still on its way would put the longer list back.
+      if (busy.current) { generation.current++; busy.current=false; setRetry(v=>v+1); }
+    },
     more(){
       if (!enabled || busy.current) return;
       if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
@@ -136,7 +154,7 @@ export function useArchivePreview(R, store, conversationId, scope, hostKind = ''
       if (normHost) params.hostKind=normHost;
       if (!armed) {
         const result=await store.request('sessions.previewArchive',params);
-        if (!result?.digest || !result.eligibleCount) throw Error('暂无可归档会话。运行、排队和使用工作树的会话已保留。');
+        if (!result?.digest || !result.eligibleCount) throw Object.assign(Error('no-archivable-sessions'), { code: 'no-archivable-sessions' });
         setPreview({scope,conversationId,hostKind:normHost,digest:result.digest,eligibleCount:result.eligibleCount});
         return false;
       }

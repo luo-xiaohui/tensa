@@ -1,4 +1,5 @@
 import {
+  parseQuotaResetAt,
   SHARED_QUOTA_RESET_HINT_RE,
   SHARED_QUOTA_STRONG_RE,
   SHARED_QUOTA_WEAK_RE
@@ -13,6 +14,29 @@ export const NON_MAIN_TITLES = new Set([
   '设置',
   '偏好设置'
 ]);
+
+// Usage limits lists the short window first. Its numbers and order survive localization.
+// Its times are in the zone of the Gemini process, which can differ from ours.
+export function parseGeminiUsageLimits(texts, now = Date.now(), sourceTimeZone) {
+  const lines = texts.map(s => s.normalize('NFKC').trim()).filter(Boolean);
+  const limits = {};
+  const start = lines.findIndex(line => /^(current usage|当前用量|当前使用情况|目前用量)$/i.test(line));
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^(use AI credits|使用 AI 积分)/i.test(line)) break;
+    const match = /(?:^|[^\d.,-])(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(line);
+    if (!match) continue;
+    const usedPercent = Number(match[1].replace(',', '.'));
+    if (usedPercent > 100) continue;
+    const weekly = limits.primary || /weekly|每周|每週|周上限|週上限/i.test(lines[i - 1]);
+    const resetsAt = parseQuotaResetAt(lines[i + 1], { nowMs: now, sourceTimeZone })?.resetAtMs;
+    limits[weekly ? 'secondary' : 'primary'] = {
+      usedPercent, windowDurationMins: weekly ? 7 * 1440 : 300, ...(resetsAt && { resetsAt })
+    };
+    if (weekly) break;
+  }
+  return limits.primary || limits.secondary ? limits : null;
+}
 
 export function notOnChatPageError() {
   return Object.assign(

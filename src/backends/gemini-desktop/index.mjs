@@ -14,6 +14,7 @@ import {
   verifySubmissionAttempt
 } from './submission-verifier.mjs';
 import { sendMacNotification } from '../../core/notifications.mjs';
+import { createNotificationTranslator } from '../../i18n/notifications.mjs';
 import { createNativeDriver, DEFAULT_NATIVE_HELPER, execHelper, spaceDeadline, verifyNativeHelper } from './native-driver.mjs';
 import {
   createDisplayWakeKeeper,
@@ -58,12 +59,13 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
+  statSync,
   unlinkSync,
   watch,
   writeFileSync
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isSubPath, pathForms } from '../claude/guard-policy.mjs';
 import { parseQuotaError } from '../../core/quota-guard.mjs';
 import { LIMITS, getDataPaths, getLegacyPluginDataDir, getPluginDataDir } from '../../shared/constants.mjs';
@@ -83,7 +85,7 @@ import {
   readTimezoneFileSync,
   resolveModelUiLabel
 } from './desktop-preflight.mjs';
-import { pickNewConversation, verifyPaneSubmission } from './ax-parsers.mjs';
+import { parseGeminiUsageLimits, pickNewConversation, verifyPaneSubmission } from './ax-parsers.mjs';
 import {
   JsonlEventDecoder,
   MacAgentAdminClient,
@@ -1032,14 +1034,9 @@ function toolUpdateStatus(status, exitCode) {
   return 'error';
 }
 
-// Legacy driver preferences may still arrive directly from older clients.
-function configuredDesktopDriver() {
-  return 'native';
-}
-
 export function resolveDesktopCapabilities({ nativeBinary, accessibility } = {}) {
   return {
-    configuredDriver: configuredDesktopDriver(),
+    configuredDriver: 'native',
     activeDriver: 'native',
     coverage: 'full',
     missingCapabilities: [],
@@ -1058,6 +1055,38 @@ export function resolveDesktopCapabilities({ nativeBinary, accessibility } = {})
 
 const uncertainSubmission = receipt => receipt?.code === 'send-unknown' || uncertainReceipt(receipt);
 const RUN_LEASE_SECONDS = 1800;
+export const ACCESSIBILITY_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
+
+export function resolveTccResponsibleTarget({
+  argv = process.argv,
+  env = process.env,
+  execPath = process.execPath,
+  resolveRealpath = realpathSync,
+  exists = existsSync
+} = {}) {
+  const safeRealpath = p => {
+    if (!p) return '';
+    try { return resolveRealpath(p); } catch { return p; }
+  };
+  const rawExec = String(execPath || '').trim();
+  const realExec = safeRealpath(rawExec);
+  if (Array.isArray(argv) && argv.includes('--standalone')) {
+    const name = (realExec ? basename(realExec) : '') || 'node';
+    return { mode: 'standalone', name, revealPath: realExec, label: realExec || name };
+  }
+  const hostRaw = String(env?.AGY_HOST_APP || rawExec || '').trim();
+  const appMatch = hostRaw.match(/[^/]+\.app(?=\/|$)/);
+  const name = appMatch ? appMatch[0] : 'Antigravity.app';
+  let revealPath = '';
+  const bundleMatch = hostRaw.match(/^(.*?\/[^/]+\.app)(?:\/|$)/);
+  if (bundleMatch) {
+    revealPath = safeRealpath(bundleMatch[1]);
+  } else {
+    const appPath = `/Applications/${name}`;
+    revealPath = exists(appPath) ? safeRealpath(appPath) : realExec;
+  }
+  return { mode: 'host-app', name, revealPath, label: name };
+}
 
 export function createGeminiDesktopBackend({
   paths = getDataPaths(),
@@ -1127,22 +1156,65 @@ export function createGeminiDesktopBackend({
     readVersion: runningVersion,
     // Leaves the queue for the window rather than hold up a task.
     look: () => driver.checkInterface({ signal: AbortSignal.timeout(6000) }),
-    onProblem: state => notify('Tensa · Gemini Desktop', versionCheckText(state))
+    onProblem: state => notify('Tensa · Gemini Desktop', versionCheckText(state, createNotificationTranslator(liveSettings ?? { global: {} })))
   });
   const probeTtlMs = 15_000;
   let cachedProbe;
   let pendingProbe;
   let liveSettings;
 
-  function inferTccResponsibleTarget() {
-    if (process.argv.includes('--standalone')) {
-      let resolved = process.execPath;
-      try { resolved = realpathSync(process.execPath); } catch {}
-      return `${resolved}（Homebrew 升级 node 后路径变化会导致权限失效）`;
+  const openCommand = probeServices.openCommand ?? ((bin, args) => new Promise((resolveOpen, rejectOpen) => {
+    execFile(bin, args, { timeout: 10_000 }, err => (err ? rejectOpen(err) : resolveOpen()));
+  }));
+  const getTccTarget = () => {
+    if (typeof probeServices.tccTarget === 'function') return probeServices.tccTarget();
+    if (probeServices.tccTarget && typeof probeServices.tccTarget === 'object') return probeServices.tccTarget;
+    return resolveTccResponsibleTarget();
+  };
+  const axTrustFile = join(paths.stateDir ?? paths.geminiDir, 'gemini-ax-trust.json');
+  const statTargetFile = p => {
+    if (!p) return null;
+    try {
+      const st = (probeServices.statSync ?? statSync)(p);
+      return { ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return null;
     }
-    const appMatch = String(process.env.AGY_HOST_APP || process.execPath || '').match(/[^/]+\.app(?=\/|$)/);
-    return appMatch ? appMatch[0] : 'Antigravity.app';
-  }
+  };
+  const recordTrustedTarget = target => {
+    try {
+      if (!existsSync(dirname(axTrustFile))) return;
+      const st = statTargetFile(target.revealPath);
+      let prev = null;
+      try { prev = JSON.parse(readFileSync(axTrustFile, 'utf8')); } catch {}
+      // The probe runs often. Write only when the program changed.
+      if (prev?.targetName === target.name && prev.targetPath === target.revealPath && prev.ino === st?.ino
+          && prev.mtimeMs === st?.mtimeMs && prev.size === st?.size) return;
+      atomicWrite(axTrustFile, JSON.stringify({
+        targetName: target.name,
+        targetPath: target.revealPath,
+        ...(st || {}),
+        trustedAt: Date.now()
+      }));
+    } catch {}
+  };
+  const detectStaleToggle = (target, ax) => {
+    if (ax?.staleToggle === true) return true;
+    try {
+      if (!existsSync(axTrustFile)) return false;
+      const prev = JSON.parse(readFileSync(axTrustFile, 'utf8'));
+      if (!prev || prev.targetName !== target.name) return false;
+      if (prev.targetPath && target.revealPath && prev.targetPath !== target.revealPath) return true;
+      const cur = statTargetFile(target.revealPath);
+      if (cur && prev.ino != null && (prev.ino !== cur.ino || prev.mtimeMs !== cur.mtimeMs || prev.size !== cur.size)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+  let pendingAccessRequest = null;
 
   let lastAccessibility = null;
   async function probeNative(isCurrent) {
@@ -1173,7 +1245,11 @@ export function createGeminiDesktopBackend({
     };
   }
 
+  // What the running Gemini uses, as the driver last saw it. Most people start it without a launcher.
+  let runningTimeZone = '';
+
   function readGeminiSourceTimeZone(settings) {
+    if (runningTimeZone) return runningTimeZone;
     const tzFile = guardOptionsFor(settings).timezoneFile;
     if (!tzFile) return undefined;
     try {
@@ -1228,17 +1304,31 @@ export function createGeminiDesktopBackend({
       warnings.push(reason);
       missing.push(reason);
     } else if (!ax.axTrusted) {
-      const tccMsg = `Native AX 未获辅助功能权限（推断负责进程：${inferTccResponsibleTarget()}；若系统设置开关已开仍无效，请先点 − 删除再点 + 重新添加）`;
+      const tccTarget = getTccTarget();
+      const staleToggle = detectStaleToggle(tccTarget, ax);
+      checks.accessibility = {
+        ...ax,
+        targetName: tccTarget.name,
+        ...(tccTarget.revealPath ? { targetPath: tccTarget.revealPath } : {}),
+        ...(staleToggle ? { staleToggle: true } : {})
+      };
+      const tccMsg = staleToggle
+        ? `Native AX 未获辅助功能权限（推断负责进程：${tccTarget.label}；开关可能已失效，请先点 − 删除再重新启用）`
+        : `Native AX 未获辅助功能权限（推断负责进程：${tccTarget.label}）`;
       warnings.push(tccMsg);
       missing.push(tccMsg);
-    } else if (ax.appRunning && ax.windowTimedOut) {
-      warnings.push('Native AX 窗口探测超时');
-    } else if (ax.appRunning && !ax.windowReachable) {
-      warnings.push('Native AX 无法读取 Gemini 窗口');
-    } else if (ax.appRunning && !ax.observerCapable) {
-      warnings.push('AXObserver 不可用，将使用轮询');
+    } else {
+      recordTrustedTarget(getTccTarget());
+      if (ax.appRunning && ax.windowTimedOut) {
+        warnings.push('Native AX 窗口探测超时');
+      } else if (ax.appRunning && !ax.windowReachable) {
+        warnings.push('看不到 Gemini 主窗口');
+      } else if (ax.appRunning && !ax.observerCapable) {
+        warnings.push('AXObserver 不可用，将使用轮询');
+      }
     }
     return {
+      installed: Boolean(installed),
       available: missing.length === 0,
       version: appVersion ? `built-in (Gemini ${appVersion})` : 'built-in',
       ...(running && installedVersion && running !== installedVersion && { pendingVersion: installedVersion }),
@@ -1535,9 +1625,70 @@ export function createGeminiDesktopBackend({
     folderAuthorizationStatus: () => folderAuthorization.status(),
     /** Work outside runs that a restart would interrupt. */
     hasPendingWork: () => connectorSetup.active || folderAuthorization.active || Boolean(spaceOperation),
+    async readAccountLimits(settings, options) {
+      if (isolatedRuns.size || spaceOperation || folderAuthorization.active || connectorSetup.active) return { skipped: true, code: 'gemini-busy' };
+      const result = await driver.readUsageLimits(options);
+      runningTimeZone = result.timeZone || '';
+      if (!result.ok || result.skipped) return result;
+      const rateLimits = parseGeminiUsageLimits(result.texts, Date.now(), readGeminiSourceTimeZone(settings));
+      return rateLimits ? { ok: true, rateLimits } : { ok: false, code: 'invalid-response' };
+    },
+
     spaceStatus: () => spaceRequest('spaceStatus'),
     isolateSpace: options => spaceRequest('isolateSpace', options),
     recallSpace: options => spaceRequest('recallSpace', options),
+    requestAccess() {
+      if (pendingAccessRequest) return pendingAccessRequest;
+      const task = (async () => {
+        try {
+          let res;
+          if (typeof probeServices.requestAccess === 'function') {
+            res = await probeServices.requestAccess();
+          } else if (injectedDriver && typeof driver?.requestAccess === 'function') {
+            res = await driver.requestAccess();
+          } else {
+            const nativeBinary = verifyHelper(DEFAULT_NATIVE_HELPER);
+            if (!nativeBinary.ok) {
+              return { ok: false, trusted: false, code: 'native-unavailable' };
+            }
+            res = await runProbe(DEFAULT_NATIVE_HELPER, 'request-access', {}, { timeoutMs: NATIVE_PROBE_TIMEOUT_MS });
+          }
+          if (res?.trusted === true) {
+            cachedProbe = null;
+            recordTrustedTarget(getTccTarget());
+            return { ok: true, trusted: true };
+          }
+          if (res?.ok !== true) {
+            return {
+              ok: false,
+              trusted: false,
+              ...(res?.code ? { code: res.code } : {}),
+              ...(res?.error ? { error: res.error } : {})
+            };
+          }
+          await openCommand('/usr/bin/open', [ACCESSIBILITY_SETTINGS_URL]);
+          return { ok: true, trusted: false };
+        } catch (err) {
+          return { ok: false, trusted: false, error: err?.message || String(err) };
+        }
+      })().finally(() => {
+        if (pendingAccessRequest === task) pendingAccessRequest = null;
+      });
+      pendingAccessRequest = task;
+      return task;
+    },
+    async revealAccessTarget() {
+      const target = getTccTarget();
+      if (!target?.revealPath) {
+        return { ok: false, error: 'target-not-found' };
+      }
+      try {
+        await openCommand('/usr/bin/open', ['-R', target.revealPath]);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
 
     async execute(ctx) {
       if (ctx.startFingerprint?.memoryIsolated === true) {

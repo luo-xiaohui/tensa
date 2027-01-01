@@ -33,7 +33,12 @@ const scenario = ${JSON.stringify(scenario)};
 const args = process.argv.slice(2);
 trace({ args });
 if (args[0] === 'exec') {
-  if (args.includes('fork')) {
+  if (scenario.startsWith('managed-')) {
+    console.log(JSON.stringify({type:'thread.started', thread_id:'T'}));
+    console.log(JSON.stringify({type:'item.completed', item:{id:'a',type:'agent_message',text:'reply'}}));
+    console.log(JSON.stringify(scenario === 'managed-fail' ? {type:'turn.failed', message:'failed'}
+      : {type:'turn.completed', usage:{input_tokens:55, output_tokens:7}}));
+  } else if (args.includes('fork')) {
     console.log(JSON.stringify({type:'thread.started',thread_id:'T'}));
     console.log(JSON.stringify({type:'turn.completed'}));
   }
@@ -52,6 +57,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     case 'initialize': if (scenario === 'stall-init') { setInterval(() => {}, 1000); break; } reply({userAgent:'fake',...(scenario==='cancel-stall' && {codexHome:__dirname})}); break;
     case 'model/list': reply({data:[]}); break;
     case 'config/read': reply({config:{web_search:scenario==='unsafe'?'live':'disabled'}}); break;
+    case 'thread/read': reply({thread:{id:threadId,originator:'agy_subagents'}}); break;
     case 'thread/list': reply({data:[{id:'T',originator:'agy_subagents'},{id:'parent',originator:'agy_subagents'}]}); break;
     case 'thread/unarchive': restored=true; reply({}); break;
     case 'threadSection/list':
@@ -485,4 +491,62 @@ for (const transport of ['exec', 'app-server']) {
       }
     });
   }
+}
+
+function managedExec(t, scenario) {
+  const f = fixture(t, 'managed-' + scenario);
+  const home = f.ctx.effectiveCwd, previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  });
+  const dir = join(home, 'sessions/2026/01/01');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'rollout-T.jsonl'), [
+    { type: 'session_meta', payload: { id: 'T', originator: 'agy_subagents' } },
+    { payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 20, output_tokens: 3 } } } }
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  Object.assign(f.ctx.settings.platforms.codex, { experimentalAppServer: false, historyMode: 'archive' });
+  f.ctx.startFingerprint = { transport: 'exec' };
+  return f;
+}
+
+for (const [scenario, expected] of [['fail','failed'], ['cancel','interrupted'], ['ok','completed']]) {
+  test('exec managed thread archives only on success / ' + scenario, async t => {
+    const f = managedExec(t, scenario);
+    const result = await f.run({ onUsage() { if (scenario === 'cancel') f.controller.abort(); } });
+    assert.equal(result.status, expected);
+    assert.equal(f.trace().some(x => x.method === 'thread/archive'), expected === 'completed');
+  });
+}
+
+test('exec managed usage writes finish in order even when the first write is slow', async t => {
+  const f = managedExec(t, 'ok');
+  f.ctx.settings.platforms.codex.historyMode = 'normal';
+  const order = [];
+  const firstWrite = Promise.withResolvers();
+  let samples = 0;
+  f.ctx.modelWindows.resolve = () => {
+    if (++samples === 2) setImmediate(firstWrite.resolve);
+    return {};
+  };
+  const result = await f.run({ async onUsage(usage) {
+    order.push('start' + usage.inputTokens);
+    if (usage.inputTokens === 20) await firstWrite.promise;
+    order.push('end' + usage.inputTokens);
+  } });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(order, ['start20', 'end20', 'start55', 'end55']);
+});
+
+for (const scenario of ['fail', 'cancel']) {
+  test('exec managed new thread still joins the section / ' + scenario, async t => {
+    const f = managedExec(t, scenario);
+    f.ctx.settings.platforms.codex.historyMode = 'section';
+    const result = await f.run({ onUsage() { if (scenario === 'cancel') f.controller.abort(); } });
+    assert.equal(result.status, scenario === 'cancel' ? 'interrupted' : 'failed');
+    await waitForTrace(f, 'thread/section/move');
+    assert.equal(f.trace().some(x => x.method === 'thread/archive'), false);
+  });
 }

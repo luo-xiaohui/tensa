@@ -79,7 +79,7 @@ test('panel settings projection contains only display fields, no raw configurati
   settings.platforms.codex.allowedMcpServers=['CANARY'];
   settings.worktree={copyDependencies:['CANARY']};
   const prefs=panelPreferences(settings,'claude',{claude:{available:true,error:'CANARY'},codex:{available:false,version:'CANARY'}});
-  assert.deepEqual(Object.keys(prefs).sort(),['global','hostKind','platforms']);
+  assert.deepEqual(Object.keys(prefs).sort(),['global','hostKind','platforms','settingsVersion']);
   assert.equal(prefs.hostKind,'claude');
   assert.equal(prefs.platforms.claude.available,true);
   assert.equal(prefs.platforms.codex.available,false);

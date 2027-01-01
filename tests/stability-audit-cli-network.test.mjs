@@ -42,14 +42,14 @@ test('doctor, doctor --json and config merging expose only controlled syntax err
       const stream = { write(chunk) { output += chunk; } };
       const result = await runCli(['doctor', ...flags], {
         home, dataPaths: paths, platform: 'darwin', getuid: () => 501, execLaunchctl: ctl,
-        stdout: stream, stderr: stream, env: {}
+        stdout: stream, stderr: stream, env: { TENSA_LANG: 'zh-CN' }
       });
       assert.match(output, new RegExp(type + ' 配置文件格式无效'));
       assert.doesNotMatch(output + JSON.stringify(result), /oldpass|neighborSecret|jsonSecret|broken =/);
       if (flags.length) assert.match(JSON.parse(output).configs.codex.error, /第 3 行/);
     }
     await assert.rejects(manage(['--uninstall', '--force'], {
-      home, paths, dryRun: true, platform: 'darwin', getuid: () => 501, ctl, env: {}
+      home, paths, dryRun: true, platform: 'darwin', getuid: () => 501, ctl, env: { TENSA_LANG: 'zh-CN' }
     }), new RegExp('^Error: ' + type + ' 配置文件格式无效(（第 [0-9]+ 行(，第 [0-9]+ 列)?）)?，请检查语法。$'));
   }
 });

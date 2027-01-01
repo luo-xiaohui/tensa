@@ -36,7 +36,7 @@ async function fixture(t, extra) {
   const db = new DbClient({ dbPath: paths.stateDb, backupsDir: paths.backupsDir, workerPath: new URL('../src/db/worker.mjs', import.meta.url) });
   await db.start();
   const f = {
-    db, other: account('a'), reading: account('a'), now: Date.now(), calls: [], opened: 0, probes: 0,
+    db, cwd, other: account('a'), reading: account('a'), now: Date.now(), calls: [], opened: 0, probes: 0,
     probe: () => limits(), state: () => JSON.parse(readFileSync(paths.quotaStateJson, 'utf8')),
     async start() {
       const orch = f.orch = new Orchestrator({
@@ -46,7 +46,7 @@ async function fixture(t, extra) {
         backends: Object.fromEntries(['codex', 'claude', 'agy', 'gemini-desktop'].map(name => [name, { async execute(ctx) {
           f.calls.push(ctx);
           return f.execute?.(ctx) ?? { status: 'completed', finalText: 'ok' };
-        }, ...(f.asks?.includes(name) && { readAccountLimits: async () => { f.asked = (f.asked ?? 0) + 1; return f.left(); } }) }])),
+        }, ...(f.asks?.includes(name) && { readAccountLimits: async (_, opts) => { f.asked = (f.asked ?? 0) + 1; return f.left(opts); } }) }])),
         codexAccountSync: {
           watch: false, startupDelayMs: 0, watchMs: 10, now: () => f.now,
           fingerprinter: { read: () => f.reading },
@@ -356,8 +356,43 @@ test('agy 用别家模型的任务不看默认模型的额度，登录文件读�
   assert.equal(f.orch.quotaGuard.getActive('agy'), null);
 });
 
+test('Gemini 新任务和续聊开始前允许打开设置，失败照常执行，结束后只被动读', async t => {
+  const backend = 'gemini-desktop', order = [];
+  const f = await fixture(t, {
+    asks: [backend],
+    left({ reason, allowOpen, fresh }) {
+      order.push([reason, allowOpen, fresh]);
+      if (reason === 'before-run' && fresh) throw new Error('AX unavailable');
+      return limits(100);
+    },
+    execute(ctx) {
+      order.push(ctx.isResume ? 'resume' : 'new');
+      return { status: 'completed', finalText: 'ok', backendSessionId: 'chat' };
+    }
+  });
+  const first = await f.orch.run({ backend, cwd: f.cwd, prompt: 'start', permission: 'read-only' });
+  await f.settle();
+  await f.orch.run({ sessionId: first.sessionId, prompt: 'continue' });
+  await f.settle();
+  assert.deepEqual(order, [
+    ['before-run', true, false], 'new', ['after-run', false, false],
+    ['before-run', true, true], 'resume', ['after-run', false, false]
+  ]);
+});
+
+test('Gemini 派发前的额度读取一直没回应也会继续执行', { timeout: 8000 }, async t => {
+  const backend = 'gemini-desktop', pending = Promise.withResolvers();
+  const f = await fixture(t, { asks: [backend], left: () => pending.promise });
+  await f.orch.run({ backend, cwd: f.cwd, prompt: 'test timeout', permission: 'read-only' });
+  await f.settle();
+  assert.equal(f.asked, 1);
+  assert.equal(f.calls.length, 1);
+  pending.resolve({ skipped: true, code: 'settings-closed' });
+  await f.orch.quotaSyncs[backend].inflight;
+});
+
 test('Gemini 换号后另开对话，没动过就重发原任务，做到一半就带摘要', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { asks: ['gemini-desktop'], left: () => limits(100) });
   const session = { backend: 'gemini-desktop', model: 'neon' };
   await f.arm(1, { session });
   await f.pause(2, { session });

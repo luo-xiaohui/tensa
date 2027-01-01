@@ -138,7 +138,8 @@ export function buildAgyArgs({
 }) {
   if (isFork) throw agyError('fork-unsupported', 'Antigravity CLI does not support session forking.');
   const resume = turn > 1 || isResume;
-  if (resume && !backendSessionId?.trim()) {
+  const resumeId = typeof backendSessionId === 'string' ? backendSessionId.trim() : '';
+  if (resume && (!resumeId || resumeId.startsWith('-'))) {
     throw agyError('missing-conversation-id', 'Antigravity CLI resume requires a recorded conversation ID.');
   }
   // CLI default sessions can omit init.model. Only follow that policy if it was
@@ -158,7 +159,7 @@ export function buildAgyArgs({
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
     `--print-timeout=${duration}`, '--settings', settingsFile, ...permissionArgs
   ];
-  if (resume) args.push('--resume', backendSessionId);
+  if (resume) args.push('--resume', resumeId);
   if (model != null && typeof model !== 'string') throw agyError('invalid-model', 'Invalid Antigravity CLI model ID.');
   const modelValue = model?.trim();
   if (modelValue && modelValue.toLowerCase() !== 'default') {
@@ -776,7 +777,7 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         }
         const parser = createAgyStreamParser({
           initialModel: ctx.model, permission, priorTotals: ctx.priorTotals,
-          expectedConversationId: resume ? ctx.backendSessionId : '',
+          expectedConversationId: resume ? ctx.backendSessionId.trim() : '',
           modelWindows,
           onInit(id, model) {
             if (!ephemeral || resume) persist(() => onBackendSessionId?.(id, model));

@@ -173,10 +173,10 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
   const guardsDetails = findByTestId(geminiCard, 'agysub-gemini-launch-guards');
   assert.ok(guardsDetails, 'launch guards collapsible should exist');
   assert.ok(guardsDetails.props.className.includes('asub-advanced-details'));
-  assert.equal(textOf(findByTestId(guardsDetails, 'agysub-gemini-launch-guards-summary')), '标准直启 Gemini.app');
+  assert.equal(textOf(findByTestId(guardsDetails, 'agysub-gemini-launch-guards-summary')), '直接打开 Gemini');
   assert.match(
     textOf(findByTestId(guardsDetails, 'agysub-gemini-launch-guards-note')),
-    /全部留空时直接启动 \/Applications\/Gemini\.app；配置自定义启动器后将严格拒绝裸启原版应用。/
+    /留空就直接打开 Gemini。填了启动器，就只用它来打开。/
   );
 
   // Edit all 3 guard inputs with surrounding whitespace
@@ -218,11 +218,11 @@ test('SettingsView: launchGuards collapsible summary, dynamic autoLaunch label, 
   findByTestId(tree, 'agysub-gemini-guard-tz').props.onChange({ target: { value: '' } });
   tree = render();
 
-  assert.equal(textOf(findByTestId(tree, 'agysub-gemini-launch-guards-summary')), '标准直启 Gemini.app');
+  assert.equal(textOf(findByTestId(tree, 'agysub-gemini-launch-guards-summary')), '直接打开 Gemini');
   assert.match(textOf(findByTestId(tree, 'agysub-backend-card-gemini-desktop')), /没打开时自动启动 Gemini\.app/);
 
   // Verify the 3 input placeholders match contract
-  assert.equal(findByTestId(tree, 'agysub-gemini-guard-launcher').props.placeholder, '/Applications/Gemini.app（留空直启）');
+  assert.equal(findByTestId(tree, 'agysub-gemini-guard-launcher').props.placeholder, '留空就直接打开 Gemini');
   assert.equal(findByTestId(tree, 'agysub-gemini-guard-tun').props.placeholder, '留空关闭，如 198.18.');
   assert.equal(findByTestId(tree, 'agysub-gemini-guard-tz').props.placeholder, '留空关闭，如 ~/.config/ai-tz');
 

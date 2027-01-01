@@ -239,7 +239,7 @@ test('Group 1.3: OverviewSubagents persists expandedAll/showSwept across unmount
   assert.ok(moreBtn, 'should render expand-more button');
   let stopped = false;
   moreBtn.props.onClick({ stopPropagation: () => { stopped = true; } });
-  assert.equal(stopped, true, '显示全部 N 个子智能体 must call stopPropagation');
+  assert.equal(stopped, true, '显示全部 N 个子代理 must call stopPropagation');
 
   tree = render1();
   assert.equal(textOf(moreBtn), '显示全部 (2)');

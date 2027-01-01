@@ -1,3 +1,4 @@
+import { t } from '../i18n/ui.mjs';
 import { canAllowWebSearch, handoffParams } from './handoff-params.mjs';
 
 /** Gemini usually refuses a limited model before the message is sent. The only tool on record is then the dispatch itself. */
@@ -34,17 +35,17 @@ export function quotaResumeMode(session, latestRun, runCount = session?.turnCoun
 
 export function intactQuotaPrompt(pRes) {
   if (pRes?.legacy) {
-    throw new Error('历史记录仅存任务摘要，已停止自动重派并保留草稿，请从原宿主重新派发完整任务。');
+    throw new Error(t('历史记录仅存任务摘要，已停止自动重派并保留草稿，请从原宿主重新派发完整任务。'));
   }
   if (pRes?.truncated) {
-    throw new Error('原始任务已被截断，已停止自动重派并保留草稿，请从原宿主重新派发完整任务。');
+    throw new Error(t('原始任务已被截断，已停止自动重派并保留草稿，请从原宿主重新派发完整任务。'));
   }
   if (pRes?.requiresOriginal) {
-    throw new Error('原任务包含已脱敏的敏感内容，已停止自动重派，请使用带摘要另开或从原宿主重新派发');
+    throw new Error(t('原任务包含已脱敏的敏感内容，已停止自动重派，请使用带摘要另开或从原宿主重新派发'));
   }
   const full = String(pRes?.prompt || '').trim();
   if (!full) {
-    throw new Error('原始任务内容为空，已停止自动重派。');
+    throw new Error(t('原始任务内容为空，已停止自动重派。'));
   }
   return full;
 }

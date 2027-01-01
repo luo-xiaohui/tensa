@@ -8,6 +8,8 @@ const MAX_ITEMS = 500;
 const RETENTION_MS = 7 * 24 * 60 * 60_000;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
+const validId = id => typeof id === 'string' && ID_RE.test(id);
+
 /** Remembers which run the user dismissed in each session. A later run asks for attention again. */
 export class AttentionDismissals {
   constructor(stateDir) {
@@ -15,7 +17,7 @@ export class AttentionDismissals {
     this.items = new Map();
     try {
       for (const [sessionId, runId, at] of JSON.parse(readFileSync(join(stateDir, FILE), 'utf8'))) {
-        if (ID_RE.test(sessionId) && ID_RE.test(runId) && Number.isFinite(at)) this.items.set(sessionId, { runId, at });
+        if (validId(sessionId) && validId(runId) && Number.isFinite(at)) this.items.set(sessionId, { runId, at });
       }
     } catch { /* Missing or unreadable: nothing is dismissed. */ }
   }
@@ -24,7 +26,7 @@ export class AttentionDismissals {
 
   dismiss(items, now = Date.now()) {
     if (!Array.isArray(items) || !items.length || items.length > MAX_ITEMS ||
-        !items.every(item => ID_RE.test(item?.sessionId || '') && ID_RE.test(item?.runId || ''))) {
+        !items.every(item => validId(item?.sessionId) && validId(item?.runId))) {
       throw Object.assign(new Error('Expected 1 to 500 sessionId and runId pairs.'), { code: 'invalid-params' });
     }
     for (const { sessionId, runId } of items) this.items.set(sessionId, { runId, at: now });

@@ -287,7 +287,8 @@ test('someone waiting while the window is still being looked up is not kept for 
   assert.ok(!names().includes('inspect'));
 });
 
-test('a reading in progress ends at once for someone who needs the lock', async () => {
+test('a reading in progress ends at once for someone who needs the lock', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const regular = Promise.withResolvers();
   const poller = new GeminiThinkingPoller({
     shortTag: 'x-1', turn: 1, getPid: () => 1, getWindowId: () => 2, getConvId: () => 'c', canRead: () => true,
@@ -297,15 +298,17 @@ test('a reading in progress ends at once for someone who needs the lock', async 
   poller.start();
   await flush();
   // First while the regular read still waits for its turn, then in the pause after unfolding.
+  // With mocked timers, look() can only settle without ticking if abort cancels it immediately.
   for (const settle of [() => {}, () => regular.resolve(null)]) {
     settle();
     await flush();
     const control = new AbortController(), looking = poller.look(control.signal);
     await flush();
-    const since = performance.now();
+    let settled = false;
+    looking.then(() => { settled = true; });
     control.abort();
     await looking;
-    assert.ok(performance.now() - since < 100);
+    assert.equal(settled, true);
   }
   poller.stop();
 });
@@ -351,6 +354,13 @@ test('steps folded on arrival are unfolded and read a moment later', async () =>
 });
 
 test('real tasks: nothing is switched while one is being sent, afterwards each gets its own steps', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
+  const advance = async sec => {
+    for (let i = 0; i < sec; i++) {
+      t.mock.timers.tick(1000);
+      for (let k = 0; k < 12; k++) await flush();
+    }
+  };
   const root = mkdtempSync(join(tmpdir(), 'gemini-patrol-run-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const sending = Promise.withResolvers(), arrived = Promise.withResolvers();
@@ -393,10 +403,10 @@ test('real tasks: nothing is switched while one is being sent, afterwards each g
   });
   const runs = [run('a'), run('b')];
   await arrived.promise;
-  await new Promise(done => setTimeout(done, 11_500));
+  await advance(12);
   assert.deepEqual(log.filter(x => x.startsWith('peek')), [], 'the second task is still being sent');
   sending.resolve();
-  await new Promise(done => setTimeout(done, 4500));
+  await advance(5);
   assert.deepEqual(log.filter(x => x.startsWith('peek')).slice(0, 2).sort(), ['peek a', 'peek b']);
   for (const id of ['a', 'b']) {
     assert.deepEqual(events[id].filter(e => e.type === 'thinking_delta').at(-1)?.payload.steps, ['步骤 conv-' + id]);
@@ -404,6 +414,7 @@ test('real tasks: nothing is switched while one is being sent, afterwards each g
     writeFileSync(join(out, 'RESULT.md'), 'ok');
     writeFileSync(join(out, 'DONE.json'), JSON.stringify({ task_id: id, turn: 1, handoff_nonce: brief.match(/Handoff Nonce\*\*: `([^`]+)`/)[1], status: 'completed' }));
   }
+  await advance(3);
   assert.deepEqual((await Promise.all(runs)).map(r => r.status), ['completed', 'completed']);
 });
 
@@ -426,12 +437,12 @@ test('the interval counts from the start of a round, with a rest after a long on
   assert.ok(last >= 45 && last <= 54, `seven tasks and the way back take 40 s, then a rest: ${starts}`);
 });
 
-test('a round waits for a reading that holds the lock instead of giving up', async t => {
+test('a round waits for a reading that holds the lock instead of giving up', async () => {
   const runtime = new DesktopRuntime({});
   let release, order = [];
   const holding = runtime.tryWithGuiLock(() => new Promise(done => { release = done; }));
   const waiting = runtime.whenGuiFree().then(() => order.push('free'));
-  await new Promise(done => setTimeout(done, 80));
+  for (let i = 0; i < 6; i++) await flush();
   assert.deepEqual(order, []);
   release();
   await holding;
@@ -439,7 +450,7 @@ test('a round waits for a reading that holds the lock instead of giving up', asy
   assert.deepEqual(order, ['free']);
   const stop = new AbortController();
   const stuck = runtime.tryWithGuiLock(() => new Promise(done => { release = done; }));
-  setTimeout(() => stop.abort(), 20);
+  setImmediate(() => stop.abort());
   await runtime.whenGuiFree(stop.signal);
   release();
   await stuck;

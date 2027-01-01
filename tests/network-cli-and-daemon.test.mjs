@@ -48,7 +48,7 @@ const check = ['update-check', '--force'];
 
 test('CLI release commands report the network cause in text and JSON without leaking credentials', async t => {
   const home = tempHome(t);
-  const env = { HTTPS_PROXY: proxy(8080), TENSA_RELEASE_REPO: 'example/network-test' };
+  const env = { HTTPS_PROXY: proxy(8080), TENSA_RELEASE_REPO: 'example/network-test', TENSA_LANG: 'zh-CN' };
   const seen = [];
   const fetchImpl = url => { seen.push(url); refused(); };
   for (const args of [upgrade, check]) {

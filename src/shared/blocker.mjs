@@ -135,7 +135,7 @@ export function extractBlockerFromRun(run, events = [], { redact = identity } = 
 }
 
 // answers[q.id] = { selected: ['opt1', ...], custom: '...' }. Only offered IDs become selections.
-export function formatBlockerReply(blocker, answers = {}) {
+export function formatBlockerReply(blocker, answers = {}, t = source => source) {
   const lines = [];
   for (const q of normalizeBlocker(blocker)?.questions ?? []) {
     const answer = Array.isArray(answers) ? answers.find(a => a?.id === q.id || a?.questionId === q.id) : answers?.[q.id];
@@ -147,7 +147,7 @@ export function formatBlockerReply(blocker, answers = {}) {
       (labels.length ? '' : answer)) : '';
     if (!labels.length && !custom) continue;
     lines.push(`${lines.length + 1}. ${q.question}\n` +
-      [labels.length ? '选择了' + labels.join('、') : '', custom ? '补充说明：' + custom : ''].filter(Boolean).join('\n'));
+      [labels.length ? t('选择了') + labels.join(t('、')) : '', custom ? t('补充说明：') + custom : ''].filter(Boolean).join('\n'));
   }
-  return lines.length ? '以下是我对上轮问题的答复。\n' + lines.join('\n\n') : '';
+  return lines.length ? t('以下是我对上轮问题的答复。') + '\n' + lines.join('\n\n') : '';
 }

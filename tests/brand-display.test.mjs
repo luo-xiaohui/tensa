@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpProxyServer, PRODUCT_TITLE, TOOL_TITLES } from '../src/mcp/server.mjs';
-import { panelUri } from '../src/mcp/panel.mjs';
+import { panelHtml, panelUri } from '../src/mcp/panel.mjs';
 import { PLUGIN_ID } from '../src/shared/constants.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -34,6 +34,11 @@ test('in-app mark is frameless, follows the three backend colours and the favico
   assert.doesNotMatch(read('dist/ui/panel.html'),/rel="icon"[^>]*data:image/);
 });
 
+test('the panel starts in the chosen language', () => {
+  assert.match(panelHtml('en'), /^<!doctype html>\n<html data-language="en">/i);
+  assert.match(panelHtml(''), /^<!doctype html>\n<html>/i);
+});
+
 test('MCP metadata: Chinese titles, unchanged server name, tool IDs and resource URIs', async () => {
   const server = createMcpProxyServer({ call: async () => ({}), sendCancelWait() {}, close() {} });
   const client = new Client({ name: 'brand-test', version: '1' });
@@ -58,13 +63,20 @@ test('MCP metadata: Chinese titles, unchanged server name, tool IDs and resource
     }
     const list = tools.find(t => t.name === 'subagent_list');
     assert.equal(list.title, 'Tensa', 'hosts name the panel after it');
+    assert.deepEqual(list._meta['openai/ui'].entrypoints, [{ type: 'thread' }], 'a person can open the panel in any Codex conversation');
     assert.match(list._meta.ui.resourceUri, /^ui:\/\/tensa\/[0-9a-f]{12}\/workbench\.html$/, 'names the content, so a host cannot show an old panel');
     for (const uri of [list._meta.ui.resourceUri, 'ui://tensa/000000000000/workbench.html', panelUri]) {
       const { contents: [page] } = await client.readResource({ uri });
+      assert.equal(page._meta['openai/ui'].preferredDisplayMode, 'inline', 'Codex does not open the side panel on every list call');
       assert.equal(page.uri, uri);
       assert.equal(page.mimeType, 'text/html;profile=mcp-app');
-      assert.equal(page.text, read('dist/ui/panel.html'));
+      assert.equal(page.text.replace(/<html data-language="[\w-]+">/, '<html>'), read('dist/ui/panel.html'));
     }
+
+    const opened = await client.callTool({ name: 'subagent_list', arguments: { panel: true } });
+    const answer = JSON.parse(opened.content[0].text);
+    assert.deepEqual(Object.keys(answer), ['opened', 'language'], 'opening the panel leaves no list in the conversation');
+    assert.ok(['zh-CN', 'en'].includes(answer.language));
 
     const { resources } = await client.listResources();
     const workbench = resources.find(r => r.uri === panelUri);

@@ -1,3 +1,4 @@
+import { readRuntimeRecord } from './managed-runtime.mjs';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -13,6 +14,8 @@ export function nodeVersionCandidates(names) {
 }
 
 function resolveNodeBin() {
+  const recorded = readRuntimeRecord()?.node;
+  if (recorded && existsSync(recorded)) return recorded;
   const [major = 0, minor = 0] = (process.versions?.node || '0.0').split('.').map(Number);
   if ((major > 24 || (major === 24 && minor >= 2)) && process.execPath && existsSync(process.execPath)) {
     return process.execPath;
@@ -84,6 +87,9 @@ export const CODEX_ACCOUNT_SYNC = Object.freeze({
   RATE_LIMIT_DEDUPE_MS: 60_000
 });
 
+export const QUOTA_REFRESH_INTERVAL_MS = 10 * 60_000;
+export const GEMINI_QUOTA_TIMEOUT_MS = 4500;
+
 // Claude Code and Antigravity CLI only tell when asked, and asking starts a process for some seconds.
 export const CLI_QUOTA_SYNC = Object.freeze({ AUTO_PROBE_INTERVAL_MS: 5 * 60_000, PROBE_TIMEOUT_MS: 20_000 });
 
@@ -91,16 +97,7 @@ export const QUOTA_SYNC_STATES = Object.freeze([
   'idle', 'probing', 'synced', 'deferred-busy', 'pending-first-run', 'unsupported', 'not-applicable', 'error'
 ]);
 
-export const TERMINAL_RUN_STATUSES = new Set([
-  'completed',
-  'failed',
-  'paused_quota',
-  'interrupted',
-  'cancelled',
-  'input_required',
-  'auth_required',
-  'cancel_unconfirmed'
-]);
+export { TERMINAL_RUN_STATUSES } from './status-phase.mjs';
 
 export const MIN_HARD_TIMEOUT_MS = 60_000;
 export const MAX_HARD_TIMEOUT_MS = 4 * 60 * 60_000;

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
-import { assertTemplateCapability } from './template-contract.mjs';
+import { assertTemplateCapability } from './task.mjs';
 import { assertMemoryIsolationCapability } from './memory-isolation.mjs';
 import { requiresHandoffV1 } from './handoff-contract.mjs';
 import { requiresVerificationV1, VERIFICATION_STATUSES, VERIFICATION_LIMITS, toVerificationSummary } from './verification-contract.mjs';

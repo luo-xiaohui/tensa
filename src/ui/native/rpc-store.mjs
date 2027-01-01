@@ -1,3 +1,5 @@
+import { displayRpcError } from '../../i18n/legacy.mjs';
+import { setUiPreference, t } from '../../i18n/ui.mjs';
 /**
  * Bidirectional CDP RPC Client + Reactive External Store (`useSyncExternalStore`)
  * for agy-subagents Native UI v7.
@@ -16,12 +18,11 @@
  *   Plain `subscribe(fn)` listeners keep receiving every delivery (legacy behaviour).
  */
 
-import { failureHint } from '../../shared/failure-guide.mjs';
 import { HANDOFF_LIMITS } from '../../shared/handoff-contract.mjs';
 import { OVERVIEW_LIMIT } from '../../shared/overview.mjs';
 import { countRunningSessions, isInboxRunning, needsIntervention, LAST_VIEWED_KEY, readLastViewed, markSessionViewed as saveViewed, nextUnreadExpiry } from '../shared/attention-inbox.mjs';
-import { STORAGE_METHODS, UPGRADE_NOTICE } from '../shared/diagnostics-model.mjs';
-import { STATUS_PHASES, statusPhaseForRunStatus } from '../../shared/status-phase.mjs';
+import { translatedFailureHint, STORAGE_METHODS, UPGRADE_NOTICE } from '../shared/diagnostics-model.mjs';
+import { LIVE_RUN_STATUSES, STATUS_PHASES, TERMINAL_RUN_STATUSES, statusPhaseForRunStatus } from '../../shared/status-phase.mjs';
 
 // `/subagents` only has two modes: 'settings' (left sidebar entry) and 'workspace'
 // (temporary fullscreen expanded from the Aux Pane workspace).
@@ -75,8 +76,6 @@ export function writeRememberedFullPageTab(tab, storage) {
 const DETAIL_REFRESH_DEBOUNCE_MS = 120;
 const DETAIL_MAX_FOLLOWUPS = 2;
 const RUN_SESSION_MEMO_MAX = 1024;
-const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'input_required', 'auth_required', 'cancel_unconfirmed', 'paused_quota']);
-const LIVE_RUN_STATUSES = new Set(['queued', 'starting', 'running', 'cancelling']);
 export const CHUNK_TOTAL_MAX = 256;
 export const DETAIL_CACHE_MAX = 30;
 export const RUN_EVENTS_CACHE_MAX = 30;
@@ -185,6 +184,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     activeRuns: 0,
     sessions: [],
     sessionsLoaded: false, // until the first list arrives an empty one says nothing
+    archivedTotal: null,
     details: new Map(), // sessionId -> { session, runs, latestRunEvents } (LRU, see DETAIL_CACHE_MAX)
     runEvents: new Map(), // runId -> Event[] (LRU, see RUN_EVENTS_CACHE_MAX)
     runSessions: new Map(), // runId -> sessionId (learned from pushes & loaded details)
@@ -443,7 +443,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     return new Promise((resolve, reject) => {
       const host = transport || globalThis.__agysubNativeHost;
       if (typeof host !== 'function') {
-        reject(new Error('子智能体守护进程桥接未就绪'));
+        reject(new Error(t('子代理守护进程桥接未就绪')));
         return;
       }
       const started = Date.now();
@@ -452,7 +452,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       const timer = setTimeout(() => {
         pending.delete(id);
         chunks.delete(id);
-        reject(Object.assign(new Error(method === 'backend.refreshQuota' ? '查询额度超时，请稍后再试。' : `请求超时: ${method}`), { code: 'timeout' }));
+        reject(Object.assign(new Error(method === 'backend.refreshQuota' ? t('查询额度超时，请稍后再试。') : t`请求超时: ${method}`), { code: 'timeout' }));
       }, timeoutMs);
       pending.set(id, { method, resolve, reject, timer });
       try {
@@ -475,7 +475,14 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       && (reply.outcome === 'conflict' || reply.conflict === true);
     if (reply?.error && !worktreeConflict) {
       const err = new Error(reply.error);
+      const rawMessage = err.message;
+      // Dialogs retain this error across language changes. Recovery still needs the original.
+      Object.defineProperties(err, {
+        rawMessage: { value: rawMessage },
+        message: { get: () => displayRpcError(rawMessage, t, err.code) }
+      });
       if (reply.code) err.code = reply.code;
+      if (reply.transport === 'disconnect' || reply.transport === 'timeout') err.transport = reply.transport;
       if (reply.retryAfterMs) err.retryAfterMs = reply.retryAfterMs;
       if (reply.ignoredFiles) {
         err.ignoredFiles = reply.ignoredFiles;
@@ -492,7 +499,11 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
         state.capabilities = reply.capabilities;
         touch('status', 'settings');
       }
-      entry.resolve(reply);
+      if (reply?.ok === false && typeof reply.message === 'string') {
+        entry.resolve({ ...reply, get message() { return displayRpcError(reply.message, t, reply.code); } });
+      } else {
+        entry.resolve(reply);
+      }
     }
   }
 
@@ -504,7 +515,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     if (!validTotal || !validIndex || typeof chunk !== 'string' || (rec && rec.total !== total)) {
       // A malformed chunk header can never complete: fail fast instead of waiting for the 20s timeout
       chunks.delete(id);
-      receive(id, { error: '响应分片参数非法', code: 'rpc-chunk-invalid' });
+      receive(id, { error: t('响应分片参数非法'), code: 'rpc-chunk-invalid' });
       return;
     }
     const entry = rec || { total, parts: new Array(total), received: 0 };
@@ -519,7 +530,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
         const parsed = JSON.parse(entry.parts.join(''));
         receive(id, parsed);
       } catch {
-        receive(id, { error: '响应分片解析失败' });
+        receive(id, { error: t('响应分片解析失败') });
       }
     }
   }
@@ -572,7 +583,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     for (const runId of runEventLoads.keys()) keep.add(runId);
     for (const runId of runSyncLoads.keys()) keep.add(runId);
     for (const row of state.sessions) {
-      if (row?.latestRunId && LIVE_RUN_STATUSES.has(row.latestRunStatus || row.status)) keep.add(row.latestRunId);
+      if (row?.latestRunId && LIVE_RUN_STATUSES.includes(row.latestRunStatus || row.status)) keep.add(row.latestRunId);
     }
     return keep;
   }
@@ -894,7 +905,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       conversationId: String(item?.rootConversationId || conversationId || ''),
       ownerKey: '',
       backend: 'agy',
-      title: String(item?.title || item?.role || item?.typeName || '子智能体').trim() || '子智能体',
+      get title() { return String(item?.title || item?.role || item?.typeName || '').trim() || t('子代理'); },
       role: String(item?.role || item?.typeName || '').trim(),
       model: String(item?.model || '').trim(),
       status,
@@ -930,7 +941,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
           byId.set(localRow.sessionId, {
             ...localRow,
             ...existing,
-            title: localRow.title || existing.title,
+            get title() { return localRow.title || existing.title; },
             role: localRow.role || existing.role,
             model: existing.model || localRow.model,
             status: resolvedStatus,
@@ -1103,8 +1114,32 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     resyncSessionsTimer?.unref?.();
   }
 
+  // A status read started before a save can arrive after the preference event.
+  let languageVersion = 0;
+  let language;
+  function applyLanguage(value, version = 0) {
+    if (!value) return;
+    if (version >= languageVersion) {
+      languageVersion = version;
+      language = value;
+      setUiPreference(value);
+    }
+    if (!Object.hasOwn(state.settings?.global || {}, 'uiLanguage')) return;
+    if (version > state.settings.version && version === languageVersion) {
+      void loadSettings().catch(() => {});
+    } else if (state.settings.global.uiLanguage !== language) {
+      state.settings = { ...state.settings, global: { ...state.settings.global, uiLanguage: language } };
+      touch('settings');
+    }
+  }
+
   function handlePush(msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.kind === 'ui_language') {
+      applyLanguage(msg.uiLanguage, msg.settingsVersion);
+      deliver();
+      return;
+    }
     if (msg.kind === 'connection') {
       state.reconnecting = !msg.ready;
       state.daemonReady = !!msg.ready;
@@ -1135,6 +1170,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       }
       sessionRevision += 1;
       state.daemonReady = Boolean(msg.daemonReady);
+      if (Number.isInteger(msg.archivedTotal)) state.archivedTotal = msg.archivedTotal;
       if (Array.isArray(msg.sessions)) applySessionRows(msg.sessions);
       // Taken before a run ended, but arriving after it: the count is too high by that run.
       const ended = (Array.isArray(msg.sessions) ? msg.sessions : []).filter(row => row?.origin !== 'host-native'
@@ -1175,6 +1211,18 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       }
       return;
     }
+    if (msg.kind === 'sessions_changed') {
+      const changedIds = Array.isArray(msg.sessionIds) ? msg.sessionIds.filter(Boolean) : [];
+      if (msg.action === 'deleted' && changedIds.length) {
+        applyDeleteLocal(changedIds);
+      } else if (changedIds.length) {
+        for (const sid of openSessionIds()) {
+          if (changedIds.includes(sid)) scheduleDetailRefresh(sid, 60);
+        }
+      }
+      scheduleSessionResync(80);
+      return;
+    }
     if (msg.kind === 'event_batch' && Array.isArray(msg.items)) {
       for (const item of msg.items) {
         try {
@@ -1205,7 +1253,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       const targets = new Set();
       if (sid && (state.details.has(sid) || openSessionIds().includes(sid))) targets.add(sid);
       for (const owner of latestRunOwners.get(runId) || []) targets.add(owner);
-      for (const t of targets) scheduleDetailRefresh(t);
+      for (const target of targets) scheduleDetailRefresh(target);
       // Reflect real run transitions immediately on summary rows (snapshot follows shortly after)
       if (runId && msg.status) {
         const status = terminalStatuses.get(runId) || msg.status;
@@ -1259,8 +1307,8 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   }
 
   const CAPABILITY_GATED_METHODS = new Set([...STORAGE_METHODS,
-    'panel.settings', 'sessions.previewArchive', 'sessions.archive', 'sessions.clearFinished', 'worktree.apply', 'worktree.cleanup', 'worktree.cleanupMissing',
-    'runs.queue.promote', 'handoff.start', 'quota.resume', 'quota.resumeOtherModel', 'runs.steer', 'runs.queue.update', 'backend.clearCooldown', 'backend.refreshQuota', 'daemon.restartIfIdle',
+    'panel.settings', 'sessions.previewArchive', 'sessions.archive', 'sessions.rename', 'sessions.pin', 'sessions.delete', 'sessions.clearFinished', 'worktree.apply', 'worktree.cleanup', 'worktree.cleanupMissing',
+    'runs.start', 'runs.queue.promote', 'handoff.start', 'quota.resume', 'quota.resumeOtherModel', 'runs.steer', 'runs.queue.update', 'backend.clearCooldown', 'backend.refreshQuota', 'daemon.restartIfIdle',
     'workspaces.pickDirectory', 'attention.activateTarget',
     'gemini.prepareConnector', 'gemini.connectorSetupStatus', 'gemini.cancelConnectorSetup',
     'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall',
@@ -1276,7 +1324,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   let storageRevision = 0;
   async function storageRequest(method, params) {
-    if (!STORAGE_METHODS.every(supportsMethod)) throw new Error(UPGRADE_NOTICE);
+    if (!STORAGE_METHODS.every(supportsMethod)) throw new Error(displayRpcError(UPGRADE_NOTICE, t));
     const revision = ++storageRevision;
     const res = await request(method, params, 180000);
     if (revision === storageRevision && !disposed) {
@@ -1293,7 +1341,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   let healthRevision = 0;
   async function quotaRequest(method, params) {
-    if (!supportsMethod(method)) throw new Error('后台尚未确认支持此限额操作。');
+    if (!supportsMethod(method)) throw new Error(t('后台尚未确认支持此限额操作。'));
     const nonce = actionNonce;
     const res = await request(method, params);
     if (res?.ok === false) {
@@ -1306,7 +1354,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
           void loadStatus().catch(() => {});
         }
       }
-      throw Object.assign(new Error(res.code === 'no-active-cooldown' ? '限额冷却已结束。' : '限额操作失败。'), { code: res.code });
+      throw Object.assign(new Error(res.code === 'no-active-cooldown' ? t('限额冷却已结束。') : t('限额操作失败。')), { code: res.code });
     }
     return res;
   }
@@ -1333,7 +1381,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   const cancelQuotaReminder = backend => updateBackendHealth('backend.cancelQuotaReminder', backend);
   async function handoffRequest(method, params) {
     if (!supportsMethod(method)) {
-      throw Object.assign(new Error('后台尚未确认支持交接，请更新并重启服务。'), { code: 'handoff-backend-incompatible' });
+      throw Object.assign(new Error(t('后台尚未确认支持交接，请更新并重启服务。')), { code: 'handoff-backend-incompatible' });
     }
     try {
       const result = await request(method, params);
@@ -1343,18 +1391,18 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       return result;
     } catch (err) {
       const code = err?.code || 'handoff-evidence-incomplete';
-      if (/[\u3400-\u9fff]/.test(err?.message)) throw Object.assign(err, { code });
-      throw Object.assign(new Error(failureHint(code) || '交接信息读取失败，请刷新后重试。', { cause: err }), { code });
+      if (/[\u3400-\u9fff]/.test(err?.rawMessage || err?.message)) throw Object.assign(err, { code });
+      throw Object.assign(new Error(translatedFailureHint(code) || t('交接信息读取失败，请刷新后重试。'), { cause: err }), { code });
     }
   }
   function loadHandoffPackage({ sessionId, runId, mode = 'handoff', offset = 0, limit = HANDOFF_LIMITS.maxReadLimit }) {
     if (typeof runId !== 'string' || !runId.trim()) {
       const code = 'handoff-invalid-params';
-      return Promise.reject(Object.assign(new Error(failureHint(code)), { code }));
+      return Promise.reject(Object.assign(new Error(translatedFailureHint(code)), { code }));
     }
     if (!supportsMethod(sessionId ? 'sessions.handoffSummary' : 'runs.handoff')) {
       const code = 'handoff-backend-incompatible';
-      return Promise.reject(Object.assign(new Error(failureHint(code)), { code }));
+      return Promise.reject(Object.assign(new Error(translatedFailureHint(code)), { code }));
     }
     return sessionId
       ? handoffRequest('sessions.handoffSummary', { sessionId, runId, mode, offset, limit })
@@ -1402,7 +1450,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
           ok: false,
           backend: key,
           code: err?.code || 'refresh-failed',
-          error: err?.message || '刷新额度失败'
+          error: err?.message || t('刷新额度失败')
         };
       } finally {
         if (refreshQuotaInFlight.get(key) === task) refreshQuotaInFlight.delete(key);
@@ -1460,6 +1508,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     if (Array.isArray(res?.sessions) && newer && sameConversation
         && sequence === listSequence && (Number.isInteger(res?.revision) || requestedAt === sessionRevision) && nonce === actionNonce) {
       if (Number.isInteger(res.revision)) summaryRevision = res.revision;
+      if (Number.isInteger(res.archivedTotal)) state.archivedTotal = res.archivedTotal;
       applySessionRows(res.sessions);
       quietCheckedAt.clear();
       const checked = Date.now();
@@ -1513,7 +1562,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       replaceRunEvents(latest.runId, latestEvents, { complete: true });
       const latestStatus = latest.status || '';
       const isActiveLiveRun = Boolean(
-        LIVE_RUN_STATUSES.has(latestStatus)
+        LIVE_RUN_STATUSES.includes(latestStatus)
         && !TERMINAL_RUN_STATUSES.has(latestStatus)
         && latestStatus !== 'cancel_unconfirmed'
         && res.session?.status !== 'cancel_unconfirmed'
@@ -1637,13 +1686,13 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
 
   /** On-demand full task prompt (the session detail only carries the 500-char preview). */
   function loadRunPrompt(runId) {
-    if (!runId) return Promise.reject(new Error('缺少 runId'));
+    if (!runId) return Promise.reject(new Error(t('缺少 runId')));
     const cached = state.runPrompts.get(runId);
     if (cached?.status === 'ok') return Promise.resolve(cached);
     if (cached?.status === 'loading' && cached.promise) return cached.promise;
     const entry = { status: 'loading', prompt: '', truncated: false, legacy: false, requiresOriginal: false, totalChars: 0, error: '', promise: null };
     entry.promise = request('runs.prompt', { runId }).then(res => {
-      if (typeof res?.prompt !== 'string') throw new Error('守护进程未返回完整任务说明');
+      if (typeof res?.prompt !== 'string') throw new Error(t('守护进程未返回完整任务说明'));
       const done = {
         status: 'ok',
         prompt: res.prompt,
@@ -1659,7 +1708,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       return done;
     }, err => {
       if (state.runPrompts.get(runId) === entry) {
-        setRunPrompt(runId, { status: 'error', prompt: '', truncated: false, legacy: false, requiresOriginal: false, totalChars: 0, error: err?.message || '加载完整任务说明失败' });
+        setRunPrompt(runId, { status: 'error', prompt: '', truncated: false, legacy: false, requiresOriginal: false, totalChars: 0, error: err?.message || t('加载完整任务说明失败') });
       }
       throw err;
     });
@@ -1710,8 +1759,9 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     if (disposed || nonce !== actionNonce || rev !== settingsRevision) return res;
     const prevShowNative = shouldShowHostNative();
     state.settings = res?.settings || null;
+    applyLanguage(state.settings?.global?.uiLanguage, state.settings?.version ?? state.settings?.settingsVersion);
     if (state.status?.embedded && res?.status) {
-      state.status = { ...state.status, ...res.status };
+      state.status = { ...state.status, ...statusForDisplay(res.status) };
       state.probes = res.probes;
       state.probeError = '';
       touch('status', 'probes');
@@ -1732,11 +1782,16 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   async function saveSettings(patch, expectedVersion) {
     const rev = ++settingsRevision;
     const nonce = actionNonce;
+    if (patch.global && state.settings?.global && !Object.hasOwn(state.settings.global, 'uiLanguage')) {
+      patch = { ...patch, global: { ...patch.global } };
+      delete patch.global.uiLanguage;
+    }
     const res = await request('settings.save', { patch, expectedVersion });
     if (res?.settings && !disposed && nonce === actionNonce && rev === settingsRevision) {
       const prevShowNative = shouldShowHostNative();
       const prevQuotaMode = state.status?.quotaDisplayMode || state.settings?.global?.quotaDisplayMode || 'remaining';
       state.settings = res.settings;
+      applyLanguage(res.settings.global?.uiLanguage, res.settings.version);
       const nextQuotaMode = res.settings?.global?.quotaDisplayMode === 'used' ? 'used' : 'remaining';
       const touched = ['settings'];
       if (shouldShowHostNative() !== prevShowNative) {
@@ -1761,7 +1816,12 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   }
 
   async function loadProbes(force = false, retry = !force) {
-    if (probeRequest) return probeRequest;
+    if (probeRequest) {
+      if (!force) return probeRequest;
+      // A permission change may have happened after this probe started.
+      await probeRequest.catch(() => {});
+      if (disposed || probeRequest) return probeRequest;
+    }
     cancelProbeRetry();
     const nonce = actionNonce;
     state.probing = true;
@@ -1769,11 +1829,11 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     probeRequest = (async () => {
       try {
         const res = await request('probes.get', { force });
-        if (!res?.probes) throw new Error('守护进程未返回探测结果');
+        if (!res?.probes) throw new Error(t('守护进程未返回探测结果'));
         if (!disposed && nonce === actionNonce) state.probes = res.probes;
         return res;
       } catch (err) {
-        if (!disposed && nonce === actionNonce) state.probeError = err?.message || '后端健康探测失败';
+        if (!disposed && nonce === actionNonce) state.probeError = err?.message || t('后端健康探测失败');
         throw err;
       } finally {
         if (!disposed && nonce === actionNonce) {
@@ -1797,13 +1857,22 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     return probeRequest;
   }
 
+  // These errors are shown in the composer, sometimes long after the switch completed.
+  function statusForDisplay(status) {
+    if (!status.quotaSwitches) return status;
+    const quotaSwitches = Object.fromEntries(Object.entries(status.quotaSwitches).map(([id, item]) =>
+      [id, item?.error ? { ...item, get error() { return displayRpcError(item.error, t); } } : item]));
+    return { ...status, quotaSwitches };
+  }
+
   let statusRevision = 0;
   async function loadStatus() {
     const rev = ++statusRevision;
     const nonce = actionNonce;
     const res = await request('status.get', {});
     if (res && !disposed && nonce === actionNonce && rev === statusRevision) {
-      state.status = res.embedded ? { consolePort: state.status?.consolePort, ...res } : res;
+      applyLanguage(res.uiLanguage, res.settingsVersion);
+      state.status = statusForDisplay(res.embedded ? { consolePort: state.status?.consolePort, ...res } : res);
       if (!res.embedded || res.capabilities) state.capabilities = res.capabilities && typeof res.capabilities === 'object' ? res.capabilities : null;
       state.capabilitiesRevalidating = false;
       state.daemonReady = true;
@@ -1816,9 +1885,9 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   function resetRequests(error) {
     cancelQuotaProbePoll({ resetCount: true });
     if (resyncSessionsTimer) { clearTimeout(resyncSessionsTimer); resyncSessionsTimer = null; }
-    for (const t of detailTimers.values()) clearTimeout(t);
+    for (const timer of detailTimers.values()) clearTimeout(timer);
     detailTimers.clear();
-    for (const t of deltaSyncTimers.values()) clearTimeout(t);
+    for (const timer of deltaSyncTimers.values()) clearTimeout(timer);
     deltaSyncTimers.clear();
     deltaSyncAgain.clear();
     detailLoads.clear();
@@ -1853,7 +1922,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     healthRevision++;
     settingsRevision++;
     statusRevision++;
-    resetRequests(Object.assign(new Error('守护进程已重新连接，请重试'), { code: 'cdp-reconnected' }));
+    resetRequests(Object.assign(new Error(t('守护进程已重新连接，请重试')), { code: 'cdp-reconnected' }));
     if (refreshProbes) void loadProbes(true, true).catch(() => {});
     void loadStatus().catch(() => {});
     if (state.settings) void loadSettings().catch(() => {});
@@ -1882,9 +1951,28 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     return true;
   }
 
+  const locallyDeletedIds = new Set();
+  function isDeletedLocally(sessionId) {
+    return Boolean(sessionId && locallyDeletedIds.has(sessionId));
+  }
+  function setArchivedTotal(total) {
+    if (!Number.isInteger(total) || total < 0 || state.archivedTotal === total) return;
+    state.archivedTotal = total;
+    touch('sessions');
+    deliver();
+  }
+
   function applyArchiveLocal(sessionIds, archived = true) {
     const ids = new Set((Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter(Boolean));
     if (!ids.size) return;
+    let archivedDelta = 0;
+    const existingById = new Map(state.sessions.map(s => [s.sessionId, s]));
+    for (const id of ids) {
+      const prev = existingById.get(id);
+      const wasArchived = prev ? (prev.status === 'archived' || prev.archived === true) : !archived;
+      if (archived && !wasArchived) archivedDelta += 1;
+      else if (!archived && wasArchived) archivedDelta -= 1;
+    }
     let nativeTouched = false;
     for (const id of ids) {
       if (String(id).startsWith('native:')) {
@@ -1900,6 +1988,9 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
       row => ({ status: nextStatus, archived: Boolean(archived), updatedAt: now })
     );
     if (nativeTouched) recomputeSessions();
+    if (Number.isInteger(state.archivedTotal) && archivedDelta !== 0) {
+      state.archivedTotal = Math.max(0, state.archivedTotal + archivedDelta);
+    }
     for (const id of ids) {
       const det = state.details.get(id);
       if (det?.session) {
@@ -1912,6 +2003,73 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     }
     sessionRevision += 1;
     touch('sessions', 'sessions:live', 'status', ...changed.map(id => `session:${id}`));
+    deliver();
+  }
+
+  function applyRenameLocal(sessionId, title) {
+    const safeId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const safeTitle = typeof title === 'string' ? title.trim() : '';
+    if (!safeId || !safeTitle) return;
+    const changed = patchSessionRows(
+      row => row.sessionId === safeId,
+      () => ({ title: safeTitle })
+    );
+    const det = state.details.get(safeId);
+    if (det?.session) {
+      state.details.set(safeId, {
+        ...det,
+        session: { ...det.session, title: safeTitle }
+      });
+      touch(`detail:${safeId}`, `session:${safeId}`);
+    }
+    sessionRevision += 1;
+    touch('sessions', 'sessions:live', ...changed.map(id => `session:${id}`));
+    deliver();
+  }
+
+  function applyPinLocal(sessionId, pinned = true, pinnedAt = Date.now()) {
+    const safeId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!safeId) return;
+    const changed = patchSessionRows(
+      row => row.sessionId === safeId,
+      () => (pinned ? { pinned: true, pinnedAt } : { pinned: false, pinnedAt: null })
+    );
+    const det = state.details.get(safeId);
+    if (det?.session) {
+      state.details.set(safeId, {
+        ...det,
+        session: { ...det.session, pinned: Boolean(pinned), pinnedAt: pinned ? pinnedAt : null }
+      });
+      touch(`detail:${safeId}`, `session:${safeId}`);
+    }
+    sessionRevision += 1;
+    touch('sessions', 'sessions:live', ...changed.map(id => `session:${id}`));
+    deliver();
+  }
+
+  function applyDeleteLocal(sessionIds, { wasArchivedIds = [] } = {}) {
+    const ids = new Set((Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter(Boolean));
+    if (!ids.size) return;
+    const extraArchived = new Set((Array.isArray(wasArchivedIds) ? wasArchivedIds : []).filter(Boolean));
+    let archivedRemoved = 0;
+    for (const id of ids) {
+      locallyDeletedIds.add(id);
+      const row = state.sessions.find(s => s.sessionId === id);
+      if (row ? (row.status === 'archived' || row.archived === true) : extraArchived.has(id)) {
+        archivedRemoved += 1;
+      }
+      dropDetail(id);
+    }
+    rawBackendSessions = rawBackendSessions.filter(row => !ids.has(row?.sessionId));
+    localNativeSessions = localNativeSessions.filter(row => !ids.has(row?.sessionId));
+    recomputeSessions();
+    if (Number.isInteger(state.archivedTotal) && archivedRemoved > 0) {
+      state.archivedTotal = Math.max(0, state.archivedTotal - archivedRemoved);
+    }
+    state.activeRuns = countRunningSessions(state.sessions, { includeHostNative: false });
+    if (state.status) state.status = { ...state.status, activeRuns: state.activeRuns };
+    sessionRevision += 1;
+    touch('sessions', 'sessions:live', 'status', ...[...ids].map(id => `session:${id}`));
     deliver();
   }
 
@@ -1942,7 +2100,7 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
   async function releaseIsolatedSlots(params = {}) {
     if (!supportsMethod('slots.releaseIsolated')) {
       throw Object.assign(
-        new Error('当前守护进程暂不支持一键释放槽位，请升级或重启守护进程。'),
+        new Error(t('当前守护进程暂不支持一键释放槽位，请升级或重启守护进程。')),
         { code: 'method-not-found' }
       );
     }
@@ -1994,10 +2152,16 @@ export function createRpcStore({ actionNonce, getConversationId, transport } = {
     receive,
     receiveChunk,
     handlePush,
+    applyLanguage,
     isConnection,
     reconnect,
     refreshSessions,
     applyArchiveLocal,
+    applyRenameLocal,
+    applyPinLocal,
+    applyDeleteLocal,
+    isDeletedLocally,
+    setArchivedTotal,
     syncAntigravityNativeSubagents,
     canEnqueueFollowUp,
     supportsMethod,

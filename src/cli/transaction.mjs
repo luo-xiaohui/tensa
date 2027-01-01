@@ -1,3 +1,4 @@
+import { createCliTranslator } from '../i18n/cli.mjs';
 import { ownsCliLink } from './install-layout.mjs';
 import {
   chmodSync, constants, fstatSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
@@ -184,7 +185,7 @@ function applyIntegrationFiles(tx, undo = false) {
 }
 
 export function swapVersionSymlinksAtomic({
-  tensaHome = getTensaHomeDir(), targetVersionDir, version, pluginLinkPath, pluginBefore, managePlugin, planIntegrations, database, cliLink, force, replacement
+  tensaHome = getTensaHomeDir(), targetVersionDir, version, pluginLinkPath, pluginBefore, managePlugin, planIntegrations, database, cliLink, replacement, t
 }) {
   const current = resolve(tensaHome, 'current'), previous = resolve(tensaHome, 'previous');
   const target = resolve(targetVersionDir);
@@ -197,12 +198,14 @@ export function swapVersionSymlinksAtomic({
   }
   const cliStat = cliLink && lstatSync(cliLink, { throwIfNoEntry: false });
   const conflict = cliStat && !ownsCliLink(cliLink, tensaHome);
-  if (conflict && (!force || cliStat.isDirectory())) {
-    throw Object.assign(Error('命令路径已被占用：' + cliLink), { code: 'cli-conflict' });
+  let cliWarning;
+  if (conflict) {
+    t ??= createCliTranslator();
+    cliWarning = t`已保留外部命令 ${cliLink}`;
+    cliLink = undefined;
   }
   const tx = {
-    phase: 'prepared', cliLink, oldCli: cliStat && !conflict ? linkTarget(cliLink) : null,
-    cliBackup: conflict ? cliLink + '.backup-' + randomUUID() : undefined,
+    phase: 'prepared', cliLink, cliWarning, oldCli: cliStat && !conflict ? linkTarget(cliLink) : null,
     versionBackup: replacement ? target + '.backup-' + randomUUID() : undefined,
     version, target, database, oldCurrent: linkTarget(current), oldPrevious: linkTarget(previous),
     pluginLinkPath, oldPlugin: pluginBefore?.target ?? null,
@@ -252,10 +255,6 @@ export function swapVersionSymlinksAtomic({
       mkdirSync(dirname(cliLink), { recursive: true, mode: 0o755 });
       const latest = lstatSync(cliLink, { throwIfNoEntry: false });
       if (latest?.ino !== cliStat?.ino || latest?.dev !== cliStat?.dev) throw Error('CLI changed during upgrade');
-      if (conflict) {
-        renameSync(cliLink, tx.cliBackup);
-        syncDirectory(dirname(cliLink));
-      }
       replaceLink(cliLink, join(current, 'bin/tensa.mjs'));
     }
     advanceTransaction(tensaHome, tx, 'links-swapped');

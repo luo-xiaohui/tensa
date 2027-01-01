@@ -68,14 +68,16 @@ export async function runClaudeRewake(event, {
   const { session_id: conversationId, hook_event_name: name } = event ?? {};
   if (name !== 'Stop' || typeof conversationId !== 'string' || Object.hasOwn(event, 'agent_id') ||
       readSubagentRecursionEnv(env).isManagedChild) return 0;
-  let offlineSince = null, connected = false, since = 0;
+  let offlineSince = now(), budget = 10000;
   for (;;) {
-    let client;
+    let client, since;
     try {
-      client = createClient(paths, { autoActivate: false, handshakeTimeoutMs: 5000, role: 'claude-hook' });
+      const remaining = offlineSince + budget - now();
+      if (remaining <= 0) return 0;
+      client = createClient(paths, { autoActivate: false, handshakeTimeoutMs: Math.min(5000, remaining), role: 'claude-hook' });
       const { capabilities } = await client.connect();
       if (!capabilities?.claudeRewakeV1) return 0;
-      connected = true;
+      budget = OFFLINE_MS;
       since = now();
       const lease = await client.request('notifications.wait', { conversationId }, { timeout: null });
       if (!lease?.leaseId || !lease.summary) return 0;
@@ -86,8 +88,9 @@ export async function runClaudeRewake(event, {
     } catch (err) {
       const lost = ['connection-lost', 'daemon-unavailable', 'daemon-stopping', 'ECONNRESET', 'EPIPE'].includes(err?.code);
       // A service that keeps accepting and dropping us is as good as gone.
-      if (offlineSince === null || (since > offlineSince && now() - since > 10000)) offlineSince = now();
-      if (!connected || !lost || now() - offlineSince > OFFLINE_MS) return 0;
+      if (!lost) return 0;
+      if (since !== undefined && now() - since > 10000) offlineSince = now();
+      if (offlineSince + budget - now() < 1000) return 0;
     } finally { client?.close(); }
     await pause(1000);
   }

@@ -20,10 +20,10 @@ const exportsByModule = {
   'ax-parsers': `
     APPROVAL_CONTROL INACTIVE_LINE NON_MAIN_TITLES RETRY_BUTTON STOP_CONTROL countAttachmentMarkers
     detectSpellCheckerDeadlock hasStrayAttachment notOnChatPageError parseBackupQuestion
-    parseConversationState parseFolderDialog parseSidebar pickNewConversation pickTaggedSelectedConversation
+    parseConversationState parseFolderDialog parseGeminiUsageLimits parseSidebar pickNewConversation pickTaggedSelectedConversation
     requiredVisionError resolveNewConversation stripGeminiWindowPrefix verifyPaneSubmission`,
   'desktop-recovery': `
-    DEADLOCK_RECOVERY_COOLDOWN_MS DEFAULT_MAX_DEADLOCK_RECOVERIES assertConfiguredRecoveryLauncher
+    DEADLOCK_RECOVERY_COOLDOWN_MS DEFAULT_MAX_DEADLOCK_RECOVERIES recoveryLauncher
     confirmPersistentDeadlockAsync findGeminiAppPidsAsync launchAndTrackPluginPid launchAppBundle
     listGeminiPids pgrepGeminiPids recoverDeadlockedGemini sampleSpellCheckerDeadlock trackLaunchPids`,
   'vision-ui': 'detachLease folderControls verifyFolderBinding'

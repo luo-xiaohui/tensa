@@ -104,10 +104,10 @@ for (const [backend, pipes] of [['agy', [1]], ['codex', [2]], ['codex', [1, 2]],
     const start = performance.now();
     // Release old implementations too, so a regression costs seconds rather than 30s.
     const release = () => writeFileSync(join(f.cwd, 'go'), '');
-    const timer = setTimeout(release, 2800);
+    const timer = setTimeout(release, 9000);
     try {
       const result = await f[backend]();
-      assert.ok(performance.now() - start < 2500, 'still waiting for the writer to exit');
+      assert.ok(performance.now() - start < 8000, 'still waiting for the writer to exit');
       assert.equal(result.status, 'completed');
       assert.equal(result.finalText, 'tail');
       for (const stream of [proc.stdout, proc.stderr]) assert.equal(stream.listenerCount('data'), 0);

@@ -115,7 +115,7 @@ function assertPanel(probe) {
 }
 
 test('NSOpenPanel 关键属性，选择含中文与空格的目录后 stdout 为原样 UTF-8 路径', {skip}, async () => {
-  const dir = join(work, '工作 目录', '子智能体 项目 二');
+  const dir = join(work, '工作 目录', '子代理 项目 二');
   mkdirSync(dir, {recursive: true});
   const {stdout, probe} = await pick({response: 'ok', url: new URL('file://' + dir + '/').href});
   assertPanel(probe);

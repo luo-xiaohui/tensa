@@ -689,3 +689,119 @@ test('review: transient retry keeps original failure on inner queue timeout but 
   assert.equal(await run(false, false), failure);
   await assert.rejects(run(false, true), error => error === failure);
 });
+
+const inventoryFailure = {
+  ok: false, code: 'window-inventory-incomplete', phase: 'before-send', submitted: false,
+  uiMutated: false, navigationAttempted: false, modelSwitchAttempted: false, pasteAttempted: false,
+  folderSelectionAttempted: false, folderMutationAttempted: false
+};
+
+test('inventory retry requires explicit untouched prepare proof', () => {
+  const safe = { ...inventoryFailure, stage: 'prepare', untouchedInventory: true, fallbackSafe: false };
+  assert.equal(canRetryTransientBeforeSend(safe), true);
+  for (const bad of [
+    { untouchedInventory: undefined }, { submitted: undefined }, { submitted: true },
+    { uiMutated: undefined }, { navigationAttempted: undefined },
+    { uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true },
+    { stage: 'discover' }, { stage: 'snapshot' }, { stage: 'send' },
+    { submissionUnconfirmed: true }, { sendState: 'unknown' }, { pressReported: false },
+    { textWritten: true }, { pasteAttempted: true }, { folderMutationAttempted: true },
+    { folderSelectionAttempted: true }, { modelSwitchAttempted: true },
+    { code: 'gemini-space-window-unreachable' }
+  ]) assert.equal(canRetryTransientBeforeSend({ ...safe, ...bad }), false, JSON.stringify(bad));
+});
+
+async function runInventory({ receipt = inventoryFailure, failures = 1, reply = false,
+  textOnly = false, checkIdentity = false, interrupt, deadline = 10000 } = {}) {
+  const runtime = new DesktopRuntime({ checkPreflight: async () => ({ checkedAt: Date.now() }) });
+  runtime.cachedWindow = { pid: 42, windowId: 7, expectedStartUs: 5000 };
+  const calls = [], conversations = [];
+  const driver = createNativeDriver(runtime, {
+    identityTimeoutMs: checkIdentity ? 1000 : 0,
+    runHelper: async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === 'discover') return { ok: true, candidates: [
+        { pid: 42, windowId: 7, startUs: 5000, width: 900, height: 700, hasComposer: true, minimized: false }
+      ] };
+      if (cmd === 'prepare') {
+        conversations.push(args.convId);
+        return conversations.length <= failures ? receipt : { ok: true };
+      }
+      if (cmd === 'snapshot') return receipt;
+      if (cmd === 'send') return { ok: true, submitted: true, sendState: 'confirmed' };
+      assert.fail(cmd);
+    }
+  });
+  const user = new AbortController(), budget = { remaining: 1 };
+  let delivered = false, attempt = 0;
+  const result = await submitWithTransientRetry({
+    budget, now: () => 0, deadline, signal: user.signal, stopped: () => delivered,
+    attempt: queueSignal => driver[reply ? 'replyToConversation' : 'dispatchNewTask']({
+      text: 'test', ...(reply && { convId: 'target' }), ...(!textOnly && { connectFolders: ['/tmp'] }),
+      queueSignal, isRetryAttempt: attempt++ > 0
+    }),
+    sleep: async ms => {
+      assert.equal(ms, 2000);
+      assert.equal(runtime.isGuiLocked(), false);
+      assert.equal(runtime.cachedWindow, null);
+      calls.push('wait');
+      if (interrupt === 'cancel') user.abort();
+      if (interrupt === 'delivery') delivered = true;
+    }
+  }).catch(err => {
+    if (err.code !== receipt.code) throw err;
+    return err;
+  });
+  return { result, budget, calls, conversations };
+}
+
+test('inventory retries once outside GUI lock, rediscovers and sends at most once', async () => {
+  const { result, budget, calls } = await runInventory();
+  assert.equal(result.submitted, true);
+  assert.equal(budget.remaining, 0);
+  assert.deepEqual(calls, ['prepare', 'wait', 'discover', 'prepare', 'send']);
+  for (const reply of [false, true]) {
+    const failed = await runInventory({ reply, failures: 2 });
+    assert.equal(failed.result instanceof Error, !reply);
+    assert.equal(failed.result.code, inventoryFailure.code);
+    assert.equal(failed.result.fallbackSafe, false);
+    assert.deepEqual(failed.calls, ['prepare', 'wait', 'discover', 'prepare']);
+    if (reply) assert.deepEqual(failed.conversations, ['target', 'target']);
+  }
+});
+
+test('inventory defaults, navigation, other commands and unreachable windows never prove safety', async () => {
+  const missing = Object.keys(inventoryFailure).filter(key => key !== 'code').map(key => {
+    const raw = { ...inventoryFailure, untouchedInventory: true };
+    delete raw[key];
+    return raw;
+  });
+  for (const receipt of [
+    { ok: false, code: inventoryFailure.code }, ...missing,
+    { ...inventoryFailure, uiMutated: true, navigationAttempted: true, navigationOnlyMutation: true },
+    { ...inventoryFailure, code: 'gemini-space-window-unreachable' }
+  ]) {
+    const { calls, result } = await runInventory({ receipt });
+    assert.equal(result.code, receipt.code);
+    assert.equal(result.fallbackSafe, false);
+    assert.deepEqual(calls, ['prepare'], JSON.stringify(receipt));
+  }
+  const snapshot = await runInventory({ textOnly: true, receipt: { ...inventoryFailure, untouchedInventory: true } });
+  assert.equal(snapshot.result.code, inventoryFailure.code);
+  assert.deepEqual(snapshot.calls, ['snapshot']);
+  const confirmed = await runInventory({ failures: 0, checkIdentity: true });
+  assert.equal(confirmed.result.submitted, true);
+  assert.equal(confirmed.result.identityRefusalCode, inventoryFailure.code);
+  assert.deepEqual(confirmed.calls, ['prepare', 'send', 'snapshot']);
+});
+
+test('inventory wait respects cancellation, delivery and remaining deadline', async () => {
+  for (const interrupt of ['cancel', 'delivery']) {
+    const { calls, result } = await runInventory({ interrupt });
+    assert.equal(result, null);
+    assert.deepEqual(calls, ['prepare', 'wait']);
+  }
+  const short = await runInventory({ deadline: 1999 });
+  assert.deepEqual(short.calls, ['prepare']);
+  assert.equal(short.budget.remaining, 1);
+});

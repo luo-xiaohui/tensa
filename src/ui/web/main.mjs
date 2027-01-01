@@ -1,5 +1,8 @@
+import {toRpcErrorReply} from './panel-api.mjs';
+import {t,getUiLocale,subscribeUiLocale,useUiLocale,watchSystemLanguages} from '../../i18n/ui.mjs';
 import {settingsPage} from '../shared/settings-index.mjs';
 import {renderStatusMark} from '../shared/status-mark.mjs';
+import {hoverTipEvents,renderHoverTip} from '../shared/hover-tip.mjs';
 import {PLUGIN_VERSION} from '../../shared/release.mjs';
 import {setHostTabTitle} from '../shared/api.mjs';
 import {describeRecoverableError} from '../shared/diagnostics-model.mjs';
@@ -7,6 +10,7 @@ import {createSelection,subscribeInboxTitle} from './selection.mjs';
 import {icon,PanelMenu,PanelSettings,SettingsIndex,CopyableCommand,backendLabel} from './navigation.mjs';
 import {createSubmission} from './dispatch.mjs';
 import {createNewRunDialog} from '../shared/new-run-dialog.mjs';
+import {trustedCliCommand} from '../shared/release-info.mjs';
 import {createHomeComposer} from '../shared/home-composer.mjs';
 import {UiPushHub} from '../shared/push-hub.mjs';
 import React, {createElement as h} from 'react';
@@ -68,7 +72,17 @@ if(embedded){
   });
 }
 
-const root=createRoot(document.getElementById('app'));
+watchSystemLanguages(window);
+const appRoot=document.getElementById('app');
+function updateDocumentLanguage(){
+  document.documentElement.lang=getUiLocale().locale;
+  // Inside a host the title is the name of a tab next to others.
+  document.title=embedded?'Tensa':t('Tensa 工作台');
+  if(!appRoot.childElementCount)appRoot.textContent=t('正在连接工作台…');
+}
+updateDocumentLanguage();
+subscribeUiLocale(updateDocumentLanguage);
+const root=createRoot(appRoot);
 const qs=new URLSearchParams(location.search);
 // The local launcher opens another tab. Carry only a short-lived page name across that hop.
 const sectionKey='tensa:settings-section';
@@ -101,16 +115,6 @@ const Widgets=createSharedWidgets(UI);
 const call=(method,params,deadlineMs)=>method==='clipboard.copy'
   ? navigator.clipboard.writeText(params.text).then(()=>({ok:true}))
   : send(method,params,deadlineMs);
-const toRpcErrorReply=e=>({
-  error:e?.message||String(e||'RPC 请求失败'),
-  code:e?.code,
-  retryAfterMs:e?.retryAfterMs,
-  overlappingDirtyFiles:e?.overlappingDirtyFiles,
-  ignoredFiles:e?.ignoredFiles,
-  ignoredFileCount:e?.ignoredFileCount,
-  ignoredFilesTruncated:e?.ignoredFilesTruncated,
-  targetDirtyCount:e?.targetDirtyCount
-});
 const store=createRpcStore({getConversationId:adapter.currentConversationId,transport:wire=>{
   const {id,method,params,deadlineMs}=JSON.parse(wire);
   void call(method,params,deadlineMs).then(res=>store.receive(id,res),e=>store.receive(id,toRpcErrorReply(e)));
@@ -122,12 +126,13 @@ const NewRunDialog=createNewRunDialog({React});
 const HomeComposer=createHomeComposer({UI,Widgets});
 ensureNativeStyles();
 
-// Legacy alias note: 打开方式：⌘ 空格搜索「Subagents」 -> 搜索「Tensa」
-const SPOTLIGHT_OPEN_HINT='打开方式：⌘ 空格搜索「Tensa」';
-function resolveOpenCommand(_installDir=store.state.status?.installDir,flag='--open'){
-  return flag==='--settings'?'tensa settings':'tensa open';
+const spotlightOpenHint=()=>t('按 ⌘ 空格，搜索 Tensa 打开');
+function resolveOpenCommand(cliCmd=store.state.status?.cliCommand,flag='--open'){
+  const cli=trustedCliCommand(cliCmd);
+  return cli ? `${cli} ${flag==='--settings'?'settings':'open'}` : '';
 }
 function Workbench(){
+  useUiLocale(React);
   useStoreSlices(React, store, ['status']);
   const [display,setDisplay]=React.useState({});
   const [canList,setCanList]=React.useState(!embedded);
@@ -148,7 +153,10 @@ function Workbench(){
   const [selection]=React.useState(()=>createSelection({embedded:embedded||location.pathname==='/embed'}));
   const [homeSignal,goHome]=React.useState(0);
   const [seed,select]=React.useState(selection.initialId);
-  const [submission]=React.useState(()=>createSubmission(store));
+  const [submission]=React.useState(()=>createSubmission(store,{
+    // The host conversation still owns the draft in the “all conversations” view.
+    getScope:()=>embedded?JSON.stringify([activeEmbeddedBinding.hostKind,activeEmbeddedBinding.hostConversationId]):''
+  }));
   const [hostBinding,setHostBinding]=React.useState(()=>embedded?getHostBinding():{hostKind:'',hostConversationId:'',bound:false,ready:true});
   const [embeddedScope,setEmbeddedScope]=React.useState(()=>embedded && activeEmbeddedBinding.bound
     ? readEmbeddedScope(activeEmbeddedBinding.hostKind,activeEmbeddedBinding.hostConversationId)
@@ -271,6 +279,7 @@ function Workbench(){
                 ...(store.state.settings || {}),
                 hostKind: pref.hostKind, platforms: pref.platforms, global: { ...(store.state.settings?.global || {}), ...pref.global }
               };
+              store.applyLanguage(pref.global.uiLanguage,pref.settingsVersion);
               if (pref.consolePort) store.state.status={...store.state.status,consolePort:pref.consolePort};
               if (pref.modelCatalog) store.state.modelCatalog = pref.modelCatalog;
               if (pref.capabilities) store.state.capabilities = pref.capabilities;
@@ -319,12 +328,13 @@ function Workbench(){
     },store);
     return ()=>{generation++;hub.dispose();stop?.();stopTitle?.();};
   },[]);
-  const connection={text:status,ok:['独立后台','内置连接','已连接'].includes(status)};
+  const connection={text:t.group('connection',status),connecting:status.startsWith('正在'),ok:['独立后台','内置连接','已连接'].includes(status)};
+  const online=['独立后台','内置连接','已连接','全部对话'].includes(status);
   const drafts=React.useSyncExternalStore(submission.subscribe,submission.unconfirmed);
   const openCmd=settings?resolveOpenCommand(undefined,'--settings'):resolveOpenCommand();
   const chooseFolder=embedded?null:async()=>{
     const {path}=await pickDirectory();
-    if(path && (!path.startsWith('/') || /[\r\n]/.test(path))) throw Error('无法使用该路径，请另选文件夹。');
+    if(path && (!path.startsWith('/') || /[\r\n]/.test(path))) throw Error(t('无法使用该路径，请另选文件夹。'));
     return path||'';
   };
   const panelReady=!embedded||Array.isArray(store.state.status?.supportedMethods);
@@ -339,33 +349,33 @@ function Workbench(){
     if(!canOpenSettings()||!await openSettings(store.state.status?.consolePort,page).catch(()=>false))showHelp(true);
   }
   const panelActions=embedded?[
-    ...(!settings&&canStart?[{id:'create',label:creating?'返回会话':'新建任务',onClick:toggleCreate}]:[]),
-    ...(display.fullscreen?[{id:'expand',label:display.expanded?'收起面板':'展开面板',onClick:()=>expand().catch(()=>showHelp(true))}]:[]),
-    ...(store.state.status?.panelAction===false?[{id:'workbench',label:adapter.readOnly?'这里只能查看，去工作台操作':'去工作台切号、归档',onClick:()=>openWorkbenchPage('health')}]:[]),
-    {id:'web',label:'在网页版打开',onClick:()=>showHelp(true)}
+    ...(!settings&&canStart?[{id:'create',label:creating?t('返回会话'):t('新建任务'),onClick:toggleCreate}]:[]),
+    ...(display.fullscreen?[{id:'expand',label:display.expanded?t('收起面板'):t('展开面板'),onClick:()=>expand().catch(()=>showHelp(true))}]:[]),
+    ...(store.state.status?.panelAction===false?[{id:'workbench',label:adapter.readOnly?t('这里只能查看，去工作台操作'):t('去工作台切号、归档'),onClick:()=>openWorkbenchPage('health')}]:[]),
+    {id:'web',label:t('在网页版打开'),onClick:()=>showHelp(true)}
   ]:undefined;
-  const openSettingsAction={id:'settings',label:'设置',onClick:()=>changeTab(true)};
+  const openSettingsAction={id:'settings',label:t('设置'),onClick:()=>changeTab(true)};
   const unreachable=['无访问权限','读取失败','请重新打开工作台','正在重连'].includes(status);
   return h(React.Fragment,null,
-    embedded&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':true,'data-alert':unreachable?'true':undefined},
+    embedded&&h('nav',{className:'bar','aria-label':t('工作台导航'),'data-embedded':true,'data-alert':unreachable?'true':undefined},
       settings
-        ? h('button',{type:'button',className:'bar-back','aria-label':'返回会话',onClick:returnToSessions},icon('back',16),'设置')
+        ? h('button',{type:'button',className:'bar-back','aria-label':t('返回会话'),onClick:returnToSessions},icon('back',16),t('设置'))
         : hostBinding.bound && !unreachable
-          ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':'会话范围','data-testid':'agysub-embedded-scope'},
-              h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},'本对话'),
-              h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},'全部'))
-          : h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},renderStatusMark(h,['独立后台','内置连接','已连接','全部对话'].includes(status)?'ok':status.startsWith('正在')?'run':'warn',{decorative:true}),h('span',null,status)),
+          ? h('div',{className:'asub-embedded-scope',role:'group','aria-label':t('会话范围'),'data-testid':'agysub-embedded-scope'},
+              h('button',{type:'button','aria-pressed':embeddedScope==='session','data-testid':'agysub-embedded-scope-session',onClick:()=>handleEmbeddedScopeChange('session')},t('本对话')),
+              h('button',{type:'button','aria-pressed':embeddedScope==='all','data-testid':'agysub-embedded-scope-all',onClick:()=>handleEmbeddedScopeChange('all')},t.in('会话范围','全部')))
+          : h('span',{className:'connection',role:'status','data-online':online},renderStatusMark(h,online?'ok':connection.connecting?'run':'warn',{decorative:true}),h('span',null,connection.text)),
       h('span',{className:'bar-gap'}),
-      !settings&&canStart&&h('button',{type:'button',className:'bar-back',onClick:toggleCreate},creating?'返回会话':'新建'),
-      !settings&&!creating&&canList&&h('button',{type:'button',className:'bar-icon',title:'搜索会话','aria-label':'搜索会话','aria-expanded':searchOpen,'data-testid':'agysub-panel-search',
-        onClick:()=>openSearch(!searchOpen)},icon('search',15)),
+      !settings&&canStart&&h('button',{type:'button',className:'bar-back',onClick:toggleCreate},creating?t('返回会话'):t('新建')),
+      !settings&&!creating&&canList&&h('button',{type:'button',className:'bar-icon','aria-label':t('搜索会话'),'aria-expanded':searchOpen,'data-testid':'agysub-panel-search',
+        ...hoverTipEvents,onClick:()=>openSearch(!searchOpen)},icon('search',15),renderHoverTip(h,t('搜索会话'))),
       h(PanelMenu,{items:[...(settings?[]:[openSettingsAction]),...panelActions]})),
-    !embedded&&!canList&&h('nav',{className:'bar','aria-label':'工作台导航','data-embedded':false},
+    !embedded&&!canList&&h('nav',{className:'bar','aria-label':t('工作台导航'),'data-embedded':false},
       h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa')),
-      h('div',{className:'tabs',role:'tablist','aria-label':'主视图切换'},
-        h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?'返回会话':'会话',title:settings?undefined:'会话列表',onClick:returnToSessions},icon('chat',14),'会话'),
-        h('button',{type:'button',role:'tab','aria-selected':settings,onClick:()=>changeTab(true)},icon('settings',14),'设置')),
-      h('span',{className:'connection',role:'status','data-online':['独立后台','内置连接','已连接','全部对话'].includes(status)},renderStatusMark(h,['独立后台','内置连接','已连接','全部对话'].includes(status)?'ok':status.startsWith('正在')?'run':'warn',{decorative:true}),status)),
+      h('div',{className:'tabs',role:'tablist','aria-label':t('主视图切换')},
+        h('button',{type:'button',role:'tab','aria-selected':!settings,'aria-label':settings?t('返回会话'):t('会话'),title:settings?undefined:t('会话列表'),onClick:returnToSessions},icon('chat',14),t('会话')),
+        h('button',{type:'button',role:'tab','aria-selected':settings,onClick:()=>changeTab(true)},icon('settings',14),t('设置'))),
+      h('span',{className:'connection',role:'status','data-online':online},renderStatusMark(h,online?'ok':connection.connecting?'run':'warn',{decorative:true}),connection.text)),
     !embedded&&(authError>0||streamDisconnected)&&(()=>{
       const errCard=describeRecoverableError(
         authError===403
@@ -391,16 +401,16 @@ function Workbench(){
                   setAuthCopied(false);
                   setAuthCopyFailed(true);
                 });
-              }},authCopied?'已复制':'复制打开命令'),
-              authCopyFailed&&h('small',{className:'asub-auth-copy-error',role:'status'},'浏览器不允许复制，请手动选中上方命令'))
-          : h('span',{className:'asub-auth-banner-fallback'},SPOTLIGHT_OPEN_HINT));
+              }},authCopied?t('已复制'):t('复制打开命令')),
+              authCopyFailed&&h('small',{className:'asub-auth-copy-error',role:'status'},t('浏览器不允许复制，请手动选中上方命令')))
+          : h('span',{className:'asub-auth-banner-fallback'},spotlightOpenHint()));
     })(),
     help&&h('div',{className:'web-help','data-testid':'agysub-web-help'},
       h('div',{className:'web-help-head'},
-        h('span',null,openCmd?'按 ⌘ 空格搜索「Tensa」，或在终端执行':SPOTLIGHT_OPEN_HINT),
-        h('button',{type:'button',className:'web-help-close','aria-label':'关闭提示',title:'关闭',onClick:()=>showHelp(false)},icon('close',14))),
-      openCmd&&h(CopyableCommand,{text:openCmd,onCopy:t=>call('clipboard.copy',{text:t}),label:'复制命令'})),
-    !settings&&!canList&&status!=='正在连接'&&h('div',{className:'web-help',role:'status'},'暂时无法读取会话。面板会自动重试，也可打开网页版。'),
+        h('span',null,openCmd?t('按 ⌘ 空格搜索「Tensa」，或在终端执行'):spotlightOpenHint()),
+        h('button',{type:'button',className:'web-help-close','aria-label':t('关闭提示'),...hoverTipEvents,onClick:()=>showHelp(false)},icon('close',14),renderHoverTip(h,t('关闭')))),
+      openCmd&&h(CopyableCommand,{text:openCmd,onCopy:text=>call('clipboard.copy',{text}),label:t('复制命令')})),
+    !settings&&!canList&&status!=='正在连接'&&h('div',{className:'web-help',role:'status'},t('暂时无法读取会话。面板会自动重试，也可打开网页版。')),
     canList&&error&&!newRun&&h('div',{className:'alert-banner',role:'alert','data-testid':'agysub-web-error-banner'},
       renderStatusMark(h,'err',{decorative:true}),
       h('span',{className:'alert-banner-text'},error),
@@ -408,13 +418,13 @@ function Workbench(){
         h('button',{type:'button',className:'alert-banner-btn',onClick:()=>{
           setError('');
           void store.refreshSessions?.().catch(e=>setError(e?.message||String(e)));
-        }},'重试'),
-        h('button',{type:'button',className:'alert-banner-btn',onClick:()=>setError('')},'关闭'))),
-    canList&&!adapter.readOnly&&!newRun&&!settings&&drafts.length>0&&h('div',{className:'receipts'},
+        }},t('重试')),
+        h('button',{type:'button',className:'alert-banner-btn',onClick:()=>setError('')},t('关闭')))),
+    canStart&&!newRun&&!settings&&drafts.length>0&&h('div',{className:'receipts'},
       renderStatusMark(h,'warn',{decorative:true}),
-      h('span',null,'派发未确认，请先检查会话。'),
+      h('span',null,t('派发未确认，请先检查会话。')),
       ...drafts.map((draft,i)=>h('button',{type:'button',key:i,onClick:()=>openForm(draft)},
-        '恢复填写 · '+backendLabel(draft.backend)+' · '+String(draft.prompt||'').slice(0,28)))),
+        t`恢复填写 · ${backendLabel(draft.backend)} · ${String(draft.prompt||'').slice(0,28)}`))),
     h('section',{className:'view',hidden:settings||!canList},h(SubagentWorkspaceView,{
       visible:!settings&&canList,initialSessionId:seed,homeSignal,
       renderHome:canStart&&(!embedded||creating)?extra=>h(HomeComposer,{
@@ -435,7 +445,7 @@ function Workbench(){
       panelActions:panelActions&&[openSettingsAction,...panelActions],
       ...(embedded&&{searchOpen,onSearchOpen:openSearch,onOpenHealth:openHealth})
     })),
-    settings&&!panelReady&&h('div',{role:'status'},'正在读取面板设置…'),
+    settings&&!panelReady&&h('div',{role:'status'},t('正在读取面板设置…')),
     settings&&panelReady&&(embedded&&!store.supportsMethod('panel.settings')?h(PanelSettings,{mark:h(UI.Icon,{name:'subagents',size:19}),send,openSettings:canOpenSettings()?openSettings:null}):
       h('section',{className:'view asub-page settings-page'},
         h(SettingsIndex,{brandIcon:h(UI.Icon,{name:'subagents',size:18}),onBack:returnToSessions,
@@ -463,25 +473,29 @@ function Workbench(){
       onRefreshError:setError
     }));
 }
-connect().catch(()=>({ok:false,error:'请从本机打开工作台。'})).then(auth=>{
-  adapter.readOnly=!!auth.readOnly;
-  const landing=!embedded&&location.pathname==='/console'&&qs.get('tab')==='settings';
-  const settingsCmd=resolveOpenCommand(auth?.installDir,'--settings');
-  const openConsoleCmd=resolveOpenCommand(auth?.installDir,'--open');
-  root.render(auth.ok?h(Workbench):landing?h('div',{className:'locked settings-gate'},
+function LockedView({auth,landing,settingsCmd,openConsoleCmd}){
+  useUiLocale(React);
+  return landing?h('div',{className:'locked settings-gate'},
     h('section',null,
-      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa 设置')),
-      h('h1',null,'在这台 Mac 上打开设置'),
-      h('p',null,'本机应用将在新标签页打开完整工作台，你可以在那里修改四个后端的配置。'),
-      h('a',{href:'tensa://settings',onClick:rememberSection,className:'utility'},icon('external',15),'启动 Tensa 设置'),
-      h('p',null,'没有响应时，按 ⌘ 空格搜索「Tensa」后点「设置」。'),
+      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,t('Tensa 设置'))),
+      h('h1',null,t('在这台 Mac 上打开设置')),
+      h('p',null,t('本机应用将在新标签页打开完整工作台，你可以在那里修改四个后端的配置。')),
+      h('a',{href:'tensa://settings',onClick:rememberSection,className:'utility'},icon('external',15),t('启动 Tensa 设置')),
+      h('p',null,t('没有响应时，按 ⌘ 空格搜索「Tensa」后点「设置」。')),
       settingsCmd&&h('details',{className:'web-details'},
-        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'终端打开方式'),
-        h(CopyableCommand,{text:settingsCmd,label:'复制命令'}))
+        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),t('终端打开方式')),
+        h(CopyableCommand,{text:settingsCmd,label:t('复制命令')}))
     )):h('div',{className:'locked'},
     h('section',null,
-      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,'Tensa 工作台')),
-      h('p',null,auth.error),
-      h('p',{className:'locked-hint'},openConsoleCmd?'按 ⌘ 空格搜索「Tensa」，或在终端执行':SPOTLIGHT_OPEN_HINT),
-      openConsoleCmd&&h(CopyableCommand,{text:openConsoleCmd,label:'复制命令'}))));
+      h('div',{className:'brand'},h(UI.Icon,{name:'subagents',size:20}),h('strong',null,t('Tensa 工作台'))),
+      auth.error!==spotlightOpenHint()&&h('p',null,auth.error),
+      h('p',{className:'locked-hint'},openConsoleCmd?t('按 ⌘ 空格搜索「Tensa」，或在终端执行'):spotlightOpenHint()),
+      openConsoleCmd&&h(CopyableCommand,{text:openConsoleCmd,label:t('复制命令')})));
+}
+connect().catch(()=>({ok:false,error:t('请从本机打开工作台。')})).then(auth=>{
+  adapter.readOnly=!!auth.readOnly;
+  const landing=!embedded&&location.pathname==='/console'&&qs.get('tab')==='settings';
+  const settingsCmd=resolveOpenCommand(auth?.cliCommand,'--settings');
+  const openConsoleCmd=resolveOpenCommand(auth?.cliCommand,'--open');
+  root.render(auth.ok?h(Workbench):h(LockedView,{auth,landing,settingsCmd,openConsoleCmd}));
 });

@@ -83,13 +83,21 @@ function copyDirRecursive(srcDir, dstDir, { excludeNames = new Set() } = {}) {
   }
 }
 
+function migrationTarget(path) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    throw Object.assign(new Error(`Unsafe target link during migration: ${path}`), { code: 'unsafe-migration-target' });
+  }
+  return stat;
+}
+
 function publishDirectory(srcDir, dstDir) {
-  if (!existsSync(dstDir)) {
+  const dstStat = migrationTarget(dstDir);
+  if (!dstStat) {
     renameSync(srcDir, dstDir);
     return;
   }
-  const dstStat = lstatSync(dstDir);
-  if (dstStat.isSymbolicLink() || !dstStat.isDirectory()) {
+  if (!dstStat.isDirectory()) {
     throw Object.assign(new Error(`Unsafe target directory during migration: ${dstDir}`), {
       code: 'unsafe-migration-target'
     });
@@ -97,15 +105,12 @@ function publishDirectory(srcDir, dstDir) {
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
     const from = join(srcDir, entry.name);
     const to = join(dstDir, entry.name);
-    if (existsSync(to)) {
-      if (entry.isDirectory() && lstatSync(to).isDirectory()) {
-        publishDirectory(from, to);
-        rmSync(from, { recursive: true, force: true });
-      } else {
-        rmSync(to, { recursive: true, force: true });
-        renameSync(from, to);
-      }
+    const target = migrationTarget(to);
+    if (entry.isDirectory() && target?.isDirectory()) {
+      publishDirectory(from, to);
+      rmSync(from, { recursive: true, force: true });
     } else {
+      if (target) rmSync(to, { recursive: true, force: true });
       renameSync(from, to);
     }
   }
@@ -568,6 +573,7 @@ export async function migrateLegacyToTensa({
     }, 0o600);
 
     if (existsSync(stagedDbPath)) {
+      migrationTarget(newPaths.stateDir);
       for (const suffix of ['-wal', '-shm']) rmSync(newPaths.stateDb + suffix, { force: true });
     }
     for (const dirName of ['state', 'backups', 'gemini']) {

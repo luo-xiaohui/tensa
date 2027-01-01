@@ -10,7 +10,7 @@ export class UiPushHub {
   }
   accept(items){
     for(const message of items)this.store.handlePush(message);
-    if(items.some(x=>x.kind==='run_status')&&!this.timer){
+    if(items.some(x=>x.kind==='run_status'||x.kind==='sessions_changed')&&!this.timer){
       this.timer=setTimeout(()=>{
         this.timer=null;
         void this.store.refreshSessions().catch(()=>{});

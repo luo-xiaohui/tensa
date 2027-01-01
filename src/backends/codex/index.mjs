@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { classifyCommandDisplay } from '../../shared/command-classifier.mjs';
 import { asExecutableCommand, resolveToolCommand, sessionIdBarrier } from '../base.mjs';
+import { codexExecutable, CODEX_SIGNATURE_ERROR, verifyDesktopCodex } from '../../shared/executable.mjs';
 import { getDataPaths } from '../../shared/constants.mjs';
 import { inspectAllowedHostMedia, stageHostMediaImage } from '../../shared/host-media.mjs';
 import { MODEL_CATALOG } from '../../shared/model-catalog.mjs';
@@ -19,6 +20,7 @@ import { buildSanitizedChildEnv, buildSubagentRecursionEnv } from '../../shared/
 import { assertRunNotAborted, monitorProcessCancellation, observeProcessExit } from '../../shared/process-group.mjs';
 import { CODEX_AUTH_MESSAGE, redactCodexDiagnostic, redactText, sanitizeToolArgs, truncateHeadTail } from '../../shared/redact.mjs';
 import { parseQuotaError, rateLimitsSignature } from '../../core/quota-guard.mjs';
+import { t } from '../../i18n/ui.mjs';
 
 export { readCodexAccountLimits } from './app-server.mjs';
 export { codexAuthPath, createCodexAccountFingerprinter, watchCodexAuth } from './account-fingerprint.mjs';
@@ -68,7 +70,7 @@ export function parseCodexModelsCache(raw) {
 }
 
 export function resolveCodexCommand(opts = {}) {
-  return resolveToolCommand('codex', opts);
+  return resolveToolCommand('codex', { desktop: true, ...opts });
 }
 
 export function detectCodexBin(opts) {
@@ -332,7 +334,7 @@ const AUTH_FAILURE_RES = [
 const NON_AUTH_FAILURE_RE = /\b(?:quota|usage[ _-]?limits?|rate[ _-]?limit(?:ed|s)?(?:_error|_exceeded)?|429|too many requests|overloaded(?:_error)?|529|billing(?:_error)?|credit balance|(?:insufficient|out of)[ _-]?(?:quota|credits?|funds)|spend(?:ing)? limit|limit reached|upgrade (?:your )?plan|payment required|402)\b/i;
 
 export function isCodexAuthFailure(texts) {
-  const text = (Array.isArray(texts) ? texts : [texts]).filter(t => typeof t === 'string' && t).join('\n');
+  const text = (Array.isArray(texts) ? texts : [texts]).filter(item => typeof item === 'string' && item).join('\n');
   if (!text || NON_AUTH_FAILURE_RE.test(text)) return false;
   return AUTH_FAILURE_RES.some(re => re.test(text));
 }
@@ -568,7 +570,7 @@ export function resolveCodexTransport({ startFingerprint, settings }) {
   return startFingerprint?.transport || 'exec';
 }
 
-export function createCodexBackend({ codexBin: configuredBin, paths = getDataPaths(), hostMediaOpts } = {}) {
+export function createCodexBackend({ codexBin: configuredBin, paths = getDataPaths(), hostMediaOpts, resolveOpts, verifyDesktop } = {}) {
   let discovery;
   function withModalities(entries) {
     if (!discovery || discovery.path !== codexModelsCachePath()) return entries;
@@ -585,18 +587,31 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
     }
     return [...models.values()];
   }
-  const findBin = () => configuredBin === undefined ? resolveCodexCommand() : asExecutableCommand(configuredBin);
+  const findBin = () => codexExecutable(configuredBin === undefined ? resolveCodexCommand(resolveOpts) : asExecutableCommand(configuredBin));
+  const verifyDesktopBin = (bin, signal) => {
+    const opts = {
+      ...(signal ? { signal } : {}),
+      ...(resolveOpts?.platform ? { platform: resolveOpts.platform } : {}),
+      ...(resolveOpts?.verifyFull ? { verifyFull: resolveOpts.verifyFull } : {})
+    };
+    return typeof verifyDesktop === 'function' ? verifyDesktop(bin, opts) : verifyDesktopCodex(bin, opts);
+  };
 
   return {
     name: 'codex',
 
-    async probe(settings) {
+    async probe(settings, { hasPriorUse } = {}) {
       const executable = findBin();
       const codexBin = executable?.command;
       if (!codexBin || !existsSync(codexBin)) {
         return { available: false, error: 'codex CLI binary not found in standard paths' };
       }
+      const source = executable.source ? { source: executable.source } : {};
       try {
+        if (executable.source === 'chatgpt-app') {
+          if (hasPriorUse && !await hasPriorUse()) return { ...source, skipped: true };
+          if (!await verifyDesktopBin(codexBin)) return { available: false, ...source, error: CODEX_SIGNATURE_ERROR, errorCode: 'codex-signature-invalid' };
+        }
         const ver = await new Promise((resolveVer, rejectVer) => {
           execFile(codexBin, [...executable.prefixArgs, '--version'], {
             env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'codex')),
@@ -607,10 +622,10 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
           });
         });
         const semver = parseSemver(ver);
-        return { available: true, bin: codexBin, version: ver, semver,
+        return { available: true, bin: codexBin, ...source, version: ver, semver,
           capabilities: { meetsExecBaseline: meetsMinVersion(semver, '0.40.0') } };
       } catch (err) {
-        return { available: false, bin: codexBin, ...(err?.killed && { timedOut: true }), error: codexDiagnostic(err?.message || String(err)) };
+        return { available: false, bin: codexBin, ...source, ...(err?.killed && { timedOut: true }), error: codexDiagnostic(err?.message || String(err)) };
       }
     },
 
@@ -659,11 +674,15 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
     },
 
     // Read-only account quota probe used by the live quota sync (never starts a thread or turn).
-    async readAccountLimits(settings, { signal = null, timeoutMs } = {}) {
+    async readAccountLimits(settings, { signal = null, timeoutMs, hasPriorUse } = {}) {
       if (settings?.platforms?.codex?.enabled === false) return { ok: false, code: 'not-supported' };
       const executable = findBin();
       const codexBin = executable?.command;
       if (!codexBin || !existsSync(codexBin)) return { ok: false, code: 'codex-not-found' };
+      if (executable.source === 'chatgpt-app') {
+        if (hasPriorUse && !await hasPriorUse()) return { ok: true, skipped: true, code: 'unused-desktop' };
+        if (!await verifyDesktopBin(codexBin, signal)) return { ok: false, code: 'codex-signature-invalid', error: CODEX_SIGNATURE_ERROR };
+      }
       const env = buildSanitizedChildEnv(buildSubagentRecursionEnv('', 1), process.env, resolveBackendEnvPolicy(settings, 'codex'));
       // Same plugin policy as the run transports, so the throwaway server starts nothing extra.
       const args = settings?.platforms?.codex?.disablePlugins !== false ? ['--disable', 'plugins'] : [];
@@ -675,10 +694,13 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       try {
         const codexBin = findBin();
         if (!cfg.enabled || !codexBin?.command) throw new Error();
+        if (codexBin.source === 'chatgpt-app' && !await verifyDesktopBin(codexBin)) {
+          throw Object.assign(new Error(CODEX_SIGNATURE_ERROR), { code: 'codex-signature-invalid' });
+        }
         const env = buildSanitizedChildEnv(buildSubagentRecursionEnv('', 1), process.env, resolveBackendEnvPolicy(settings, 'codex'));
         return await withHistoryServer({ codexBin, env }, rpc => manageHistory(rpc, cfg, action, busy, reserve));
-      } catch {
-        const reason = '请检查 Codex CLI 是否已启用并更新到支持历史分组的版本。';
+      } catch (error) {
+        const reason = error.code === 'codex-signature-invalid' ? CODEX_SIGNATURE_ERROR : '请检查 Codex CLI 是否已启用并更新到支持历史分组的版本。';
         if (action) throw Object.assign(new Error(reason), { code: 'codex-history-unavailable' });
         return { ok: true, available: false, total: 0, ungroupedCount: 0, archivableCount: 0,
           sectionName: cfg.historySectionName, sectionId: null, reason };
@@ -703,6 +725,15 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       assertRunNotAborted(signal);
       if (!codexBin || !existsSync(codexBin)) {
         throw Object.assign(new Error('Codex CLI binary not found; install Codex CLI first.'), { code: 'codex-not-found' });
+      }
+      if (executable.source === 'chatgpt-app') {
+        const verified = await verifyDesktopBin(codexBin, signal);
+        assertRunNotAborted(signal);
+        if (!verified) {
+          throw Object.assign(new Error(CODEX_SIGNATURE_ERROR), {
+            code: 'codex-signature-invalid'
+          });
+        }
       }
 
       // Frozen startFingerprint values win on resume (prompt-cache stability); legacy sessions without
@@ -801,12 +832,12 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       const hadPreRollout = Boolean(rolloutPath);
       let limitsSince = Infinity, preLimitsSig = '';
       const readTelemetry = path => readRolloutTokenTelemetry(path, { limitsSince });
-      const totalsOf = t => ({
-        input: Number(t?.input_tokens || 0),
-        cached: Number(t?.cached_input_tokens || 0),
-        thinking: Number(t?.reasoning_output_tokens || 0),
-        output: Number(t?.output_tokens || 0),
-        total: t?.total_tokens
+      const totalsOf = usage => ({
+        input: Number(usage?.input_tokens || 0),
+        cached: Number(usage?.cached_input_tokens || 0),
+        thinking: Number(usage?.reasoning_output_tokens || 0),
+        output: Number(usage?.output_tokens || 0),
+        total: usage?.total_tokens
       });
       // P1-3: a fork's rollout begins with a copy of the parent's history, including its last
       // token_count. The parent's totals and limits are the baseline; only progress beyond them is ours.
@@ -829,12 +860,12 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         if (forkParentKnown) baselineRolloutTotals = totalsOf(parentInfo?.total_token_usage);
       }
       const forkParentSig = forkParentLimits ? rateLimitsSignature(forkParentLimits) : '';
-      const advancedPastBaseline = t => Boolean(t && baselineRolloutTotals && (
-        Number(t.input_tokens || 0) > baselineRolloutTotals.input
-        || Number(t.cached_input_tokens || 0) > baselineRolloutTotals.cached
-        || Number(t.output_tokens || 0) > baselineRolloutTotals.output
-        || Number(t.reasoning_output_tokens || 0) > baselineRolloutTotals.thinking
-        || (Number.isFinite(baselineRolloutTotals.total) && t.total_tokens > baselineRolloutTotals.total)
+      const advancedPastBaseline = usage => Boolean(usage && baselineRolloutTotals && (
+        Number(usage.input_tokens || 0) > baselineRolloutTotals.input
+        || Number(usage.cached_input_tokens || 0) > baselineRolloutTotals.cached
+        || Number(usage.output_tokens || 0) > baselineRolloutTotals.output
+        || Number(usage.reasoning_output_tokens || 0) > baselineRolloutTotals.thinking
+        || (Number.isFinite(baselineRolloutTotals.total) && usage.total_tokens > baselineRolloutTotals.total)
       ));
       const isFreshRolloutLimits = info => {
         if (!info?.rate_limits) return false;
@@ -927,7 +958,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
       let rolloutUsage = null;
       let exactTurnUsage = null;
       let lastUsageJson = '';
-      let pendingUsage;
+      let pendingUsage = Promise.resolve();
       const itemStartTimes = new Map();
       const toolIntervals = [];
       const completedItems = new Set();
@@ -1004,7 +1035,7 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         const json = JSON.stringify(usage);
         if (json === lastUsageJson) return;
         lastUsageJson = json;
-        pendingUsage = Promise.resolve(onUsage(usage)).catch(() => {});
+        pendingUsage = pendingUsage.then(() => onUsage(usage)).catch(() => {});
       };
 
       let failure = null;
@@ -1241,22 +1272,20 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
         await pendingUsage;
 
         const residualDead = await exit.waitResidualCleanup();
-      const cancelled = cancellation.requested ? await abortProc() : null;
+        const cancelled = cancellation.requested ? await abortProc() : null;
         if (!residualDead || cancelled?.status === 'cancel_unconfirmed') {
           return { status: 'cancel_unconfirmed', finalText: lastAgentMessageText };
         }
-        if (threadId && !ephemeral && (history?.historyMode === 'archive' ||
-            ((!isResume || isFork) && history?.historyMode === 'section')) && managedRollout(rolloutPath, threadId)) {
-          const organize = async rpc => {
-            const { thread } = await rpc.request('thread/read', { threadId, includeTurns: false }, 3000);
-            if (thread?.originator !== 'agy_subagents' || thread.id !== threadId) return;
-            if (history.historyMode === 'archive') await rpc.request('thread/archive', { threadId }, 4000);
-            else await groupThread(rpc, thread, history, ctx.title);
-          };
-          if (history.historyMode === 'archive') await maintenance(organize).catch(() => {});
-          else groupInBackground({ codexBin: executable, env }, organize);
-        }
         if (outcome?.spawnError) throw outcome.spawnError;
+        const managed = () => threadId && !ephemeral && managedRollout(rolloutPath, threadId);
+        const organize = async rpc => {
+          const { thread } = await rpc.request('thread/read', { threadId, includeTurns: false }, 3000);
+          if (thread?.originator !== 'agy_subagents' || thread.id !== threadId) return;
+          if (history.historyMode === 'archive') await rpc.request('thread/archive', { threadId }, 4000);
+          else await groupThread(rpc, thread, history, ctx.title);
+        };
+        if ((!isResume || isFork) && history?.historyMode === 'section' && managed())
+          groupInBackground({ codexBin: executable, env }, organize);
         if (signal?.aborted || userCancelled) {
           return { status: 'interrupted', finalText: lastAgentMessageText };
         }
@@ -1297,7 +1326,8 @@ export function createCodexBackend({ codexBin: configuredBin, paths = getDataPat
             errorMessage: 'Codex 正常退出，但未收到 turn.completed、有效回复或工具执行结果。'
           };
         }
-        onStatusLine('已完成', 'done');
+        if (history?.historyMode === 'archive' && managed()) await maintenance(organize).catch(() => {});
+        onStatusLine(t('已完成'), 'done');
         return {
           status: 'completed',
           finalText: lastAgentMessageText

@@ -1,6 +1,7 @@
+import { t } from '../../i18n/ui.mjs';
 import { fitMenu } from './fit-menu.mjs';
 import { effortOptionLabel } from '../../shared/model-catalog.mjs';
-import { backendChoices, backendProfile, modelOptionsForBackend, isPlainEscape } from '../web/dispatch-form.mjs';
+import { backendChoices, backendProfile, modelOptionLabel, modelOptionsForBackend, isPlainEscape } from '../web/dispatch-form.mjs';
 import { describeBackendTrafficLight } from './attention-inbox.mjs';
 import { lineIcon } from './line-icon.mjs';
 import { BACKEND_LABEL } from './status-meta.mjs';
@@ -8,7 +9,11 @@ import { BACKEND_LABEL } from './status-meta.mjs';
 const CUSTOM_MODEL = '__custom__';
 export const shortBackend = key => key === 'agy' ? 'AGY' : BACKEND_LABEL[key] || key || '';
 // The menu has room for one word: "超高 (xhigh)" → "超高".
-const effortShort = key => { const text = effortOptionLabel(key).replace(/\s*[（(].*$/, ''); return text === key ? key[0].toUpperCase() + key.slice(1) : text; };
+const effortShort = key => {
+  const text = effortOptionLabel(key).replace(/\s*[（(].*$/, '');
+  if (text === key) return key[0].toUpperCase() + key.slice(1);
+  return t.group('effort', text);
+};
 
 export function createUnifiedModelPicker({ UI, Widgets }) {
   const { R, h } = UI;
@@ -90,38 +95,44 @@ export function createUnifiedModelPicker({ UI, Widgets }) {
     const { backend, choices, profile, traffic, modelSelect, isCustomModel, customModel, modelOptions, defaultModelText,
       effortOptions, effectiveEffort } = form;
     const known = modelOptions.some(m => m.id === profile.model);
-    const chosen = isCustomModel ? customModel.trim() || '自定义模型'
-      : modelOptions.find(m => m.id === modelSelect)?.label || defaultModelText;
+    const selectedOption = modelOptions.find(m => m.id === modelSelect);
+    const chosen = isCustomModel ? customModel.trim() || t('自定义模型')
+      : (selectedOption ? modelOptionLabel(backend, selectedOption.id, selectedOption.label) : defaultModelText);
+    const backendPrefix = shortBackend(backend);
+    const displayChosen = !isCustomModel && (selectedOption || (!modelSelect && known))
+      && backendPrefix && chosen.toLowerCase().startsWith(backendPrefix.toLowerCase() + ' ')
+      ? chosen.slice(backendPrefix.length + 1).trim()
+      : chosen;
     const isActive = id => !isCustomModel && (modelSelect ? modelSelect === id : profile.model === id);
     return picker({
-      workspace, disabled: form.disabled, testId: workspace ? 'agysub-workspace-model' : 'agysub-home-model', width: 320, ariaLabel: '后端、模型和推理强度', icon: mark(backend),
+      workspace, disabled: form.disabled, testId: workspace ? 'agysub-workspace-model' : 'agysub-home-model', width: 320, ariaLabel: t('后端、模型和推理强度'), icon: mark(backend),
       label: workspace ? h(R.Fragment, null,
-        h('span', { className: 'asub-picker-backend' }, shortBackend(backend), ' · '),
-        chosen, effectiveEffort && ' · ' + effortShort(effectiveEffort)) : [shortBackend(backend) || '选择后端', chosen, effectiveEffort && effortShort(effectiveEffort)].filter(Boolean).join(' · ')
+        h('span', { className: 'asub-picker-backend' }, backendPrefix, ' · '),
+        displayChosen, effectiveEffort && ' · ' + effortShort(effectiveEffort)) : [backendPrefix || t('选择后端'), displayChosen, effectiveEffort && effortShort(effectiveEffort)].filter(Boolean).join(' · ')
     }, close => h(R.Fragment, null,
-      segmented('后端', choices.map(c => ({
+      segmented(t('后端'), choices.map(c => ({
         key: c.key, label: shortBackend(c.key), icon: mark(c.key, 13), disabled: form.lockBackend || !c.enabled,
-        title: c.enabled ? c.label : `${c.label}（已停用，可在设置里启用）`
+        title: c.enabled ? c.label : t`${c.label}（已停用，可在设置里启用）`
       })), backend, key => form.chooseBackend(key)),
       (traffic.tone !== 'ok' || traffic.detail) && h('p', { className: 'asub-pick-status', 'data-tone': traffic.tone },
         traffic.label, traffic.detail && ` · ${traffic.detail}`),
       profile.modelOverride
-        ? h('div', { className: 'asub-pick-list', role: 'menu', 'aria-label': '模型' },
-            !known && row({ key: 'default', active: !modelSelect, title: defaultModelText, note: '设置里的默认模型', onClick: () => { form.chooseModel(''); close(); } }),
+        ? h('div', { className: 'asub-pick-list', role: 'menu', 'aria-label': t('模型') },
+            !known && row({ key: 'default', active: !modelSelect, title: defaultModelText, note: t('设置里的默认模型'), onClick: () => { form.chooseModel(''); close(); } }),
             ...modelOptions.map(m => row({
-              key: m.id, active: isActive(m.id), title: m.label, note: m.id === profile.model ? '默认' : '',
+              key: m.id, active: isActive(m.id), title: modelOptionLabel(backend, m.id, m.label), note: m.id === profile.model ? t('默认') : '',
               onClick: () => { form.chooseModel(m.id === profile.model ? '' : m.id); close(); }
             })),
-            row({ key: CUSTOM_MODEL, active: isCustomModel, title: '自定义模型 ID…', onClick: () => form.chooseModel(CUSTOM_MODEL) }))
-        : h('p', { className: 'asub-pick-status' }, '设置里锁定了默认模型。'),
+            row({ key: CUSTOM_MODEL, active: isCustomModel, title: t('自定义模型 ID…'), onClick: () => form.chooseModel(CUSTOM_MODEL) }))
+        : h('p', { className: 'asub-pick-status' }, t('设置里锁定了默认模型。')),
       profile.modelOverride && isCustomModel && h('input', {
-        className: 'asub-pick-input', value: customModel, placeholder: '输入模型 ID', 'aria-label': '自定义模型 ID',
+        className: 'asub-pick-input', value: customModel, placeholder: t('输入模型 ID'), 'aria-label': t('自定义模型 ID'),
         onChange: e => form.editCustomModel(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); close(); } }
       }),
       profile.modelOverride && effortOptions.length > 0 && h('div', { className: 'asub-pick-foot' },
-        h('span', null, '推理强度'),
-        segmented('推理强度', [{ key: '', label: '默认' }, ...effortOptions.map(key => ({ key, label: effortShort(key) }))],
+        h('span', null, t('推理强度')),
+        segmented(t('推理强度'), [{ key: '', label: t('默认') }, ...effortOptions.map(key => ({ key, label: effortShort(key) }))],
           effectiveEffort, form.chooseEffort))
     ));
   }
@@ -153,7 +164,7 @@ export function workspaceRoute(state, session, selection, update, canResume, per
     backend, profile, modelOptions, choices: backendChoices(settings), disabled,
     traffic: describeBackendTrafficLight({ backend, model, profile: settings?.platforms?.[backend] || {}, status, probes }),
     modelSelect: model, customModel: model, isCustomModel: Boolean(selection?.custom || (model && !entry)),
-    defaultModelText: profile.model || '默认模型', effectiveEffort: effort, effortOptions,
+    defaultModelText: profile.model || t('默认模型'), effectiveEffort: effort, effortOptions,
     chooseBackend(key) {
       if (key === backend) return;
       if (key === session.backend) return update(null);
@@ -169,10 +180,11 @@ export function workspaceRoute(state, session, selection, update, canResume, per
     editCustomModel(value) { patch({ model: value, custom: true, effort: '' }); },
     chooseEffort(value) { patch({ effort: value }); }
   };
-  const label = (entry?.label || model || '默认模型') + (effort ? '（' + effortShort(effort) + '）' : '');
-  const hint = cleanRetry ? '重新发起（不附带摘要）' : cross ? '发送时将携上下文切换至 ' + shortBackend(backend) + ' · ' + label
-    : !canResume ? '发送时将带摘要新开会话'
-    : !changed ? '' : fresh ? '发送时将携上下文新开会话使用 ' + label : '下轮将改用 ' + label;
+  const baseLabel = entry ? modelOptionLabel(backend, entry.id, entry.label) : (model || t('默认模型'));
+  const label = effort ? t`${baseLabel}（${effortShort(effort)}）` : baseLabel;
+  const hint = cleanRetry ? t('重新发起（不附带摘要）') : cross ? t`发送时将携上下文切换至 ${shortBackend(backend)} · ${label}`
+    : !canResume ? t('发送时将带摘要新开会话')
+    : !changed ? '' : fresh ? t`发送时将携上下文新开会话使用 ${label}` : t`下轮将改用 ${label}`;
   return { form, fresh, cleanRetry, cross, changed, hint, selection, invalid: selection?.custom && !model.trim(),
     reset: () => update(null), choosePermission: permission => patch({ permission }),
     permission: chosenPermission, adapted: adapted !== permission && !selection?.permission,

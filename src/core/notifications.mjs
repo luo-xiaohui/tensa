@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { createNotificationTranslator } from '../i18n/notifications.mjs';
 import { redactText } from '../shared/redact.mjs';
 
 const HOST_DISPLAY = Object.freeze({
@@ -62,30 +63,22 @@ export function sendMacNotification(title, message, meta = {}) {
   execFile('/usr/bin/osascript', ['-e', script, '--', cleanBody, cleanTitle], { timeout: 5000 }, () => {});
 }
 
-const BLOCKER_EVENTS = new Set([
-  'approval_required',
-  'input_required',
-  'auth_required',
-  'quota_reset_reminder',
-  'quota_exceeded',
-  'cancel_unconfirmed'
-]);
 const events = new Map([
-  ['completed', [1, '任务已完成']],
-  ['batch-done', [1, '并行任务全部完成']],
-  ['quota_reset_reminder', [2, '限额预计已恢复，可手动继续任务']],
-  ['quota_exceeded', [2, '已进入限额冷却']],
-  ['approval_required', [3, '需要审批']],
-  ['input_required', [3, '需要补充输入']],
-  ['auth_required', [3, '需要登录认证']],
-  ['cancel_unconfirmed', [3, '停止超时未响应，可在概览中一键清理']],
-  ['failed', [4, '任务失败']]
+  ['completed', [1, t => t('任务已完成')]],
+  ['batch-done', [1, (t, size) => t`${size} 个并行任务全部完成`]],
+  ['quota_reset_reminder', [2, t => t('限额预计已恢复，可手动继续任务')]],
+  ['quota_exceeded', [2, t => t('已进入限额冷却')]],
+  ['approval_required', [3, t => t('需要审批')]],
+  ['input_required', [3, t => t('需要补充输入')]],
+  ['auth_required', [3, t => t('需要登录认证')]],
+  ['cancel_unconfirmed', [3, t => t('停止超时未响应，可在概览中一键清理')]],
+  ['failed', [4, t => t('任务失败')]]
 ]);
 
 const MAX_TRACKED_CANCEL_RUNS = 512;
 const RELEASED_CANCEL_RETENTION_MS = 5 * 60_000;
 
-export function createDesktopNotifier({ settingsStore, send = sendMacNotification, now = Date.now } = {}) {
+export function createDesktopNotifier({ settingsStore, send = sendMacNotification, now = Date.now, systemLanguages } = {}) {
   const recent = new Map();
   // runKey -> { notifiedAt: number, releasedAt: number | null }
   const cancelUnconfirmedRuns = new Map();
@@ -116,14 +109,16 @@ export function createDesktopNotifier({ settingsStore, send = sendMacNotificatio
     if (errorCode === 'isolation-manually-released') return;
     if (status === 'paused_quota' || ['quota-exceeded', 'quota_exceeded', 'backend-quota-cooldown'].includes(errorCode || status)) status = 'quota_exceeded';
     if (status === 'waiting_approval') status = 'approval_required';
-    if (!events.has(status)) return;
-    const mode = settingsStore?.get()?.global?.desktopNotifications ?? 'blockers';
+    const event = events.get(status);
+    if (!event) return;
+    const [level, message] = event;
+    const settings = settingsStore?.get();
+    const mode = settings?.global?.desktopNotifications ?? 'blockers';
     if (mode === 'off') return;
-    if (mode === 'blockers' && !BLOCKER_EVENTS.has(status)) return;
+    if (mode === 'blockers' && level !== 2 && level !== 3) return;
     if (status === 'completed' && mode !== 'all') return;
     const batch = status === 'batch-done';
     if (batch && !(batchSize >= 2)) return;
-    const [level, label] = events.get(status);
     const time = now();
     for (const [id, previous] of recent) {
       if (time - previous.time >= 60_000) recent.delete(id);
@@ -152,6 +147,8 @@ export function createDesktopNotifier({ settingsStore, send = sendMacNotificatio
       recent.set(key, { time, level });
     }
 
+    const t = createNotificationTranslator(settings, systemLanguages);
+    const body = message(t, batchSize);
     const name = clean(redactText(title), 80) || clean(redactText(role), 80) || clean(backend, 80);
     const meta = {
       hostKind: hostKind || 'antigravity',
@@ -162,7 +159,7 @@ export function createDesktopNotifier({ settingsStore, send = sendMacNotificatio
       conversationId: typeof conversationId === 'string' ? conversationId : ''
     };
     try {
-      const result = send(name ? 'Tensa · ' + name : 'Tensa', batch ? batchSize + ' 个' + label : label, meta);
+      const result = send(name ? 'Tensa · ' + name : 'Tensa', body, meta);
       result?.catch?.(() => {});
     } catch { /* Desktop notifications must never affect run completion. */ }
   }

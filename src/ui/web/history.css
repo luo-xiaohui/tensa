@@ -46,6 +46,7 @@
   #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-status-pill{position:absolute;right:10px;bottom:10px}
   #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-left{position:static;overflow:visible}
   #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-origin{padding-right:76px;box-sizing:border-box;overflow:hidden}
+  :lang(en) #app .asub-ws[data-narrow="true"] .asub-ws-header[data-has-origin="true"] .asub-ws-head-origin{padding-right:116px}
 }
 /* Very narrow header: fork is icon-only (aria-label/title keep the name); confirmation still shows 确认分支 */
 @container asub-head (max-width:380px){

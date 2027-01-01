@@ -19,7 +19,8 @@ import { createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
 import {
   isEmbeddedSweepableRow,
   isEmbeddedSweptRow,
-  _resetEmbeddedSweepMemoryForTest
+  _resetEmbeddedSweepMemoryForTest,
+  writeEmbeddedSweepCutoff
 } from '../src/ui/native/components/workspace-sidebar.mjs';
 import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
 
@@ -425,11 +426,45 @@ test('3. Embedded workspace defaults to session scope, switches to all host sess
     tree = settle(SubagentWorkspaceView, { ...baseProps, conversationId: 'conv_c', embeddedScope: 'session' });
     const emptyNode = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-empty')[0];
     assert.ok(emptyNode, 'empty state should render for unbound/empty conversation');
-    assert.match(textOf(emptyNode), /当前对话暂无子智能体/);
+    assert.match(textOf(emptyNode), /当前对话暂无子代理/);
+    assert.equal(findNodes(tree, n => n.type === 'textarea').length, 0, 'there is no session to follow up');
     const showAllBtn = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-empty-show-all')[0];
     assert.ok(showAllBtn);
     showAllBtn.props.onClick();
     assert.deepEqual(scopeChanges, ['all']);
+  } finally {
+    unmount();
+  }
+});
+
+test('3b. This conversation also lists what runs in the others, and opening one keeps the list here', () => {
+  _resetEmbeddedSweepMemoryForTest();
+  const row = (sessionId, conversationId, x = {}) => ({ sessionId, conversationId, hostKind: 'codex', backend: 'agy', title: sessionId,
+    status: 'completed', latestRunStatus: 'completed', latestRunId: 'run_' + sessionId, updatedAt: 1000, ...x });
+  const running = { status: 'running', latestRunStatus: 'running', hasActiveRun: true };
+  const store = makeMockStore([row('own', 'conv_a'), row('busy', 'conv_b', running), row('done', 'conv_b')]);
+  const { R, settle, unmount } = makeReactHarness();
+  try {
+    const adapter = { web: true, embedded: true, currentConversationId: () => 'conv_a' };
+    const { SubagentWorkspaceView } = createWorkspaceView({ UI: makeMockUI(R), Widgets: {}, store, adapter });
+    const selected = [];
+    const props = { visible: true, conversationId: 'conv_a', embeddedScope: 'session', embeddedBound: true, embeddedHostKind: 'codex',
+      onSelectionChange: id => selected.push(id) };
+    const groups = tree => findNodes(tree, n => n.props?.className === 'asub-ws-side-group').map(textOf);
+    const rows = tree => findNodes(tree, n => n.props?.className === 'asub-ov-row');
+    let tree = settle(SubagentWorkspaceView, props);
+    assert.match(groups(tree)[0], /^其他对话 \(1\)busy/);
+    assert.equal(rows(tree).length, 2, 'finished sessions of other conversations stay out');
+    rows(tree).find(n => /busy/.test(textOf(n))).props.onClick();
+    settle(SubagentWorkspaceView, props);
+    assert.equal(selected.at(-1), 'busy', 'the scope does not close it again');
+    // It stays open after it has finished and left the list.
+    store.state.sessions = [row('own', 'conv_a')];
+    settle(SubagentWorkspaceView, props);
+    assert.equal(selected.at(-1), 'busy');
+    // Another conversation is another list.
+    settle(SubagentWorkspaceView, { ...props, conversationId: 'conv_c' });
+    assert.equal(selected.at(-1), '');
   } finally {
     unmount();
   }
@@ -471,7 +506,10 @@ test('4. Embedded sidebar reversible single-broom sweep protects active/cancel_u
     let tree = settle(SubagentWorkspaceView, props);
     let sweepBtn = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-sweep')[0];
     assert.ok(sweepBtn);
-    assert.equal(sweepBtn.props.title, '收起所有已结束的会话，不会删除');
+    assert.equal(sweepBtn.props.title, undefined);
+    assert.equal(sweepBtn.props['aria-label'], '收起所有已结束的会话');
+    assert.equal(typeof sweepBtn.props.onPointerEnter, 'function');
+    assert.equal(textOf(findNodes(sweepBtn, n => n.props?.className === 'asub-hover-tip')[0]), '收起所有已结束的会话，不会删除');
 
     // The panel only lists this host, so rows skip the host name and show when the work ended instead.
     const metas = findNodes(tree, n => n.props?.className === 'asub-hist-meta').map(textOf);
@@ -490,9 +528,16 @@ test('4. Embedded sidebar reversible single-broom sweep protects active/cancel_u
     assert.ok(rows.some(t => t.includes('Running One')));
     assert.ok(rows.some(t => t.includes('Cancel Unconfirmed')));
     assert.ok(rows.some(t => t.includes('Needs Approval')));
+    // The heading stays, with the switch next to it.
+    const swept = findNodes(tree, n => n.props?.className === 'asub-ws-side-head' && textOf(n).includes('已结束'))[0];
+    assert.equal(textOf(swept), '已结束 (1)显示历史');
 
     // Toggle '显示历史' -> Finished One expands in-place and button label becomes '收起'
     let histToggle = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-history-toggle')[0];
+    const finishedGroup = tree => findNodes(tree, n => n.props?.className === 'asub-ws-side-group' && textOf(n).startsWith('已结束'))[0];
+    assert.equal(finishedGroup(tree).props.key, '已结束');
+    assert.equal(finishedGroup(tree).props.role, 'group');
+    assert.equal(finishedGroup(tree).props['aria-label'], '已结束 (1)');
     assert.ok(histToggle);
     assert.equal(textOf(histToggle), '显示历史');
     histToggle.props.onClick();
@@ -502,6 +547,8 @@ test('4. Embedded sidebar reversible single-broom sweep protects active/cancel_u
     assert.ok(rows.some(t => t.includes('Finished One')));
     histToggle = findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-history-toggle')[0];
     assert.equal(textOf(histToggle), '收起');
+    assert.equal(finishedGroup(tree).props.key, '已结束');
+    assert.equal(finishedGroup(tree).props['aria-label'], '已结束 (1)');
     assert.equal(findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-sweep').length, 0, 'nothing left to clear');
 
     // Collapse again, then simulate new progress (updatedAt > 1000) -> auto resurfaces
@@ -678,6 +725,102 @@ test('the host panel folds the search field away, and folding it ends the search
   } finally { unmount(); }
 });
 
+test('the panel offers more sessions only when the next page can show some', async () => {
+  const now = 1_000_000;
+  const row = i => ({ sessionId: `s${i}`, conversationId: 'conv_1', hostKind: 'claude', backend: 'codex', title: `Row ${i}`, status: 'completed', updatedAt: now - i });
+  const sessions = Array.from({ length: 60 }, (_, i) => row(i));
+  const more = async (cutoff, history) => {
+    _resetEmbeddedSweepMemoryForTest();
+    const store = makeMockStore(sessions);
+    store.request = async () => ({ sessions, nextCursor: 'next' });
+    const { R, settle, unmount } = makeReactHarness();
+    try {
+      writeEmbeddedSweepCutoff('claude:session:conv_1', cutoff);
+      const adapter = { web: true, embedded: true, currentConversationId: () => 'conv_1' };
+      const { SubagentWorkspaceView } = createWorkspaceView({ UI: makeMockUI(R), Widgets: {}, store, adapter });
+      const props = { visible: true, conversationId: 'conv_1', embeddedScope: 'session', embeddedBound: true, embeddedHostKind: 'claude' };
+      const view = async () => {
+        settle(SubagentWorkspaceView, props);
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return settle(SubagentWorkspaceView, props);
+      };
+      let tree = await view();
+      if (history) {
+        findNodes(tree, n => n.props?.['data-testid'] === 'agysub-embedded-history-toggle')[0].props.onClick();
+        tree = await view();
+      }
+      return findNodes(tree, n => n.props?.className === 'asub-ov-more').map(textOf);
+    } finally { unmount(); }
+  };
+  assert.deepEqual(await more(0), ['加载更多会话'], 'nothing put away');
+  assert.deepEqual(await more(now - 9), [], 'everything older is put away');
+  assert.deepEqual(await more(now - 9, true), ['加载更多会话'], 'the history is open');
+  assert.deepEqual(await more(now - 500), ['加载更多会话'], 'the page ends before the put-away rows');
+});
+
+test('folding the history away drops the pages loaded beyond the first, and the count is of all finished sessions', async () => {
+  _resetEmbeddedSweepMemoryForTest();
+  const now = Date.now();
+  const all = Array.from({ length: 130 }, (_, i) => ({ sessionId: `s${i}`, conversationId: 'conv_1', hostKind: 'claude', backend: 'codex',
+    title: `Row ${i}`, status: i === 1 ? 'paused_quota' : 'completed', latestRunId: `r${i}`, updatedAt: now - i }));
+  const store = makeMockStore(all.slice(0, 50));
+  const asked = [];
+  store.request = async (_method, { cursor }) => {
+    asked.push(cursor);
+    const at = Number(cursor || 0);
+    return { sessions: all.slice(at, at + 60), nextCursor: at + 60 < 130 ? String(at + 60) : null, ...(!cursor && { total: 130 }) };
+  };
+  const { R, settle, unmount } = makeReactHarness();
+  try {
+    writeEmbeddedSweepCutoff('claude:session:conv_1', now - 5);
+    const adapter = { web: true, embedded: true, currentConversationId: () => 'conv_1' };
+    const { SubagentWorkspaceView } = createWorkspaceView({ UI: makeMockUI(R), Widgets: {}, store, adapter });
+    const props = { visible: true, conversationId: 'conv_1', embeddedScope: 'session', embeddedBound: true, embeddedHostKind: 'claude' };
+    const view = async () => {
+      settle(SubagentWorkspaceView, props);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return settle(SubagentWorkspaceView, props);
+    };
+    const one = (tree, test) => findNodes(tree, test)[0];
+    const toggle = tree => one(tree, n => n.props?.['data-testid'] === 'agysub-embedded-history-toggle');
+    const more = tree => one(tree, n => n.props?.className === 'asub-ov-more');
+    const rows = tree => findNodes(tree, n => n.props?.className === 'asub-ov-row').length;
+    const finished = tree => findNodes(tree, n => n.props?.className === 'asub-ov-group-head').map(textOf).find(text => text.startsWith('已结束'));
+    assert.equal(finished(settle(SubagentWorkspaceView, props)), '已结束', 'no number before the total is known');
+    let tree = await view();
+    assert.deepEqual([rows(tree), finished(tree)], [5, '已结束 (129)']);
+    assert.equal(toggle(tree).props.title, '显示收起的 125 个历史会话');
+    for (let round = 0; round < 2; round++) {
+      toggle(tree).props.onClick();
+      tree = await view();
+      assert.deepEqual([rows(tree), finished(tree)], [60, '已结束 (129)'], 'it opens with the first page');
+      more(tree).props.onClick();
+      tree = await view();
+      assert.deepEqual([rows(tree), finished(tree)], [120, '已结束 (129)']);
+      toggle(tree).props.onClick();
+      tree = await view();
+      assert.deepEqual([rows(tree), finished(tree)], [5, '已结束 (129)']);
+    }
+    // Everything loaded: the count does not change.
+    toggle(tree).props.onClick();
+    tree = await view();
+    more(tree).props.onClick();
+    tree = await view();
+    more(tree).props.onClick();
+    tree = await view();
+    assert.deepEqual([rows(tree), finished(tree), more(tree)], [130, '已结束 (129)', undefined]);
+    assert.deepEqual(asked, ['', '60', '60', '60', '120'], 'folding away asks for nothing');
+    // The same after a look at the other list.
+    props.embeddedScope = 'all';
+    await view();
+    props.embeddedScope = 'session';
+    tree = await view();
+    toggle(tree).props.onClick();
+    tree = await view();
+    assert.deepEqual([rows(tree), finished(tree)], [60, '已结束 (129)']);
+  } finally { unmount(); }
+});
+
 test('the panel broom on the attention group hides those sessions here until they run again', async () => {
   _resetEmbeddedSweepMemoryForTest();
   const now = Date.now();
@@ -699,10 +842,16 @@ test('the panel broom on the attention group hides those sessions here until the
     // The finished broom leaves the attention group alone.
     button(tree, 'agysub-embedded-sweep').props.onClick();
     tree = settle(SubagentWorkspaceView, props);
-    assert.deepEqual(heads(tree), ['需处理 (1)']);
-    button(tree, 'agysub-ws-dismiss-attention').props.onClick();
+    assert.deepEqual(heads(tree), ['需处理 (1)', '已结束 (1)']);
+    const broom = button(tree, 'agysub-ws-dismiss-attention');
+    assert.equal(broom.props.title, undefined);
+    assert.equal(broom.props['aria-label'], '清理需处理的 1 个会话');
+    assert.equal(typeof broom.props.onPointerEnter, 'function');
+    assert.equal(textOf(findNodes(broom, n => n.props?.className === 'asub-hover-tip')[0]),
+      '收起这 1 个需处理的会话。不会删除，之后有新的运行才会再提醒');
+    broom.props.onClick();
     tree = settle(SubagentWorkspaceView, props);
-    assert.deepEqual(heads(tree), []);
+    assert.deepEqual(heads(tree), ['已结束 (2)']);
     button(tree, 'agysub-embedded-history-toggle').props.onClick();
     tree = settle(SubagentWorkspaceView, props);
     assert.deepEqual(heads(tree), ['已结束 (2)']);
@@ -752,6 +901,7 @@ test('embedded Workbench resets detail and compose on host conversation switch (
     setItem: (k, v) => storageData.set(k, String(v)),
     removeItem: k => storageData.delete(k)
   });
+  replace('window', { navigator: { languages: ['zh-CN'] }, addEventListener() {} });
   replace('document', { getElementById: () => ({}), documentElement: { setAttribute() {} }, activeElement: null, querySelector: () => null });
   replace('location', new URL('http://localhost/embed'));
 
@@ -813,6 +963,12 @@ test('embedded Workbench resets detail and compose on host conversation switch (
   assert.equal(wsProps().homeSignal, homeAfterCreate);
   assert.ok(wsProps().renderHome);
 
+  const submit = wsProps().renderHome({}).props.submission;
+  store.request = async () => { throw Object.assign(Error('lost'), { code: 'outcome-unknown' }); };
+  await assert.rejects(submit({ prompt: 'private_a', backend: 'codex' }));
+  const recovery = () => findAll(render(), n => n.type === 'button' && textOf(n).includes('private_a'))[0];
+  assert.ok(recovery());
+
   // Select session s_a1 and open prepared dialog in conv_a
   wsProps().onSelectionChange('s_a1');
   wsProps().onOpenNewRunDraft({ prompt: 'from a', backend: 'codex' });
@@ -826,6 +982,8 @@ test('embedded Workbench resets detail and compose on host conversation switch (
   assert.equal(wsProps().homeSignal, beforeSwitchB + 1);
   assert.equal(wsProps().renderHome, null);
   assert.equal(dialogNode(), undefined);
+
+  assert.equal(recovery(), undefined, 'all sessions in B must not expose drafts from A');
 
   // 4) Switch conv_b -> unbound ('') must also clear selection, bump homeSignal, close composer
   wsProps().onSelectionChange('s_b1');
@@ -842,4 +1000,49 @@ test('embedded Workbench resets detail and compose on host conversation switch (
   emitBinding({ hostKind: 'claude', hostConversationId: 'conv_c', bound: true, ready: true });
   assert.equal(wsProps().initialSessionId, '');
   assert.equal(wsProps().homeSignal, beforeSwitchC + 1);
+  assert.equal(recovery(), undefined);
+  emitBinding({ hostKind: 'claude', hostConversationId: 'conv_a', bound: true, ready: true });
+  recovery().props.onClick();
+  assert.ok(dialogNode(), 'returning to A restores the prepared draft');
+});
+
+test('embedded write capabilities wait for status while legacy reads still work', async t => {
+  const { createRpcStore } = await import('../src/ui/native/rpc-store.mjs');
+  const store = createRpcStore();
+  t.after(() => store.dispose());
+  store.hostScoped = true;
+  for (const method of ['runs.start', 'sessions.archive', 'runs.steer', 'runs.queue.promote', 'worktree.apply', 'quota.resume']) {
+    assert.equal(store.supportsMethod(method), false, method);
+  }
+  assert.equal(store.supportsMethod('sessions.list'), true);
+  store.state.status = { supportedMethods: ['runs.start'] };
+  assert.equal(store.supportsMethod('runs.start'), true);
+  assert.equal(store.supportsMethod('sessions.archive'), false);
+});
+
+test('the embedded answer card appears only once runs.start is confirmed', async t => {
+  const { createRpcStore } = await import('../src/ui/native/rpc-store.mjs');
+  const rpc = createRpcStore();
+  t.after(() => rpc.dispose());
+  const session = { sessionId: 's', backend: 'codex', backendSessionId: 'thread', conversationId: 'a',
+    status: 'input_required', latestRunStatus: 'input_required', latestRunId: 'r', updatedAt: 100 };
+  const store = makeMockStore([session]);
+  store.hostScoped = true;
+  store.supportsMethod = rpc.supportsMethod;
+  const detail = { session, runs: [{ runId: 'r', status: 'input_required', finalText: '请选择目录' }] };
+  store.state.details.set('s', detail);
+  store.loadSessionDetail = async () => detail;
+  store.loadRunEvents = async () => [];
+  const { R, settle, unmount } = makeReactHarness();
+  t.after(unmount);
+  const { SubagentWorkspaceView } = createWorkspaceView({ UI: makeMockUI(R), Widgets: {}, store,
+    adapter: { web: true, embedded: true, currentConversationId: () => 'a' } });
+  const props = { visible: true, initialSessionId: 's', mode: 'fullscreen' };
+  const card = () => findNodes(settle(SubagentWorkspaceView, props), n => n.type?.name === 'BlockerQuestionCard')[0];
+  assert.equal(card(), undefined);
+  rpc.state.status = { supportedMethods: ['runs.start'] };
+  const answer = card();
+  assert.ok(answer);
+  const form = answer.type(answer.props);
+  assert.equal(findNodes(form, n => n.props?.['data-testid'] === 'agysub-blocker-submit')[0].props.disabled, false);
 });

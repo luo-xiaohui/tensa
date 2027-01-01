@@ -52,12 +52,13 @@ function makeDeps(overrides = {}) {
   };
 }
 
-test('bin/tensa.mjs has 0755 permissions and node shebang', () => {
+test('bin/tensa.mjs has 0755 permissions and a shell launcher that execs run-node.sh', () => {
   const binPath = join(ROOT, 'bin', 'tensa.mjs');
   const st = statSync(binPath);
   assert.equal(st.mode & 0o777, 0o755);
-  const head = readFileSync(binPath, 'utf8').split('\n')[0];
-  assert.equal(head, '#!/usr/bin/env node');
+  const header = readFileSync(binPath, 'utf8').split('\n\n', 1)[0];
+  assert.match(header, /^#!\/bin\/sh\n/);
+  assert.match(header, /exec \/bin\/sh .*scripts\/run-node\.sh" "\$script" "\$@"/);
 });
 
 test('CLI help, --version/-v, and exit code 2 for unknown command or invalid args', async () => {
@@ -167,7 +168,7 @@ test('CLI update-check, upgrade (local vs release), rollback, open, settings, un
   assert.deepEqual(calls.at(-1), { fn: 'manage', args: ['--upgrade', '--gemini-host'] });
 
   // upgrade with --version -> upgradeRelease + accessibilityWarning rendered prominently
-  const dRelUp = makeDeps(depsBase);
+  const dRelUp = makeDeps({ ...depsBase, env: { TENSA_LANG: 'zh-CN' } });
   assert.equal((await runCli(['upgrade', '--version', '1.1.0'], dRelUp)).exitCode, 0);
   assert.equal(calls.at(-1).fn, 'upgradeRelease');
   assert.equal(calls.at(-1).opts.version, '1.1.0');
@@ -424,6 +425,7 @@ test('createDoctorBundle produces 0600 tar.gz with exact 6 files, zero symlinks,
       },
       home: fakeHome,
       platform: 'darwin',
+      env: { ...process.env, TENSA_LANG: 'zh-CN' },
       execLaunchctl: () => [
         'gui/501/local.agy-subagents = {',
         '  state = running',

@@ -1,13 +1,16 @@
+import { msg } from '../../i18n/core.mjs';
+import { formats, t } from '../../i18n/ui.mjs';
+import { BACKEND_FULL_LABEL, BACKEND_LABEL } from './status-meta.mjs';
 export const USAGE_INSIGHTS_METHOD = 'usage.insights';
 export const USAGE_PRICES_METHOD = 'usage.prices';
 
-export const USAGE_UPGRADE_NOTICE = '后台服务版本较旧，不能统计用量。请升级或重启 Tensa。';
+export const USAGE_UPGRADE_NOTICE = msg('后台服务版本较旧，不能统计用量。请升级或重启 Tensa。');
 
-export const USAGE_RANGE_OPTIONS = Object.freeze([
-  { days: 7, label: '7 天' },
-  { days: 30, label: '30 天' },
-  { days: 90, label: '90 天' },
-  { days: 0, label: '全部' }
+export const usageRanges = () => ([
+  { days: 7, label: t('7 天') },
+  { days: 30, label: t('30 天') },
+  { days: 90, label: t('90 天') },
+  { days: 0, label: t.in('用量范围', '全部') }
 ]);
 
 const VALID_DAYS = new Set([0, 7, 30, 90]);
@@ -43,52 +46,31 @@ export function fmtPct(ratio) {
     : `${clamped.toFixed(1)}%`;
 }
 
-export function fmtUsd(value) {
-  if (value == null) return '—';
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return '—';
-  if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
-  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-
-const BACKEND_LABELS = Object.freeze({
-  claude: 'Claude Code',
-  codex: 'OpenAI Codex',
-  agy: 'Antigravity CLI',
-  'gemini-desktop': 'Gemini Desktop'
-});
+export const fmtUsd = value => formats.usd(value);
 
 export function backendDisplayName(backend) {
   const key = String(backend || '').trim();
-  return BACKEND_LABELS[key] || key || '未知';
+  return BACKEND_FULL_LABEL[key] || key || t('未知');
 }
 
 /** Fixed order: a filter never recolors or reorders the backends that remain. */
 export const USAGE_BACKENDS = Object.freeze(['gemini-desktop', 'codex', 'claude', 'agy']);
-const SHORT_LABELS = Object.freeze({ 'gemini-desktop': 'Gemini', codex: 'Codex', claude: 'Claude', agy: 'AGY' });
+const SHORT_LABELS = Object.freeze({ ...BACKEND_LABEL, agy: 'AGY' });
 export const backendShortName = backend => SHORT_LABELS[backend] || backendDisplayName(backend);
 
 /** What the headline figures show and the chart can plot, most asked for first. */
-export const USAGE_METRICS = Object.freeze({
-  tokens: 'Token', cost: '费用', runs: '运行次数', duration: '总耗时'
+export const usageMetrics = () => ({
+  tokens: t('Token'), cost: t('费用'), runs: t('运行次数'), duration: t('总耗时')
 });
 
-export function fmtDuration(ms) {
-  const minutes = Number(ms) / 60_000;
-  if (!Number.isFinite(minutes) || minutes <= 0) return '0 分';
-  if (minutes < 1) return '不到 1 分';
-  const whole = Math.round(minutes);
-  if (whole < 60) return `${whole} 分`;
-  const hours = Math.floor(whole / 60);
-  return whole % 60 && hours < 100 ? `${hours} 小时 ${whole % 60} 分` : `${hours} 小时`;
-}
+export const fmtDuration = value => formats.duration(value);
 
 export function fmtMetric(metric, value) {
   if (value == null) return '—';
   if (metric === 'duration') return fmtDuration(value);
   if (metric === 'tokens') return fmtTokens(value);
   if (metric === 'cost') return fmtUsd(value);
-  return Number(value).toLocaleString('en-US');
+  return formats.number(Number(value));
 }
 
 /**
@@ -128,7 +110,7 @@ export function sumCells(cells) {
 
 /** What the tokens were spent on. The four never overlap and add up to the total. */
 export const TOKEN_PARTS = Object.freeze([
-  ['cacheRead', '缓存命中'], ['input', '新增输入'], ['cacheCreate', '缓存写入'], ['output', '输出']
+  ['cacheRead', () => t('缓存命中')], ['input', () => t('新增输入')], ['cacheCreate', () => t('缓存写入')], ['output', () => t('输出')]
 ]);
 
 /** Whom a total covers, said the shorter way: "只含 Claude" or "不含 Gemini"; empty when all or none reported it. */
@@ -137,8 +119,8 @@ export function coverageNote(cells, metric) {
   const missing = used.filter(b => sumCells(cells.filter(c => c.backend === b))[metric] == null);
   if (!missing.length || missing.length === used.length) return '';
   const present = used.filter(b => !missing.includes(b));
-  const [word, list] = missing.length < present.length ? ['不含', missing] : ['只含', present];
-  return `${word} ${list.map(backendShortName).join('、')}`;
+  const names = list => list.map(backendShortName).join(t('、'));
+  return missing.length < present.length ? t`不含 ${names(missing)}` : t`只含 ${names(present)}`;
 }
 
 /** Some runs used a model without a known price, so the total is a lower bound. */
@@ -156,19 +138,22 @@ export function groupCells(cells, key) {
 }
 
 /** Rows by one column. What a backend does not report stays at the end either way. */
+const compareNames = new Intl.Collator('zh-CN').compare;
 export function sortRows(rows, value, descending) {
   return rows.toSorted((a, b) => {
     const x = value(a), y = value(b);
     if (x == null || y == null) return (x == null) - (y == null);
-    const order = typeof x === 'string' ? x.localeCompare(y, 'zh-CN') : x - y;
+    const order = typeof x === 'string' ? compareNames(x, y) : x - y;
     return descending ? -order : order;
   });
 }
 
-export const modelLabel = model => (model === 'active' ? '桌面端当前所选' : model === '<synthetic>' ? 'Claude 自动消息' : model || '未记录');
+const modelName = model => model === 'active' ? msg('桌面端当前所选') : model === '<synthetic>' ? msg('Claude 自动消息') : model || msg('未记录');
+export const modelLabel = model => t.render(modelName(model));
+export const modelSortName = model => modelName(model).source ?? model;
 
 /** One heading per price, in the order prices are stored. All are per million tokens. */
-export const PRICE_COLUMNS = Object.freeze(['输入', '输出', '缓存命中', '缓存写入']);
+export const priceColumns = () => ([t('输入'), t('输出'), t('缓存命中'), t('缓存写入')]);
 export const fmtPrice = value => (value == null ? '—' : `$${Number(value.toFixed(4))}`);
 
 const DAY = 86_400_000;
@@ -189,9 +174,10 @@ export function usageBuckets(cells, until, maxDays = 45, start = null) {
   const weekly = (last - first) / DAY + 1 > maxDays;
   if (weekly) first -= ((new Date(first).getUTCDay() + 6) % 7) * DAY;
   const step = weekly ? 7 * DAY : DAY, out = [];
-  for (let t = first; t <= last; t += step) {
-    const from = isoDay(t), to = isoDay(t + step - DAY);
-    out.push({ from, to, label: from.slice(5), title: weekly ? `${from.slice(5)} 至 ${to.slice(5)}` : from.slice(5), cells: [] });
+  for (let time = first; time <= last; time += step) {
+    const from = isoDay(time), to = isoDay(time + step - DAY);
+    const label = formats.calendarDay(from);
+    out.push({ from, to, label, title: weekly ? t`${label} 至 ${formats.calendarDay(to)}` : label, cells: [] });
   }
   for (const c of cells) {
     const slot = out[Math.floor((Date.parse(c.day) - first) / step)];
@@ -213,7 +199,7 @@ function axisStep(max, metric) {
 }
 
 /** Axis labels are round numbers, so trailing zeros only add noise: "500M", not "500.0M". */
-const axisLabel = (metric, v, unit) => (metric === 'duration' ? `${Number((v / unit).toFixed(1))} ${unit === MINUTE ? '分' : '时'}`
+const axisLabel = (metric, v, unit) => (metric === 'duration' ? `${Number((v / unit).toFixed(1))} ${unit === MINUTE ? t('分') : t('时')}`
   : metric === 'cost' ? `$${Number(v.toFixed(4))}`
     : metric === 'tokens' ? fmtTokens(v).replace(/\.0+(?=\D|$)|(\.\d*?[1-9])0+(?=\D|$)/, '$1')
       : fmtMetric(metric, v));

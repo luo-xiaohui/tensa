@@ -1,5 +1,7 @@
+import { t } from '../../../i18n/ui.mjs';
 import { geminiModel, geminiModelLabel, otherGeminiModel } from '../../../shared/gemini-models.mjs';
 import { lineIcon } from '../../shared/line-icon.mjs';
+import { hoverTipEvents, renderHoverTip } from '../../shared/hover-tip.mjs';
 import { renderStatusMark } from '../../shared/status-mark.mjs';
 import { createUnifiedModelPicker } from '../../shared/unified-model-picker.mjs';
 import { createBlockerQuestionCard } from './blocker-question-card.mjs';
@@ -22,9 +24,9 @@ export function queueItemState(item, index) {
   const paused = code === 'stopped-by-user';
   const unknown = code === 'delivery-unknown';
   const failed = Boolean(item.error || (!item.itemId && (item.status === 'failed' || item.dispatchError)));
-  const label = paused ? '已暂停' : code === 'paused_quota' ? '暂停' : unknown ? '待核实' : failed ? '失败'
-    : item.dispatching ? '发送中' : item.mode === 'steer' ? '切入' : String(index + 1);
-  return { label, failed, paused, unknown, retryLabel: paused ? '继续' : '重试' };
+  const label = paused ? t('已暂停') : code === 'paused_quota' ? t('暂停') : unknown ? t('待核实') : failed ? t('失败')
+    : item.dispatching ? t('发送中') : item.mode === 'steer' ? t('切入') : String(index + 1);
+  return { label, failed, paused, unknown, retryLabel: paused ? t('继续') : t('重试') };
 }
 
 export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElapsed, renderError }) {
@@ -35,12 +37,12 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
 
   function preparePopovers({ view, runs, usageSummary, ttlTick, speedOpen, contextHandoff }) {
     const { session, isRunning } = view;
-    const permModeTag = session?.backend === 'agy' ? '启动时锁定' : '逐轮可调';
+    const permModeTag = session?.backend === 'agy' ? t('启动时锁定') : t('逐轮可调');
     const permFooterCaption = session?.backend === 'agy'
-      ? 'Antigravity CLI 权限在启动时锁定；如需变更请新建会话'
+      ? t('Antigravity CLI 权限在启动时锁定；如需变更请新建会话')
       : session?.backend === 'gemini-desktop'
-        ? 'Gemini Desktop 支持逐轮调整权限等级'
-        : '支持在当前会话逐轮切换权限（受全局/平台上限约束）；跨只读切换时本轮可能重建缓存';
+        ? t('Gemini Desktop 支持逐轮调整权限等级')
+        : t('支持在当前会话逐轮切换权限（受全局/平台上限约束）；跨只读切换时本轮可能重建缓存');
 
     // Context Popover Body (G-U4: Prompt Cache diagnostics)
     void ttlTick;
@@ -52,85 +54,108 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
     const { tickPct, compactCount, cwUsed, cwCompact, compactSource, warningPct, cwPct, costUsd } = usageSummary;
     const disabled = isCompactDisabled(usageSummary);
     const trigger = !disabled && cwCompact > 0 ? fmtCompactNum(cwCompact).toUpperCase() : '';
-    const sourceNote = compactSource === 'configured' ? '（按配置）' : compactSource === 'observed' ? '（实测）' : '';
-    const triggerText = disabled ? '已关闭' : trigger && trigger + sourceNote;
+    const triggerText = disabled
+      ? t('已关闭')
+      : !trigger
+        ? ''
+        : compactSource === 'configured'
+          ? t`${trigger}（按配置）`
+          : compactSource === 'observed'
+            ? t`${trigger}（实测）`
+            : trigger;
     const showTick = trigger && tickPct >= 4 && tickPct <= 96;
     const warning = trigger && cwPct != null && warningPct >= 60 && cwPct < warningPct;
-    const countText = compactCount > 0 ? `已整理 ${compactCount} 次` : '';
+    const countText = compactCount > 0 ? t`已整理 ${compactCount} 次` : '';
     const capacity = usageSummary.cwPct != null
       ? `${fmtCompactNum(usageSummary.cwUsed)} / ${fmtCompactNum(usageSummary.effMax)} (${fmtPct(usageSummary.cwPct)})`
       : `${fmtCompactNum(usageSummary.totalTokens)} tok`;
-    const ctxCapText = [capacity, trigger && `约 ${trigger} 时自动整理`, countText].filter(Boolean).join(' · ');
+    const ctxCapText = [capacity, trigger && t`约 ${trigger} 时自动整理`, countText].filter(Boolean).join(' · ');
     const latestCacheStr = cacheDiag.latestPct != null ? fmtPct(cacheDiag.latestPct) : '-';
     const cumCacheStr = cacheDiag.cumulativePct != null
       ? fmtPct(cacheDiag.cumulativePct)
       : (usageSummary.cachePct != null ? fmtPct(usageSummary.cachePct) : '-');
+    const dropHintText = cacheDiag.dropPctPoints > 0
+      ? t`较上轮下降 ${Math.round(cacheDiag.dropPctPoints)}%，可能已重建缓存前缀`
+      : cacheDiag.dropHint;
+    const ttlText = !cacheDiag.ttlLabel ? ''
+      : cacheDiag.ttlStatus === 'active' ? t('本轮活跃中')
+      : cacheDiag.ttlStatus === 'expired' ? t('可能已过期')
+      : cacheDiag.ttlStatus === 'warm' && cacheDiag.ttlRemainingMs != null
+        ? (() => {
+            const totalSec = Math.max(1, Math.ceil(cacheDiag.ttlRemainingMs / 1000));
+            const m = Math.floor(totalSec / 60);
+            const s = totalSec % 60;
+            return m >= 10 ? t`约剩 ${m}m` : m > 0 ? t`约剩 ${m}m ${s}s` : t`约剩 ${s}s`;
+          })()
+        : cacheDiag.ttlLabel;
     const details = cwPct == null && usageSummary.totalTokens === 0
-      ? h('div', { className: 'asub-tel-note' }, '当前后端未上报上下文与 Token 用量')
+      ? h('div', { className: 'asub-tel-note' }, t('当前后端未上报上下文与 Token 用量'))
       : h(R.Fragment, null,
         h('div', { className: 'asub-tel-head' },
           h('div', { className: 'asub-tel-head-row' },
-            h('span', { className: 'asub-tel-title' }, usageSummary.cwPct != null ? '上下文窗口' : '上下文与缓存'),
+            h('span', { className: 'asub-tel-title' }, usageSummary.cwPct != null ? t('上下文窗口') : t('上下文与缓存')),
             h('span', { className: 'asub-tel-big', style: usageSummary.cwPct != null ? { color: contextColor(usageSummary.warningPct) } : undefined },
               usageSummary.cwPct != null ? fmtPct(usageSummary.cwPct) : fmtCompactNum(usageSummary.totalTokens),
               h('small', null, usageSummary.cwPct != null ? `${fmtCompactNum(usageSummary.cwUsed)} / ${fmtCompactNum(usageSummary.effMax)}` : 'tok')
             )
           ),
           warning && h('div', { className: 'asub-tel-warning', style: { color: contextColor(warningPct) } },
-            `${cwUsed >= cwCompact ? '已达' : '接近'}自动整理线（已用 ${fmtCompactNum(cwUsed).toUpperCase()} / 触发线 ${trigger}）`),
+            cwUsed >= cwCompact
+              ? t`已达自动整理线（已用 ${fmtCompactNum(cwUsed).toUpperCase()} / 触发线 ${trigger}）`
+              : t`接近自动整理线（已用 ${fmtCompactNum(cwUsed).toUpperCase()} / 触发线 ${trigger}）`),
           cwPct != null && h('div', { className: 'asub-tel-bar-wrap' },
             h('div', { className: 'asub-tel-bar' },
               h('span', { style: { width: `${usageSummary.cwPct}%`, background: contextColor(usageSummary.warningPct) } })
             ),
             showTick && h('span', {
-              title: `自动整理触发线：${trigger}`,
+              title: t`自动整理触发线：${trigger}`,
               className: 'asub-tel-bar-tick', 'aria-hidden': 'true', style: { left: tickPct + '%' },
               'data-reached': cwUsed >= cwCompact * 0.9 ? 'true' : undefined
             })
           ),
           cwPct != null && showTick && h('div', { className: 'asub-tel-legend' },
-            h('span', { title: `自动整理触发线：${trigger}` }, `触发线 ${trigger}`),
-            h('span', { title: `上下文窗口上限：${fmtCompactNum(usageSummary.effMax).toUpperCase()}` }, `窗口上限 ${fmtCompactNum(usageSummary.effMax).toUpperCase()}`))
+            h('span', { title: t`自动整理触发线：${trigger}` }, t`触发线 ${trigger}`),
+            h('span', { title: t`上下文窗口上限：${fmtCompactNum(usageSummary.effMax).toUpperCase()}` }, t`窗口上限 ${fmtCompactNum(usageSummary.effMax).toUpperCase()}`))
         ),
         triggerText && h('div', { className: 'asub-tel-row' },
-          h('span', { className: 'asub-tel-label' }, '自动整理触发线'),
+          h('span', { className: 'asub-tel-label' }, t('自动整理触发线')),
           h('span', { className: 'asub-tel-val' }, triggerText)
         ),
         countText && h('div', { className: 'asub-tel-row' },
-          h('span', { className: 'asub-tel-label' }, '自动整理次数'),
+          h('span', { className: 'asub-tel-label' }, t('自动整理次数')),
           h('span', { className: 'asub-tel-val' }, countText)
         ),
         h('div', { className: 'asub-tel-row' },
-          h('span', { className: 'asub-tel-label' }, '窗口来源'),
-          h('span', { className: 'asub-tel-val', 'data-testid': 'agysub-window-source' }, cacheDiag.windowSourceLabel)
+          h('span', { className: 'asub-tel-label' }, t('窗口来源')),
+          h('span', { className: 'asub-tel-val', 'data-testid': 'agysub-window-source' }, t.group('windowSource', cacheDiag.windowSourceLabel))
         ),
         h('div', { className: 'asub-tel-row' },
-          h('span', { className: 'asub-tel-label' }, '缓存命中（近轮 / 累计）'),
+          h('span', { className: 'asub-tel-label' }, t('缓存命中（近轮 / 累计）')),
           h('span', { className: 'asub-tel-val', 'data-testid': 'agysub-cache-hit-pair' }, `${latestCacheStr} / ${cumCacheStr}`)
         ),
-        cacheDiag.dropHint && h('div', { className: 'asub-tel-hint', 'data-tone': 'warn', 'data-testid': 'agysub-cache-drop-hint' }, cacheDiag.dropHint),
-        cacheDiag.ttlLabel && h('div', { className: 'asub-tel-row' },
-          h('span', { className: 'asub-tel-label' }, '缓存 TTL 估算剩余'),
+        dropHintText && h('div', { className: 'asub-tel-hint', 'data-tone': 'warn', 'data-testid': 'agysub-cache-drop-hint' }, dropHintText),
+        ttlText && h('div', { className: 'asub-tel-row' },
+          h('span', { className: 'asub-tel-label' }, t('缓存 TTL 估算剩余')),
           h('span', {
             className: 'asub-tel-val',
             'data-testid': 'agysub-cache-ttl',
             'data-tone': cacheDiag.ttlStatus === 'expired' ? 'warn' : undefined
-          }, cacheDiag.ttlLabel)
+          }, ttlText)
         ),
-        h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, '新输入 Token'), h('span', { className: 'asub-tel-val' }, fmtCompactNum(usageSummary.inputTokens))),
-        usageSummary.cacheCreate > 0 && h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, '缓存写入'), h('span', { className: 'asub-tel-val' }, fmtCompactNum(usageSummary.cacheCreate))),
-        h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, '缓存读取'), h('span', { className: 'asub-tel-val' }, `${fmtCompactNum(usageSummary.cacheRead)}${usageSummary.cachePct != null ? ` (${fmtPct(usageSummary.cachePct)})` : ''}`)),
-        h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, '输出 Token'), h('span', { className: 'asub-tel-val' }, fmtCompactNum(usageSummary.outputTokens))),
+        h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, t('新输入 Token')), h('span', { className: 'asub-tel-val' }, fmtCompactNum(usageSummary.inputTokens))),
+        usageSummary.cacheCreate > 0 && h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, t('缓存写入')), h('span', { className: 'asub-tel-val' }, fmtCompactNum(usageSummary.cacheCreate))),
+        h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, t('缓存读取')), h('span', { className: 'asub-tel-val' }, `${fmtCompactNum(usageSummary.cacheRead)}${usageSummary.cachePct != null ? ` (${fmtPct(usageSummary.cachePct)})` : ''}`)),
+        h('div', { className: 'asub-tel-row' }, h('span', { className: 'asub-tel-label' }, t('输出 Token')), h('span', { className: 'asub-tel-val' }, fmtCompactNum(usageSummary.outputTokens))),
         costUsd > 0 && h('div', { className: 'asub-tel-row' },
-          h('span', { className: 'asub-tel-label' }, '估算费用'),
+          h('span', { className: 'asub-tel-label' }, t('估算费用')),
           h('span', { className: 'asub-tel-val' }, fmtUsageMetric('cost', costUsd),
-            h('span', { className: 'asub-tel-label' }, '（订阅不扣费）')))
+            h('span', { className: 'asub-tel-label' }, t('（订阅不扣费）'))))
       );
     const ctxPopBody = h('div', { className: 'asub-tel-pop' }, details,
       contextHandoff && h('button', {
         type: 'button', className: 'asub-tel-handoff', 'data-testid': 'agysub-ctx-handoff-btn',
         disabled: view.sending || contextHandoff.loading || Boolean(contextHandoff.draft), onClick: contextHandoff.open
-      }, lineIcon(h, 'branch', 15), '带摘要开新会话')
+      }, lineIcon(h, 'branch', 15), t('带摘要开新会话'))
     );
 
     // Speed Popover Body
@@ -139,16 +164,16 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
       h('span', { className: 'asub-tel-label' }, label), h('strong', null, value));
     const speedPopBody = h('div', { className: 'asub-tel-pop' },
       h('div', { className: 'asub-tel-head-row' },
-        h('span', { className: 'asub-tel-title' }, !hasSpeed ? '运行统计' : usageSummary.latestTps > 0 ? '生成速度' : '平均输出速率'),
+        h('span', { className: 'asub-tel-title' }, !hasSpeed ? t('运行统计') : usageSummary.latestTps > 0 ? t('生成速度') : t('平均输出速率')),
         hasSpeed && h('span', { className: 'asub-tel-big', style: { color: speedColor(usageSummary.effectiveTps) } },
           usageSummary.effectiveTps.toFixed(1), h('small', null, 'tok/s'))
       ),
       h('div', { className: 'asub-stat-grid' },
-        stat('累计用时', h(LiveElapsed, { startedAt: usageSummary.activeRunStartedAt, baseMs: usageSummary.completedMs, running: isRunning && speedOpen })),
-        stat('总轮次', `${runs.length || session?.turnCount || 0} 轮`),
-        usageSummary.outputTokens > 0 && stat('累计输出', `${fmtCompactNum(usageSummary.outputTokens)} tok`)
+        stat(t('累计用时'), h(LiveElapsed, { startedAt: usageSummary.activeRunStartedAt, baseMs: usageSummary.completedMs, running: isRunning && speedOpen })),
+        stat(t('总轮次'), t`${runs.length || session?.turnCount || 0} 轮`),
+        usageSummary.outputTokens > 0 && stat(t('累计输出'), `${fmtCompactNum(usageSummary.outputTokens)} tok`)
       ),
-      !hasSpeed && h('div', { className: 'asub-tel-note' }, '当前后端暂未上报生成速率')
+      !hasSpeed && h('div', { className: 'asub-tel-note' }, t('当前后端暂未上报生成速率'))
     );
     return { permModeTag, permFooterCaption, ctxCapText, ctxPopBody, speedPopBody };
   }
@@ -199,18 +224,19 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
     /** What happened and what comes next, each in a few words. */
     function quotaText() {
       const name = BACKEND_LABEL[session.backend] || session.backend;
-      const reset = quotaResetLabel ? `${quotaResetLabel} 恢复` : '';
-      if (full) return ['换到的账号也没有额度', '再换一个'];
-      if (waiting) return ['等你切号', '切好后自动继续'];
-      if (accepted) return ['切号后已自动继续', ''];
-      if (accountSwitch?.error) return ['自动继续失败', accountSwitch.error];
-      if (quota.failedResume && handoff) return ['当前账号打不开原会话', '用「带摘要另开」接着做'];
-      if (limitedModel) return [`${limitedModel} 额度用完`, [reset, `${geminiModelLabel(otherGeminiModel(limitedModel))} 还能用`].filter(Boolean).join('，')];
-      return [`${name} 额度用完`, [reset, !canResume && '到工作台切号后继续'].filter(Boolean).join('，')];
+      const reset = quotaResetLabel ? t`${quotaResetLabel} 恢复` : '';
+      if (full) return [t('换到的账号也没有额度'), t('再换一个')];
+      if (waiting) return [t('等你切号'), t('切好后自动继续')];
+      if (accepted) return [t('切号后已自动继续'), ''];
+      if (accountSwitch?.error) return [t('自动继续失败'), accountSwitch.error];
+      if (quota.failedResume && handoff) return [t('当前账号打不开原会话'), t('用「带摘要另开」接着做')];
+      if (limitedModel) return [t`${limitedModel} 额度用完`, [reset, t`${geminiModelLabel(otherGeminiModel(limitedModel))} 还能用`].filter(Boolean).join(t('，'))];
+      return [t`${name} 额度用完`, [reset, !canResume && t('到工作台切号后继续')].filter(Boolean).join(t('，'))];
     }
-    const hint = [!waiting && !accepted && quota.otherPausedCount > 0 && `另有 ${quota.otherPausedCount} 个 ${BACKEND_LABEL[session.backend] || session.backend} 会话也停着。`,
+    const hintParts = [!waiting && !accepted && quota.otherPausedCount > 0 && t`另有 ${quota.otherPausedCount} 个 ${BACKEND_LABEL[session.backend] || session.backend} 会话也停着。`,
       !waiting && !accepted && isSessionQuotaFailed && !quota.failedResume && showWakeParent && effectiveWakeParent
-        && '30 秒内切号并继续不会打扰主对话，做完会自动唤醒它。'].filter(Boolean).join('');
+        && t('30 秒内切号并继续不会打扰主对话，做完会自动唤醒它。')].filter(Boolean);
+    const hint = hintParts.length === 2 ? t`${hintParts[0]}${hintParts[1]}` : (hintParts[0] || '');
     const hintId = hint ? quota.hintId : undefined;
     function quotaLine() {
       const [title, next] = quotaText();
@@ -235,7 +261,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         editing ? h('textarea', {
           rows: 2,
           className: 'asub-queue-textarea', 'data-testid': 'agysub-queue-input', autoFocus: true,
-          'aria-label': '编辑排队追问', value: queueEdit.prompt, disabled, maxLength: 200000,
+          'aria-label': t('编辑排队追问'), value: queueEdit.prompt, disabled, maxLength: 200000,
           onChange: e => {
             setQueueEdit({ ...queueEdit, prompt: e.target.value });
             const el = e.target;
@@ -260,26 +286,26 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           }
         }) : h('span', { className: 'asub-queued-text', title: item.text },
           item.modelChange && [item.modelChange.model, item.modelChange.effort].filter(Boolean).join(' · ') + ' · ',
-          daemonQueue ? item.text : `${failed ? '追问待重试' : '已排队追问'}：${item.text}`),
+          daemonQueue ? item.text : (failed ? t`追问待重试：${item.text}` : t`已排队追问：${item.text}`)),
         !isReadOnlyNative && !adapter?.readOnly && h(R.Fragment, null,
           !editing && !item.modelChange && isRunning && supportsSteer && (!store.hostScoped || store.supportsMethod?.('runs.queue.promote')) && nativeSid && daemonQueue && !failed
-            && typeof store.steerFollowUp === 'function' && action('steer', '立即切入', () => steerPrompt(item), '立即切入', Boolean(composerDisabledReason)),
-          !editing && failed && !unknown && (daemonQueue || !adapter?.embedded) && action('retry', daemonQueue ? retryLabel : '重试发送', () => daemonQueue
+            && typeof store.steerFollowUp === 'function' && action('steer', t('立即切入'), () => steerPrompt(item), t('立即切入'), Boolean(composerDisabledReason)),
+          !editing && failed && !unknown && (daemonQueue || !adapter?.embedded) && action('retry', daemonQueue ? retryLabel : t('重试发送'), () => daemonQueue
             ? retryFollowUp(item) : sendPrompt(item.text, { targetSessionId: selectedId, queued: item }),
-            daemonQueue ? retryLabel : '重试发送', Boolean(composerDisabledReason) || (!daemonQueue && isRunning)),
+            daemonQueue ? retryLabel : t('重试发送'), Boolean(composerDisabledReason) || (!daemonQueue && isRunning)),
           !unknown && (canEdit ? editing
             ? h('div', { className: 'asub-queue-actions' },
-                action('save', '保存（⌘↵）', saveQueueEdit),
-                action('edit-cancel', '取消（Esc）', () => setQueueEdit(null), '取消编辑（Esc）')
+                action('save', t('保存（⌘↵）'), saveQueueEdit),
+                action('edit-cancel', t('取消（Esc）'), () => setQueueEdit(null), t('取消编辑（Esc）'))
               )
-            : action('edit', '编辑', () => setQueueEdit({ ...queueTarget(item), prompt: item.text }))
-            : action('withdraw', '撤回编辑', () => cancelFollowUp(item, true))),
-          !editing && action('cancel', '×', () => cancelFollowUp(item), '取消排队追问')
+            : action('edit', t('编辑'), () => setQueueEdit({ ...queueTarget(item), prompt: item.text }))
+            : action('withdraw', t('撤回编辑'), () => cancelFollowUp(item, true))),
+          !editing && action('cancel', '×', () => cancelFollowUp(item), t('取消排队追问'))
         )
       );
     }
 
-    const error = renderError(actionError, '', null, false, () => setActionError(null));
+    const error = renderError(actionError, '', view, false, () => setActionError(null));
     const contextPanel = renderContextHandoff(UI, contextHandoff, usageSummary.cwPct, sending,
       usageSummary.warningPct, isCompactDisabled(usageSummary), error);
     const editingContext = contextHandoff?.draft || contextHandoff?.loading;
@@ -294,7 +320,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
       !stickToBottom && h('button', {
         type: 'button',
         className: 'asub-jump-bottom',
-        'aria-label': unseenCount > 0 ? `查看 ${unseenCount} 条新动态并回到底部` : '回到底部',
+        'aria-label': unseenCount > 0 ? t`查看 ${unseenCount} 条新动态并回到底部` : t('回到底部'),
         onClick: () => {
           stickRef.current = true;
           setStickToBottom(true);
@@ -313,10 +339,10 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         unseenCount > 0
           ? h(R.Fragment, null,
               h('span', { className: 'asub-jump-dot', 'aria-hidden': true }),
-              `${unseenCount} 条新动态`,
+              t`${unseenCount} 条新动态`,
               h(UI.Icon, { name: 'arrow_downward', size: 13 })
             )
-          : '回到底部 ↓'
+          : t('回到底部 ↓')
       ),
       isReadOnlyNative
         ? h('div', {
@@ -324,13 +350,13 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
             'data-testid': 'agysub-ws-readonly-bar',
             role: 'status'
           },
-            h('span', { className: 'asub-readonly-text' }, '宿主内置子智能体 · 只读观测'),
+            h('span', { className: 'asub-readonly-text' }, t('宿主内置子代理 · 只读观测')),
             session.nativeHost === 'antigravity' && typeof adapter?.openNativeSubagent === 'function' && h('button', {
               type: 'button',
               className: 'asub-readonly-open-btn',
               'data-testid': 'agysub-ws-open-native',
               onClick: () => { adapter.openNativeSubagent(session.nativeId, { allowMainNav: true }); }
-            }, '跳转原生页面')
+            }, t('跳转原生页面'))
           )
         : h('div', { className: 'asub-composer' },
         h('div', { className: 'asub-composer-banners' },
@@ -341,7 +367,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         wsNotice && h('div', { className: 'asub-alert', 'data-tone': 'ok', style: { padding: '6px 10px' } },
           renderStatusMark(h, 'ok', { decorative: true }),
           h('span', null, wsNotice),
-          h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': '关闭提示', onClick: dismissNotice }, h(UI.Icon, { name: 'close', size: 12 }))
+          h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': t('关闭提示'), onClick: dismissNotice }, h(UI.Icon, { name: 'close', size: 12 }))
         ),
         !modal && error,
         actionError?.conflict?.sessionId && typeof selectSession === 'function' && h('button', { className: 'asub-conflict-jump', type: 'button', 'data-testid': 'agysub-conflict-jump',
@@ -350,10 +376,10 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               setActionError(null);
               selectSession(sid);
             }
-          }, `前往冲突会话${actionError.conflict.title ? `（${actionError.conflict.title}）` : ''}`),
+          }, actionError.conflict.title ? t`前往冲突会话（${actionError.conflict.title}）` : t('前往冲突会话')),
         (() => {
           const queueErr = queueItems.find(item => item.error && item.error.code !== 'stopped-by-user')?.error;
-          return queueErr && queueErr !== actionError ? renderError(queueErr) : null;
+          return queueErr && queueErr !== actionError ? renderError(queueErr, '', view) : null;
         })(),
         isQuotaCooldown && !adapter?.readOnly && (quota.isCompletedHistory
           ? h('div', {
@@ -366,7 +392,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
                 variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-clear',
                 disabled: sending,
                 onClick: () => { void resumeAfterQuota('clear'); }
-              }, '解除冷却')
+              }, t('解除冷却'))
             )
           : h('div', {
           className: 'asub-quota-banner',
@@ -378,18 +404,18 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           otherModel && !waiting && !accepted && !handoff?.draft && h(UI.Button, {
             variant: 'secondary', size: 'sm', 'data-testid': 'agysub-quota-model',
             disabled: switchDisabled, onClick: () => resumeAfterQuota('model')
-          }, `换 ${geminiModelLabel(otherModel)} 继续`),
+          }, t`换 ${geminiModelLabel(otherModel)} 继续`),
           accountSwitch && !accepted && !handoff?.draft && (!waiting || full) && h(UI.Button, {
             variant: otherModel ? 'ghost' : 'secondary', size: 'sm', 'data-testid': 'agysub-quota-switch', 'aria-describedby': hintId,
             disabled: switchDisabled, onClick: () => resumeAfterQuota('switch')
-          }, full ? '再去切号' : '去切号'),
+          }, full ? t('再去切号') : t('去切号')),
           waiting && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-cancel-switch',
             disabled: sending || quotaRetryBusy, onClick: () => resumeAfterQuota('cancelSwitch')
-          }, '撤销'),
+          }, t('撤销')),
           accepted && h(UI.Button, {
             variant: 'secondary', size: 'sm', onClick: () => selectSession(accountSwitch.targetSessionId)
-          }, '查看续跑任务'),
+          }, t('查看续跑任务')),
           !waiting && !accepted && h(QuotaReminder, {
             key: selectedId, backend: session.backend, health: sessionBackendHealth, disabled: sending,
             onMessage: ({ tone, text }) => {
@@ -400,26 +426,26 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           (!waiting || full) && !accepted && handoff && !handoff.draft && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-handoff',
             disabled: sending || quotaRetryBusy || Boolean(composerDisabledReason), onClick: handoff.open
-          }, '带摘要另开'),
+          }, t('带摘要另开')),
           // Another Gemini account cannot open this conversation, so there is nothing to resume while this one is limited.
           !(gemini && sessionBackendHealth?.state === 'cooldown') && !full && !accepted && !quota.failedResume && !handoff?.draft && canResume && isSessionQuotaFailed && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-resume', 'aria-describedby': hintId,
             disabled: sending || quotaRetryBusy || Boolean(composerDisabledReason),
             title: canResumeAfterQuota
-              ? (wasBlockedBeforeStart ? '解除该后端限额冷却并重发该轮原始指令' : '解除该后端限额冷却并立即续跑当前会话')
-              : (sessionFp.forkedFrom ? '首轮分叉尚未建立后端会话，将以原父会话上下文重新创建分叉' : '首轮尚未建立后端会话，将以原任务与当前配置重新派发'),
+              ? (wasBlockedBeforeStart ? t('解除该后端限额冷却并重发该轮原始指令') : t('解除该后端限额冷却并立即续跑当前会话'))
+              : (sessionFp.forkedFrom ? t('首轮分叉尚未建立后端会话，将以原父会话上下文重新创建分叉') : t('首轮尚未建立后端会话，将以原任务与当前配置重新派发')),
             onClick: () => resumeAfterQuota()
-          }, gemini ? '继续' : accountSwitch ? '已切号，继续' : canResumeAfterQuota
-            ? (wasBlockedBeforeStart ? '已切号 · 重发原指令' : '已切号，继续')
-            : (sessionFp.forkedFrom ? '已切号 · 重新创建分叉' : '已切号 · 以原任务重派')),
+          }, gemini ? t('继续') : accountSwitch ? t('已切号，继续') : canResumeAfterQuota
+            ? (wasBlockedBeforeStart ? t('已切号 · 重发原指令') : t('已切号，继续'))
+            : (sessionFp.forkedFrom ? t('已切号 · 重新创建分叉') : t('已切号 · 以原任务重派'))),
           !accountSwitch && !handoff?.draft && sessionBackendHealth?.state === 'cooldown' && supportsClearCooldown && h(UI.Button, {
             variant: 'ghost', size: 'sm', 'data-testid': 'agysub-quota-clear',
             disabled: sending,
             onClick: () => { void resumeAfterQuota('clear'); }
-          }, '解除冷却'))
+          }, t('解除冷却')))
         )),
         !modal && contextPanel,
-        queueItems.length > 0 && h('div', { className: 'asub-queue-list', 'aria-label': '排队追问' },
+        queueItems.length > 0 && h('div', { className: 'asub-queue-list', 'aria-label': t('排队追问') },
           ...queueItems.map(renderQueueItem)
         ),
         quotes.length > 0 && h('div', { className: 'asub-quote-chips' },
@@ -428,21 +454,21 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
             h('button', {
               type: 'button',
               className: 'asub-aux-tab-close',
-              'aria-label': '移除引用',
+              'aria-label': t('移除引用'),
               onClick: () => updateQuotes(prev => prev.filter(x => x.id !== q.id))
             }, h(UI.Icon, { name: 'close', size: 12 }))
           ))
         ),
         forkConfirm && h('div', { className: 'asub-route-note' },
-          h('span', null, '分叉 · ', permissionBadge(forkConfirm.permission), ' · ', forkConfirm.text.split(/[\n。！？]/)[0]),
-          h(UI.Button, { size: 'sm', onClick: forkConfirm.handleFork }, '确认分叉'),
-          h(UI.Button, { size: 'sm', onClick: forkConfirm.cancel }, '取消')),
+          h('span', null, t('分叉'), ' · ', permissionBadge(forkConfirm.permission), ' · ', forkConfirm.text.split(/[\n。！？]/)[0]),
+          h(UI.Button, { size: 'sm', onClick: forkConfirm.handleFork }, t('确认分叉')),
+          h(UI.Button, { size: 'sm', onClick: forkConfirm.cancel }, t('取消'))),
         route?.hint && !composerDisabledReason && h('div', { className: 'asub-route-note' },
           h('span', { title: route.hint },
-            (isRunning || queueItems.length > 0) && (route.fresh ? '最近完成轮另开，不打断当前轮 · ' : '仅用于新追问 · '),
-            route.adapted && '权限已适配 · ', route.hint),
-          route.fresh && !route.cleanRetry && preview && h(UI.Button, { size: 'sm', disabled: sending, 'data-testid': 'agysub-route-preview', onClick: preview }, '查看摘要'),
-          route.selection && h(UI.Button, { size: 'sm', disabled: sending, onClick: route.reset }, '还原'))
+            (isRunning || queueItems.length > 0) && (route.fresh ? t('最近完成轮另开，不打断当前轮 · ') : t('仅用于新追问 · ')),
+            route.adapted && t('权限已适配 · '), route.hint),
+          route.fresh && !route.cleanRetry && preview && h(UI.Button, { size: 'sm', disabled: sending, 'data-testid': 'agysub-route-preview', onClick: preview }, t('查看摘要')),
+          route.selection && h(UI.Button, { size: 'sm', disabled: sending, onClick: route.reset }, t('还原')))
         ),
         (() => {
           const canSteerNow = Boolean(!route?.fresh && !route?.changed && isRunning && canEnqueueFollowUp && supportsSteer && typeof store.steerFollowUp === 'function' && nativeSid);
@@ -454,13 +480,13 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           disabled: !session || Boolean(composerDisabledReason),
           readOnly: sending,
           'aria-busy': sending ? 'true' : undefined,
-          placeholder: composerDisabledReason ? undefined : route?.cleanRetry ? route.hint : route?.fresh ? '发送时将带摘要新开会话' : isRunning ? '运行中，追问将排队…' : '继续追问…',
-          title: composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? '发送时将带摘要新开会话' : isRunning
-            ? (canSteerNow ? 'Enter 排队追问 · ⌘Enter 立即切入 · Shift+Enter 换行 · ⌘. 停止' : 'Enter 排队追问 · 当前不支持立即切入 · Shift+Enter 换行 · ⌘. 停止')
-            : 'Enter 发送，Shift+Enter 换行'),
-          'aria-label': composerDisabledReason ? '追问输入框' : route?.cleanRetry ? route.hint : route?.fresh ? '发送时将带摘要新开会话' : isRunning
-            ? (canSteerNow ? '追问（Enter 排队，⌘Enter 立即切入，Shift+Enter 换行，⌘. 停止）' : '追问（Enter 排队，当前不支持立即切入，Shift+Enter 换行，⌘. 停止）')
-            : '继续追问（Enter 发送，Shift+Enter 换行）',
+          placeholder: composerDisabledReason ? undefined : route?.cleanRetry ? route.hint : route?.fresh ? t('发送时将带摘要新开会话') : isRunning ? t('运行中，追问将排队…') : t('继续追问…'),
+          title: composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? t('发送时将带摘要新开会话') : isRunning
+            ? (canSteerNow ? t('Enter 排队追问 · ⌘Enter 立即切入 · Shift+Enter 换行 · ⌘. 停止') : t('Enter 排队追问 · 当前不支持立即切入 · Shift+Enter 换行 · ⌘. 停止'))
+            : t('Enter 发送，Shift+Enter 换行')),
+          'aria-label': composerDisabledReason ? t('追问输入框') : route?.cleanRetry ? route.hint : route?.fresh ? t('发送时将带摘要新开会话') : isRunning
+            ? (canSteerNow ? t('追问（Enter 排队，⌘Enter 立即切入，Shift+Enter 换行，⌘. 停止）') : t('追问（Enter 排队，当前不支持立即切入，Shift+Enter 换行，⌘. 停止）'))
+            : t('继续追问（Enter 发送，Shift+Enter 换行）'),
           onChange: e => {
             resizeDraft(e.target, e.target.value);
             updateDraft(e.target.value);
@@ -477,7 +503,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               if (canSteerNow) {
                 void steerPrompt();
               } else {
-                if (isRunning && !route?.fresh) setWsNotice('当前会话不支持立即切入，已加入追问队列。');
+                if (isRunning && !route?.fresh) setWsNotice(t('当前会话不支持立即切入，已加入追问队列。'));
                 void sendPrompt();
               }
               return;
@@ -495,36 +521,37 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
             route && h(UnifiedModelPicker, { key: selectedId, form: route.form, workspace: true }),
             effectivePermission && (() => {
               const permDisabled = Boolean(composerDisabledReason || adapter?.readOnly || sending);
+              const effPermText = permissionBadge(effectivePermission);
               return h(UI.Popover, {
               open: permOpen && !permDisabled,
               onOpenChange: next => { if (next && permDisabled) return; setPermOpen(next); if (next) { setCtxOpen(false); setSpeedOpen(false); } },
               anchored: 'trigger',
               contentClassName: 'asub-perm-popover-card',
-              ariaLabel: '会话权限',
+              ariaLabel: t('会话权限'),
               trigger: h('button', {
                 type: 'button',
                 ref: permTriggerRef,
                 className: 'asub-perm-btn no-focus-ring',
                 'data-testid': 'agysub-perm-trigger',
-                'aria-label': permissionBadge(effectivePermission),
+                'aria-label': effPermText,
                 'data-overridden': permOverridden ? 'true' : undefined,
                 'aria-expanded': permOpen && !permDisabled,
                 disabled: permDisabled,
-                title: permDisabled ? (composerDisabledReason || '当前不可切换权限') : permOverridden ? `下轮将切换为：${permissionBadge(effectivePermission)}` : `当前会话权限等级：${permissionBadge(effectivePermission)}`
+                title: permDisabled ? (composerDisabledReason || t('当前不可切换权限')) : permOverridden ? t`下轮将切换为：${effPermText}` : t`当前会话权限等级：${effPermText}`
               },
                 h(UI.Icon, { name: PERMISSION_OPTIONS.find(o => o.value === effectivePermission)?.icon || 'shield', size: 13 }),
-                h('span', { className: 'asub-perm-label' }, permissionBadge(effectivePermission)),
+                h('span', { className: 'asub-perm-label' }, effPermText),
                 lineIcon(h, 'chevron', 13),
                 permOverridden && h('span', { className: 'asub-perm-override-dot', 'aria-hidden': true })
               ),
               content: h('div', { className: 'asub-perm-pop' },
                 h('div', { className: 'asub-perm-head' },
-                  h('span', { className: 'asub-perm-head-title' }, '会话权限'),
-                  h('span', { className: 'asub-perm-head-tag' }, route?.fresh ? '新会话' : permModeTag)
+                  h('span', { className: 'asub-perm-head-title' }, t('会话权限')),
+                  h('span', { className: 'asub-perm-head-tag' }, route?.fresh ? t('新会话') : permModeTag)
                 ),
                 ...PERMISSION_OPTIONS.map(opt => {
                   const check = route?.fresh ? { allowed: route.form.profile.options.includes(opt.value),
-                    message: '目标后端或权限上限不支持此选项' } : evaluateTurnPermissionOption({
+                    message: t('目标后端或权限上限不支持此选项') } : evaluateTurnPermissionOption({
                     backend: session?.backend,
                     savedPermission,
                     nextPermission: opt.value,
@@ -532,15 +559,15 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
                     running: isRunning
                   });
                   const active = opt.value === effectivePermission;
-                  const cleanSub = opt.value === 'workspace-write'
-                    ? opt.subtitle.replace(/（Codex 不支持）。?$/, '。').trim()
-                    : opt.subtitle;
-                  const showInlineReason = !check.allowed && Boolean(check.message)
+                  const cleanSub = opt.brief ?? opt.subtitle;
+                  const checkMsg = check.message;
+                  const checkHint = check.hint || '';
+                  const showInlineReason = !check.allowed && Boolean(checkMsg)
                     && check.code !== 'permission-transition-requires-new-session';
-                  const showInlineHint = check.allowed && Boolean(check.hint) && opt.value !== savedPermission;
+                  const showInlineHint = check.allowed && Boolean(checkHint) && opt.value !== savedPermission;
                   const compactReason = check.code === 'permission-unsupported'
-                    ? `${BACKEND_LABEL[session?.backend] || session?.backend || '当前后端'} 不支持此权限模式`
-                    : check.message;
+                    ? t`${BACKEND_LABEL[session?.backend] || session?.backend || t('当前后端')} 不支持此权限模式`
+                    : checkMsg;
                   return h('button', {
                     key: opt.value,
                     type: 'button',
@@ -549,7 +576,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
                     'data-disabled': !check.allowed ? 'true' : undefined,
                     'aria-current': active ? 'true' : undefined,
                     disabled: !check.allowed,
-                    title: check.allowed ? (check.hint ? `${cleanSub}（${check.hint}）` : cleanSub) : check.message,
+                    title: check.allowed ? (checkHint ? t`${cleanSub}（${checkHint}）` : cleanSub) : checkMsg,
                     onClick: () => {
                       if (!check.allowed || !selectedId) return;
                       if (route?.fresh) route.choosePermission(opt.value);
@@ -568,12 +595,12 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
                       h('div', { className: 'asub-perm-title' }, opt.title),
                       h('div', { className: 'asub-perm-sub' }, cleanSub),
                       showInlineReason && h('div', { className: 'asub-perm-reason' }, compactReason),
-                      showInlineHint && h('div', { className: 'asub-perm-reason' }, check.hint)
+                      showInlineHint && h('div', { className: 'asub-perm-reason' }, checkHint)
                     ),
                     active && lineIcon(h, 'check', 15)
                   );
                 }),
-                h('div', { className: 'asub-perm-caption' }, route?.fresh ? '可选权限受目标后端和全局上限约束。' : permFooterCaption)
+                h('div', { className: 'asub-perm-caption' }, route?.fresh ? t('可选权限受目标后端和全局上限约束。') : permFooterCaption)
               )
             });
             })(),
@@ -582,12 +609,12 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               onOpenChange: next => { setCtxOpen(next); if (next) { setSpeedOpen(false); setPermOpen(false); } },
               anchored: 'trigger',
               contentClassName: 'asub-tel-popover-card',
-              ariaLabel: '上下文窗口',
+              ariaLabel: t('上下文窗口'),
               trigger: h('button', {
                 type: 'button',
                 className: 'asub-metric-btn no-focus-ring',
                 'aria-expanded': ctxOpen,
-                'aria-label': `上下文窗口 · ${ctxCapText}`,
+                'aria-label': t`上下文窗口 · ${ctxCapText}`,
                 title: ctxCapText
               },
                 h(Widgets.SubagentContextRing, { pct: usageSummary.cwPct, warningPct: usageSummary.warningPct, color: contextColor(usageSummary.warningPct), size: 14, showLabel: false, muted: true }),
@@ -600,15 +627,15 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               onOpenChange: next => { setSpeedOpen(next); if (next) { setCtxOpen(false); setPermOpen(false); } },
               anchored: 'trigger',
               contentClassName: 'asub-tel-popover-card asub-speed-card',
-              ariaLabel: '性能统计',
+              ariaLabel: t('性能统计'),
               trigger: h('button', {
                 type: 'button',
                 className: 'asub-metric-btn asub-metric-speed no-focus-ring',
-                'aria-label': usageSummary.effectiveTps > 0 ? `性能统计 · ${usageSummary.effectiveTps.toFixed(1)} tok/s` : '性能统计',
+                'aria-label': usageSummary.effectiveTps > 0 ? t`性能统计 · ${usageSummary.effectiveTps.toFixed(1)} tok/s` : t('性能统计'),
                 'aria-expanded': speedOpen
               },
                 h(Widgets.SubagentSpeedDial, { tps: usageSummary.effectiveTps, size: 14 }),
-                h('span', null, usageSummary.effectiveTps > 0 ? `${usageSummary.effectiveTps.toFixed(1)} tok/s` : '统计')
+                h('span', null, usageSummary.effectiveTps > 0 ? `${usageSummary.effectiveTps.toFixed(1)} tok/s` : t('统计'))
               ),
               content: speedPopBody
             })
@@ -619,11 +646,11 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               className: 'asub-wake-parent no-focus-ring',
               'data-testid': 'agysub-wake-parent-toggle',
               'aria-pressed': effectiveWakeParent,
-              'aria-label': effectiveWakeParent ? '完成后唤醒主对话：已开启' : '完成后唤醒主对话：已关闭',
+              'aria-label': effectiveWakeParent ? t('完成后唤醒主对话：已开启') : t('完成后唤醒主对话：已关闭'),
               disabled: sending,
-              title: effectiveWakeParent ? '完成后唤醒主对话：已开启（点击关闭）' : '完成后唤醒主对话：已关闭（点击开启）',
+              ...hoverTipEvents,
               onClick: toggleWakeParent
-            }, lineIcon(h, effectiveWakeParent ? 'bell' : 'bellOff', 15)),
+            }, lineIcon(h, effectiveWakeParent ? 'bell' : 'bellOff', 15), renderHoverTip(h, effectiveWakeParent ? t('完成后唤醒主对话：已开启（点击关闭）') : t('完成后唤醒主对话：已关闭（点击开启）'))),
             isRunning && !adapter?.readOnly && h('button', {
               type: 'button',
               className: 'asub-stop-btn no-focus-ring',
@@ -631,32 +658,33 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
               'data-armed': stopArmed ? 'true' : undefined,
               'data-aborting': aborting ? 'true' : undefined,
               disabled: aborting || !latestRunId,
-              title: aborting ? '正在中止当前运行…' : stopArmed ? '再次点击确认停止' : '停止当前运行',
-              'aria-label': aborting ? '正在中止当前运行' : stopArmed ? '确认停止' : '停止当前运行',
+              'aria-label': aborting ? t('正在中止当前运行') : stopArmed ? t('确认停止') : t('停止当前运行'),
               'aria-busy': aborting ? 'true' : undefined,
+              ...hoverTipEvents,
               onClick: () => { void handleAbort(); }
             },
               aborting
                 ? [
                     h(UI.Icon, { key: 'ico', name: 'progress_activity', size: 13, className: 'asub-spin' }),
-                    h('span', { key: 'txt', className: 'asub-stop-label' }, '中止中')
+                    h('span', { key: 'txt', className: 'asub-stop-label' }, t('中止中'))
                   ]
                 : stopArmed
                   ? [
                       h(UI.Icon, { key: 'ico', name: 'stop_circle', size: 12 }),
-                      h('span', { key: 'txt', className: 'asub-stop-label' }, '确认停止')
+                      h('span', { key: 'txt', className: 'asub-stop-label' }, t('确认停止'))
                     ]
-                  : h(UI.Icon, { name: 'stop_circle', size: 15 })
+                  : h(UI.Icon, { name: 'stop_circle', size: 15 }),
+              !stopArmed && !aborting && renderHoverTip(h, t('停止当前运行'))
             ),
             h('button', {
               type: 'button',
               className: 'asub-send-btn no-focus-ring',
               'data-testid': 'agysub-composer-send',
               disabled: !session || sending || Boolean(composerDisabledReason) || (isRunning && !route?.fresh && !canEnqueueFollowUp && Boolean(localQueue)) || (!draft.trim() && quotes.length === 0),
-              title: composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? '带摘要新开会话' : isRunning ? '加入追问队列' : '发送追问'),
-              'aria-label': composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? '带摘要新开会话' : isRunning ? '加入追问队列' : '发送追问'),
+              'aria-label': composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? t('带摘要新开会话') : isRunning ? t('加入追问队列') : t('发送追问')),
+              ...hoverTipEvents,
               onClick: () => { void sendPrompt(); }
-            }, h(UI.Icon, { name: 'arrow_upward', size: 15 }))
+            }, h(UI.Icon, { name: 'arrow_upward', size: 15 }), renderHoverTip(h, composerDisabledReason || (route?.cleanRetry ? route.hint : route?.fresh ? t('带摘要新开会话') : isRunning ? t('加入追问队列') : t('发送追问'))))
           )
         )
       )

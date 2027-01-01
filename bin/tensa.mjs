@@ -1,5 +1,10 @@
-#!/usr/bin/env node
+#!/bin/sh
+':' //; script="$0"; case "$script" in /*) ;; *) script="$PWD/$script";; esac
+':' //; links=0; while [ -L "$script" ]; do links=$((links+1)); [ "$links" -le 40 ] || exit 1; link=$(/usr/bin/readlink "$script") || exit 1; case "$link" in /*) script="$link";; *) script="${script%/*}/$link";; esac; done
+':' //; exec /bin/sh "${script%/*}/../scripts/run-node.sh" "$script" "$@"
+
 import { classifyNetworkError, formatNetworkErrorCliLines, isNetworkError, toSafeNetworkPayload } from '../src/shared/network-error.mjs';
+import { createCliTranslator } from '../src/i18n/cli.mjs';
 import { execFileSync } from 'node:child_process';
 import { runWait } from '../src/cli/wait.mjs';
 import { formatCliError } from '../src/cli/errors.mjs';
@@ -8,7 +13,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDirectEntry } from '../src/cli/entry.mjs';
-import { inspectCliPath, resolveInstallLayout } from '../src/cli/install-layout.mjs';
+import { inspectCliPath, resolveInstallLayout, installedCommand, shouldOpenWorkbench } from '../src/cli/install-layout.mjs';
 import { manage as defaultManage, probeOwnerHealth as defaultProbeOwnerHealth, staysResident } from '../src/cli/manager.mjs';
 import {
   SELECTION_REQUIRED_EXIT_CODE,
@@ -76,7 +81,7 @@ function readTextOptional(filePath) {
   }
 }
 
-function parseCommandArgs(command, rawArgs) {
+function parseCommandArgs(command, rawArgs, t) {
   const opts = { json: false };
   const boolFlags = new Set(['--json', '--debug']);
   const valueFlags = new Set();
@@ -90,7 +95,7 @@ function parseCommandArgs(command, rawArgs) {
       for (const flag of ['--claude', '--codex', '--stop-hook', '--dry-run']) boolFlags.add(flag);
       break;
     case 'install':
-      for (const flag of ['--auto','--antigravity','--force','--claude-hook','--claude-stop-hook','--no-claude-hook']) boolFlags.add(flag);
+      for (const flag of ['--open','--no-open','--verbose','--auto','--antigravity','--force','--claude-hook','--claude-stop-hook','--no-claude-hook']) boolFlags.add(flag);
       for (const f of ['--claude', '--codex', '--claude-desktop', '--gemini-host', '--no-gemini-host', '--service-only', '--dry-run']) {
         boolFlags.add(f);
       }
@@ -102,6 +107,7 @@ function parseCommandArgs(command, rawArgs) {
     case 'uninstall':
       break;
     case 'upgrade':
+      // --replace-version is internal (used by scripts/deploy-local.mjs).
       for (const f of ['--gemini-host', '--dry-run', '--replace-version']) boolFlags.add(f);
       for (const f of ['--version', '--from', '--sha256']) valueFlags.add(f);
       break;
@@ -127,7 +133,7 @@ function parseCommandArgs(command, rawArgs) {
       opts.bundle = true;
       if (token.startsWith('--bundle=')) {
         const val = token.slice('--bundle='.length).trim();
-        if (!val) return { ok: false, error: 'Flag --bundle= requires a non-empty path.' };
+        if (!val) return { ok: false, error: t('参数 --bundle= 必须提供非空路径，请运行 tensa help 查看用法。') };
         opts.bundlePath = val;
       } else if (i + 1 < rawArgs.length && !rawArgs[i + 1].startsWith('-')) {
         opts.bundlePath = rawArgs[++i];
@@ -139,7 +145,7 @@ function parseCommandArgs(command, rawArgs) {
     const flagName = eqIdx > 0 ? token.slice(0, eqIdx) : token;
 
     if (boolFlags.has(flagName)) {
-      if (eqIdx > 0) return { ok: false, error: `Flag ${flagName} does not accept a value.` };
+      if (eqIdx > 0) return { ok: false, error: t`参数 ${flagName} 不接受参数值，请运行 tensa help 查看用法。` };
       opts[flagName.slice(2)] = true;
       continue;
     }
@@ -150,35 +156,35 @@ function parseCommandArgs(command, rawArgs) {
         val = token.slice(eqIdx + 1);
       } else {
         if (i + 1 >= rawArgs.length || rawArgs[i + 1].startsWith('-')) {
-          return { ok: false, error: `Flag ${flagName} requires a value.` };
+          return { ok: false, error: t`参数 ${flagName} 缺少参数值，请运行 tensa help 查看用法。` };
         }
         val = rawArgs[++i];
       }
       if (!val || !val.trim()) {
-        return { ok: false, error: `Flag ${flagName} requires a non-empty value.` };
+        return { ok: false, error: t`参数 ${flagName} 需要非空参数值，请运行 tensa help 查看用法。` };
       }
       opts[flagName.slice(2)] = val;
       continue;
     }
 
-    return { ok: false, error: `Unknown or invalid argument for "${command}": ${token}` };
+    return { ok: false, error: t`命令 "${command}" 不支持参数 "${token}"，请运行 tensa help 查看用法。` };
   }
 
   if (command === 'hook' && (!['install','status','uninstall'].includes(opts.action) || Boolean(opts.claude) === Boolean(opts.codex) || (opts.codex && opts['stop-hook']))) {
-    return { ok: false, error: '请运行 tensa hook <install|status|uninstall> --claude 或 --codex。' };
+    return { ok: false, error: t('请运行 tensa hook <install|status|uninstall> --claude 或 --codex。') };
   }
   if (command === 'install') {
     const explicit = ['claude','codex','claude-desktop','antigravity','gemini-host'].some(k => opts[k]);
     const hook = opts['claude-hook'] || opts['claude-stop-hook'];
-    if ((opts['gemini-host'] && opts['no-gemini-host']) || (opts.auto && (opts['service-only'] || explicit)) || (hook && (opts['no-claude-hook'] || opts['service-only']))) {
-      return { ok: false, error: '安装选项互斥，请运行 tensa help。' };
+    if ((opts.open && opts['no-open']) || (opts['gemini-host'] && opts['no-gemini-host']) || (opts.auto && (opts['service-only'] || explicit)) || (hook && (opts['no-claude-hook'] || opts['service-only']))) {
+      return { ok: false, error: t('安装选项互斥，请运行 tensa help。') };
     }
   }
   if (opts.sha256 && !opts.version && !opts.from) {
-    return { ok: false, error: '--sha256 需要同时指定 --version 或 --from。' };
+    return { ok: false, error: t('--sha256 需要同时指定 --version 或 --from。') };
   }
   if (command === 'upgrade' && opts.sha256 && !/^[0-9a-fA-F]{64}$/.test(opts.sha256)) {
-    return { ok: false, error: 'Flag --sha256 must be a 64-character hex string.' };
+    return { ok: false, error: t('参数 --sha256 必须是 64 位十六进制字符串。') };
   }
 
   return { ok: true, opts };
@@ -295,66 +301,50 @@ export async function runCli(argv = [], deps = {}) {
     fetchImpl
   } = deps;
 
-  const fmtOpts = { env, isTTY, home };
   let args = Array.isArray(argv) ? argv : [];
   const wantsJsonGlobal = args.includes('--json');
 
   const emitJson = obj => writeLine(stdout, JSON.stringify(obj));
 
+  const invalid = error => {
+    if (wantsJsonGlobal) emitJson({ ok: false, code: 'invalid-arguments', error, exitCode: 2 });
+    else writeLine(stderr, error);
+    return { exitCode: 2 };
+  };
+  const versionFlag = args[0] === '--version' || args[0] === '-v';
+  if (versionFlag && args.slice(1).every(arg => arg === '--json')) {
+    const payload = { version, buildId: buildId ?? null };
+    if (wantsJsonGlobal) emitJson(payload);
+    else writeLine(stdout, buildId ? `tensa v${version} (${buildId})` : `tensa v${version}`);
+    return { exitCode: 0, data: payload };
+  }
+
+  const t = createCliTranslator({ env, home, platform });
+  const fmtOpts = { t, env, isTTY, home };
   const helpArgs = args.filter(arg => arg !== '--json');
   if (!helpArgs.length || ['help', '--help', '-h'].includes(helpArgs[0])) args = helpArgs;
   // No args or top-level help
   if (args.length === 0 || args[0] === 'help' || args[0] === '--help' || args[0] === '-h') {
     if (args.length > 1 && !(args[0] === 'help' && args.length === 2 && KNOWN_COMMANDS.has(args[1]))) {
-      const msg = `Unexpected argument for help: ${args.slice(1).join(' ')}`;
-      if (wantsJsonGlobal) emitJson({ ok: false, error: msg, exitCode: 2 });
-      else writeLine(stderr, msg);
-      return { exitCode: 2 };
+      return invalid(t`help 不支持参数：${args.slice(1).join(' ')}，请运行 tensa help 查看用法。`);
     }
     if (wantsJsonGlobal) emitJson({ help: formatHelp({ ...fmtOpts, color: false }) });
     else writeLine(stdout, formatHelp(fmtOpts));
     return { exitCode: 0 };
   }
 
-  // Version flags
-  if (args[0] === '--version' || args[0] === '-v') {
-    const rest = args.slice(1);
-    const invalid = rest.filter(a => a !== '--json');
-    if (invalid.length > 0) {
-      const msg = `Unknown argument for --version: ${invalid.join(' ')}`;
-      if (wantsJsonGlobal) emitJson({ ok: false, error: msg, exitCode: 2 });
-      else writeLine(stderr, msg);
-      return { exitCode: 2 };
-    }
-    const payload = { version, buildId: buildId ?? null };
-    if (rest.includes('--json')) {
-      emitJson(payload);
-    } else {
-      writeLine(stdout, buildId ? `tensa v${version} (${buildId})` : `tensa v${version}`);
-    }
-    return { exitCode: 0, data: payload };
-  }
-
   const [command, ...restArgs] = args;
-  if (!KNOWN_COMMANDS.has(command)) {
-    const msg = `Unknown command: ${command}. Run "tensa help" for usage.`;
-    if (wantsJsonGlobal) emitJson({ ok: false, error: msg, exitCode: 2 });
-    else writeLine(stderr, msg);
-    return { exitCode: 2 };
-  }
+  if (versionFlag) return invalid(t`--version 不支持参数：${restArgs.filter(a => a !== '--json').join(' ')}，请运行 tensa help 查看用法。`);
+  if (!KNOWN_COMMANDS.has(command)) return invalid(`Unknown command: ${command}. Run "tensa help" for usage.`);
 
   if (command === 'wait') {
-    if (wantsJsonGlobal && restArgs.includes('--help')) {
-      return runWait(['--help'], { stdout: { write: help => emitJson({ help: help.trim() }) } });
+    if (wantsJsonGlobal && (restArgs.includes('--help') || restArgs.includes('-h'))) {
+      return runWait(['--help'], { stdout: { write: help => emitJson({ help: help.trim() }) }, env, home, t });
     }
-    return runWait(restArgs.filter(a => a !== '--debug'), { ...deps, stdout, stderr, dataPaths, env });
+    return runWait(restArgs.filter(a => a !== '--debug'), { ...deps, stdout, stderr, dataPaths, env, home, t });
   }
-  const parsed = parseCommandArgs(command, restArgs);
-  if (!parsed.ok) {
-    if (wantsJsonGlobal) emitJson({ ok: false, error: parsed.error, exitCode: 2 });
-    else writeLine(stderr, parsed.error);
-    return { exitCode: 2 };
-  }
+  const parsed = parseCommandArgs(command, restArgs, t);
+  if (!parsed.ok) return invalid(parsed.error);
   if (parsed.help) {
     if (wantsJsonGlobal) emitJson({ help: formatHelp({ ...fmtOpts, color: false }) });
     else writeLine(stdout, formatHelp(fmtOpts));
@@ -384,7 +374,7 @@ export async function runCli(argv = [], deps = {}) {
   }
 
   const manageOpts = {
-    env, dryRun: Boolean(opts['dry-run']),
+    env, t, dryRun: Boolean(opts['dry-run']),
     home,
     paths: dataPaths,
     label,
@@ -402,10 +392,12 @@ export async function runCli(argv = [], deps = {}) {
         const result = await manage(['--hook-' + opts.action, ...(opts.codex ? ['--codex'] : []), ...(opts['stop-hook'] ? ['--claude-stop-hook'] : [])], manageOpts);
         if (asJson) emitJson(result);
         else if (opts.codex) writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') + (result.enabled
-          ? '工作中提醒 Codex 已安装。首次请在 Codex 的 /hooks 中确认信任。Codex 空闲时无法叫醒它。'
-          : '工作中提醒 Codex 未启用。'));
-        else writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') + (!result.enabled ? 'Claude 任务提醒：未启用'
-            : 'Claude 任务提醒：已启用，' + (result.wakes ? '子任务做完会自动叫醒主对话' : result.stopHook ? '主对话停下前会先取回结果' : '下次说话时提醒')));
+          ? t('工作中提醒 Codex 已安装。首次请在 Codex 的 /hooks 中确认信任。Codex 空闲时无法叫醒它。')
+          : t('工作中提醒 Codex 未启用。')));
+        else writeLine(stdout, (result.dryRun ? '[DRY-RUN] ' : '') + (!result.enabled ? t('Claude 任务提醒：未启用')
+            : result.wakes ? t('Claude 任务提醒：已启用，子任务做完会自动叫醒主对话')
+              : result.stopHook ? t('Claude 任务提醒：已启用，主对话停下前会先取回结果')
+              : t('Claude 任务提醒：已启用，下次说话时提醒')));
         return { exitCode: result.exitCode ?? 0, data: result };
       }
       case 'install': {
@@ -413,13 +405,21 @@ export async function runCli(argv = [], deps = {}) {
         for (const f of ['claude', 'codex', 'claude-desktop', 'gemini-host', 'no-gemini-host', 'service-only', 'auto', 'antigravity', 'force', 'claude-hook', 'claude-stop-hook', 'no-claude-hook']) {
           if (opts[f]) manageArgs.push(`--${f}`);
         }
-        const result = await manage(manageArgs, manageOpts);
+        const result = await manage(manageArgs, { ...manageOpts, loginDetails: asJson || Boolean(opts.verbose) });
         const enriched = opts['dry-run'] ? { ...result, dryRun: true } : result;
         const exitCode = enriched?.selectionRequired
           ? (typeof enriched.exitCode === 'number' ? enriched.exitCode : SELECTION_REQUIRED_EXIT_CODE)
           : (typeof enriched?.exitCode === 'number' ? enriched.exitCode : 0);
+        if (!exitCode && !opts['dry-run'] && shouldOpenWorkbench({
+          first: env.TENSA_FIRST_SETUP === '1', isTTY, env, open: opts.open, noOpen: opts['no-open'],
+          graphical: deps.graphical
+        })) {
+          try { await manage(['--open'], manageOpts); enriched.openRequested = true; }
+          catch { enriched.openRequested = false; }
+        }
         if (asJson) emitJson(enriched);
-        else writeLine(stdout, formatInstallResult(enriched, fmtOpts));
+        else writeLine(stdout, formatInstallResult(enriched, { ...fmtOpts, verbose: opts.verbose,
+          command: installedCommand({ home, registrationRoot: result.registrationRoot ?? pluginRoot }) }));
         return { exitCode, data: enriched };
       }
 
@@ -444,7 +444,7 @@ export async function runCli(argv = [], deps = {}) {
         if (isReleaseUpgrade) {
           const pluginLinkPath = upgradePlugin(home, pluginRoot, dataPaths);
           result = await upgradeRelease({
-            env,
+            env, t,
             version: opts.version,
             fromTarball: opts.from,
             force: Boolean(opts.force),
@@ -452,7 +452,7 @@ export async function runCli(argv = [], deps = {}) {
             dbPath: dataPaths.stateDb,
             expectedSha256: opts.sha256,
             dryRun: Boolean(opts['dry-run']),
-            geminiHost: !opts['no-gemini-host'] && (Boolean(opts['gemini-host']) || staysResident({ home, settingsPath: dataPaths.settingsJson })),
+            geminiHost: Boolean(opts['gemini-host']) || staysResident({ home, settingsPath: dataPaths.settingsJson }),
             home,
             ...(pluginLinkPath ? { pluginLinkPath } : {}),
             dataDir: dataPaths.root,
@@ -474,6 +474,7 @@ export async function runCli(argv = [], deps = {}) {
       case 'rollback': {
         const pluginLinkPath = upgradePlugin(home, pluginRoot, dataPaths);
         const result = await rollbackRelease({
+          env, t,
           toVersion: opts.to,
           restoreDbBackup: opts['restore-db-backup'],
           dryRun: Boolean(opts['dry-run']),
@@ -498,7 +499,7 @@ export async function runCli(argv = [], deps = {}) {
         if (opts.bundle) {
           try {
             const bundle = await createDoctorBundle({
-              env,
+              env, t,
               outputPath: opts.bundlePath,
               doctorReport: report,
               pluginRoot,
@@ -519,7 +520,7 @@ export async function runCli(argv = [], deps = {}) {
           emitJson(out);
         } else {
           writeLine(stdout, formatDoctorResult(out, fmtOpts));
-          if (out.bundleError) writeLine(stderr, '诊断打包失败：' + out.bundleError);
+          if (out.bundleError) writeLine(stderr, t`诊断打包失败：${out.bundleError}`);
         }
         return { exitCode, data: out };
       }
@@ -539,7 +540,7 @@ export async function runCli(argv = [], deps = {}) {
           pidInfo,
           fetchImpl
         });
-        Object.assign(statusObj, resolveInstallLayout({ home, pluginRoot }), inspectCliPath({ home, env }));
+        Object.assign(statusObj, resolveInstallLayout({ home, pluginRoot, env, t }), inspectCliPath({ home, env }));
         if (asJson) emitJson(statusObj);
         else writeLine(stdout, formatStatusResult(statusObj, fmtOpts));
         return { exitCode: 0, data: statusObj };
@@ -556,7 +557,7 @@ export async function runCli(argv = [], deps = {}) {
           const kept = [dataPaths.root, join(home, '.local', 'share', 'tensa')].filter(path => existsSync(path));
           writeLine(stdout, formatUninstallResult({ ...result, kept }, fmtOpts));
         } else {
-          writeLine(stdout, command === 'settings' ? '已请求打开 Tensa 设置面板。' : '已请求打开 Tensa 工作台面板。');
+          writeLine(stdout, command === 'settings' ? t('已请求打开 Tensa 设置面板。') : t('已请求打开 Tensa 工作台面板。'));
         }
         return { exitCode, data: result };
       }
@@ -570,8 +571,14 @@ export async function runCli(argv = [], deps = {}) {
     if (isNetworkError(err)) netErr = err;
     else if (isNetworkError(err?.cause)) netErr = err.cause;
     else if (err?.cause && err.message === 'fetch failed') netErr = classifyNetworkError(err);
-    const formatted = formatCliError(err, { command, debug: opts.debug, env, isTTY, stderr });
-    const message = netErr ? netErr.summary : formatted;
+    const formatted = formatCliError(err, { command, debug: opts.debug, env, home, isTTY, stderr, t });
+    let message = netErr ? netErr.summary : formatted;
+    if (!asJson && command === 'install') {
+      const cli = installedCommand({ home, registrationRoot: resolveInstallLayout({ home, pluginRoot, env, t }).registrationRoot });
+      message = message.replace(/\btensa (?=install|hook|status|doctor|open|help)/g, () => cli + ' ');
+      if (!err.code && !opts.verbose && !opts.debug && !netErr)
+        message = t`安装中断，请退出相关应用后再试。查看原因请运行 ${cli} doctor。`;
+    }
     if (asJson) {
       emitJson({
         ok: false,
@@ -584,13 +591,13 @@ export async function runCli(argv = [], deps = {}) {
         exitCode
       });
     } else if (netErr) {
-      for (const line of formatNetworkErrorCliLines(netErr, { command })) writeLine(stderr, line);
-      if (err.rollback) writeLine(stderr, '回滚结果：' + JSON.stringify(err.rollback));
+      for (const line of formatNetworkErrorCliLines(netErr, { command, t })) writeLine(stderr, line);
+      if (err.rollback && (command !== 'install' || opts.verbose || !err.rollback.restored)) writeLine(stderr, t`回滚结果：${JSON.stringify(err.rollback)}`);
     } else if (exitCode === UNSUPPORTED_PLATFORM_EXIT_CODE) {
       writeLine(stderr, formatUnsupportedPlatform({ action: command, platform, message }, fmtOpts));
     } else {
-      writeLine(stderr, `错误：${message}`);
-      if (err.rollback) writeLine(stderr, '回滚结果：' + JSON.stringify(err.rollback));
+      writeLine(stderr, t`错误：${message}`);
+      if (err.rollback && (command !== 'install' || opts.verbose || !err.rollback.restored)) writeLine(stderr, t`回滚结果：${JSON.stringify(err.rollback)}`);
     }
     return { exitCode, error: message };
   }

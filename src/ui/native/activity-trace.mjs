@@ -1,3 +1,5 @@
+import { displayPlanNote } from '../../i18n/legacy.mjs';
+import { t } from '../../i18n/ui.mjs';
 import { isGeminiNoiseStep } from './gemini-display.mjs';
 import { isTraceToolError, isPatchToolName } from '../shared/status-meta.mjs';
 
@@ -79,13 +81,13 @@ export function buildActivityTrace(segments, { isRunning = false } = {}) {
       thinkingCount: 0,
       thinkingChars: 0,
     };
-    let latestNote = '';
+    let latestNote;
     const activeTools = [];
 
     for (const entry of entries) {
       if (entry.kind === 'note') {
         counts.stageCount += 1;
-        latestNote = entry.text;
+        latestNote = entry;
       } else if (entry.kind === 'thinking') {
         counts.thinkingCount += 1;
         counts.thinkingChars += entry.charCount || 0;
@@ -104,7 +106,7 @@ export function buildActivityTrace(segments, { isRunning = false } = {}) {
       key: `trace:${firstKey}`,
       entries,
       counts,
-      latestNote,
+      get latestNote() { return latestNote?.text || ''; },
       activeTools,
       axOnly: counts.total === 0 && counts.stageCount > 0 && counts.thinkingCount === 0,
       thinkingOnly: counts.total === 0 && counts.stageCount === 0 && counts.thinkingCount > 0,
@@ -150,10 +152,12 @@ export function buildActivityTrace(segments, { isRunning = false } = {}) {
           const text = String(p.text || p.latestStep || seg.disp?.summaryText || seg.text || '').trim();
           if (text && (!isAx || !isGeminiNoiseStep(text)) && text !== bucket.lastNoteText) {
             bucket.lastNoteText = text;
+            // Trace segments survive a language change. Keep deduplication on the original text.
+            const plan = /^(?:plan|note):agy:\d+$/.test(seg.ev?.itemId);
             bucket.entries.push({
               kind: 'note',
               key: String(seg.key || `th-${i}`),
-              text,
+              get text() { return plan ? displayPlanNote(text, t) : text; },
               isMilestone,
               stepCount: Number(p.stepCount) || 1,
             });

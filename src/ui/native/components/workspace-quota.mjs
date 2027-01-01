@@ -1,3 +1,6 @@
+import { msg } from '../../../i18n/core.mjs';
+import { legacyResetLabel } from '../../../i18n/legacy.mjs';
+import { t } from '../../../i18n/ui.mjs';
 import { intactQuotaPrompt, quotaHandoffRequest, quotaResumeMode, quotaResumeRequest } from '../../../shared/quota-resume.mjs';
 import { QUOTA_PAUSE_CODES } from '../../../shared/status-phase.mjs';
 import { failureEvidence } from '../../../shared/failure-guide.mjs';
@@ -29,7 +32,7 @@ export function getQuotaState({
     && !isRunning
     && (sessionBackendHealth?.state === 'cooldown' || isSessionQuotaFailed)
   );
-  const quotaResetLabel = sessionBackendHealth?.resetLabel || '';
+  const quotaResetLabel = sessionBackendHealth?.resetLabel ? legacyResetLabel(sessionBackendHealth.resetLabel, t) : '';
   const { nativeSid, sessionFp, wasBlockedBeforeStart, canResumeAfterQuota } = quotaResumeMode(session, latestRun, runs.length);
   const isQuotaPausedRow = s => s.status === 'paused_quota' || s.latestRunStatus === 'paused_quota'
     || ((s.status === 'failed' || s.latestRunStatus === 'failed')
@@ -118,7 +121,7 @@ export function useQuotaRecovery(R, {
         if (selectedIdRef.current !== targetSessionId) return;
         if (typeof summary?.summaryPrompt !== 'string' || (summary.sessionId && summary.sessionId !== targetSessionId)
             || (summary.backend && summary.backend !== session.backend)) {
-          throw new Error('交接草稿与当前会话不匹配，请刷新后重试。');
+          throw new Error(t('交接草稿与当前会话不匹配，请刷新后重试。'));
         }
         const previousPath = session.worktreePath || session.worktree?.worktree_path
           || session.startFingerprint?.worktreePath || summary.worktreePath;
@@ -134,7 +137,7 @@ export function useQuotaRecovery(R, {
         if (supportsClearCooldown && typeof store.clearBackendCooldown === 'function') {
           await store.clearBackendCooldown(session.backend);
         }
-        setWsNotice(`${BACKEND_LABEL[session.backend] || session.backend} 限额冷却已解除。`);
+        setWsNotice(t`${BACKEND_LABEL[session.backend] || session.backend} 限额冷却已解除。`);
         return;
       }
       const savedPerm = latestRun?.permission || session?.permission || '';
@@ -158,16 +161,16 @@ export function useQuotaRecovery(R, {
 
       const loadIntactOriginalPrompt = async () => {
         if (runHadImages) {
-          throw new Error('本轮原任务包含图片附件，无法自动完整重建。已保留草稿和冷却，请从原宿主携带附件重新派发。');
+          throw new Error(t('本轮原任务包含图片附件，无法自动完整重建。已保留草稿和冷却，请从原宿主携带附件重新派发。'));
         }
         if (!latestRun?.runId || typeof store.loadRunPrompt !== 'function') {
-          throw new Error('无法读取原始完整任务，已停止自动重派并保留草稿。');
+          throw new Error(t('无法读取原始完整任务，已停止自动重派并保留草稿。'));
         }
         let pRes;
         try {
           pRes = await store.loadRunPrompt(latestRun.runId);
         } catch {
-          throw new Error('读取原始任务失败，已停止自动重派并保留草稿。');
+          throw new Error(t('读取原始任务失败，已停止自动重派并保留草稿。'));
         }
         const full = intactQuotaPrompt(pRes);
         return pRes.composition?.prompt ?? full;
@@ -210,7 +213,7 @@ export function useQuotaRecovery(R, {
         }),
         isReceipt
       );
-      if (!isReceipt(accepted)) throw new Error('守护进程未确认恢复续跑');
+      if (!isReceipt(accepted)) throw new Error(t('守护进程未确认恢复续跑'));
       if (passPermission) clearPendingPermission(targetSessionId);
       const nextSessionId = accepted.sessionId || targetSessionId;
       if (accepted.deduplicated === true) {
@@ -218,7 +221,7 @@ export function useQuotaRecovery(R, {
         if (nextSessionId !== targetSessionId && selectedIdRef.current === targetSessionId) {
           selectSession(nextSessionId);
         }
-        setWsNotice('已定位到先前恢复的任务');
+        setWsNotice(t('已定位到先前恢复的任务'));
         if (selectedIdRef.current === nextSessionId) {
           stickRef.current = true;
           setStickToBottom(true);
@@ -248,13 +251,13 @@ export function useQuotaRecovery(R, {
       void store.loadStatus?.().catch(() => {});
     } catch (err) {
       if (selectedIdRef.current === targetSessionId) {
-        const error = failAction(err, preview ? '加载交接草稿失败' : switchAction ? '操作失败，请再试一次' : '恢复续跑失败');
+        const error = failAction(err, preview ? msg('加载交接草稿失败') : switchAction ? msg('操作失败，请再试一次') : msg('恢复续跑失败'));
         if (switchAction) void store.loadStatus?.().catch(() => {});
         if (eligible && action === 'resume' && isAccountResumeError(err)) {
-          error.message += ' 当前账号可能无法访问原会话，请使用「带摘要另开」审阅草稿后继续。';
+          error.accountMismatch = true;
         }
         if (submit && quota.failedResume && effectiveWakeParent && err?.code === 'invalid-retry-source') {
-          error.message += ' 原会话已有新的失败轮次。请关闭「唤醒主对话」后重新确认交接草稿。';
+          error.newerFailure = true;
         }
         setActionError(error);
       }

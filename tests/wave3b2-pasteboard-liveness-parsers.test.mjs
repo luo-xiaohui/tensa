@@ -23,7 +23,7 @@ import {
   readTimezoneFileSync
 } from '../src/backends/gemini-desktop/desktop-preflight.mjs';
 import {
-  assertConfiguredRecoveryLauncher,
+  recoveryLauncher,
   recoverDeadlockedGemini,
 } from '../src/backends/gemini-desktop/desktop-recovery.mjs';
 import {
@@ -409,10 +409,10 @@ test('desktop-preflight: .app bundle validation (probe warning vs strictLaunch) 
 // 4. desktop-recovery.mjs
 // ============================================================================
 
-test('desktop-recovery: refuses bare /Applications/Gemini.app and enforces 60s deadlock recovery cooldown', async () => {
-  assert.throws(() => assertConfiguredRecoveryLauncher('/Applications/Gemini.app'), { code: 'gemini-launcher-required' });
-  assert.throws(() => assertConfiguredRecoveryLauncher(''), { code: 'gemini-launcher-required' });
-  assert.equal(assertConfiguredRecoveryLauncher('/Applications/Gemini Launcher.app/'), '/Applications/Gemini Launcher.app');
+test('desktop-recovery: opens Gemini itself without a launcher and enforces 60s deadlock recovery cooldown', async () => {
+  assert.equal(recoveryLauncher('/Applications/Gemini.app'), '/Applications/Gemini.app');
+  assert.throws(() => recoveryLauncher(''), { code: 'gemini-launcher-required' });
+  assert.equal(recoveryLauncher('/Applications/Gemini Launcher.app/'), '/Applications/Gemini Launcher.app');
 
   // Deadlock recovery 60s cooldown + single-process check
   const realKill = process.kill;

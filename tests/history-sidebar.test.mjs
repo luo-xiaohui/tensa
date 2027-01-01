@@ -135,7 +135,8 @@ test('history toggle sits at the fixed top-left, before header and drawer, with 
   assert.equal(toggle.props['aria-expanded'], true);
   assert.equal(toggle.props['aria-controls'], side.props.id);
   assert.equal(toggle.props['aria-label'], '收起左侧会话记录');
-  assert.equal(toggle.props.title, '切换会话列表侧栏');
+  assert.equal(toggle.props.title, undefined);
+  assert.equal(findAll(toggle, n => hasClass(n, 'asub-hover-tip'))[0]?.children?.[0], '切换会话列表侧栏');
   assert.equal(findAll(toggle, n => n.type === 'svg')[0].props.width, 18);
   assert.equal(findAll(toggle, n => hasClass(n, 'asub-hist-toggle-pane')).length, 1, 'open glyph fills the left pane');
   // Drawer is the first body child (left, first in focus order)

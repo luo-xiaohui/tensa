@@ -20,6 +20,8 @@ import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
 import { isClearableSession } from '../src/ui/native/shared.mjs';
 import { createHostSurfaces } from '../src/ui/native/components/overview-and-aux.mjs';
 import { createSessionDraftStore, createWorkspaceView } from '../src/ui/native/components/workspace.mjs';
+import { compileCachedSwift } from './helpers/swift-cache.mjs';
+import { waitFor } from './helpers/wait-for.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const AX_SWIFT = join(REPO_ROOT, 'src', 'backends', 'gemini-desktop', 'ax-thinking-reader.swift');
@@ -204,11 +206,7 @@ test('F2: compiled gemini-ax-reader validates --window-id cleanly and emits wind
 });
 
 test('F2: Swift AX_THINKING_FIXTURE strictly scopes multi-window scans to --window-id without cross-window bleed', { skip: process.platform !== 'darwin' }, () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agysub-f2-swift-'));
-  try {
-    const harnessPath = join(dir, 'fixture.swift');
-    const binPath = join(dir, 'fixture');
-    writeFileSync(harnessPath, String.raw`
+  const harnessSource = String.raw`
 import Foundation
 import ApplicationServices
 import Cocoa
@@ -293,15 +291,16 @@ enum FixtureMain {
         try emit("thinkUnsupported", Scanner(tree: makeTree(supported: false), options: Options(["--tag", "tagA", "--window-id", "101"])!, deadline: deadline).scan(windows: windows))
     }
 }
-`);
-    const compile = spawnSync('swiftc', [
-      '-Onone', '-parse-as-library', '-D', 'AX_THINKING_FIXTURE',
-      '-module-cache-path', join(dir, 'modcache'),
-      AX_SWIFT, harnessPath, '-o', binPath
-    ], { encoding: 'utf8' });
-    assert.equal(compile.status, 0, `swiftc failed:\n${compile.stderr}`);
+`;
+  const compile = compileCachedSwift({
+    name: 'batch-f-ax-fixture',
+    sources: [AX_SWIFT],
+    inlineSources: [{ filename: 'fixture.swift', content: harnessSource }],
+    flags: ['-Onone', '-parse-as-library', '-D', 'AX_THINKING_FIXTURE']
+  });
+  assert.equal(compile.ok, true, `swiftc failed:\n${compile.stderr || compile.reason}`);
 
-    const run = spawnSync(binPath, [], { encoding: 'utf8' });
+  const run = spawnSync(compile.binaryPath, [], { encoding: 'utf8' });
     assert.equal(run.status, 0, `fixture run failed:\n${run.stderr}`);
     const out = Object.fromEntries(
       run.stdout.trim().split('\n').map(line => {
@@ -342,11 +341,8 @@ enum FixtureMain {
     assert.equal(out.thinkMissing.found, false);
     assert.equal(out.thinkMissing.windowNotFound, true);
 
-    assert.equal(out.thinkUnsupported.matched, false);
-    assert.equal(out.thinkUnsupported.windowIdSupported, false);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  assert.equal(out.thinkUnsupported.matched, false);
+  assert.equal(out.thinkUnsupported.windowIdSupported, false);
 });
 
 test('F2: thinking-stream readers & poller forward --window-id and reject unverified/mismatched snapshots', async () => {
@@ -455,15 +451,15 @@ test('F8.6: onSettingsUpdated drains ALL eligible slot waiters and releaseGemini
 
     // Launch 3 runs while maxConcurrent = 1: run 1 runs, runs 2 & 3 wait.
     const p1 = backend.execute(makeCtx(1, 1)).catch(err => err);
-    await new Promise(r => setTimeout(r, 25));
+    await waitFor(() => startedRuns.length === 1, { label: 'first slot acquired' });
     const p2 = backend.execute(makeCtx(2, 1)).catch(err => err);
     const p3 = backend.execute(makeCtx(3, 1)).catch(err => err);
-    await new Promise(r => setTimeout(r, 25));
+    await new Promise(r => setImmediate(r));
     assert.equal(startedRuns.length, 1, 'only 1 run should hold a slot initially');
 
     // Increase maxConcurrent from 1 -> 3: BOTH waiting runs (2 and 3) must wake up immediately!
     backend.onSettingsUpdated({ platforms: { 'gemini-desktop': { maxConcurrent: 3 } } });
-    await new Promise(r => setTimeout(r, 40));
+    await waitFor(() => startedRuns.length === 3, { label: 'all eligible waiters drained' });
     assert.equal(startedRuns.length, 3, 'onSettingsUpdated must drain ALL eligible waiters (both run 2 and run 3)');
 
     for (const resolve of resolvers.values()) resolve();

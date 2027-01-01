@@ -37,6 +37,13 @@ test('1000 sessions: stable history cursors, owner scoping before paging, CJK su
     cursor=page.nextCursor;
   }while(cursor);
   assert.equal(seen.size,1000);
+  const page=params=>ui.invoke({method:'sessions.list',params:{history:true,...params}});
+  const first=await page({});
+  assert.equal(first.total,1001,'the first page knows how many there are');
+  assert.equal((await page({cursor:first.nextCursor})).total,undefined);
+  assert.equal((await page({conversationId:'c1'})).total,500);
+  assert.equal((await page({query:'初版核对'})).total,1);
+  assert.equal((await list({})).total,undefined,'only the history asks');
   assert.ok(!seen.has('s1000'));
   assert.equal((await search({query:'初版核对',hostKind:'codex'}))[0].sessionId,'s0');
   assert.equal((await search({query:'初版',hostKind:'antigravity'})).length,0);
@@ -52,6 +59,17 @@ test('1000 sessions: stable history cursors, owner scoping before paging, CJK su
   await db.call('clearFinishedSessions');
   assert.equal((await search({query:'归档'})).length,0);
   assert.equal((await search({query:'初版',status:'archived'}))[0].sessionId,'s0');
+});
+
+test('the list of one conversation brings along what its app runs in the others',async t=>{
+  const {db,seed}=await fixture(t);
+  // Every sixth is Codex in conversation c0, every sixth from 3 on Codex in c1.
+  for(const i of [0,3])await seed(i);
+  for(const i of [6,9,5])await seed(i,true);
+  const ui=new UiRpcRouter({orchestrator:{list:params=>db.call('listSessions',params)}});
+  const ids=async params=>(await ui.listSessions((await scopePanel(db,{ownerKey:'codex'},{method:'sessions.list',params})).params)).sessions.map(s=>s.sessionId).sort();
+  assert.deepEqual(await ids({conversationId:'c0'}),['s0','s6','s9'],'nothing finished, nothing of another app');
+  assert.deepEqual(await ids({conversationId:'c0',query:'归档'}),['s0','s6'],'a search stays in its conversation');
 });
 
 test('archive preview rejects a changed set and preserves pending follow-ups, active and protected rows',async t=>{

@@ -1,3 +1,4 @@
+import { createCliTranslator } from '../i18n/cli.mjs';
 import { extractEnvProxySecrets } from '../shared/network-transport.mjs';
 import { execFileSync } from 'node:child_process';
 import {
@@ -423,6 +424,7 @@ export function createDoctorBundle({
   platform = process.platform,
   execLaunchctl,
   stderr = process.stderr,
+  t = createCliTranslator({ env, home }),
   overwrite = false,
   maxLogBytes = 2 * 1024 * 1024
 } = {}) {
@@ -482,7 +484,7 @@ export function createDoctorBundle({
   const finalPath = resolve(outputPath || `/tmp/tensa-doctor-${formatTimestamp()}.tar.gz`);
   if (!overwrite && lstatSync(finalPath, { throwIfNoEntry: false })) {
     throw Object.assign(
-      new Error(`目标诊断包路径已存在，已拒绝覆写: ${finalPath}`),
+      new Error(t`目标诊断包路径已存在，已拒绝覆写: ${finalPath}`),
       { code: 'bundle-exists', path: finalPath }
     );
   }
@@ -592,11 +594,12 @@ export function createDoctorBundle({
 
     // Preview summary to stderr before creating tarball
     const totalRedactions = Object.values(counts).reduce((acc, n) => acc + n, 0);
+    const redactionSummary = Object.keys(counts).length ? Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(', ') : 'none';
     const previewLines = [
-      `[tensa doctor --bundle] 准备打包诊断包: ${finalPath}`,
-      `  包含文件 (${files.length}): ${files.join(', ')}`,
-      `  脱敏命中 (${totalRedactions}): ${Object.keys(counts).length ? Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(', ') : 'none'}`,
-      '  隐私承诺: 绝不包含数据库 (state.db)、提示词、代码、blobs/worktrees/runs 或密钥盐值 (codex-account-salt)。'
+      t`[tensa doctor --bundle] 准备打包诊断包: ${finalPath}`,
+      t`  包含文件 (${files.length}): ${files.join(', ')}`,
+      t`  脱敏命中 (${totalRedactions}): ${redactionSummary}`,
+      t('  隐私承诺: 绝不包含数据库 (state.db)、提示词、代码、blobs/worktrees/runs 或密钥盐值 (codex-account-salt)。')
     ];
     if (stderr && typeof stderr.write === 'function') {
       stderr.write(previewLines.join('\n') + '\n');
@@ -625,7 +628,7 @@ export function createDoctorBundle({
       } catch (err) {
         if (err?.code === 'EEXIST') {
           throw Object.assign(
-            new Error(`目标诊断包路径已存在，已拒绝覆写: ${finalPath}`),
+            new Error(t`目标诊断包路径已存在，已拒绝覆写: ${finalPath}`),
             { code: 'bundle-exists', path: finalPath }
           );
         }

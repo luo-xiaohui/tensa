@@ -181,6 +181,11 @@ test('L2-1: host-adapter discovers Redux/DOM native subagents and opens via DOM 
       ['sub-proto-done', 'completed', 'Proto Done Subagent']
     ]);
 
+    const summary = reduxState.trajectorySummaries.summaries['sub-a'];
+    summary.summary = '';
+    assert.equal(adapter.nativeSubagents('conv-1').find(x => x.id === 'sub-a').title, '');
+    summary.summary = '子代理';
+    assert.equal(adapter.nativeSubagents('conv-1').find(x => x.id === 'sub-a').title, '子代理');
     activeFiber = fiberRouterOnly;
     showDomSubagent = true;
     const domItems = adapter.nativeSubagents('conv-1');

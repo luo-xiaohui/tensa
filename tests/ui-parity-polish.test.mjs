@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
-import { createSharedWidgets, classifyToolKind, toolIconName } from '../src/ui/native/shared.mjs';
+import { createSharedWidgets, toolIconName } from '../src/ui/native/shared.mjs';
 import { shortToolAction, isPatchToolName } from '../src/ui/shared/status-meta.mjs';
 import { buildActivityTrace, classifyTraceToolKind } from '../src/ui/native/activity-trace.mjs';
 import { NATIVE_STYLES } from '../src/ui/native/styles.mjs';
@@ -214,7 +214,6 @@ test('C6-3: unified isPatchToolName matches apply_patch/ApplyPatch/PatchFile/mcp
     assert.equal(isPatchToolName(patchTool), true, `isPatchToolName(${patchTool})`);
     assert.equal(shortToolAction(patchTool), '编辑', `shortToolAction(${patchTool})`);
     assert.equal(classifyTraceToolKind(patchTool), 'edit', `classifyTraceToolKind(${patchTool})`);
-    assert.equal(classifyToolKind(patchTool), 'edit', `classifyToolKind(${patchTool})`);
     assert.equal(toolIconName(patchTool), 'edit', `toolIconName(${patchTool})`);
   }
   for (const nonPatch of ['gemini_desktop_dispatch', 'dispatch_task', 'DispatchPatcher', 'gemini_desktop_resume']) {
@@ -224,7 +223,6 @@ test('C6-3: unified isPatchToolName matches apply_patch/ApplyPatch/PatchFile/mcp
   assert.equal(shortToolAction('gemini_desktop_resume'), '续聊');
   assert.equal(classifyTraceToolKind('gemini_desktop_dispatch'), 'other');
   assert.equal(classifyTraceToolKind('gemini_desktop_resume'), 'other');
-  assert.equal(classifyToolKind('gemini_desktop_dispatch'), 'explore');
   assert.equal(toolIconName('gemini_desktop_dispatch'), 'build');
 
   // Historical failed dispatch event without explicit toolKind/actionLabel

@@ -1,3 +1,7 @@
+import { modelOptionLabel } from '../../web/dispatch-form.mjs';
+import { msg } from '../../../i18n/core.mjs';
+import { displayStatusLine } from '../../../i18n/legacy.mjs';
+import { t } from '../../../i18n/ui.mjs';
 /**
  * Native Antigravity Host Integration Surfaces (modeled directly on Powertools):
  * 1. `SidebarNavLink`: Dynamically measured left sidebar entry right below Powertools (or Plugins)
@@ -14,7 +18,6 @@ import { settingsPage } from '../../shared/settings-index.mjs';
 import { renderQuotaStrip } from './quota-strip.mjs';
 import {
   BACKEND_LABEL,
-  computeContextPercentages, contextColor, fmtPct,
   formatModelLabel,
   getEffectiveStatus,
   isWaitingApproval
@@ -31,11 +34,11 @@ const OVERVIEW_CLEARED_KEY = 'agysub:overview-cleared-v1';
 const OVERVIEW_CLEARED_MAX_CONVS = 60;
 const NON_SWEEPABLE_STATUSES = new Set(['queued', 'starting', 'running', 'cancelling', 'cancel_unconfirmed', 'archived']);
 const ATTENTION_LABELS = new Map([
-  ['waiting_approval', '等待审批'],
-  ['approval_required', '等待审批'],
-  ['input_required', '需要输入'],
-  ['auth_required', '需要登录'],
-  ['paused_quota', '额度用完']
+  ['waiting_approval', msg('等待审批')],
+  ['approval_required', msg('等待审批')],
+  ['input_required', msg('需要输入')],
+  ['auth_required', msg('需要登录')],
+  ['paused_quota', msg('额度用完')]
 ]);
 
 function readOverviewCleared() {
@@ -188,8 +191,8 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       h('span', { className: 'truncate' }, 'Tensa'),
       activeRuns > 0 && h('span', {
         className: 'asub-nav-badge',
-        title: `${activeRuns} 个子智能体运行中`,
-        'aria-label': `${activeRuns} 个子智能体运行中`
+        title: t`${activeRuns} 个子代理运行中`,
+        'aria-label': t`${activeRuns} 个子代理运行中`
       },
         h('span', { className: 'asub-nav-dot', 'aria-hidden': true }),
         String(activeRuns)
@@ -233,12 +236,10 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
     const [expandedAll, setExpandedAllState] = R.useState(() => Boolean(readSavedUi(uiKey)?.expandedAll));
     const [approvalError, setApprovalError] = R.useState('');
     const [abortError, setAbortError] = R.useState('');
-    const [armedAbort, setArmedAbort] = R.useState({}); // runId -> expiryMs
     const [armedRelease, setArmedRelease] = R.useState({}); // releaseKey -> expiryMs
     const [releasingKey, setReleasingKey] = R.useState('');
     const [armedBroomUntil, setArmedBroomUntil] = R.useState(0);
     const [broomBusy, setBroomBusy] = R.useState(false);
-    const abortTimersRef = R.useRef(new Map());
     const releaseTimersRef = R.useRef(new Map());
     const broomTimerRef = R.useRef(null);
     const prefetchTimerRef = R.useRef(null);
@@ -308,8 +309,6 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
     }, []);
 
     R.useEffect(() => () => {
-      for (const timer of abortTimersRef.current.values()) clearTimeout(timer);
-      abortTimersRef.current.clear();
       for (const timer of releaseTimersRef.current.values()) clearTimeout(timer);
       releaseTimersRef.current.clear();
       if (broomTimerRef.current) {
@@ -334,9 +333,6 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       setExpandedAllState(false);
       setApprovalError('');
       setAbortError('');
-      for (const timer of abortTimersRef.current.values()) clearTimeout(timer);
-      abortTimersRef.current.clear();
-      setArmedAbort({});
       for (const timer of releaseTimersRef.current.values()) clearTimeout(timer);
       releaseTimersRef.current.clear();
       setArmedRelease({});
@@ -484,43 +480,9 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         if (result?.ok === false) throw result;
       } catch (err) {
         setApprovalError(err?.message || (err?.code === 'gemini-not-running'
-          ? 'Gemini 未运行，请先手动打开。' : '未能打开审批窗口，请重试。'));
+          ? msg('Gemini 未运行，请先手动打开。') : msg('未能打开审批窗口，请重试。')));
       }
     }
-
-    const handleAbortClick = (e, runId) => {
-      e.stopPropagation();
-      const now = Date.now();
-      const prevTimer = abortTimersRef.current.get(runId);
-      if (prevTimer) {
-        clearTimeout(prevTimer);
-        abortTimersRef.current.delete(runId);
-      }
-      if (armedAbort[runId] && armedAbort[runId] > now) {
-        setArmedAbort(prev => { const next = { ...prev }; delete next[runId]; return next; });
-        setAbortError('');
-        void Promise.resolve(store.request('runs.abort', { runId }))
-          .then(res => {
-            if (res?.ok === false) throw new Error(res.error || '中止子智能体失败，请重试。');
-            return store.refreshSessions?.();
-          })
-          .catch(err => {
-            setAbortError(err?.message || '中止子智能体失败，请重试。');
-          });
-      } else {
-        setArmedAbort(prev => ({ ...prev, [runId]: now + 3500 }));
-        const timer = setTimeout(() => {
-          abortTimersRef.current.delete(runId);
-          setArmedAbort(prev => {
-            if (!prev[runId] || prev[runId] > Date.now()) return prev;
-            const next = { ...prev };
-            delete next[runId];
-            return next;
-          });
-        }, 3600);
-        abortTimersRef.current.set(runId, timer);
-      }
-    };
 
     const handleReleaseRowClick = (e, s) => {
       e?.stopPropagation?.();
@@ -542,10 +504,10 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           : { sessionId: s.sessionId };
         void Promise.resolve(store.releaseIsolatedSlots(params))
           .then(res => {
-            if (res?.ok === false) throw new Error(res.error || '移除未响应任务失败，请重试。');
+            if (res?.ok === false) throw new Error(res.error || '');
           })
           .catch(err => {
-            setAbortError(err?.message || '移除未响应任务失败，请重试。');
+            setAbortError(err?.message || msg('移除未响应任务失败，请重试。'));
           })
           .finally(() => {
             setReleasingKey(prev => (prev === key ? '' : prev));
@@ -592,11 +554,11 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           setBroomBusy(true);
           void Promise.resolve(store.releaseIsolatedSlots({ all: true }))
             .then(res => {
-              if (res?.ok === false) throw new Error(res.error || '清理未响应任务失败，请重试。');
+              if (res?.ok === false) throw new Error(res.error || '');
               sweepLocalFinished(liveConvSessions.filter(s => isSweepableOverviewRow(s) || isCancelUnconfirmed(s)));
             })
             .catch(err => {
-              setAbortError(err?.message || '清理未响应任务失败，请重试。');
+              setAbortError(err?.message || msg('清理未响应任务失败，请重试。'));
             })
             .finally(() => {
               setBroomBusy(false);
@@ -622,7 +584,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       setSweep({ convId, dismissedMap, showSwept: !expanded && sweptConvSessions.length > 0 });
     };
 
-    const GROUP_LABEL = { conv: '当前对话', unattributed: '未归属', other: '其他对话' };
+    const GROUP_LABEL = { conv: t('当前对话'), unattributed: t('未归属'), other: t('其他对话') };
     const rowsWithHeads = [];
     let lastGroup = 'conv';
     for (const row of visible) {
@@ -640,24 +602,22 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         : getEffectiveStatus(s);
       const cancelUnconfirmed = !isHostNative && isCancelUnconfirmed(s);
       const running = !cancelUnconfirmed && isInboxRunning(s);
-      const armed = Boolean(!isHostNative && running && s.latestRunId && armedAbort[s.latestRunId] > Date.now());
       const releaseKey = String(s.latestRunId || s.sessionId || '');
       const releaseArmed = Boolean(cancelUnconfirmed && releaseKey && armedRelease[releaseKey] > Date.now());
       const title = s.title || s.role || BACKEND_LABEL[s.backend] || s.sessionId;
-      const modelLabel = formatModelLabel(s.backend, s.model);
+      const modelLabel = modelOptionLabel(s.backend, s.model, formatModelLabel(s.backend, s.model));
       const waitingApproval = isWaitingApproval(s);
       const needsInput = !s.archived && s.status !== 'archived'
         && (st === 'input_required' || (running && s.latestStatusPhase === 'input_required'));
       const needsAction = waitingApproval || needsInput;
-      const actionLabel = s.backend === 'gemini-desktop' && store.supportsMethod?.('attention.activateTarget') ? '切到 Gemini 处理' : '查看并处理';
-      const cw = s.contextWindow;
-      const { cwPct, warningPct } = computeContextPercentages(cw || {});
-      const attention = ATTENTION_LABELS.get(s.latestStatusPhase) || ATTENTION_LABELS.get(st);
+      const actionLabel = s.backend === 'gemini-desktop' && store.supportsMethod?.('attention.activateTarget') ? t('切到 Gemini 处理') : t('查看并处理');
+      const attentionLabel = ATTENTION_LABELS.get(s.latestStatusPhase) || ATTENTION_LABELS.get(st);
+      const attention = t.render(attentionLabel);
+      const forkLabel = s.forkedFromSessionId && t`分叉自：${s.forkedFromTitle || s.forkedFromSessionId}`;
       const rawStatusLine = String(s.latestStatusLine || '');
       const tooltipStatusLine = st === 'interrupted' && (!rawStatusLine || /^(?:正在中止|正在停止)/.test(rawStatusLine))
-        ? '已停止'
-        : rawStatusLine;
-      const cachePct = s.cacheHitRatio != null ? `${Math.round(s.cacheHitRatio * 100)}%` : '';
+        ? t('已停止')
+        : displayStatusLine(rawStatusLine, t, s.backend);
       const cancelPrefetch = () => {
         if (prefetchTimerRef.current) {
           clearTimeout(prefetchTimerRef.current);
@@ -697,8 +657,11 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         h('button', {
           type: 'button',
           className: 'asub-ov-row',
-          'aria-label': [title, s.forkedFromSessionId ? `分叉自 ${s.forkedFromTitle || s.forkedFromSessionId.slice(-8)}` : '', cancelUnconfirmed ? '未响应' : attention].filter(Boolean).join('，'),
-          title: `${title}${s.forkedFromSessionId ? `\n分叉自：${s.forkedFromTitle || s.forkedFromSessionId}` : ''}\n${BACKEND_LABEL[s.backend] || s.backend}${modelLabel ? ` · ${modelLabel}` : ''}${isHostNative ? ' · 宿主内置（只读）' : ''}${tooltipStatusLine ? `\n${tooltipStatusLine}` : ''}${attention && !tooltipStatusLine.includes(attention) ? `\n${attention}` : ''}`,
+          'aria-label': [title, s.forkedFromSessionId ? t`分叉自 ${s.forkedFromTitle || s.forkedFromSessionId.slice(-8)}` : '', cancelUnconfirmed ? t('未响应') : attention].filter(Boolean).join(t('，')),
+          title: [title, forkLabel,
+            `${BACKEND_LABEL[s.backend] || s.backend}${modelLabel ? ` · ${modelLabel}` : ''}${isHostNative ? t(' · 宿主内置（只读）') : ''}`,
+            tooltipStatusLine, attention && !rawStatusLine.includes(attentionLabel.source) && attention
+          ].filter(Boolean).join('\n'),
           onPointerEnter: schedulePrefetchDetail,
           onPointerLeave: cancelPrefetch,
           onPointerDown: prefetchDetailNow,
@@ -713,7 +676,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
               s.forkedFromSessionId && h('span', {
                 className: 'asub-ov-fork-ico',
                 'data-testid': 'agysub-ov-fork-badge',
-                title: `分叉自：${s.forkedFromTitle || s.forkedFromSessionId}`,
+                title: forkLabel,
                 'aria-hidden': true
               }, h(UI.Icon, { name: 'fork_right', size: 12 })),
               title
@@ -724,31 +687,22 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
               className: 'asub-hist-status asub-ov-unconfirmed-badge',
               'data-tone': 'warn',
               'data-testid': 'agysub-ov-cancel-unconfirmed',
-              title: '停止超时未响应，可点击移除或用右上角扫把一并清理'
-            }, '未响应'),
+              title: t('停止超时未响应，可点击移除或用右上角扫把一并清理')
+            }, t.in('概览', '未响应')),
             !cancelUnconfirmed && (st === 'paused_quota' || st === 'input_required' || st === 'auth_required') && attention
               && h('span', { className: 'asub-hist-status', 'data-tone': 'warn' }, attention),
-            isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-native-badge' }, '内置'),
+            isHostNative && h('span', { className: 'asub-native-badge', 'data-testid': 'agysub-native-badge' }, t('内置')),
             running && !needsAction && h(LiveIdleBadge, { session: s }),
             waitingApproval && h('span', {
               className: 'asub-ov-approval',
               'data-tone': 'warn',
               'data-testid': 'agysub-ov-waiting-approval',
-              title: s.latestStatusLine || '等待审批',
-              'aria-label': '待审批'
+              title: displayStatusLine(s.latestStatusLine, t, s.backend) || t('等待审批'),
+              'aria-label': t('待审批')
             },
               h('span', { className: 'asub-ov-approval-dot', 'aria-hidden': true }),
-              '待审批'
+              t.in('概览', '待审批')
             ),
-            (cwPct != null
-              ? h(Widgets.SubagentContextRing, {
-                  pct: cwPct,
-                  warningPct,
-                  color: contextColor(warningPct),
-                  size: 13,
-                  title: `上下文 ${fmtPct(cwPct)}`
-                })
-              : (cachePct && h('span', { className: 'asub-ov-cache', title: '缓存命中率' }, `缓存 ${cachePct}`))),
             !needsAction && modelLabel && h('span', {
               className: 'asub-model-pill',
               'data-backend': s.backend || undefined,
@@ -767,18 +721,10 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           'data-testid': 'agysub-ov-release-slot',
           'data-armed': releaseArmed ? 'true' : undefined,
           disabled: releasingKey === releaseKey || broomBusy,
-          title: releaseArmed ? '再次点击确认移除此未响应任务（保留历史记录）' : '移除此未响应任务（保留历史记录）',
-          'aria-label': releaseArmed ? '再次点击确认移除' : '移除未响应任务',
+          title: releaseArmed ? t('再次点击确认移除此未响应任务（保留历史记录）') : t('移除此未响应任务（保留历史记录）'),
+          'aria-label': releaseArmed ? t('再次点击确认移除') : t('移除未响应任务'),
           onClick: e => handleReleaseRowClick(e, s)
-        }, releasingKey === releaseKey ? '移除中…' : releaseArmed ? '确认移除?' : '移除'),
-        !isHostNative && !cancelUnconfirmed && running && s.latestRunId && h('button', {
-          type: 'button',
-          className: 'asub-ov-abort',
-          'data-armed': armed ? 'true' : undefined,
-          title: armed ? '再次点击确认中止' : '中止此子智能体',
-          'aria-label': armed ? '再次点击确认中止' : '中止此子智能体',
-          onClick: e => handleAbortClick(e, s.latestRunId)
-        }, armed ? '确认?' : h(UI.Icon, { name: 'stop_circle', size: 11 }))
+        }, releasingKey === releaseKey ? t('移除中…') : releaseArmed ? t('确认移除?') : t('移除'))
       );
     }
 
@@ -797,16 +743,16 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           activeCount > 0 && h('span', {
             className: 'asub-ov-badge',
             'data-tone': 'active',
-            title: `${activeCount} 个运行中`
+            title: t`${activeCount} 个运行中`
           }, String(activeCount))
         ),
         (sweptConvSessions.length > 0 || expanded || overflow > 0) && h('button', {
           type: 'button', className: 'asub-ov-swept',
           'data-testid': 'agysub-overview-toggle-swept',
           'aria-expanded': expanded,
-          title: expanded ? '收起历史会话' : `显示本对话的全部会话，包括收起的 ${overflow + sweptConvSessions.length} 个`,
+          title: expanded ? t('收起历史会话') : t`显示本对话的全部会话，包括收起的 ${overflow + sweptConvSessions.length} 个`,
           onClick: toggleSwept
-        }, expanded ? '收起' : overflow ? `显示全部 (${overflow + sweptConvSessions.length})` : '显示历史'),
+        }, expanded ? t('收起') : overflow ? t`显示全部 (${overflow + sweptConvSessions.length})` : t('显示历史')),
         canBroomClear && h('button', {
           type: 'button',
           className: broomArmed ? 'asub-ov-icon-act asub-ov-clear asub-ov-clear-armed' : 'asub-ov-icon-act asub-ov-clear',
@@ -814,21 +760,21 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           'aria-busy': broomBusy ? 'true' : undefined,
           disabled: broomBusy,
           title: broomArmed
-            ? '再点一次，收起所有不在运行的会话，并清理没有响应的任务（记录保留）'
+            ? t('再点一次，收起所有不在运行的会话，并清理没有响应的任务（记录保留）')
             : (hasUnresponsive && canReleaseIsolated
-              ? '收起所有不在运行的会话，并清理没有响应的任务（记录保留）'
-              : '收起所有不在运行的会话，不会删除'),
-          'aria-label': broomArmed ? '确认收起并清理未响应任务' : '收起所有不在运行的会话',
+              ? t('收起所有不在运行的会话，并清理没有响应的任务（记录保留）')
+              : t('收起所有不在运行的会话，不会删除')),
+          'aria-label': broomArmed ? t('确认收起并清理未响应任务') : t('收起所有不在运行的会话'),
           onClick: e => { handleClear(e); }
-        }, broomBusy ? '清理中…' : broomArmed ? '确认清理?' : h(UI.Icon, { name: 'cleaning_services', size: 14 }))
+        }, broomBusy ? t('清理中…') : broomArmed ? t('确认清理?') : h(UI.Icon, { name: 'cleaning_services', size: 14 }))
       ),
       approvalError && h('div', { className: 'asub-ov-approval-error', role: 'alert' },
-        h('span', null, approvalError),
-        h('button', { type: 'button', 'aria-label': '关闭审批提示', onClick: () => setApprovalError('') }, '×')
+        h('span', null, t.render(approvalError)),
+        h('button', { type: 'button', 'aria-label': t('关闭审批提示'), onClick: () => setApprovalError('') }, '×')
       ),
       abortError && h('div', { className: 'asub-ov-approval-error', role: 'alert', 'data-testid': 'agysub-ov-abort-error' },
-        h('span', null, abortError),
-        h('button', { type: 'button', 'aria-label': '关闭中止提示', onClick: () => setAbortError('') }, '×')
+        h('span', null, t.render(abortError)),
+        h('button', { type: 'button', 'aria-label': t('关闭中止提示'), onClick: () => setAbortError('') }, '×')
       ),
       isolatedSlots.length > 0 && h(IsolatedSlotsNotice, {
         slots: isolatedSlots,
@@ -842,8 +788,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
         }
       }),
       listOpen && h('div', {
-        className: 'asub-ov-list',
-        'data-has-running': visible.some(r => r.s.origin !== 'host-native' && !isCancelUnconfirmed(r.s) && isInboxRunning(r.s) && r.s.latestRunId) ? 'true' : undefined
+        className: 'asub-ov-list'
       },
         renderQuotaStrip(h, { backendHealth: store.state.status?.backendHealth, now: quotaNow, displayMode: quotaDisplayMode, testId: 'agysub-overview-quota-pills',
           onOpen: actions?.openFullPage && (backend => { settingsPage.openBackend(backend); actions.openFullPage({ tab: 'settings', settingsSection: 'health' }); }) }),
@@ -853,7 +798,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
           'data-testid': 'agysub-overview-load-more-history',
           disabled: historyExtra.pending,
           onClick: e => { e?.stopPropagation?.(); loadHistoryPage(historyExtra.cursor, true); }
-        }, historyExtra.pending ? '加载中…' : '加载更多历史')
+        }, historyExtra.pending ? t('加载中…') : t('加载更多历史'))
       )
     );
   }
@@ -896,12 +841,12 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       waitingApproval && h('span', {
         className: 'asub-aux-tab-approval',
         'data-tone': 'warn',
-        title: matched?.latestStatusLine || '等待审批'
-      }, '待审批'),
+        title: displayStatusLine(matched?.latestStatusLine, t, matched?.backend) || t('等待审批')
+      }, t('待审批')),
       h('button', {
         type: 'button',
         className: 'asub-aux-tab-close',
-        'aria-label': '关闭子智能体标签页',
+        'aria-label': t('关闭子代理标签页'),
         onClick: e => {
           e.preventDefault();
           e.stopPropagation();
@@ -964,7 +909,7 @@ export function createHostSurfaces({ UI, Widgets, store, adapter, SubagentWorksp
       !nativeTab && h('div', {
         role: 'separator',
         'aria-orientation': 'vertical',
-        'aria-label': '拖动或使用方向键调整宽度',
+        'aria-label': t('拖动或使用方向键调整宽度'),
         'aria-valuemin': 360,
         'aria-valuenow': actions.getAuxWidth(),
         tabIndex: 0,

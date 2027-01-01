@@ -582,7 +582,10 @@ export class StorageCleanup {
       }
       this.generation++;
       this.cache = null;
-      try { inventory = await this.inventory({ refresh: true }); } catch {}
+      try { inventory = await this.inventory({ refresh: true }); }
+      catch (err) {
+        this.o.logger?.warn('cleanup_inventory_refresh_failed', { code: err?.code || 'E_STORAGE_SCAN' });
+      }
       return { ok: true, deleted, skipped, failed, freedBytesTotal, inventory };
     } finally {
       if (!inventory) {

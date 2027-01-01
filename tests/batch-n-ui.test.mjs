@@ -873,9 +873,9 @@ test('N4-B2: NewRunDialog sync inflight lock, valid sessionId/runId receipt chec
   assert.match(formatRunStartError({ code: 'backend-disabled' }), /已停用/);
   assert.match(formatRunStartError({ code: 'backend-unavailable' }), /暂不可用/);
   assert.match(formatRunStartError({ code: 'invalid-host-kind' }), /归属平台参数无效/);
-  assert.match(formatRunStartError({ code: 'concurrent-source-writer' }), /并发写入/);
+  assert.match(formatRunStartError({ code: 'concurrent-source-writer' }), /已经有写任务在跑/);
   assert.match(formatRunStartError({ code: 'unsupported-permission' }), /不支持这项权限/);
-  assert.match(formatRunStartError({ code: 'worktree-dirty' }), /Worktree/);
+  assert.match(formatRunStartError({ code: 'worktree-dirty' }), /独立工作区/);
 
   // Double-click lock + incomplete receipt keeps dialog open
   let resolveCall;

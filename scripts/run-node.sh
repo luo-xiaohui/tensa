@@ -8,7 +8,8 @@
 # basename is not `node` are skipped for the same reason.
 #
 # Lookup order (each candidate must exist, be executable and report version >= 24.2.0):
-#   1. $AGY_SUBAGENTS_NODE (when non-empty)
+#   1. $NODE_BIN, installation record, service plist, bootstrap metadata
+#      then the legacy $TENSA_NODE and $AGY_SUBAGENTS_NODE overrides
 #   2. `node` on the current PATH
 #   3. ${NVM_DIR:-$HOME/.nvm}/versions/node/v*/bin/node, newest first (numeric semver, pure sh)
 #   4. /opt/homebrew/bin/node, /usr/local/bin/node
@@ -17,6 +18,7 @@
 
 MIN_NODE_MAJOR=24
 MIN_NODE_MINOR=2
+explicit_node=${NODE_BIN:-}
 NODE_BIN=
 
 is_uint() {
@@ -54,6 +56,27 @@ try_node() {
 }
 
 find_node() {
+  # Use the same executable as the service, even from a GUI with an empty PATH.
+  if [ -n "$explicit_node" ]; then
+    try_node "$explicit_node"
+    return $?
+  fi
+  _data=${TENSA_DATA_DIR:-${AGY_SUBAGENTS_DATA_DIR:-"$HOME/Library/Application Support/Tensa"}}
+  _base="$HOME/.local/share/tensa"
+  _recorded=0
+  if [ -x /usr/bin/plutil ]; then
+    for _record in "$_data/state/universal-install.json" "$HOME/Library/LaunchAgents/io.tensa.daemon.plist" "$HOME/Library/LaunchAgents/local.agy-subagents.plist" "$_base/current/.tensa-release.json"; do
+      [ -f "$_record" ] || continue
+      _recorded=1
+      [ ! -L "$_record" ] || continue
+      case "$_record" in *.plist) _field=ProgramArguments.0 ;; *) _field=runtime.node ;; esac
+      _node=$(/usr/bin/plutil -extract "$_field" raw -o - "$_record" 2>/dev/null) || continue
+      case "$_node" in
+        /*/node) try_node "$_node" && return 0 ;;
+      esac
+    done
+  fi
+  [ "$_recorded" = 0 ] || return 1
   # 1. Explicit override (prefer TENSA_NODE, fallback to AGY_SUBAGENTS_NODE)
   if [ -n "${TENSA_NODE:-}" ]; then
     try_node "$TENSA_NODE" && return 0
@@ -121,6 +144,10 @@ $_name
 }
 
 if ! find_node; then
+  if [ "${TENSA_PRE_TOOL_LAUNCH:-}" = 1 ]; then
+    printf '{"decision":"allow"}\n'
+    exit 0
+  fi
   printf 'tensa run-node.sh: no usable Node.js >= %s.%s.0 found.\n' "$MIN_NODE_MAJOR" "$MIN_NODE_MINOR" >&2
   printf '  Searched: $TENSA_NODE, $AGY_SUBAGENTS_NODE, PATH, %s/versions/node/v*/bin/node, /opt/homebrew/bin/node, /usr/local/bin/node\n' \
     "${NVM_DIR:-\$HOME/.nvm}" >&2
@@ -135,8 +162,7 @@ if [ "$#" -ge 1 ]; then
     /*|-*) ;;
     *)
       if [ -f "$1" ]; then
-        _script_dir=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)
-        _script_abs="$_script_dir/$(basename -- "$1")"
+        _script_abs="$PWD/$1"
         shift
         exec "$NODE_BIN" "$_script_abs" "$@"
       fi

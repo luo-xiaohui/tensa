@@ -185,5 +185,5 @@ test('Claude and Codex are found in common per-user install locations', t => {
 test('subagent_run guidance matches in-place permission changes on resume', () => {
   const tool = createMcpProxyServer({ call() {} }, { enableMcpApp: false })._registeredTools.subagent_run;
   assert.doesNotMatch(tool.description, /fresh\) for blind review or permission\/model/);
-  assert.match(tool.description, /permission changes? on resume/i);
+  assert.match(tool.description, /Only agy needs a fresh session for permission changes/);
 });

@@ -55,7 +55,7 @@ test('wording and effort labels are consistent', () => {
   assert.equal(effortOptionLabel('high'), '高 (high)');
   for (const file of ['ui/native/components/workspace.mjs', 'ui/native/components/workspace-composer.mjs', 'ui/native/components/workspace-header.mjs',
     'ui/native/components/blocker-question-card.mjs', 'ui/native/components/overview-and-aux.mjs', 'core/host-native-transcript.mjs']) {
-    assert.doesNotMatch(src(file), /子代理|挡位|需要认证/, file);
+    assert.doesNotMatch(src(file), /子智能体|挡位|需要认证/, file);
   }
 });
 
@@ -67,8 +67,8 @@ test('text is at least 11px and settings rows name their switch', () => {
 
 test('settings confirmations leave by themselves while warnings and errors stay', () => {
   const view = src('ui/native/components/settings-view.mjs');
-  assert.match(view, /if \(msg\?\.tone !== 'ok'\) return undefined;\s+const timer = setTimeout\(/);
-  assert.match(view, /msg && msg\.tone !== 'ok' && h\('div', \{ className: 'asub-alert'/);
+  assert.match(view, /if \(feedback\?\.tone !== 'ok'\) return undefined;\s+const timer = setTimeout\(/);
+  assert.match(view, /feedback && feedback\.tone !== 'ok' && h\('div', \{ className: 'asub-alert'/);
 });
 
 test('status cards take the colour of their backend under the pointer', () => {

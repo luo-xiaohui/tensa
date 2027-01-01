@@ -1,32 +1,35 @@
-import { failureHint } from '../../../shared/failure-guide.mjs';
+import { translatedFailureHint } from '../../shared/diagnostics-model.mjs';
+import { msg } from '../../../i18n/core.mjs';
+import { t } from '../../../i18n/ui.mjs';
 
 const actions = {
-  isolate: { method: 'gemini.space.isolate', pending: '正在移动…', done: '已移到独立桌面空间。' },
-  recall: { method: 'gemini.space.recall', pending: '正在召回…', done: '已召回 Gemini。' }
+  isolate: { method: 'gemini.space.isolate', pending: msg`正在移动…`, done: msg`已移到独立桌面空间。` },
+  recall: { method: 'gemini.space.recall', pending: msg`正在召回…`, done: msg`已召回 Gemini。` }
 };
 
 const states = new Map([
-  ['shared-space', '普通桌面'],
-  ['isolated-fullscreen', '独立桌面全屏运行中'],
-  ['isolated-space', '独立桌面运行中'],
-  ['minimized', '已最小化，请从程序坞还原'],
-  ['not-running', '尚未运行，请先打开 Gemini'],
-  ['needs-activation', '请先点击一次 Gemini 主窗口'],
-  ['ax-not-trusted', '请在系统设置的“隐私与安全性”中允许辅助功能访问'],
-  ['transitioning', '正在切换桌面'],
-  ['unknown', '暂时无法确定窗口位置']
+  ['shared-space', msg`普通桌面`],
+  ['isolated-fullscreen', msg`独立桌面全屏运行中`],
+  ['isolated-space', msg`独立桌面运行中`],
+  ['minimized', msg`已最小化，请从程序坞还原`],
+  ['not-running', msg`尚未运行，请先打开 Gemini`],
+  ['needs-activation', msg`请先点击一次 Gemini 主窗口`],
+  ['ax-not-trusted', msg`请在系统设置的“隐私与安全性”中允许辅助功能访问`],
+  ['transitioning', msg`正在切换桌面`],
+  ['unknown', msg`暂时无法确定窗口位置`]
 ]);
 
 const shortStates = new Map([
-  ['minimized', '已最小化'],
-  ['not-running', '尚未运行'],
-  ['needs-activation', '等待激活'],
-  ['ax-not-trusted', '需要授权']
+  ['minimized', msg`已最小化`],
+  ['not-running', msg`尚未运行`],
+  ['needs-activation', msg`等待激活`],
+  ['ax-not-trusted', msg`需要授权`]
 ]);
 
 function advice(result) {
-  if (result?.code === 'not-supported') return '当前环境不支持 Gemini 桌面空间切换。';
-  return failureHint(result?.code) || states.get(result?.state) || '暂时无法操作 Gemini，请刷新状态后重试。';
+  if (result?.code === 'not-supported') return t('当前环境不支持 Gemini 桌面空间切换。');
+  const hint = translatedFailureHint(result?.code);
+  return hint || t.render(states.get(result?.state)) || t('暂时无法操作 Gemini，请刷新状态后重试。');
 }
 
 export function useGeminiSpace(R, store, supported, { compact = false } = {}) {
@@ -51,8 +54,8 @@ export function useGeminiSpace(R, store, supported, { compact = false } = {}) {
         }
         if (session.current !== current) return;
         setFeedback(result?.ok
-          ? { role: 'status', text: result.changed === false ? '窗口位置没有变化。' : actions[action].done }
-          : { role: 'alert', text: advice(result) });
+          ? { role: 'status', text: result.changed === false ? t('窗口位置没有变化。') : t.render(actions[action].done) }
+          : { role: 'alert', get text() { return advice(result); } });
         if (!compact) setBusyAction('status');
       }
       // Recheck even if a move timed out. The window may already have moved.
@@ -93,8 +96,8 @@ export function useGeminiSpace(R, store, supported, { compact = false } = {}) {
   const loading = !status || Boolean(busyAction);
   const locked = loading || status?.busy || status?.state === 'transitioning';
   const isolated = status?.state === 'isolated-fullscreen' || status?.state === 'isolated-space';
-  const summary = loading ? actions[busyAction]?.pending || '检查中'
-    : shortStates.get(status.state) || states.get(status.state) || states.get('unknown');
+  const summary = loading ? (actions[busyAction] ? t.render(actions[busyAction].pending) : t('检查中'))
+    : t.render(shortStates.get(status.state) || states.get(status.state) || states.get('unknown'));
   const error = feedback?.role === 'alert' ? feedback.text : !loading && status?.ok === false ? advice(status) : '';
   return { status, loading, locked, isolated, summary, busyAction, feedback, error, run };
 }
@@ -113,23 +116,23 @@ export function createGeminiSpace({ UI, store }) {
     }, label);
     return h('section', {
       className: 'asub-setting-helper asub-gemini-space', 'aria-busy': loading,
-      'aria-label': 'Gemini 桌面空间', 'data-testid': 'agysub-gemini-space'
+      'aria-label': t('Gemini 桌面空间'), 'data-testid': 'agysub-gemini-space'
     },
       h('div', { className: 'asub-space-heading' },
         h('div', { className: 'asub-space-title' },
-          h('strong', null, 'Gemini 桌面空间'),
-          h('span', { className: 'asub-immediate-badge' }, '立即生效')),
+          h('strong', null, t('Gemini 桌面空间')),
+          h('span', { className: 'asub-immediate-badge' }, t('立即生效'))),
         h('span', { className: 'asub-space-status', role: 'status', title: summary },
-          h('span', { 'aria-hidden': true }, loading ? '◌ ' : isolated ? '● ' : '○ '), summary)),
-      !loading && status.ok && shortStates.has(status.state) && h('p', { className: 'asub-space-note' }, states.get(status.state)),
-      status?.busy && h('p', { className: 'asub-space-note' }, 'Gemini 正忙，请稍后刷新'),
-      status?.autoSwoosh === false && h('p', { className: 'asub-space-note' }, '切换应用时不会自动切到 Gemini 所在桌面'),
+          summary)),
+      !loading && status.ok && shortStates.has(status.state) && h('p', { className: 'asub-space-note' }, t.render(states.get(status.state))),
+      status?.busy && h('p', { className: 'asub-space-note' }, t('Gemini 正忙，请稍后刷新')),
+      status?.autoSwoosh === false && h('p', { className: 'asub-space-note' }, t('切换应用时不会自动切到 Gemini 所在桌面')),
       h('div', { className: 'asub-space-line' },
-        button('isolate', '移到独立桌面空间', status?.canIsolate),
-        button('recall', '召回 Gemini', status?.canRecall),
-        button('status', '刷新状态')),
-      feedback && h('div', { role: feedback.role }, feedback.text),
-      !loading && status.ok === false && feedback?.role !== 'alert' && h('div', { role: 'alert' }, advice(status))
+        button('isolate', t('移到独立桌面空间'), status?.canIsolate),
+        button('recall', t('召回 Gemini'), status?.canRecall),
+        button('status', t('刷新状态'))),
+      feedback && h('div', { role: feedback.role, className: 'asub-space-reply' }, feedback.text),
+      !loading && status.ok === false && feedback?.role !== 'alert' && h('div', { role: 'alert', className: 'asub-space-reply' }, advice(status))
     );
   };
 }

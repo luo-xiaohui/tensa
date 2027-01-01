@@ -1,3 +1,6 @@
+import { createTranslator } from '../i18n/core.mjs';
+
+const zh = createTranslator({ locale: 'zh-CN', catalog: {} });
 const MAX_CAUSE_DEPTH = 8;
 const MAX_CAUSE_NODES = 24;
 const NETWORK_ERROR_BRAND = Symbol('tensa.networkError');
@@ -65,12 +68,16 @@ const EXTRA_KNOWN_CAUSE_CODES = new Set([
   'UND_ERR_ABORTED'
 ]);
 
-const RESOURCE_LABELS = Object.freeze({
-  manifest: '发布清单',
-  checksums: '校验文件',
-  tarball: '安装包',
-  pricing: '模型价目表'
-});
+function resourceLabel(resource, t = zh) {
+  switch (resource) {
+    case 'manifest': return t('发布清单');
+    case 'checksums': return t('校验文件');
+    case 'tarball': return t('安装包');
+    case 'pricing': return t('模型价目表');
+    case 'owner-health': return t('本地服务健康检查');
+    default: return t('远端资源');
+  }
+}
 
 function sanitizeToken(value, maxLen = 128) {
   if (typeof value !== 'string') return '';
@@ -120,9 +127,7 @@ function normalizePublicCauseCode(code) {
   return '';
 }
 
-function resourceLabel(resource) {
-  return RESOURCE_LABELS[resource] || '远端资源';
-}
+
 
 function extractUnderlyingSignals(err) {
   const seen = new Set();
@@ -175,104 +180,111 @@ function extractUnderlyingSignals(err) {
   return { causeCode, timeout, tls };
 }
 
-function buildCopy({ code, targetHost, resource, proxySource, status, httpProxyOnly, protocolHint }) {
-  const hostText = targetHost || '目标服务器';
-  const resText = resourceLabel(resource);
-  const sourceText = proxySource ? `${proxySource} 指定的代理` : '代理服务器';
+function buildCopy({ code, targetHost, resource, proxySource, status, httpProxyOnly, protocolHint }, t = zh) {
+  const hostText = targetHost || t('目标服务器');
+  const resText = resourceLabel(resource, t);
+  const isDownload = Boolean(resource && resource !== 'owner-health');
+  const sourceText = proxySource ? t`${proxySource} 指定的代理` : t('代理服务器');
 
   switch (code) {
     case 'proxy-invalid':
+      if (proxySource === 'system' || proxySource === 'scutil') {
+        return {
+          summary: t('系统代理配置无效，已停止连接。'),
+          hint: t('请打开「系统设置 → 网络 → 代理」检查协议、地址和端口格式，或改用 HTTPS_PROXY 环境变量。')
+        };
+      }
       return {
-        summary: `${proxySource || '代理'} 配置无效，已停止连接。`,
-        hint: `请检查 ${proxySource || 'HTTPS_PROXY'} 的协议、地址和端口格式（例如 http://127.0.0.1:7897）。`
+        summary: t`${proxySource || t('代理')} 配置无效，已停止连接。`,
+        hint: t`请检查 ${proxySource || 'HTTPS_PROXY'} 的协议、地址和端口格式（例如 http://127.0.0.1:7897）。`
       };
     case 'proxy-unsupported':
       if (protocolHint === 'pac') {
         return {
-          summary: '当前系统仅启用了自动代理配置（PAC/WPAD），Tensa 暂不解析 PAC 脚本。',
-          hint: '请设置 HTTPS_PROXY 或 ALL_PROXY 环境变量指向本地 HTTP/混合代理端口后重试。'
+          summary: t('当前系统仅启用了自动代理配置（PAC/WPAD），Tensa 暂不解析 PAC 脚本。'),
+          hint: t('请设置 HTTPS_PROXY 或 ALL_PROXY 环境变量指向本地 HTTP/混合代理端口后重试。')
         };
       }
       return {
-        summary: `当前配置使用 ${protocolHint || 'SOCKS'} 代理，暂不支持该协议（未尝试直连）。`,
-        hint: '请改用代理客户端提供的 HTTP 或混合代理端口（例如设置 HTTPS_PROXY=http://127.0.0.1:<端口>）。'
+        summary: t`当前配置使用 ${protocolHint || 'SOCKS'} 代理，暂不支持该协议（未尝试直连）。`,
+        hint: t('请改用代理客户端提供的 HTTP 或混合代理端口（例如设置 HTTPS_PROXY=http://127.0.0.1:<端口>）。')
       };
     case 'proxy-connect-failed':
       return {
-        summary: `无法连接 ${sourceText}。`,
-        hint: '请确认代理客户端已经启动，且代理端口与地址配置正确。'
+        summary: t`无法连接 ${sourceText}。`,
+        hint: t('请确认代理客户端已经启动，且代理端口与地址配置正确。')
       };
     case 'proxy-dns-failed':
       return {
-        summary: `无法解析 ${sourceText} 的主机地址。`,
-        hint: '请检查代理配置中的主机名拼写与本机 DNS 设置。'
+        summary: t`无法解析 ${sourceText} 的主机地址。`,
+        hint: t('请检查代理配置中的主机名拼写与本机 DNS 设置。')
       };
     case 'proxy-auth-required':
       return {
-        summary: `代理要求身份验证（HTTP ${status || 407}）。`,
-        hint: '请检查代理用户名和密码，或切换到无需认证的本地代理端口。'
+        summary: t`代理要求身份验证（HTTP ${status || 407}）。`,
+        hint: t('请检查代理用户名和密码，或切换到无需认证的本地代理端口。')
       };
     case 'proxy-rejected':
       return {
-        summary: `代理拒绝转发到 ${hostText}（HTTP ${status || 403}）。`,
-        hint: '请检查代理分流规则、节点状态或代理访问限制。'
+        summary: t`代理拒绝转发到 ${hostText}（HTTP ${status || 403}）。`,
+        hint: t('请检查代理分流规则、节点状态或代理访问限制。')
       };
     case 'proxy-tls-failed':
       return {
-        summary: `与 ${sourceText} 建立 TLS 连接失败。`,
-        hint: '请检查 HTTPS 代理证书信任配置，或改用本地 http:// 代理地址。'
+        summary: t`与 ${sourceText} 建立 TLS 连接失败。`,
+        hint: t('请检查 HTTPS 代理证书信任配置，或改用本地 http:// 代理地址。')
       };
     case 'tls-failed':
       return {
-        summary: `${hostText} 的 TLS 证书验证失败。`,
-        hint: '请检查系统时间、代理 HTTPS 解密设置及本机受信任证书。'
+        summary: t`${hostText} 的 TLS 证书验证失败。`,
+        hint: t('请检查系统时间、代理 HTTPS 解密设置及本机受信任证书。')
       };
     case 'dns-failed':
       return {
-        summary: `无法解析 ${hostText} 的域名。`,
+        summary: t`无法解析 ${hostText} 的域名。`,
         hint: httpProxyOnly
-          ? '检测到仅设置了 HTTP_PROXY，GitHub/远端接口使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。'
-          : '请检查网络连接、DNS 或配置 HTTPS_PROXY 后重试。'
+          ? t('检测到仅设置了 HTTP_PROXY，GitHub/远端接口使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。')
+          : t('请检查网络连接、DNS 或配置 HTTPS_PROXY 后重试。')
       };
     case 'connect-failed':
       return {
-        summary: `下载${resText}失败，无法直接连接 ${hostText}。`,
+        summary: isDownload ? t`下载${resText}失败，无法直接连接 ${hostText}。` : t`请求${resText}失败，无法直接连接 ${hostText}。`,
         hint: httpProxyOnly
-          ? '检测到仅设置了 HTTP_PROXY，目标地址使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。'
-          : '请检查网络连接，或设置 HTTPS_PROXY 后重试。'
+          ? t('检测到仅设置了 HTTP_PROXY，目标地址使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。')
+          : t('请检查网络连接，或设置 HTTPS_PROXY 后重试。')
       };
     case 'timeout':
       return {
-        summary: `下载${resText}超时。`,
+        summary: isDownload ? t`下载${resText}超时。` : t`请求${resText}超时。`,
         hint: proxySource
-          ? '请检查代理客户端节点连通性与网络延迟后重试。'
+          ? t('请检查代理客户端节点连通性与网络延迟后重试。')
           : (httpProxyOnly
-            ? '检测到仅设置了 HTTP_PROXY，目标地址使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。'
-            : '请检查网络状态或设置 HTTPS_PROXY 后重试。')
+            ? t('检测到仅设置了 HTTP_PROXY，目标地址使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。')
+            : t('请检查网络状态或设置 HTTPS_PROXY 后重试。'))
       };
     case 'connection-reset':
       return {
-        summary: `下载${resText}时连接被中断。`,
+        summary: isDownload ? t`下载${resText}时连接被中断。` : t`请求${resText}时连接被中断。`,
         hint: proxySource
-          ? '请检查代理节点稳定性后重试。'
-          : '请检查网络连接或配置 HTTPS_PROXY 后重试。'
+          ? t('请检查代理节点稳定性后重试。')
+          : t('请检查网络连接或配置 HTTPS_PROXY 后重试。')
       };
     case 'unsafe-redirect':
       return {
-        summary: `${resText}重定向到未经允许的地址，已停止下载。`,
-        hint: '请确认发布仓库配置未被篡改，仅允许官方 GitHub 发布域名。'
+        summary: t`${resText}重定向到未经允许的地址，已停止下载。`,
+        hint: t('请确认发布仓库配置未被篡改，仅允许官方 GitHub 发布域名。')
       };
     case 'size-limit':
       return {
-        summary: `${resText}超过允许的大小上限，已停止下载。`,
-        hint: '请确认发布源返回的内容完整且未被中间设备改写。'
+        summary: t`${resText}超过允许的大小上限，已停止下载。`,
+        hint: t('请确认发布源返回的内容完整且未被中间设备改写。')
       };
     default:
       return {
-        summary: `下载${resText}失败（网络请求异常）。`,
+        summary: isDownload ? t`下载${resText}失败（网络请求异常）。` : t`请求${resText}失败（网络请求异常）。`,
         hint: httpProxyOnly
-          ? '检测到仅设置了 HTTP_PROXY，目标地址使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。'
-          : '请检查网络状态和代理配置后重试。'
+          ? t('检测到仅设置了 HTTP_PROXY，目标地址使用 HTTPS，请同时设置 HTTPS_PROXY 或 ALL_PROXY。')
+          : t('请检查网络状态和代理配置后重试。')
       };
   }
 }
@@ -391,6 +403,7 @@ export function classifyNetworkError(err, context = {}) {
     : (Number.isSafeInteger(err?.status) && err.status > 0 ? err.status : null);
   const rawMessage = typeof err?.message === 'string' ? err.message : '';
   const isProxyStage = stage === 'proxy-connect' || stage === 'proxy-handshake' || stage === 'proxy-tls';
+  const isProxyTransportStage = isProxyStage || stage === 'proxy-request';
 
   if (/Unsafe release URL|unsafe-url/i.test(rawMessage) || err?.code === 'unsafe-url') {
     return new NetworkError({
@@ -425,9 +438,9 @@ export function classifyNetworkError(err, context = {}) {
   } else if (tls) {
     code = stage === 'proxy-tls' ? 'proxy-tls-failed' : 'tls-failed';
   } else if (DNS_ERROR_CODES.has(causeCode)) {
-    code = isProxyStage ? 'proxy-dns-failed' : 'dns-failed';
+    code = isProxyTransportStage ? 'proxy-dns-failed' : 'dns-failed';
   } else if (CONNECT_ERROR_CODES.has(causeCode)) {
-    code = isProxyStage ? 'proxy-connect-failed' : 'connect-failed';
+    code = isProxyTransportStage ? 'proxy-connect-failed' : 'connect-failed';
   } else if (RESET_ERROR_CODES.has(causeCode)) {
     code = 'connection-reset';
   } else if (isProxyStage) {
@@ -447,31 +460,41 @@ export function classifyNetworkError(err, context = {}) {
   });
 }
 
-export function formatNetworkErrorBrief(err) {
+export function localizedNetworkCopy(err, t = zh) {
   const net = isNetworkError(err) ? err : classifyNetworkError(err);
-  const codeTag = net.causeCode
-    ? `（${net.causeCode}）`
-    : (net.status ? `（HTTP ${net.status}）` : '');
-  const summary = net.summary.replace(/[。.]$/, '');
-  return `${summary}${codeTag}`;
+  const defaultZh = buildCopy(net, zh);
+  const translated = t === zh ? defaultZh : buildCopy(net, t);
+  return {
+    summary: net.summary === defaultZh.summary ? translated.summary : net.summary,
+    hint: net.hint === defaultZh.hint ? translated.hint : net.hint
+  };
 }
 
-export function formatNetworkErrorCliLines(err, { command = '' } = {}) {
+export function formatNetworkErrorBrief(err, t = zh) {
   const net = isNetworkError(err) ? err : classifyNetworkError(err);
-  const lines = [`错误：${net.summary}`];
+  const copy = localizedNetworkCopy(net, t);
+  const code = net.causeCode || (net.status ? `HTTP ${net.status}` : '');
+  const summary = copy.summary.replace(/[。.]$/, '');
+  return code ? t`${summary}（${code}）` : summary;
+}
+
+export function formatNetworkErrorCliLines(err, { command = '', t = zh } = {}) {
+  const net = isNetworkError(err) ? err : classifyNetworkError(err);
+  const copy = localizedNetworkCopy(net, t);
+  const lines = [t`错误：${copy.summary}`];
   if (net.causeCode) {
-    lines.push(`原因：底层网络错误（${net.causeCode}）。`);
+    lines.push(t`原因：底层网络错误（${net.causeCode}）。`);
   } else if (net.status && (net.code === 'proxy-auth-required' || net.code === 'proxy-rejected')) {
-    lines.push(`原因：代理返回 HTTP ${net.status}。`);
+    lines.push(t`原因：代理返回 HTTP ${net.status}。`);
   }
-  if (net.hint) {
-    lines.push(`建议：${net.hint}`);
+  if (copy.hint) {
+    lines.push(t`建议：${copy.hint}`);
   }
   if (
     command === 'upgrade' &&
     !['unsafe-redirect', 'size-limit'].includes(net.code)
   ) {
-    lines.push('离线升级：tensa upgrade --from <tarball> --sha256 <sha256>');
+    lines.push(t('离线升级：tensa upgrade --from <tarball> --sha256 <sha256>'));
   }
   return lines;
 }

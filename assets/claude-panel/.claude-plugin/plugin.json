@@ -1,0 +1,7 @@
+{
+  "name": "tensa-panel",
+  "version": "1.0.0",
+  "description": "A button above the message box that opens the Tensa subagent panel.",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

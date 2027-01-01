@@ -1,32 +1,42 @@
+import { t } from '../../i18n/ui.mjs';
 // Pure helpers for the standalone "new run" dialog. They only describe what
 // the saved settings already allow; the server stays the authority and clamps.
 import { MODEL_CATALOG } from '../../shared/model-catalog.mjs';
-import { pickBackend, backendFallbackNote } from '../../shared/backend-fallback.mjs';
+import { pickBackend } from '../../shared/backend-fallback.mjs';
 import { BACKEND_FULL_LABEL } from '../shared/status-meta.mjs';
 
 export { canAllowWebSearch, WEB_SEARCH_BACKENDS } from '../../shared/handoff-params.mjs';
 
 export const BACKEND_LABELS = BACKEND_FULL_LABEL;
+const keepCurrent = MODEL_CATALOG['gemini-desktop'].find(model => model.id === 'active');
+
+export function modelOptionLabel(backend, id, label) {
+  return backend === 'gemini-desktop' && id === keepCurrent.id && label === keepCurrent.label
+    ? t('保持当前模型') : label;
+}
 export const FORM_BACKENDS = Object.freeze(['claude','codex','agy','gemini-desktop']);
 const LEVELS = ['read-only','workspace-write','workspace-exec','full-access'];
 export const PERMISSION_LABELS = Object.freeze({
-  'read-only':'只读','workspace-write':'编辑','workspace-exec':'编辑与命令','full-access':'完全访问'
+  get 'read-only'() { return t('只读'); },
+  get 'workspace-write'() { return t.in('权限', '编辑'); },
+  get 'workspace-exec'() { return t('编辑与命令'); },
+  get 'full-access'() { return t('完全访问'); }
 });
 export const PERMISSION_DESCRIPTIONS = Object.freeze({
-  'read-only': '只查看文件与回答问题，不改代码、不跑命令',
-  'workspace-write': '可修改当前工作目录内的文件，不运行终端命令',
-  'workspace-exec': '可改文件并运行测试、构建等本机命令',
-  'full-access': '可读写当前目录外路径并执行完整本机操作'
+  get 'read-only'() { return t('只查看文件与回答问题，不改代码、不跑命令'); },
+  get 'workspace-write'() { return t('可修改当前工作目录内的文件，不运行终端命令'); },
+  get 'workspace-exec'() { return t('可改文件并运行测试、构建等本机命令'); },
+  get 'full-access'() { return t('可读写当前目录外路径并执行完整本机操作'); }
 });
 export const WORKTREE_DESCRIPTION = '在独立临时分支副本里改动，不影响当前工作区文件';
 export const NEW_RUN_HOST_STORAGE_KEY = 'agysub:new-run-host';
 export const HOST_CHOICES = Object.freeze([
-  { key: 'workbench', label: '工作台（独立，不归属宿主）', note: '不归属任何宿主，仅在工作台与全局列表可见' },
-  { key: 'antigravity', label: 'Antigravity', note: '归属 Antigravity，可在桌面客户端与工作台继续' },
-  { key: 'claude', label: 'Claude Code', note: '归属 Claude Code，会话列表按 Claude 宿主归类' },
-  { key: 'codex', label: 'OpenAI Codex', note: '归属 OpenAI Codex，会话列表按 Codex 宿主归类' }
+  { key: 'workbench', get label() { return t('工作台（独立，不归属宿主）'); }, get note() { return t('不归属任何宿主，仅在工作台与全局列表可见'); } },
+  { key: 'antigravity', label: 'Antigravity', get note() { return t('归属 Antigravity，可在桌面客户端与工作台继续'); } },
+  { key: 'claude', label: 'Claude Code', get note() { return t('归属 Claude Code，会话列表按 Claude 宿主归类'); } },
+  { key: 'codex', label: 'OpenAI Codex', get note() { return t('归属 OpenAI Codex，会话列表按 Codex 宿主归类'); } }
 ]);
-export const HOST_NOTES = Object.freeze(Object.fromEntries(HOST_CHOICES.map(c => [c.key, c.note])));
+export const hostNote = key => (HOST_CHOICES.find(c => c.key === key) || HOST_CHOICES[0]).note;
 export function normalizeHostKind(value) {
   return HOST_CHOICES.some(c => c.key === value) ? value : 'workbench';
 }
@@ -74,7 +84,7 @@ export function initialBackendInfo(settings, draft, probes = null) {
     fallbackToFirstEnabled: true
   });
   const note = res.fallback && res.from && res.backend
-    ? backendFallbackNote(res.from, res.backend, BACKEND_LABELS)
+    ? t`已临时改用 ${BACKEND_LABELS[res.backend] || res.backend}（${BACKEND_LABELS[res.from] || res.from} 未检测到）· 仅本次`
     : '';
   return { ...res, note };
 }

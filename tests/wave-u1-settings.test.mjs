@@ -52,11 +52,11 @@ test('桌面空间单行显示标题和状态，忙碌和切换说明各占一�
   const { render, mount, store } = setup({ folderAccess: 'workspace' });
   store.supportsMethod = m => m === 'gemini.space.status';
   store.request = async () => ({ ok: true, state: 'isolated-space', busy: true, autoSwoosh: false });
-  assert.match(textOf(get(render(), 'gemini-space')), /◌ 检查中/);
+  assert.match(textOf(get(render(), 'gemini-space')), /检查中/);
   const space = get(await mount(), 'gemini-space');
   assert.equal(byClass(space, 'asub-inline-badge').length, 0);
   assert.doesNotMatch(textOf(space), /推荐搭配/);
-  assert.equal(textOf(byClass(space, 'asub-space-heading')), 'Gemini 桌面空间立即生效● 独立桌面运行中');
+  assert.equal(textOf(byClass(space, 'asub-space-heading')), 'Gemini 桌面空间立即生效独立桌面运行中');
   assert.deepEqual(byClass(space, 'asub-space-note').map(n => [n.type, textOf(n)]), [
     ['p', 'Gemini 正忙，请稍后刷新'], ['p', '切换应用时不会自动切到 Gemini 所在桌面']
   ]);
@@ -181,7 +181,7 @@ test('服务档位支持预设、自定义和保存，更新开关仅留在运�
   assert.equal(get(health, 'immediate-badge'), null);
   assert.match(textOf(health), /每日自动检查更新[\s\S]*Tensa[\s\S]*更新记录/);
   assert.ok(get(render('health'), 'toggle-auto-check-daily'));
-  assert.match(textOf(render()), /实际不会超过顶部「默认策略」里的全局上限/);
+  assert.match(textOf(render()), /实际不会超过「默认策略」里的全局上限/);
   assert.match(textOf(render()), /纯后台命令行运行/);
   const advanced = () => render('advanced');
   const tier = () => get(advanced(), 'codex-service-tier');
@@ -206,13 +206,13 @@ test('运行提示和后端配置使用统一的中文名称', () => {
   store.state.status = { buildDrift: true, slots: { isolated: [{ sessionId: 't1' }] } };
   const backends = render();
   assert.match(textOf(backends), /后台有新版本，重启后生效.*有未响应任务占着并发名额/);
-  assert.match(textOf(backends), /代理虚拟网段（一般无需修改）/);
+  assert.match(textOf(backends), /打开前检查的代理网段/);
   assert.match(get(backends, 'hard-timeout-codex').props['aria-label'], /单次回复最长等待时间/);
-  assert.match(textOf(render('global')), /显示宿主内置子智能体/);
+  assert.match(textOf(render('global')), /显示宿主内置子代理/);
   const health = get(render('health'), 'daemon-status-strip');
-  assert.match(textOf(health), /独立工作区与历史迁移备份仅支持手动清理（不会删除你的项目代码）/);
+  assert.doesNotMatch(textOf(health), /独立工作区与历史迁移备份仅支持手动清理/);
   assert.doesNotMatch([backends, health, render('global'), render('advanced')].map(textOf).join(''),
-    /即时生效|子代理|自动压缩|构建漂移|槽位隔离|无头 CLI|Seatbelt|虚拟网卡 IPv4 前缀|单轮硬超时/);
+    /即时生效|子智能体|自动压缩|构建漂移|槽位隔离|无头 CLI|Seatbelt|虚拟网卡 IPv4 前缀|单轮硬超时/);
 });
 
 test('运行状态四张卡片双列等高、单列自适应，版本和操作置底', () => {
@@ -230,13 +230,14 @@ test('运行状态四张卡片双列等高、单列自适应，版本和操作�
   assert.match(SETTINGS_STYLES, /\.asub-health-foot\{margin-top:auto/);
 });
 
-test('三家额度各刷各的，一家在查不挡另外两家', async () => {
+test('四家额度各刷各的，一家在查不挡其他家', async () => {
   const { store, render } = setup();
   store.supportsMethod = m => m === 'backend.refreshQuota';
   const gates = {}, asked = [];
   store.refreshQuota = backend => { asked.push(backend); return (gates[backend] = Promise.withResolvers()).promise; };
   const button = backend => get(render('health'), 'health-refresh-quota-' + backend);
   const look = () => ['claude', 'codex', 'agy'].map(backend => [textOf(button(backend)), Boolean(button(backend).props.disabled)]);
+  assert.match(button('gemini-desktop').props.title, /Gemini 会到前面闪一下/);
   const agy = button('agy').props.onClick(new Event('click'));
   assert.deepEqual(look(), [['刷新额度', false], ['刷新额度', false], ['刷新中…', true]]);
   const claude = button('claude').props.onClick(new Event('click'));
@@ -245,6 +246,11 @@ test('三家额度各刷各的，一家在查不挡另外两家', async () => {
   gates.claude.resolve({ ok: true });
   await claude;
   assert.deepEqual(look(), [['刷新额度', false], ['刷新额度', false], ['刷新中…', true]]);
+  const desktop = button('gemini-desktop').props.onClick(new Event('click'));
+  assert.equal(asked.at(-1), 'gemini-desktop');
+  gates['gemini-desktop'].resolve({ ok: true, skipped: true, code: 'settings-in-use' });
+  await desktop;
+  assert.doesNotMatch(textOf(render('health')), /额度已更新|刷新额度失败/);
   gates.agy.resolve({ ok: true });
   await agy;
   assert.deepEqual(look().map(row => row[1]), [false, false, false]);
@@ -272,7 +278,7 @@ test('Gemini 健康卡片只在进入时和操作后读状态，移动与召回�
   flushEffects();
   await settle();
   assert.equal(textOf(row()), '普通桌面');
-  assert.equal(row().children[0].props['data-tone'], 'muted');
+  assert.equal(byClass(byClass(card(), 'asub-health-perm')[0], 'asub-health-space').length, 1, 'it ends the permission line');
   assert.equal(button().props.className, get(render('health'), 'health-refresh-quota-codex').props.className);
   flushEffects();
   assert.deepEqual(calls, ['gemini.space.status']);
@@ -302,7 +308,6 @@ test('Gemini 健康卡片只在进入时和操作后读状态，移动与召回�
     await running;
     assert.equal(settingsPage.id, 'health');
     assert.equal(textOf(row()), action === 'isolate' ? '独立桌面空间' : '普通桌面');
-    assert.equal(row().children[0].props['data-tone'], action === 'isolate' ? 'ok' : 'muted');
   }
   assert.deepEqual(calls, ['gemini.space.status', 'gemini.space.isolate', 'gemini.space.status',
     'gemini.space.recall', 'gemini.space.status']);

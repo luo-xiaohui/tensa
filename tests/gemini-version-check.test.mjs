@@ -162,7 +162,7 @@ test('real tasks are remembered per version, whichever comes first', async t => 
   await check.record('', ['new']);
   const saved = readVersionCheck(w.file);
   assert.deepEqual([saved.result, Object.keys(saved.tasks)], ['passed', ['new', 'reply', 'image']]);
-  assert.equal(versionCheckText(saved), 'Gemini 1.2.3：界面检查通过；真实成功过新任务、续聊、贴图。');
+  assert.equal(versionCheckText(saved), 'Gemini 1.2.3：界面检查通过；真实成功过新任务、续聊任务、贴图。');
 });
 
 test('damaged notes are ignored, and nothing from them reaches the screen', t => {

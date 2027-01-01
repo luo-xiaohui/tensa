@@ -1,3 +1,4 @@
+import { t } from '../../../i18n/ui.mjs';
 import { geminiDisplayEvents } from '../gemini-display.mjs';
 import {
   BACKEND_FULL_LABEL, BACKEND_LABEL, STATUS_META, buildRunSegments, fmtDuration, getEffectiveStatus, isWaitingApproval, statusTone
@@ -43,28 +44,28 @@ export function getCachedRunSegments(
 /** Build compact, secret-free runtime diagnostics for the current session / latest run. */
 export function buildRunDiagnostics({ session, latestRun, status, modelCatalog, liveIdleMs = Infinity } = {}) {
   const backendKey = session?.backend || latestRun?.backend || '';
-  const backendLabel = BACKEND_FULL_LABEL[backendKey] || BACKEND_LABEL[backendKey] || backendKey || '未知';
-  const model = latestRun?.model || session?.model || '默认模型';
+  const backendLabel = BACKEND_FULL_LABEL[backendKey] || BACKEND_LABEL[backendKey] || backendKey || t('未知');
+  const model = latestRun?.model || session?.model || t('默认模型');
   const catEntry = modelCatalog && backendKey ? modelCatalog[backendKey] : null;
   const catalogSource = catEntry?.source
-    ? (catEntry.source === 'static' ? '静态回退' : `目录(${catEntry.source})`)
-    : (modelCatalog ? '实时目录' : '静态回退');
+    ? (catEntry.source === 'static' ? t('静态回退') : t`目录(${catEntry.source})`)
+    : (modelCatalog ? t('实时目录') : t('静态回退'));
   const phase = latestRun?.statusPhase || session?.latestStatusPhase || latestRun?.status || session?.status || 'idle';
-  const idleLabel = Number.isFinite(liveIdleMs) && liveIdleMs >= 0 ? fmtDuration(liveIdleMs) : '暂无事件';
+  const idleLabel = Number.isFinite(liveIdleMs) && liveIdleMs >= 0 ? fmtDuration(liveIdleMs) : t('暂无事件');
   const webSearchVal = latestRun?.allowWebSearch ?? session?.allowWebSearch ?? session?.startFingerprint?.allowWebSearch;
-  const allowWebSearch = webSearchVal ? '已允许' : '未开启';
+  const allowWebSearch = webSearchVal ? t('已允许') : t('未开启');
 
   const usage = latestRun?.usage || session?.usage || null;
   const explicitSource = usage?.cacheHitProvenance || usage?.usageSource || '';
-  let cacheProvenance = '暂缺';
+  let cacheProvenance = t('暂缺');
   if (backendKey === 'gemini-desktop' || explicitSource === 'unsupported') {
-    cacheProvenance = '不支持';
+    cacheProvenance = t('不支持');
   } else if (explicitSource === 'estimated') {
-    cacheProvenance = '估算';
+    cacheProvenance = t('估算');
   } else if (explicitSource === 'exact' || explicitSource === 'reported') {
-    cacheProvenance = '精确报告';
+    cacheProvenance = t('精确报告');
   } else if (usage?.cacheReadTokens != null && usage?.inputTokens != null) {
-    cacheProvenance = '精确报告';
+    cacheProvenance = t('精确报告');
   }
 
   const isolatedList = Array.isArray(status?.slots?.isolated) ? status.slots.isolated : [];
@@ -77,13 +78,13 @@ export function buildRunDiagnostics({ session, latestRun, status, modelCatalog, 
   const sidTail = session?.sessionId ? String(session.sessionId).slice(-8) : 'none';
   const runTail = latestRun?.runId ? String(latestRun.runId).slice(-8) : 'none';
   const redactedText = [
-    `[Tensa 运行诊断]`,
+    t('[Tensa 运行诊断]'),
     `session: …${sidTail} | run: …${runTail}`,
     `backend: ${safeDiagVal(backendLabel)} (${safeDiagVal(backendKey || 'unknown')})`,
     `model: ${safeDiagVal(model)} | catalog: ${safeDiagVal(catalogSource)}`,
     `phase: ${safeDiagVal(phase)} | idle: ${safeDiagVal(idleLabel)}`,
     `allowWebSearch: ${allowWebSearch} | cacheProvenance: ${cacheProvenance}`,
-    `isolatedSlot: ${holdingIsolatedSlot ? '是（停止未响应，正占用并发名额）' : '否'}`
+    `isolatedSlot: ${holdingIsolatedSlot ? t('是（停止未响应，正占用并发名额）') : t('否')}`
   ].join('\n');
 
   return {
@@ -101,7 +102,7 @@ export function buildRunDiagnostics({ session, latestRun, status, modelCatalog, 
 }
 
 /* ---------- History sidebar: origin / status info structure (shared by rows + header) ---------- */
-export const HISTORY_HOST_NAMES = Object.freeze({ workbench: '工作台', antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex' });
+export const HISTORY_HOST_NAMES = Object.freeze({ get workbench() { return t('工作台'); }, antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex' });
 // Below this .asub-ws width the history list becomes a left overlay drawer (matches the CSS container query).
 export const HISTORY_OVERLAY_MAX = 700;
 // Calm statuses are implied by the group heading (已完成) and stay silent in the row meta line.
@@ -131,7 +132,7 @@ export function describeSessionOrigin(session, { hideHost = false } = {}) {
     exec: exec || host,
     showHost,
     text: showHost ? `${host} → ${exec}` : (exec || host),
-    label: exec ? `来源 ${host} · 执行端 ${exec}` : `来源 ${host}`
+    label: exec ? t`来源 ${host} · 执行端 ${exec}` : t`来源 ${host}`
   };
 }
 
@@ -152,17 +153,17 @@ export function isVerifying(session) {
 export function describeHistoryStatus(session) {
   const st = getEffectiveStatus(session);
   if (st === 'running' && isVerifying(session)) {
-    return { status: st, label: STATUS_META.verifying.label, tone: statusTone(st) };
+    return { status: st, label: t.group('status', STATUS_META.verifying.label), tone: statusTone(st) };
   }
   if (st === 'failed') {
     const code = session.latestErrorCode || session.latestRunErrorCode || session.errorCode;
     const result = session.latestVerificationStatus || session.latestVerification?.status || session.verification?.status;
-    if (code === 'verify-timeout' || result === 'timed_out') return { status: st, label: '验证超时', tone: statusTone(st) };
-    if (String(code).startsWith('verify-') || code === 'sandbox-unavailable' || ['failed', 'permission_denied'].includes(result)) return { status: st, label: '验证未通过', tone: statusTone(st) };
+    if (code === 'verify-timeout' || result === 'timed_out') return { status: st, label: t('验证超时'), tone: statusTone(st) };
+    if (String(code).startsWith('verify-') || code === 'sandbox-unavailable' || ['failed', 'permission_denied'].includes(result)) return { status: st, label: t('验证未通过'), tone: statusTone(st) };
   }
-  if (isWaitingApproval(session)) return { status: st, label: '待审批', tone: 'warn' };
+  if (isWaitingApproval(session)) return { status: st, label: t('待审批'), tone: 'warn' };
   if (HISTORY_CALM_STATUS.has(st)) return { status: st, label: '', tone: '' };
-  return { status: st, label: STATUS_META[st]?.label || st, tone: statusTone(st) };
+  return { status: st, label: STATUS_META[st] ? t.group('status', STATUS_META[st].label) : st, tone: statusTone(st) };
 }
 
 /**
@@ -249,7 +250,7 @@ export function verificationKey(v) {
 
 // Run fields a rendered turn depends on (detail reloads recreate run objects for every turn)
 const TURN_RUN_FIELDS = ['model', 'effort', 'executionPhase', 'agentStatus', 'runId', 'turn', 'status', 'promptSummary', 'promptTruncated', 'finalText', 'startedAt', 'endedAt', 'errorCode', 'errorMessage'];
-const TURN_VIEW_PROPS = ['expandedVerify', 'isLatest', 'recovery', 'backend', 'cwd', 'events', 'eventsVersion', 'eventsGeneration', 'turnIndex', 'expandedThinking', 'expandedGroups', 'expandedTools', 'expandedPrompts', 'traceOpenRev', 'traceFilters', 'traceLimits', 'promptState'];
+const TURN_VIEW_PROPS = ['expandedVerify', 'isLatest', 'hideQuotaEnd', 'diagnosticsInMenu', 'recovery', 'backend', 'cwd', 'events', 'eventsVersion', 'eventsGeneration', 'turnIndex', 'expandedThinking', 'expandedTools', 'expandedPrompts', 'traceOpenRev', 'traceFilters', 'traceLimits', 'promptState'];
 
 function copiedKeyForRun(copiedKey, runId) {
   if (!copiedKey || !runId) return '';

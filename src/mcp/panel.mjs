@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { SAFE_CONV_ID_RE } from '../core/orchestrator-helpers.mjs';
+import { readSettingsUiLanguage } from '../i18n/system-locale.mjs';
 import { getPluginRoot } from '../shared/constants.mjs';
 
 export function extractHostContext(extra, env = process.env) {
@@ -26,6 +27,12 @@ export function extractHostContext(extra, env = process.env) {
 }
 
 export const panelUri='ui://tensa/workbench.html';
+
+/**
+ * What the list tool says about its panel. The thread entrypoint lets a person open the panel from the side panel of any
+ * Codex conversation, also after they closed it and its card is far up the transcript.
+ */
+export const panelMeta = resourceUri => ({ ui: { resourceUri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] } });
 
 /** The installed panel. A process that outlives an upgrade follows the `current` link instead of its own old folder. */
 export function panelFile(root = getPluginRoot()) {
@@ -78,13 +85,20 @@ export function addToolIcons(server){
   });
 }
 
+/** The panel in the chosen language. Without a choice it follows the host. */
+export function panelHtml(language = readSettingsUiLanguage()) {
+  const html = readFileSync(panelFile(), 'utf8');
+  return language ? html.replace('<html>', `<html data-language="${language}">`) : html;
+}
+
 export function registerPanel(server, client, canAct = () => false){
   const mimeType='text/html;profile=mcp-app';
   const info={title:'Tensa',description:'Tensa 的会话、运行进度与设置。',mimeType};
   // Every address, old ones included, answers with the installed panel.
   const read=async uri=>({
-    contents:[{uri:uri.href,mimeType,text:readFileSync(panelFile(),'utf8'),
-      _meta:{ui:{csp:{connectDomains:[],resourceDomains:[]}}}}]
+    contents:[{uri:uri.href,mimeType,text:panelHtml(),
+      // Codex opens an app that carries `openai/ui` in the side panel on every call unless told otherwise.
+      _meta:{ui:{csp:{connectDomains:[],resourceDomains:[]}},'openai/ui':{preferredDisplayMode:'inline'}}}]
   });
   server.registerResource('Tensa workbench',panelUri,info,read);
   server.registerResource('Tensa workbench by content',new ResourceTemplate('ui://tensa/{build}/workbench.html',{list:undefined}),info,read);
@@ -92,7 +106,9 @@ export function registerPanel(server, client, canAct = () => false){
   server.registerResource('Host-scoped views',new ResourceTemplate('agy-view://local/{query}',{list:undefined}),
     {title:'Tensa 宿主视图',description:'按宿主范围读取的 Tensa 数据。',mimeType:'application/json'},async(uri,{query},extra)=>{
       if(typeof query!=='string'||query.length>8192||!/^[a-zA-Z0-9_-]+$/.test(query))throw Error('Invalid panel query');
-      const {method,params}=JSON.parse(Buffer.from(query,'base64url').toString());
+      const parsed = JSON.parse(Buffer.from(query,'base64url').toString());
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid panel query');
+      const { method, params } = parsed;
       const hostContext = extractHostContext(extra);
       if (method === 'panel.preferences' && params?.host) params.host.act = canAct();
       const result = await client.call('panel.read', { method, params, ...(hostContext ? { _hostContext: hostContext } : {}) });

@@ -1,8 +1,11 @@
 import React,{createElement as h} from 'react';
+import { t, useUiLocale } from '../../i18n/ui.mjs';
 import {hasGeminiTechnicalText} from '../shared/diagnostics-model.mjs';
 import {renderReleaseInfo} from '../shared/release-info.mjs';
 import {renderStatusMark} from '../shared/status-mark.mjs';
+import {hoverTipEvents,renderHoverTip} from '../shared/hover-tip.mjs';
 import {settingsDestination} from './panel-api.mjs';
+import {modelOptionLabel} from './dispatch-form.mjs';
 import {formatModelLabel} from '../native/shared.mjs';
 import {effortLabel} from '../../shared/model-catalog.mjs';
 import {createSettingsIndex} from '../shared/settings-index.mjs';
@@ -38,23 +41,28 @@ export const BACKEND_LABELS=Object.freeze({
   'gemini-desktop':'Gemini Desktop'
 });
 const perms=Object.freeze({
-  'read-only':'只读',
-  'workspace-write':'编辑',
-  'workspace-exec':'编辑与命令',
-  'full-access':'完全访问'
+  get 'read-only'(){return t('只读');},
+  get 'workspace-write'(){return t.in('权限','编辑');},
+  get 'workspace-exec'(){return t('编辑与命令');},
+  get 'full-access'(){return t('完全访问');}
 });
+
+const displayEffort=value=>{
+  const raw=effortLabel(value);
+  return raw && raw!==value ? t.group('effort',raw) : raw;
+};
 
 export function backendLabel(id){
   const raw=String(id||'').trim();
-  return BACKEND_LABELS[raw]||raw||'未设置';
+  return BACKEND_LABELS[raw]||raw||t('未设置');
 }
 
 export function permLabel(value){
   const raw=String(value||'').trim();
-  return perms[raw]||raw||'未设置';
+  return perms[raw]||raw||t('未设置');
 }
 
-export function CopyableCommand({text,onCopy,label='复制',copiedLabel='已复制',className=''}){
+export function CopyableCommand({text,onCopy,label=t('复制'),copiedLabel=t('已复制'),className=''}){
   const [state,setState]=React.useState('idle');
   const timerRef=React.useRef(null);
   React.useEffect(()=>()=>{if(timerRef.current)clearTimeout(timerRef.current);},[]);
@@ -74,7 +82,7 @@ export function CopyableCommand({text,onCopy,label='复制',copiedLabel='已复�
       timerRef.current=setTimeout(()=>setState('idle'),2400);
     });
   }
-  const btnText=state==='copied'?copiedLabel:(state==='failed'?'复制失败':label);
+  const btnText=state==='copied'?copiedLabel:(state==='failed'?t('复制失败'):label);
   return h('div',{className:'web-copy-row'+(className?' '+className:'')},
     h('code',{style:{userSelect:'all'}},text),
     h('button',{
@@ -87,13 +95,13 @@ export function CopyableCommand({text,onCopy,label='复制',copiedLabel='已复�
 }
 
 export function geminiPanelHealth(p){
-  if(p?.available===true)return {ready:true,text:'就绪'};
+  if(p?.available===true)return {ready:true,text:t('就绪')};
   if(p?.available==null)return null;
   const directReason=(typeof p?.error==='string'&&p.error.trim())||(typeof p?.reason==='string'&&p.reason.trim())||'';
   if (hasGeminiTechnicalText(directReason) || (!directReason && p?.checks?.macAgentHost?.ok === false)) {
-    return {ready:false,text:'本机工具暂时不可用'};
+    return {ready:false,text:t('本机工具暂时不可用')};
   }
-  return {ready:false,text:directReason?`不可用 · ${directReason}`:'不可用'};
+  return {ready:false,text:directReason?t`不可用 · ${directReason}`:t('不可用')};
 }
 
 /** The ⋯ menu of the host panel. It looks like the one of an open session. */
@@ -109,14 +117,15 @@ export function PanelMenu({items}){
     return ()=>{document.removeEventListener('mousedown',outside);document.removeEventListener('keydown',key);};
   },[open]);
   return h('div',{ref:root,className:'asub-more-wrap'},
-    h('button',{type:'button',className:'bar-icon',title:'更多','aria-label':'更多','aria-haspopup':'menu','aria-expanded':open,'data-testid':'agysub-panel-more',
-      onClick:()=>setOpen(!open)},h('span',{className:'asub-more-dots','aria-hidden':true},'⋯')),
-    open&&h('div',{className:'asub-more-menu',role:'menu','aria-label':'面板操作'},items.map(({id,label,onClick})=>h('button',{
+    h('button',{type:'button',className:'bar-icon','aria-label':t('更多'),'aria-haspopup':'menu','aria-expanded':open,'data-testid':'agysub-panel-more',
+      ...hoverTipEvents,onClick:()=>setOpen(!open)},h('span',{className:'asub-more-dots','aria-hidden':true},'⋯'),renderHoverTip(h,t('更多'))),
+    open&&h('div',{className:'asub-more-menu',role:'menu','aria-label':t('面板操作')},items.map(({id,label,onClick})=>h('button',{
       key:id,type:'button',role:'menuitem',className:'asub-more-item','data-testid':`agysub-panel-more-${id}`,onClick:()=>{setOpen(false);onClick();}
     },h('span',{className:'asub-more-item-label'},label)))));
 }
 
 export function PanelSettings({send,openSettings,mark}){
+  useUiLocale(React);
   const [config,set]=React.useState(null);
   const [launchState,report]=React.useState('idle');
   const [revision,reload]=React.useState(0);
@@ -144,41 +153,39 @@ export function PanelSettings({send,openSettings,mark}){
     const p=config.platforms[id];
     if(!p)return null;
     // "Gemini Neon (High)" already names the effort that follows.
-    const model=(formatModelLabel(id,p.defaultModel)||p.defaultModel||'').replace(/ \((?:low|medium|high|xhigh|max)\)$/i,'');
-    const health=!p.enabled?null:id==='gemini-desktop'?geminiPanelHealth(p):(p.available!=null?{ready:p.available,text:p.available?'就绪':'检测没通过'}:null);
+    const model=(modelOptionLabel(id,p.defaultModel,formatModelLabel(id,p.defaultModel))||p.defaultModel||'').replace(/ \((?:low|medium|high|xhigh|max)\)$/i,'');
+    const health=!p.enabled?null:id==='gemini-desktop'?geminiPanelHealth(p):(p.available!=null?{ready:p.available,text:p.available?t('就绪'):t('检测没通过')}:null);
     return h('li',{key:id,'data-off':p.enabled?undefined:'true'},
       h('i',{className:'asub-backend-dot','data-backend':id,'aria-hidden':true}),
       h('strong',null,label),
-      h('span',{className:'pref-state','data-ready':health?.ready},!p.enabled?'已停用':health&&h(React.Fragment,null,
+      h('span',{className:'pref-state','data-ready':health?.ready},!p.enabled?t('已停用'):health&&h(React.Fragment,null,
         renderStatusMark(h,health.ready?'ok':'warn',{decorative:true}),health.text)),
-      p.enabled&&h('small',null,[model,p.defaultEffort&&effortLabel(p.defaultEffort),permLabel(p.defaultPermission),
-        p.permissionCeiling!==g.permissionCeiling&&`上限 ${permLabel(p.permissionCeiling)}`].filter(Boolean).map((part,i)=>h('span',{key:i},part))));
+      p.enabled&&h('small',null,[model,p.defaultEffort&&displayEffort(p.defaultEffort),permLabel(p.defaultPermission),
+        p.permissionCeiling!==g.permissionCeiling&&t`上限 ${permLabel(p.permissionCeiling)}`].filter(Boolean).map((part,i)=>h('span',{key:i},part))));
   };
-  return h('section',{className:'panel-settings view', 'aria-label':'Tensa 设置'},
+  return h('section',{className:'panel-settings view', 'aria-label':t('Tensa 设置')},
     h('div',{className:'preferences'},
       h('div',{className:'pref-open'},
-        h('span',null,'这里只能看，修改要到工作台'),
-        canOpen&&h('button',{type:'button',className:'primary utility',disabled:launchState==='opening',onClick:launch},icon('external',13),launchState==='opening'?'正在打开…':'在 Tensa 中打开设置')),
-      launchState==='sent'&&h('p',{role:'status'},'已经请求打开。请在浏览器里点「启动 Tensa 设置」。'),
-      launchState==='manual'&&h('p',{role:'status'},'没能打开页面，请用下面的其他办法。'),
-      config===null?h('p',{role:'status'},'正在读取设置…'):!g?h('p',{role:'status'},'暂时读不到设置。',h('button',{type:'button',className:'utility',onClick:()=>reload(x=>x+1)},'重试')):h(React.Fragment,null,
-        h('div',{className:'pref-title'},h('h2',null,'后端'),
-          h('button',{type:'button',className:'pref-refresh',title:'重新检测','aria-label':'重新检测后端',onClick:()=>reload(x=>x+1)},icon('refresh',13))),
+        h('span',null,t('这里只能看，修改要到工作台')),
+        canOpen&&h('button',{type:'button',className:'primary utility',disabled:launchState==='opening',onClick:launch},icon('external',13),launchState==='opening'?t('正在打开…'):t('在 Tensa 中打开设置'))),
+      launchState==='sent'&&h('p',{role:'status'},t('已经请求打开。请在浏览器里点「启动 Tensa 设置」。')),
+      launchState==='manual'&&h('p',{role:'status'},t('没能打开页面，请用下面的其他办法。')),
+      config===null?h('p',{role:'status'},t('正在读取设置…')):!g?h('p',{role:'status'},t('暂时读不到设置。'),h('button',{type:'button',className:'utility',onClick:()=>reload(x=>x+1)},t('重试'))):h(React.Fragment,null,
+        h('div',{className:'pref-title'},h('h2',null,t('后端')),
+          h('button',{type:'button',className:'pref-refresh','aria-label':t('重新检测后端'),...hoverTipEvents,onClick:()=>reload(x=>x+1)},icon('refresh',13),renderHoverTip(h,t('重新检测')))),
         h('ul',{className:'pref-card pref-backends'},...Object.entries(BACKEND_LABELS).map(backendRow)),
-        h('div',{className:'pref-title'},h('h2',null,'默认')),
+        h('div',{className:'pref-title'},h('h2',null,t('默认'))),
         h('dl',{className:'pref-card'},...[
-          ['后端',backendLabel(g.defaultBackend)],
-          ['权限',permLabel(g.defaultPermission)],
-          ['权限上限',permLabel(g.permissionCeiling)],
-          ['最多同时运行',g.maxConcurrent??'未设置']
-        ].map(([k,v])=>h('div',{key:k},h('dt',null,k),h('dd',null,v))))),
+          ['backend',t('后端'),backendLabel(g.defaultBackend)],
+          ['permission',t('权限'),permLabel(g.defaultPermission)],
+          ['ceiling',t('权限上限'),permLabel(g.permissionCeiling)],
+          ['maxConcurrent',t('最多同时运行'),g.maxConcurrent??t('未设置')]
+        ].map(([key,k,v])=>h('div',{key},h('dt',null,k),h('dd',null,v))))),
       h('details',{className:'web-details',open:launchState==='manual'||undefined},
-        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),'打开设置的其他办法'),
-        h('p',null,'按 ⌘ 空格搜索「Tensa」，打开后点「设置」。'),
-        address&&h('p',null,'或者把地址复制到浏览器，再点「启动 Tensa 设置」：'),
-        address&&h(CopyableCommand,{text:address,onCopy:copyText,label:'复制'}),
-        h('p',null,'或者在终端执行：'),
-        h(CopyableCommand,{text:'tensa settings',onCopy:copyText,label:'复制'})),
+        h('summary',null,icon('chevron_right',14,{className:'web-details-chevron'}),t('打开设置的其他办法')),
+        h('p',null,t('按 ⌘ 空格搜索「Tensa」，打开后点「设置」。')),
+        address&&h('p',null,t('或者把地址复制到浏览器，再点「启动 Tensa 设置」：')),
+        address&&h(CopyableCommand,{text:address,onCopy:copyText,label:t('复制')})),
       h('div',{className:'pref-version'},mark,renderReleaseInfo(h,config))));
 }
 

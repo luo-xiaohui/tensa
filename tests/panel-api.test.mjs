@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {applyTheme,capabilities,createPanelCall,panelDisplay,panelFailure} from '../src/ui/web/panel-api.mjs';
 
 test('panel uses host theme and only offers supported operations',async()=>{
-  const root={style:{}};
+  const root={style:{},dataset:{}};
   applyTheme(root,{theme:'dark'});
   applyTheme(root,{theme:'unknown'});
   assert.equal(root.style.colorScheme,'dark');
+  assert.equal(root.dataset.theme,'dark');
   applyTheme(root,{theme:'light'});
   assert.equal(root.style.colorScheme,'light');
+  assert.equal(root.dataset.theme,'light');
   const caps={};
   const app={getHostCapabilities:()=>caps,getHostContext:()=>({availableDisplayModes:['inline']})};
   const call=createPanelCall(app);

@@ -112,7 +112,7 @@ export function geminiDisplayEvents(events) {
   return out;
 }
 
-// Presentation only. Keep the raw status and full protocol events for diagnostics.
+// Workspace banner visibility uses this normalized text. Translate only after that decision.
 export function geminiStatusText(text) {
   if (/^Gemini Desktop 审批弹窗已关闭，继续(?:执行|监听)…$/.test(text)) return '正在继续任务…';
   if (isGeminiNoiseStep(text) || /^Gemini Desktop 已获批准，正在执行 /.test(text)) return '正在执行任务…';

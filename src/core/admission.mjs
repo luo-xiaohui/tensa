@@ -13,6 +13,9 @@ export class Admission {
   pending = 0;
   reserve(operation,p,queueDepth,now=Date.now()) {
     if (queueDepth + this.pending >= 48) reject('queue-full',2000);
+    if (p.prompt != null && typeof p.prompt !== 'string') {
+      throw Object.assign(new Error('prompt must be a string.'), { code: 'invalid-prompt' });
+    }
     const host = p.ownerKey || 'antigravity';
     const signature = createHash('sha256').update(JSON.stringify([
       operation, p.sessionId?.trim() || resolve(p.cwd || '.'), p.prompt?.trim(),p.backend,p.model,p.systemPrompt,p.images

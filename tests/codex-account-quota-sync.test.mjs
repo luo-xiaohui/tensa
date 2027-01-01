@@ -874,7 +874,7 @@ test('backend.refreshQuota is a UI-only mutation that returns the public account
   assert.deepEqual(Object.keys(health.quotaSync).sort(), ['errorCode', 'lastProbeAt', 'state']);
 
   assert.equal((await router.invoke({ method: 'backend.refreshQuota', params: { backend: 'codex' } })).throttled, true);
-  assert.deepEqual(await router.invoke({ method: 'backend.refreshQuota', params: { backend: 'gemini-desktop' } }),
+  assert.deepEqual(await router.invoke({ method: 'backend.refreshQuota', params: { backend: 'direct-api' } }),
     { ok: false, code: 'unsupported-backend', error: '这个后端没有可以查询剩余额度的途径。' });
 
   const disabled = new Orchestrator({ paths: getDataPaths(join(root, 'data2')), eventBus: { async flush() {} }, backends: {}, codexAccountSync: false });

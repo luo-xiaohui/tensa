@@ -8,7 +8,8 @@ import { claudeWake, codexReminder } from './claude-wake.mjs';
 import { collectRecentWorkspaces } from './recent-workspaces.mjs';
 import { panelAction, panelStatus } from './panel-actions.mjs';
 import { panelPreferences, panelSettings, summarizeModels, scopePanel } from './host-scope.mjs';
-import { CONNECTOR_SETUP_METHODS, SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict, spaceRpcTimeout } from './ui-router.mjs';
+import { CONNECTOR_SETUP_METHODS, SUPPORTED_UI_RPC_METHODS, UiRpcRouter, sanitizeConflict, spaceRpcTimeout, updateSettings } from './ui-router.mjs';
+import { recordHostConnected } from './onboarding.mjs';
 import { createClaudeConversationLookup } from './claude-conversation.mjs';
 import { createHostNativeSubagents } from './host-native-subagents.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -26,6 +27,7 @@ import { createGeminiDesktopBackend } from '../backends/gemini-desktop/index.mjs
 import { MacAgentHostController } from '../backends/gemini-desktop/mac-agent-controller.mjs';
 import { createBuiltinMacAgentHost } from '../mac-agent-host/index.mjs';
 import { BUILD_ID } from '../shared/release.mjs';
+import { cliCommand } from '../shared/cli-command.mjs';
 import { redactText } from '../shared/redact.mjs';
 import { createDaemonLogger } from '../shared/daemon-log.mjs';
 import { DbClient } from '../db/client.mjs';
@@ -203,11 +205,7 @@ class OwnerUiRouter extends UiRpcRouter {
       return this.macAgentController?.verifyBridgeConnectivity() ?? { ok: false, error: 'mac-agent-host unavailable' };
     }
     const reply = await super.invoke(request, context);
-    if (request.method === 'settings.save' && reply.settings) {
-      await this.macAgentController?.onSettingsUpdated(reply.settings);
-      return { ...reply, macAgentHost: this.macAgentController?.snapshot() ?? null };
-    }
-    if (request.method === 'panel.preferences' && !reply.error) {
+    if ((request.method === 'settings.save' && reply.settings) || (request.method === 'panel.preferences' && !reply.error)) {
       return { ...reply, macAgentHost: this.macAgentController?.snapshot() ?? null };
     }
     return reply;
@@ -523,7 +521,7 @@ export class SubagentsDaemon {
 
   _mapApiErrorStatus(err, fallback = 400) {
     const code = err?.code || '';
-    if (code === 'host-native-read-only') return 403;
+    if (code === 'host-native-read-only' || code === 'forbidden-method') return 403;
     if ([
       'settings-version-conflict',
       'snapshot-hash-mismatch',
@@ -541,6 +539,8 @@ export class SubagentsDaemon {
       'worktree-unmerged-changes',
       'worktree-ignored-files',
       'session-active',
+      'session-has-queued-follow-ups',
+      'session-has-worktree',
       'cwd-write-conflict',
       'quota-retry-conflict'
     ].includes(code)) {
@@ -768,9 +768,11 @@ export class SubagentsDaemon {
         }
       } catch {}
     }
+    const settings = this.settingsStore?.get();
     return {
       ok: true,
       installDir: getPluginRoot(),
+      cliCommand: cliCommand({ home: this.homeDir }),
       pid: process.pid,
       ownerEpoch: this.ownerEpoch,
       version: PLUGIN_VERSION,
@@ -783,12 +785,13 @@ export class SubagentsDaemon {
       supportedMethods: [...SUPPORTED_UI_RPC_METHODS, 'macAgentHost.verify']
         .filter(m => m !== 'daemon.restartIfIdle' || this._canRestartService()),
       backendHealth: this.orchestrator?.getBackendHealth?.() || {},
-      quotaDisplayMode: this.settingsStore?.get()?.global?.quotaDisplayMode === 'used' ? 'used' : 'remaining',
+      uiLanguage: settings?.global?.uiLanguage,
+      quotaDisplayMode: settings?.global?.quotaDisplayMode === 'used' ? 'used' : 'remaining',
       maintenance: this.getMaintenanceHealth(),
       logPath: this.logger?.logPath || '',
       standalone:this.standalone,
       activeRuns: this.orchestrator?.activeRuns?.size ?? 0,
-      settingsVersion: this.settingsStore?.get()?.version ?? 0,
+      settingsVersion: settings?.version ?? 0,
       nativeWakeCapable: nativePushAvailable,
       wakeupCapability: { nativePushAvailable },
       failedWakeupsCount: failedWakeups.length,
@@ -817,7 +820,8 @@ export class SubagentsDaemon {
     if (!spec) return false;
     const fullPath = join(uiDir, spec.file);
     const csp = this._buildCspHeader({ standalone: isStandalonePage });
-    if (!existsSync(fullPath)) {
+    const stat = statSync(fullPath, { throwIfNoEntry: false });
+    if (!stat) {
       if (pathname === '/' || pathname === '/console' || pathname === '/embed') {
         const modeVal = isEmbedPage ? 'embed' : 'standalone';
         const preloadTag = stripPreload ? `<meta name="agy-console-mode" content="${modeVal}">` : '<script src="/preload.js"></script>';
@@ -833,7 +837,14 @@ export class SubagentsDaemon {
       }
       return false;
     }
-    let content = readFileSync(fullPath);
+    let content;
+    if (spec.file === 'app.js') {
+      const key = [fullPath, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+      if (this.uiScript?.key !== key) this.uiScript = { key, content: readFileSync(fullPath) };
+      content = this.uiScript.content;
+    } else {
+      content = readFileSync(fullPath);
+    }
     if (stripPreload) {
       // Strip sidecar_sdk preload.js so standalone/embed console NEVER gets shadowed by hostless window.sidecar.fetch!
       const modeVal = isEmbedPage ? 'embed' : 'standalone';
@@ -1105,7 +1116,8 @@ export class SubagentsDaemon {
         res.end(body);
       };
 
-      const sendApiError = (err, { allowConflictDetails = false } = {}) => {
+      const sendApiError = (err, { allowConflictDetails = false, proxy = false } = {}) => {
+        const fallback = proxy && !err?.isRpcError && !err?.isBadRequest ? 503 : 400;
         const isConflictCode = err?.code === 'cwd-write-conflict' || err?.code === 'quota-retry-conflict';
         const isCrossOwner = Boolean(err?.crossOwner || err?.conflict?.crossOwner);
         const safeConflict = isConflictCode && (allowConflictDetails || !isCrossOwner)
@@ -1115,10 +1127,10 @@ export class SubagentsDaemon {
           ? (err?.code === 'cwd-write-conflict'
             ? '目标目录存在进行中的写入任务，请稍后重试或使用 worktree 隔离。'
             : '该源任务已存在冲突的额度重试记录，请检查后重试。')
-          : (err?.message || err?.error || String(err));
-        return sendJson(this._mapApiErrorStatus(err, 400), {
+          : (err?.message || (proxy ? 'Proxy to Owner failed' : err?.error || String(err)));
+        return sendJson(this._mapApiErrorStatus(err, fallback), {
           error: message,
-          code: err?.code || 'api-error',
+          code: err?.code || (proxy ? 'proxy-error' : 'api-error'),
           ...(safeConflict ? { conflict: safeConflict } : {}),
           ...(Array.isArray(err?.overlappingDirtyFiles) ? { overlappingDirtyFiles: err.overlappingDirtyFiles } : {}),
           ...(Array.isArray(err?.ignoredFiles) ? { ignoredFiles: err.ignoredFiles } : {}),
@@ -1251,15 +1263,17 @@ export class SubagentsDaemon {
           const picker = body?.method === 'workspaces.pickDirectory';
           const connector = CONNECTOR_SETUP_METHODS.includes(body?.method);
           const switchAccount = body?.method === 'quota.awaitSwitch' || body?.method === 'quota.cancelAwaitSwitch';
-          if ((picker || connector || switchAccount || ['attention.activateTarget', 'gemini.authorizeFolder', 'codex.history.inspect', 'codex.history.organize',
+          const onboardingRpc = typeof body?.method === 'string' && (body.method.startsWith('onboarding.') || body.method.startsWith('gemini.access.'));
+          const sessionManageRpc = ['sessions.rename', 'sessions.pin', 'sessions.delete'].includes(body?.method);
+          if ((picker || connector || switchAccount || onboardingRpc || sessionManageRpc || ['attention.activateTarget', 'gemini.authorizeFolder', 'codex.history.inspect', 'codex.history.organize',
               'gemini.space.status', 'gemini.space.isolate', 'gemini.space.recall', 'claude.wake.status', 'claude.wake.set', 'codex.remind.status', 'codex.remind.set'].includes(body?.method)) &&
-              (!auth.isConsoleSession || ((connector || switchAccount) && auth.embedded) || !this._checkHostAndOrigin(req, { strictSameOrigin: true }).ok)) {
-            return sendJson(403, { error: '请在本机工作台执行此操作。', ...(connector && { code: 'forbidden-method' }) });
+              (!auth.isConsoleSession || ((connector || switchAccount || onboardingRpc || sessionManageRpc) && auth.embedded) || !this._checkHostAndOrigin(req, { strictSameOrigin: true }).ok)) {
+            return sendJson(403, { error: '请在本机工作台执行此操作。', ...((connector || onboardingRpc || sessionManageRpc) && { code: 'forbidden-method' }) });
           }
           const hostKind = auth.isConsoleSession ? 'workbench' : 'antigravity';
           // Forward authenticated scope separately from any new-session preferences.
           const request = { ...body, hostKind };
-          const result = this.isOwner ? await this.uiRouter.invoke(request, { hostKind, excludeWeb: res, isConsoleSession: auth.isConsoleSession })
+          const result = this.isOwner ? await this.uiRouter.invoke(request, { hostKind, excludeWeb: res, isConsoleSession: auth.isConsoleSession, embedded: auth.embedded === true })
             : await this._callOwnerUds('ui.rpc', request, spaceRpcTimeout(body) ??
               (picker ? 305000 : body?.method?.startsWith?.('storage.') ? 180000 : 60000));
           if (body?.method === 'macAgentHost.verify') return sendJson(200, result);
@@ -1279,110 +1293,43 @@ export class SubagentsDaemon {
           : this._proxySseToOwner(req, res, url, auth, runIds);
       }
 
-      if (!this.isOwner) {
-        return await this._proxyApiToOwner(req, res, url);
+      const proxy = !this.isOwner;
+      if (proxy && !existsSync(this.paths.daemonSock)) {
+        return sendJson(503, { error: 'Owner daemon is unavailable; retry shortly.' });
       }
-
       try {
-        if (req.method === 'GET' && url.pathname === '/api/status') {
-          return sendJson(200, await this._buildStatusPayload());
-        }
-        if (req.method === 'GET' && url.pathname === '/api/probes') {
-          return sendJson(200, { probes: await this.orchestrator.probeBackends({ force: forceProbe(url) }) });
-        }
-        if (req.method === 'GET' && url.pathname === '/api/settings') {
-          return sendJson(200, { settings: this.settingsStore.get(), tamperedAlert: this.settingsStore.tamperedAlert });
-        }
-        if (req.method === 'POST' && url.pathname === '/api/settings') {
-          const body = await this._readJsonBody(req);
-          const updated = this.settingsStore.update(body.patch || {}, body.expectedVersion);
-          this.orchestrator.onSettingsUpdated(updated);
-          await this.macAgentController?.onSettingsUpdated(updated);
-          return sendJson(200, { settings: updated });
-        }
-        if (req.method === 'GET' && url.pathname === '/api/sessions') {
-          const data = await this.orchestrator.list({
-            conversationId: url.searchParams.get('conversationId') || '',
-            status: url.searchParams.get('status') || '',
-            backend: url.searchParams.get('backend') || '',
-            query: url.searchParams.get('query') || '',
-            limit: url.searchParams.get('limit') ?? 30,
-            cursor: url.searchParams.get('cursor') || ''
-          });
-          return sendJson(200, data);
-        }
-        const sessMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)$/.exec(url.pathname);
-        if (req.method === 'GET' && sessMatch) {
-          return sendJson(200, await this.orchestrator.getSessionDetail({ sessionId: sessMatch[1] }));
-        }
-        const forkMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/fork$/.exec(url.pathname);
-        if (req.method === 'POST' && forkMatch) {
-          const body = await this._readJsonBody(req);
-          return sendJson(200, await this.orchestrator.fork({ ...externalRunParams(body), sessionId: forkMatch[1], notifyOnComplete: false }));
-        }
-        const archiveMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/archive$/.exec(url.pathname);
-        if (req.method === 'POST' && archiveMatch) {
-          const body = await this._readJsonBody(req);
-          return sendJson(200, await this.orchestrator.archiveSession({
-            sessionId: archiveMatch[1],
-            archived: body.archived
-          }));
-        }
-        const wtInspectMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/worktree$/.exec(url.pathname);
-        if (req.method === 'GET' && wtInspectMatch) {
-          return sendJson(200, await this.orchestrator.inspectWorktree({
-            sessionId: wtInspectMatch[1],
-            offset: Number(url.searchParams.get('offset') || 0),
-            limit: Number(url.searchParams.get('limit') || 32_768),
-            expectedSnapshotHash: url.searchParams.get('expectedSnapshotHash') || ''
-          }));
-        }
-        const wtApplyMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/worktree\/apply$/.exec(url.pathname);
-        if (req.method === 'POST' && wtApplyMatch) {
-          const body = await this._readJsonBody(req);
-          return sendJson(200, await this.orchestrator.applyWorktree({ ...body, sessionId: wtApplyMatch[1] }));
-        }
-        const wtCleanMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/worktree\/cleanup$/.exec(url.pathname);
-        if (req.method === 'POST' && wtCleanMatch) {
-          const body = await this._readJsonBody(req);
-          return sendJson(200, await this.orchestrator.cleanupWorktree({ ...body, sessionId: wtCleanMatch[1] }));
-        }
-        const evMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/events$/.exec(url.pathname);
-        if (req.method === 'GET' && evMatch) {
-          const events = await this.orchestrator.getRunEvents({
-            runId: evMatch[1],
-            sinceSeq: Number(url.searchParams.get('sinceSeq') || 0)
-          });
-          return sendJson(200, { runId: evMatch[1], events });
-        }
-        const outMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/output$/.exec(url.pathname);
-        if (req.method === 'GET' && outMatch) {
-          const data = await this.orchestrator.read({
-            runId: outMatch[1],
-            section: 'output',
-            offset: Number(url.searchParams.get('offset') || 0),
-            limit: Number(url.searchParams.get('limit') || 16_384)
-          });
-          return sendJson(200, data);
-        }
-        const diffMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/diff$/.exec(url.pathname);
-        if (req.method === 'GET' && diffMatch) {
-          const data = await this.orchestrator.read({
-            runId: diffMatch[1],
-            section: 'diff',
-            offset: Number(url.searchParams.get('offset') || 0),
-            limit: Number(url.searchParams.get('limit') || 32_768)
-          });
-          return sendJson(200, data);
-        }
-        const abortMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/abort$/.exec(url.pathname);
-        if (req.method === 'POST' && abortMatch) {
-          return sendJson(200, await this.orchestrator.abort({ runId: abortMatch[1], pauseQueue: true }));
-        }
-        return sendJson(404, { error: 'Not found' });
+        const route = await this._httpApiRequest(req, url);
+        if (!route) return sendJson(404, { error: 'Not found' });
+        const [method, params, timeout] = route;
+        const result = proxy
+          ? await this._callOwnerUds(method, params, timeout)
+          : await this._runHttpApi(method, params);
+        return sendJson(200, result);
       } catch (err) {
-        return sendApiError(err);
+        return sendApiError(err, { proxy });
       }
+  }
+
+  async _runHttpApi(method, params) {
+    switch (method) {
+      case 'daemon_status': return this._buildStatusPayload();
+      case 'probe_backends': return { probes: await this.orchestrator.probeBackends(params) };
+      case 'get_settings': return { settings: this.settingsStore.get(), tamperedAlert: this.settingsStore.tamperedAlert };
+      case 'update_settings': {
+        return { settings: await updateSettings(this, params) };
+      }
+      case 'subagent_list': return this.orchestrator.list(params);
+      case 'get_session_detail': return this.orchestrator.getSessionDetail(params);
+      case 'subagent_fork': return this.orchestrator.fork(params);
+      case 'archive_session': return this.orchestrator.archiveSession(params);
+      case 'inspect_worktree': return this.orchestrator.inspectWorktree(params);
+      case 'apply_worktree': return this.orchestrator.applyWorktree(params);
+      case 'cleanup_worktree': return this.orchestrator.cleanupWorktree(params);
+      case 'get_run_events': return { runId: params.runId, events: await this.orchestrator.getRunEvents(params) };
+      case 'subagent_read': return this.orchestrator.read(params);
+      case 'subagent_abort': return this.orchestrator.abort(params);
+      default: throw new Error('Unknown HTTP API method');
+    }
   }
 
   _readJsonBody(req, maxBytes = 1024 * 1024) {
@@ -1408,7 +1355,9 @@ export class SubagentsDaemon {
         if (tooLarge) return;
         try {
           const raw = Buffer.concat(chunks).toString('utf8').trim();
-          resolveBody(raw ? JSON.parse(raw) : {});
+          const body = raw ? JSON.parse(raw) : {};
+          if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Expected a JSON object.');
+          resolveBody(body);
         } catch (err) {
           const e = new Error(`Invalid JSON body: ${err.message}`);
           e.code = 'invalid-json-body';
@@ -1422,127 +1371,53 @@ export class SubagentsDaemon {
     });
   }
 
-  async _proxyApiToOwner(req, res, url) {
-    const sendJson = (status, obj) => {
-      const body = Buffer.from(JSON.stringify(obj), 'utf8');
-      res.writeHead(status, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': String(body.length),
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': this._buildCspHeader()
-      });
-      res.end(body);
-    };
-    if (!existsSync(this.paths.daemonSock)) {
-      return sendJson(503, { error: 'Owner daemon is unavailable; retry shortly.' });
+  // Resolve the same route and request fields before either local execution or forwarding.
+  async _httpApiRequest(req, url) {
+    const { pathname, searchParams: query } = url;
+    const get = req.method === 'GET';
+    if (!get && req.method !== 'POST') return;
+    if (pathname === '/api/settings') {
+      return get ? ['get_settings', {}] : ['update_settings', await this._readJsonBody(req)];
     }
-    try {
-      let method = '';
-      let params = {};
-      const sessMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)$/.exec(url.pathname);
-      const forkMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/fork$/.exec(url.pathname);
-      const wtInspectMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/worktree$/.exec(url.pathname);
-      const wtApplyMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/worktree\/apply$/.exec(url.pathname);
-      const wtCleanMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/worktree\/cleanup$/.exec(url.pathname);
-      const archiveMatch = /^\/api\/sessions\/([A-Za-z0-9_.-]+)\/archive$/.exec(url.pathname);
-      const evMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/events$/.exec(url.pathname);
-      const outMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/output$/.exec(url.pathname);
-      const diffMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/diff$/.exec(url.pathname);
-      const abortMatch = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/abort$/.exec(url.pathname);
-
-      if (req.method === 'GET' && url.pathname === '/api/sessions') {
-        method = 'subagent_list';
-        params = {
-          conversationId: url.searchParams.get('conversationId') || '',
-          status: url.searchParams.get('status') || '',
-          backend: url.searchParams.get('backend') || '',
-          query: url.searchParams.get('query') || '',
-          limit: url.searchParams.get('limit') ?? 30,
-          cursor: url.searchParams.get('cursor') || ''
-        };
-      } else if (req.method === 'GET' && sessMatch) {
-        method = 'get_session_detail';
-        params = { sessionId: sessMatch[1] };
-      } else if (req.method === 'POST' && forkMatch) {
-        method = 'subagent_fork';
-        params = { ...(await this._readJsonBody(req)), sessionId: forkMatch[1], notifyOnComplete: false };
-      } else if (req.method === 'POST' && archiveMatch) {
-        method = 'archive_session';
-        const body = await this._readJsonBody(req);
-        params = { sessionId: archiveMatch[1], archived: body.archived };
-      } else if (req.method === 'GET' && wtInspectMatch) {
-        method = 'inspect_worktree';
-        params = {
-          sessionId: wtInspectMatch[1],
-          offset: Number(url.searchParams.get('offset') || 0),
-          limit: Number(url.searchParams.get('limit') || 32_768),
-          expectedSnapshotHash: url.searchParams.get('expectedSnapshotHash') || ''
-        };
-      } else if (req.method === 'POST' && wtApplyMatch) {
-        method = 'apply_worktree';
-        params = { ...(await this._readJsonBody(req)), sessionId: wtApplyMatch[1] };
-      } else if (req.method === 'POST' && wtCleanMatch) {
-        method = 'cleanup_worktree';
-        params = { ...(await this._readJsonBody(req)), sessionId: wtCleanMatch[1] };
-      } else if (req.method === 'GET' && evMatch) {
-        method = 'get_run_events';
-        params = { runId: evMatch[1], sinceSeq: Number(url.searchParams.get('sinceSeq') || 0) };
-      } else if (req.method === 'GET' && outMatch) {
-        method = 'subagent_read';
-        params = { runId: outMatch[1], section: 'output', offset: Number(url.searchParams.get('offset') || 0), limit: Number(url.searchParams.get('limit') || 16_384) };
-      } else if (req.method === 'GET' && diffMatch) {
-        method = 'subagent_read';
-        params = { runId: diffMatch[1], section: 'diff', offset: Number(url.searchParams.get('offset') || 0), limit: Number(url.searchParams.get('limit') || 32_768) };
-      } else if (req.method === 'POST' && abortMatch) {
-        method = 'subagent_abort';
-        params = { runId: abortMatch[1], pauseQueue: true };
-      } else if (req.method === 'GET' && url.pathname === '/api/probes') {
-        method = 'probe_backends';
-        params = { force: forceProbe(url) };
-      } else if (req.method === 'GET' && url.pathname === '/api/settings') {
-        method = 'get_settings';
-      } else if (req.method === 'POST' && url.pathname === '/api/settings') {
-        method = 'update_settings';
-        params = await this._readJsonBody(req);
-      } else if (req.method === 'GET' && url.pathname === '/api/status') {
-        method = 'daemon_status';
-      } else {
-        return sendJson(404, { error: 'Not found' });
+    if (get && pathname === '/api/status') return ['daemon_status', {}];
+    if (get && pathname === '/api/probes') return ['probe_backends', { force: forceProbe(url) }, 60_000];
+    if (get && pathname === '/api/sessions') {
+      return ['subagent_list', {
+        conversationId: query.get('conversationId') || '',
+        status: query.get('status') || '',
+        backend: query.get('backend') || '',
+        query: query.get('query') || '',
+        limit: query.get('limit') ?? 30,
+        cursor: query.get('cursor') || ''
+      }];
+    }
+    const session = /^\/api\/sessions\/([A-Za-z0-9_.-]+)(?:\/(fork|archive|worktree|worktree\/apply|worktree\/cleanup))?$/.exec(pathname);
+    if (session) {
+      const [, sessionId, action] = session;
+      if (get && !action) return ['get_session_detail', { sessionId }];
+      if (get && action === 'worktree') {
+        return ['inspect_worktree', {
+          sessionId, offset: Number(query.get('offset') || 0), limit: Number(query.get('limit') || 32_768),
+          expectedSnapshotHash: query.get('expectedSnapshotHash') || ''
+        }, 60_000];
       }
-      const longMethods = new Set([
-        'inspect_worktree',
-        'apply_worktree',
-        'cleanup_worktree',
-        'probe_backends',
-        'subagent_run',
-        'subagent_fork'
-      ]);
-      const result = await this._callOwnerUds(method, params, longMethods.has(method) ? 60_000 : 15_000);
-      return sendJson(200, result);
-    } catch (err) {
-      const fallbackStatus = (err?.isRpcError || err?.isBadRequest) ? 400 : 503;
-      const status = this._mapApiErrorStatus(err, fallbackStatus);
-      const isConflictCode = err?.code === 'cwd-write-conflict' || err?.code === 'quota-retry-conflict';
-      const isCrossOwner = Boolean(err?.crossOwner || err?.conflict?.crossOwner);
-      const safeConflict = isConflictCode && !isCrossOwner ? sanitizeConflict(err?.conflict) : null;
-      const message = isConflictCode && isCrossOwner
-        ? (err?.code === 'cwd-write-conflict'
-          ? '目标目录存在进行中的写入任务，请稍后重试或使用 worktree 隔离。'
-          : '该源任务已存在冲突的额度重试记录，请检查后重试。')
-        : (err?.message || 'Proxy to Owner failed');
-      return sendJson(status, {
-        error: message,
-        code: err?.code || 'proxy-error',
-        ...(safeConflict ? { conflict: safeConflict } : {}),
-        ...(Number.isFinite(err?.retryAfterMs) ? { retryAfterMs: err.retryAfterMs } : {}),
-        ...(Array.isArray(err?.overlappingDirtyFiles) ? { overlappingDirtyFiles: err.overlappingDirtyFiles } : {}),
-        ...(Array.isArray(err?.ignoredFiles) ? { ignoredFiles: err.ignoredFiles } : {}),
-        ...(Number.isFinite(err?.ignoredFileCount) ? { ignoredFileCount: err.ignoredFileCount } : {}),
-        ...(typeof err?.ignoredFilesTruncated === 'boolean' ? { ignoredFilesTruncated: err.ignoredFilesTruncated } : {}),
-        ...(Number.isFinite(err?.targetDirtyCount) ? { targetDirtyCount: err.targetDirtyCount } : {})
-      });
+      if (get || !action || action === 'worktree') return;
+      const body = await this._readJsonBody(req);
+      if (action === 'fork') return ['subagent_fork', { ...externalRunParams(body), sessionId, notifyOnComplete: false }, 60_000];
+      if (action === 'archive') return ['archive_session', { sessionId, archived: body.archived }];
+      if (action === 'worktree/apply') return ['apply_worktree', { ...body, sessionId }, 60_000];
+      if (action === 'worktree/cleanup') return ['cleanup_worktree', { ...body, sessionId }, 60_000];
     }
+    const run = /^\/api\/runs\/([A-Za-z0-9_.-]+)\/(events|output|diff|abort)$/.exec(pathname);
+    if (!run) return;
+    const [, runId, section] = run;
+    if (!get && section === 'abort') return ['subagent_abort', { runId, pauseQueue: true }];
+    if (!get || section === 'abort') return;
+    if (section === 'events') return ['get_run_events', { runId, sinceSeq: Number(query.get('sinceSeq') || 0) }];
+    return ['subagent_read', {
+      runId, section, offset: Number(query.get('offset') || 0),
+      limit: Number(query.get('limit') || (section === 'diff' ? 32_768 : 16_384))
+    }];
   }
 
   _callOwnerUds(method, params = {}, timeoutMs = 15_000) {
@@ -1667,9 +1542,9 @@ export class SubagentsDaemon {
         });
         await this.db.start();
 
-        this.claudeNotifications = createClaudeNotifications({ db: this.db, paths: this.paths,
+        this.claudeNotifications = createClaudeNotifications({ db: this.db, paths: this.paths, logger: this.logger,
           isAwaitingSwitch: id => this.orchestrator?.quotaSwitch?.intents.has(id) === true, settingsPath: join(this.homeDir, '.claude/settings.json') });
-        this.codexNotifications = createCodexNotifications({ db: this.db, paths: this.paths });
+        this.codexNotifications = createCodexNotifications({ db: this.db, paths: this.paths, logger: this.logger });
         const notifications = [this.claudeNotifications, this.codexNotifications];
         for (const store of notifications) {
           try {
@@ -1682,7 +1557,7 @@ export class SubagentsDaemon {
         };
         this.eventBus = new EventBus(this.db, { onHoldReleased: refreshNotification });
         this.eventBus.subscribe(msg => {
-          if (msg.kind === 'quota_switch_changed') this.claudeNotifications.lookAgain();
+          if (msg.kind === 'quota_switch_changed' || msg.kind === 'follow_up_changed') this.claudeNotifications.lookAgain();
           if (msg.kind === 'run_status' && TERMINAL_RUN_STATUSES.has(msg.status))
             refreshNotification(msg.runId);
         });
@@ -2076,6 +1951,9 @@ export class SubagentsDaemon {
         return;
       }
       ctx.setAuthenticated(verify);
+      if (verify.role === 'mcp') {
+        try { recordHostConnected(this.paths.root, verify.hostKind || verify.ownerKey); } catch {}
+      }
       ctx.sendLine({ type: 'hello_ack', ok: true, role: verify.role, capabilities: { ...SERVICE_CAPABILITIES, memoryIsolationV1: true, verificationV1: true, handoffV1: true, watchV1: true, claudeNotificationsV1: true, codexNotificationsV1: true, claudeRewakeV1: true }, ownerEpoch: this.ownerEpoch, buildId: BUILD_ID, version: PLUGIN_VERSION });
       return;
     }
@@ -2106,11 +1984,17 @@ export class SubagentsDaemon {
       // Only the authenticated role or MCP host selects a store. Ignore any ownerKey in the request.
       const notifications = ctx.getRole() === 'codex-hook' || peer?.ownerKey === 'codex' ? this.codexNotifications
         : ctx.getRole() === 'claude-hook' || peer?.ownerKey === 'claude' ? this.claudeNotifications : null;
-      const hostContext = params._hostContext;
+      let caller = params._hostContext;
+      const { waitId: _waitId, reportProgress: _reportProgress, ...asked } = params;
       if (isQueueRpc(method)) await checkQueueScope(this.db, ctx.getPeer?.()?.hostKind, params);
       if (ctx.getRole() === 'mcp') {
         params = await scopeMcpRequest(this.db, peer, method, params, ctx.connectionId,
           { findClaudeConversation: this.findClaudeConversation });
+        // Freeze the desktop caller (including an ambiguous result) before a long wait can change the transcripts.
+        if (!caller && peer.ownerKey === 'claude' && this.claudeNotifications &&
+            (method === 'subagent_wait' || params._verifiedAttribution?.conversationId)) {
+          caller = await this.findClaudeConversation.who?.(method, asked, params._verifiedAttribution?.conversationId);
+        }
         if (ctx.socket.destroyed || this.stopping) return;
       } else if (method === 'subagent_run' || method === 'subagent_fork') {
         params = externalRunParams(params);
@@ -2153,6 +2037,9 @@ export class SubagentsDaemon {
           }
           if (params.method === 'panel.status') {
             result = await panelStatus(this.orchestrator, peer.ownerKey);
+            const settings = this.settingsStore.get();
+            result.uiLanguage = settings.global.uiLanguage;
+            result.settingsVersion = settings.version;
             break;
           }
           if(params.method==='panel.preferences'){
@@ -2180,6 +2067,9 @@ export class SubagentsDaemon {
         case 'host.register':
         case 'host.heartbeat':
           if (!this.hosts) throw new Error('Standalone owner required.');
+          if (method === 'host.register') {
+            try { recordHostConnected(this.paths.root, 'antigravity'); } catch {}
+          }
           result = this.hosts.register(ctx,params);
           break;
         case 'wake.ack':
@@ -2296,10 +2186,7 @@ export class SubagentsDaemon {
           result = { settings: this.settingsStore.get(), tamperedAlert: this.settingsStore.tamperedAlert };
           break;
         case 'update_settings': {
-          const updated = this.settingsStore.update(params.patch || {}, params.expectedVersion);
-          this.orchestrator.onSettingsUpdated(updated);
-          await this.macAgentController?.onSettingsUpdated(updated);
-          result = { settings: updated };
+          result = { settings: await updateSettings(this, params) };
           break;
         }
         case 'subagent_list':
@@ -2464,12 +2351,15 @@ export class SubagentsDaemon {
         result = { ...toPublicHandoffPackage(result), summaryPrompt: maskHandoffPaths(redactText(result?.summaryPrompt || '')) };
       }
       let canWake = false;
-      if (peer?.ownerKey === 'claude' && hostContext && this.claudeNotifications) {
+      if (peer?.ownerKey === 'claude' && this.claudeNotifications) {
         const waited = method === 'subagent_wait' ? result : result?.waitResult;
         const runIds = waited ? waited.stillRunning ?? [] : result?.runId ? [result.runId] : [];
-        // A queued follow-up has no run yet.
-        const sessionId = method === 'subagent_run' && !runIds.length ? params.sessionId : '';
-        canWake = await this.claudeNotifications.canWake(hostContext, { runIds, sessionId }).catch(() => false);
+        // A queued follow-up has no run yet. The hook follows the queue and reports an item that could not start.
+        const queued = method === 'subagent_run' && result?.queued?.item;
+        const sessionId = queued && !queued.error && !runIds.length ? params.sessionId : '';
+        if (caller && (method === 'subagent_list' || runIds.length || sessionId)) {
+          canWake = await this.claudeNotifications.canWake(caller, { runIds, sessionId }).catch(() => false);
+        }
       }
       ctx.sendLine({ id, ok: true, result: hostResult(peer, method, result, params, canWake) });
     } catch (err) {

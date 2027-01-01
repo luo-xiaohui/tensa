@@ -393,7 +393,7 @@ if (existsSync(uiEntry)) {
       .replace('href="data:,"',`type="image/svg+xml" href="data:image/svg+xml;base64,${favicon}"`));
   }
   const app=await build({
-    entryPoints:[uiEntry],define,bundle:true,platform:'browser',format:'iife',target:'es2022',minify:true,
+    entryPoints:[uiEntry],charset:'utf8',define,bundle:true,platform:'browser',format:'iife',target:'es2022',minify:true,
     write:false,plugins:[{name:'isolated-panel-transport',setup(b){
       b.onResolve({filter:/^\.\/browser\.mjs$/},args=>args.importer===uiEntry?{path:resolve(ROOT,'src/ui/web/panel.mjs')}:undefined);
       // The host passes the whole panel through several processes each time it opens. Error texts in 50 languages are dead weight.
@@ -413,6 +413,7 @@ const nativeUiEntry = resolve(ROOT, 'src/ui/native/index.mjs');
 if (existsSync(nativeUiEntry)) {
   await build({
     entryPoints: [nativeUiEntry],
+    charset: 'utf8',
     bundle: true,
     define,
     platform: 'browser',

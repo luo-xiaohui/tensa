@@ -1,6 +1,8 @@
+import { managedNodePath, readRuntimeRecord, serviceNodePath } from '../shared/managed-runtime.mjs';
 import { createServiceControl } from '../shared/service-control.mjs';
 import { detectToolBin } from '../shared/executable.mjs';
 import { CliError } from './errors.mjs';
+import { createCliTranslator } from '../i18n/cli.mjs';
 import { validateIntegrations, inspectPluginOwnership, changePluginLink, hookCommand, hookStatus, mergeClaudeHooks, codexHookStatus, mergeCodexHook, suspendedCodexFile, suspendedCodexHook } from './integrations.mjs';
 import { openSync, closeSync, fchmodSync, fstatSync, fsyncSync, accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createDirectFetch } from '../shared/network-transport.mjs';
@@ -15,7 +17,7 @@ import { homedir } from 'node:os';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inspectCliPath, ownsCliLink, pendingDryRun, resolveInstallLayout } from './install-layout.mjs';
-import { replaceLink, syncDirectory, writeTransaction } from './transaction.mjs';
+import { atomicJson, acquireUpgradeLock, replaceLink, syncDirectory, writeTransaction } from './transaction.mjs';
 import { parse } from 'smol-toml';
 import {
   LEGACY_PLUGIN_ID,
@@ -81,7 +83,7 @@ export function isReadableFile(path) {
   }catch{return false;}
 }
 const key=PLUGIN_ID, legacyKey=LEGACY_PLUGIN_ID, DEFAULT_LABEL='io.tensa.daemon', LEGACY_LABEL='local.agy-subagents';
-const node=stableNodePath(), root=getPluginRoot();
+const defaultNode=stableNodePath(), root=getPluginRoot();
 const hash=text=>createHash('sha256').update(text).digest('hex');
 const json=x=>JSON.stringify(x,null,2)+'\n';
 function read(path, binary=false) {
@@ -97,7 +99,7 @@ function write(path,text,mode=0o600,check) {
   try {
     writeFileSync(temp,text,{flag:'wx',mode});
     chmodSync(temp,mode);
-    check?.();
+    check?.(temp);
     renameSync(temp,path);
   } catch(error) {
     try{unlinkSync(temp);}catch{}
@@ -132,7 +134,7 @@ function readOptionalJson(path){
 function hostMode(settings) {
   return settings?.platforms?.['gemini-desktop']?.hostMode ?? 'auto';
 }
-function serviceEnvironment({home,dataDir,existingPlist,settings}) {
+function serviceEnvironment({home,dataDir,existingPlist,settings,node=defaultNode}) {
   const env={HOME:home,PATH:[dirname(node),join(home,'.local/bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':'),
     LANG:'en_US.UTF-8',TENSA_DATA_DIR:dataDir};
   const cfg=settings?.global?.serviceProxyEnv;
@@ -147,10 +149,10 @@ function serviceEnvironment({home,dataDir,existingPlist,settings}) {
   }
   return env;
 }
-export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root,keepAlive}) {
+export function servicePlist({label,home,dataDir,existingPlist='',settingsPath='',settings=readOptionalJson(settingsPath),geminiHost=false,pluginRoot=root,keepAlive,node=defaultNode}) {
   const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
   const resident=(keepAlive??(geminiHost||hostMode(settings)==='builtin')) ? '<true/>' : '<false/>';
-  const env=serviceEnvironment({home,dataDir,existingPlist,settings});
+  const env=serviceEnvironment({home,dataDir,existingPlist,settings,node});
   return '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n'+
     '<key>Label</key><string>'+esc(label)+'</string>\n<key>ProgramArguments</key><array>'+
     [node,join(pluginRoot,'sidecars/core/main.mjs'),'--standalone'].map(v=>'<string>'+esc(v)+'</string>').join('')+
@@ -173,7 +175,7 @@ function resolveLauncherIconPath(pluginRoot){
   const primary=join(pluginRoot,'assets/Tensa.icns');
   return existsSync(primary)?primary:join(pluginRoot,'assets/Subagents.icns');
 }
-function launcherPlist(pluginRoot=root){
+function launcherPlist(pluginRoot,node){
   const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -201,38 +203,41 @@ function stripLegacyTomlEntries(src) {
   return out.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n');
 }
 
-function decodeConfig(src,client,configPath) {
+function decodeConfig(src,client,configPath,t) {
   if(!(src instanceof Uint8Array))return src;
   try {
     // Preserve the BOM for byte-exact comparisons and restoration.
     return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(src);
   } catch {
+    t ??= createCliTranslator();
     // Use lossy decoding for error coordinates only, never for a merge.
     const prefix=new TextDecoder().decode(src).split('\uFFFD',1)[0];
     const lines=prefix.split(/\r\n?|\n/);
     const line=lines.length,column=lines.at(-1).length+1;
     throw new CliError('config-json-invalid',
-      'JSON 配置文件 UTF-8 无效（第 '+line+' 行，第 '+column+' 列）。',
+      t`JSON 配置文件 UTF-8 无效（第 ${line} 行，第 ${column} 列）。`,
       {client,configPath,line,column});
   }
 }
 
-export function parseClientConfig(src, toml=false, client='claude', configPath='') {
-  const raw=(decodeConfig(src,client,configPath)??'').replace(/^\uFEFF/,'');
+export function parseClientConfig(src, toml=false, client='claude', configPath='', t) {
+  const raw=(decodeConfig(src,client,configPath,t)??'').replace(/^\uFEFF/,'');
   const text=raw.trim();
   try {
     return toml ? parse(raw) : JSON.parse(text || '{}');
   } catch (err) {
+    t ??= createCliTranslator();
     if(toml){
-      const where=Number.isSafeInteger(err.line)?'（第 '+err.line+' 行，第 '+err.column+' 列）':'';
-      throw Error('TOML 配置文件格式无效'+where+'，请检查语法。');
+      throw Error(Number.isSafeInteger(err.line)
+        ? t`TOML 配置文件格式无效（第 ${err.line} 行，第 ${err.column} 列），请检查语法。`
+        : t('TOML 配置文件格式无效，请检查语法。'));
     }
     // Derive coordinates only. Never propagate parser excerpts.
     const offset=Number(/position (\d+)/.exec(err.message)?.[1]??text.length);
     const lines=raw.slice(0,raw.length-raw.trimStart().length+offset).split(/\r\n?|\n/);
     const line=lines.length, column=lines.at(-1).length+1;
     throw new CliError('config-json-invalid',
-      'JSON 配置文件格式无效（第 '+line+' 行，第 '+column+' 列），请检查语法。',
+      t`JSON 配置文件格式无效（第 ${line} 行，第 ${column} 列），请检查语法。`,
       {client,configPath,line,column});
   }
 }
@@ -270,9 +275,9 @@ function checkSnapshot(path,snapshot) {
     throw Error('Configuration changed during install');
 }
 
-function merge(text,kind,prior,remove,pluginRoot=root,force=false) {
+function merge(text,kind,prior,remove,pluginRoot,force,t,node) {
   const toml=kind==='codex', field=toml?'mcp_servers':'mcpServers';
-  const parseConfig=src=>parseClientConfig(src,toml);
+  const parseConfig=src=>parseClientConfig(src,toml,kind,'',t);
   const doc=parseConfig(text);
   if(!doc||typeof doc!=='object'||Array.isArray(doc)) throw Error('Invalid '+kind+' config');
   const existing=doc[field]?.[key];
@@ -324,7 +329,7 @@ function merge(text,kind,prior,remove,pluginRoot=root,force=false) {
 }
 
 /** Commands and scripts our managed registrations point at, so --doctor can flag a dangling Node/MCP path. */
-function registeredExecutables({agent,configs,home}) {
+function registeredExecutables({agent,configs,home,t}) {
   const out=[];
   const add=(source,role,path,exec=true)=>{
     const clean=typeof path==='string'?path.trim():'';
@@ -344,7 +349,7 @@ function registeredExecutables({agent,configs,home}) {
   for(const [kind,path] of Object.entries(configs)){
     const text=safe(()=>read(path,kind!=='codex'));
     if(text===null||text===undefined)continue;
-    const entry=safe(()=>parseClientConfig(text,kind==='codex',kind,path)?.[kind==='codex'?'mcp_servers':'mcpServers']?.[key]);
+    const entry=safe(()=>parseClientConfig(text,kind==='codex',kind,path,t)?.[kind==='codex'?'mcp_servers':'mcpServers']?.[key]);
     if(!entry||typeof entry!=='object')continue;
     add(kind+' MCP','command',entry.command);
     add(kind+' MCP','server',Array.isArray(entry.args)?entry.args[0]:'',false);
@@ -357,7 +362,7 @@ function registeredExecutables({agent,configs,home}) {
   return out;
 }
 
-function geminiConfig(home,paths,{settings=null}={}) {
+function geminiConfig(home,paths,{settings=null,node=defaultNode}={}) {
   const useLegacy=Boolean(settings?.platforms?.['gemini-desktop']?.useLegacyBridgeDir);
   const endpointDir=useLegacy&&paths.legacyBridgeDir?paths.legacyBridgeDir:join(paths.runtimeDir,'mac-agent-bridge');
   const bridgePath=join(endpointDir,'bridge.mjs');
@@ -435,7 +440,7 @@ function plistPolicy(plist){
 }
 
 async function probeBridge(pluginRoot,endpointDir) {
-  const child=spawn(node,[join(pluginRoot,'dist/mac-agent-bridge.mjs')],{
+  const child=spawn(defaultNode,[join(pluginRoot,'dist/mac-agent-bridge.mjs')],{
     env:buildTrustedDesktopLaunchEnv(process.env,{overrides:{TENSA_BRIDGE_DIR:endpointDir,AGY_MAC_AGENT_BRIDGE_DIR:endpointDir}}),stdio:['pipe','pipe','ignore'],
     timeout:8000,killSignal:'SIGKILL'
   });
@@ -709,12 +714,48 @@ async function waitForOwner({paths,ctl,service,previous,buildId,timeout}){
   throw Error('New owner not ready. Check launchd and the installed build.');
 }
 
-export async function manage(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
-  pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,transactional=false,integrationsPlanned=false,
+// Rebuild the entire plan on a new snapshot. Never reuse a stale backup or
+// repeat a service transition if rollback did not complete.
+export async function manage(args, options={}) {
+  const installing=args[0]==='--install'&&!options.dryRun;
+  const retryable=installing||['--hook-install','--hook-uninstall'].includes(args[0]);
+  const home=options.home??homedir();
+  const base=getTensaHomeDir(home);
+  const intentPath=join(base,'first-setup.json');
+  const pending=installing&&existsSync(intentPath);
+  const unlock=pending?acquireUpgradeLock(base):null;
+  try {
+    for(let attempt=0;;attempt++){
+      try{
+        const result=await manageOnce(args,options);
+        if(!options.dryRun && ((installing&&result.installed&&!result.selectionRequired)||args[0]==='--uninstall') &&
+            lstatSync(intentPath,{throwIfNoEntry:false})?.isFile())unlinkSync(intentPath);
+        return result;
+      }catch(error){
+        if(!retryable||attempt>=2||error.code!=='config-changed'||options.transactional||
+           (error.rollback&&!error.rollback.restored))throw error;
+      }
+    }
+  }finally{unlock?.();}
+}
+
+async function manageOnce(args,{home=homedir(),paths=getDataPaths(home===homedir()?undefined:getDefaultPluginDataDir(home),{home}),label=DEFAULT_LABEL,ctl=launch,
+  pluginRoot=root,platform=process.platform,verifyHelper=verifyNativeHelper,skillSource,env=process.env,dryRun=false,loginDetails=true,transactional=false,integrationsPlanned=false,
   drainTimeout=5000,readyTimeout=12000,bootstrapRetryDelayMs=400,getuid=process.getuid,
   probeAbi=probeHostsysAbi,systemApplications='/Applications',detectBin=detectToolBin,pidInfo=kernelProcessInfo,fetchImpl,
-  legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined}={}) {
+  legacyDataDir=getLegacyPluginDataDir(home),canStop=undefined,stopLegacyService=undefined,beforeServiceStart=undefined,
+  t=createCliTranslator({env,home,platform})}={}) {
   const [action,...flags]=args;
+  const recorded=readRuntimeRecord({home,dataDir:paths.root});
+  const serviceNode=serviceNodePath(home,label)??serviceNodePath(home,LEGACY_LABEL);
+  const serviceFallback=recorded?.kind==='external'&&isExecutable(serviceNode)&&
+    (!isExecutable(recorded.node)||realpathSync(serviceNode)===realpathSync(recorded.node));
+  const selectedNode=env.NODE_BIN||(serviceFallback?serviceNode:recorded?.node)||serviceNode||defaultNode;
+  const realNode=isExecutable(selectedNode)?realpathSync(selectedNode):selectedNode;
+  // The record holds the real path of our own Node. Any other spelling would rewrite every app's settings on the next install.
+  const ownNode=realNode===managedNodePath(existsSync(home)?realpathSync(home):home);
+  const node=ownNode?realNode:stableNodePath(isAbsolute(selectedNode)&&basename(selectedNode)==='node'?selectedNode:realNode);
+
   const control=createServiceControl({platform,inspect:pidInfo});
   const drainOwner=(paths,owner,ctl,service,timeout)=>control.drainOwner({
     paths,owner,launchPid:()=>launchPid(ctl,service),timeout
@@ -724,7 +765,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   });
   dryRun ||= action==='--dry-run';
   const tensaHome=getTensaHomeDir(home);
-  const layout=resolveInstallLayout({home,pluginRoot});
+  const layout=resolveInstallLayout({home,pluginRoot,env,t});
   pluginRoot=layout.registrationRoot;
   skillSource??=join(pluginRoot,'skills/universal.md');
   const cli=inspectCliPath({home,env});
@@ -742,7 +783,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   const clientFlags=flags.filter(f=>!['--force','--gemini-host','--no-gemini-host','--service-only','--strict','--auto',
     '--claude-hook','--claude-stop-hook','--no-claude-hook','--debug'].includes(f));
   if((geminiHost&&noGeminiHost)||(auto&&(serviceOnly||clientFlags.length||geminiHost))||(enableHook&&disableHook)||
-     (serviceOnly&&enableHook))throw new CliError('invalid-arguments','安装选项互斥，请运行 tensa help。',{exitCode:2});
+     (serviceOnly&&enableHook))throw new CliError('invalid-arguments',t('安装选项互斥，请运行 tensa help。'),{exitCode:2});
   const validActions=['--hook-install','--hook-status','--hook-uninstall','--print-gemini-mcp','--install','--upgrade','--dry-run','--doctor','--uninstall','--open','--settings','--open-session'];
   if(!validActions.includes(action)||
     (auto&&!['--install','--dry-run'].includes(action))||
@@ -759,7 +800,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   const capabilities=resolvePlatformCapabilities(platform);
   assertSupportedAction(action,capabilities);
   if(dryRun){
-    const pending=pendingDryRun(tensaHome,action.slice(2));
+    const pending=pendingDryRun(tensaHome,action.slice(2),{t});
     if(pending)return pending;
   }
   if(action==='--doctor'&&!capabilities.platformSupported){
@@ -806,15 +847,15 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   const codexHome=priorCodex?.codexHome??resolve(env.CODEX_HOME||join(home,'.codex'));
   let codexPath=join(codexHome,'hooks.json');
   try{codexPath=realpathSync(codexPath);}catch{}
-  const codexStatus=()=>codexHookStatus(parseClientConfig(read(codexPath,true),false,'codexHook',codexPath),priorCodex);
+  const codexStatus=()=>codexHookStatus(parseClientConfig(read(codexPath,true),false,'codexHook',codexPath,t),priorCodex);
   const previousPlugin=state.antigravity;
-  const readHooks=()=>parseClientConfig(read(settingsPath,true),false,'claudeHook',settingsPath);
+  const readHooks=()=>parseClientConfig(read(settingsPath,true),false,'claudeHook',settingsPath,t);
   function planHooks(batch,backup,remove,stopHook,wakes=!stopHook){
     if(remove&&!priorHook)return;
     if(!remove&&!isReadableFile(join(pluginRoot,'dist/claude-hook.mjs')))
       throw new CliError('build-missing','Missing dist/claude-hook.mjs',{path:join(pluginRoot,'dist/claude-hook.mjs')});
-    const before=decodeConfig(read(settingsPath,true),'claudeHook',settingsPath);
-    const doc=parseClientConfig(before,false,'claudeHook',settingsPath);
+    const before=decodeConfig(read(settingsPath,true),'claudeHook',settingsPath,t);
+    const doc=parseClientConfig(before,false,'claudeHook',settingsPath,t);
     const command=hookCommand(node,pluginRoot);
     const merged=mergeClaudeHooks(doc,{prior:priorHook,priorRewake,command,stopHook,wakes,remove});
     if(merged.rewake)state.claudeRewake=merged.rewake;else delete state.claudeRewake;
@@ -830,8 +871,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     }
     const script=join(pluginRoot,'dist/codex-hook.mjs');
     if(!remove&&!isReadableFile(script))throw new CliError('build-missing','Missing dist/codex-hook.mjs',{path:script});
-    const before=decodeConfig(read(codexPath,true),'codexHook',codexPath);
-    const doc=parseClientConfig(before,false,'codexHook',codexPath);
+    const before=decodeConfig(read(codexPath,true),'codexHook',codexPath,t);
+    const doc=parseClientConfig(before,false,'codexHook',codexPath,t);
     const merged=mergeCodexHook(doc,{prior:priorCodex,command:hookCommand(node,pluginRoot,'codex'),codexHome,remove});
     planHookFile(batch,backup,{key:'codexHook',path:codexPath,backupName:'codex-hooks',before,doc,merged,status:codexHookStatus});
   }
@@ -865,6 +906,11 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   }
   const remove=action==='--uninstall';
   const manifest=join(paths.stateDir,'universal-install.json');
+  const intentPath=join(tensaHome,'first-setup.json');
+  const intent=action==='--install'&&layout.source==='managed'&&!dryRun?readOptionalJson(intentPath):null;
+  const setup=(intent?.auto===false||(intent?.auto===true&&auto))&&typeof intent.id==='string'&&/^[a-f0-9-]{36}$/i.test(intent.id)&&
+    readOptionalJson(join(pluginRoot,'.tensa-release.json'))?.setupId===intent.id ? intent : null;
+
   const cliLink=cli.cliPath;
   const ownsCli=()=>ownsCliLink(cliLink,tensaHome,pluginRoot);
   if(hookAction||(remove&&!lstatSync(manifest,{throwIfNoEntry:false})&&!previousPlugin)){
@@ -875,18 +921,33 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       if(!codex||remove)planHooks(batch,backup,hookAction!=='install',flags.includes('--claude-stop-hook'));
       if(codex||remove)planCodexHook(batch,backup,hookAction!=='install');
       planState(batch,backup);
+      if(hookAction&&batch.some(item=>item.path===(codex?codexPath:settingsPath))){
+        const before=read(manifest);
+        if(before!==null){
+          const record=readOptionalJson(manifest);
+          if(record?.label!==label)throw new CliError('invalid-manifest','Invalid manifest',{path:manifest});
+          record.clientsChangedAt={...record.clientsChangedAt,[codex?'codex':'claude']:Date.now()};
+          batch.push({path:manifest,before,next:json(record),copy:join(backup,'manifest')});
+        }
+      }
       if(!dryRun){
         const applied=[];
         try{
           for(const item of batch){
-            if(read(item.path)!==item.before)throw Error('Configuration changed during install');
+            const check=()=>{
+              if(read(item.path)!==item.before)throw new CliError('config-changed','Configuration changed during install',{path:item.path});
+            };
+            check();
             if(item.before!==null)write(item.copy,item.before);
-            write(item.path,item.next);
+            write(item.path,item.next,0o600,check);
             applied.push(item);
           }
           if(remove&&ownsCli()){unlinkSync(cliLink);unlinked=true;}
         }catch(error){
-          for(const item of applied.reverse())if(read(item.path)===item.next)write(item.path,item.before);
+          for(const item of applied.reverse()){
+            if(read(item.path)===item.next)write(item.path,item.before);
+            else throw new CliError('file-conflict','File changed during rollback',{path:item.path});
+          }
           throw error;
         }
       }
@@ -898,7 +959,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     return {action:hookAction,enabled:status.registered,...status,dryRun,changes:batch.map(x=>x.path)};
   }
   let savedSettings=readOptionalJson(paths.settingsJson);
-  let config=geminiConfig(home,paths,{settings:savedSettings});
+  let config=geminiConfig(home,paths,{settings:savedSettings,node});
   if(action==='--print-gemini-mcp')return config;
   const domain=resolveLaunchDomain({platform,getuid});
   if(!domain)throw Object.assign(new Error(UNSUPPORTED_PLATFORM_MESSAGE),{code:'unsupported-platform',exitCode:UNSUPPORTED_PLATFORM_EXIT_CODE});
@@ -938,7 +999,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
        Object.values(prior.files).some(item=>!item||typeof item.digest!=='string'))throw Error('Invalid manifest');
   }catch(error){
     if(action!=='--doctor')throw new CliError('invalid-manifest','Invalid manifest',{path:manifest});
-    manifestError='universal-install.json 损坏或无法读取';
+    manifestError=t('universal-install.json 损坏或无法读取');
     prior={files:{},clients:[],label};
   }
   const needsMigration=planLegacyMigration(action,{newPaths:paths,legacyDataDir});
@@ -946,7 +1007,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(['--install','--upgrade','--dry-run'].includes(action)&&prior.label===LEGACY_LABEL&&(existsSync(paths.migrationSentinel)||needsMigration)){
       prior=reconcileMigratedPrior(prior);
     }else if(action==='--doctor'){
-      manifestError='universal-install.json 服务标识不匹配';
+      manifestError=t('universal-install.json 服务标识不匹配');
       prior={files:{},clients:[],label};
     }else{
       throw Error('Another service owns the manifest.');
@@ -957,7 +1018,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   if(layout.source==='development'&&!transactional&&['--install','--upgrade','--dry-run'].includes(action)){
     const registered=registeredServiceRoot(read(agent));
     if(registered&&registered!==realpathSync(pluginRoot)){
-      throw Object.assign(Error('服务由另一个目录提供：'+registered+'。开发目录不能接管它。请用 npm run deploy:local 部署。'),{code:'service-registered-elsewhere'});
+      throw Object.assign(Error(t`服务由另一个目录提供：${registered}。开发目录不能接管它。请用 npm run deploy:local 部署。`),{code:'service-registered-elsewhere'});
     }
   }
   const report={...layout,...cli,action:action.slice(2),dryRun,node,version:process.version,platform,platformSupported:true,installed:!!old,clients,paths:{},
@@ -1010,13 +1071,13 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(text===null)return [k,{exists:false,registered:false}];
     try{
       const toml=k==='codex';
-      const config=parseClientConfig(text,toml,k,p);
+      const config=parseClientConfig(text,toml,k,p,t);
       return [k,{exists:true,registered:!!config?.[toml?'mcp_servers':'mcpServers']?.[key]}];
     }catch(err){
       return [k,{exists:true,registered:false,corrupted:true,error:err.message}];
     }
   }));
-  const plugin=inspectPluginOwnership(pluginLink,tensaHome,pluginRoot,previousPlugin);
+  const plugin=inspectPluginOwnership(pluginLink,tensaHome,pluginRoot,previousPlugin??setup?.pluginCreated);
   const validPlugin=['created','borrowed'].includes(plugin.ownership);
   report.configs.antigravity={exists:plugin.ownership!=='missing',registered:validPlugin,...plugin};
   try{
@@ -1030,7 +1091,9 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     report.configs.codexHook={exists:true,registered:false,corrupted:true,error:error.message};
   }
   const {detectedClients,candidates,recommendedCommands}=detectClientCandidates({paths:report.paths,configs:report.configs});
-  const selected=auto?detectedClients:clientFlags.map(f=>f.slice(2));
+  const selected=auto?(setup?.selected??detectedClients):clientFlags.map(f=>f.slice(2));
+  if(!Array.isArray(selected)||selected.some(k=>!['codex','claude','claude-desktop','antigravity'].includes(k)))
+    throw new CliError('invalid-manifest','Invalid setup intent',{path:intentPath});
   const wantPlugin=selected.includes('antigravity')||!!previousPlugin?.enabled;
   const refreshClients=()=>{
     clients=[...new Set([...prior.clients,...selected.filter(k=>k!=='antigravity')])];
@@ -1041,7 +1104,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   async function addLoginChecks(plist){
     const registered=extractPlistEnv(plist);
     const serviceEnv=registered.PATH ? {...registered,HOME:home} :
-      serviceEnvironment({home,dataDir:paths.root,settings:savedSettings});
+      serviceEnvironment({home,dataDir:paths.root,settings:savedSettings,node});
     const serviceNode=report.executables?.find(x=>x.source==='LaunchAgent'&&x.role==='node'&&x.ok);
     let execPath=process.execPath;
     if(serviceNode)try{execPath=realpathSync(serviceNode.path);}catch{}
@@ -1050,7 +1113,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       geminiHost:resident,detectBin,execPath
     });
   }
-  const selectionRequired=(auto&&!selected.length)||((action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&
+  const selectionRequired=!auto&&((action==='--install'||action==='--dry-run')&&!old&&prior.clients.length===0&&
     selected.length===0&&!geminiHost&&!serviceOnly);
   if(selectionRequired){
     if(!dryRun)await addLoginChecks(old?read(agent):'');
@@ -1060,8 +1123,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       detectedClients,
       candidates,
       recommendedCommands,
-      message:auto?'请先安装任一客户端，再运行 tensa install --auto，或运行 tensa install --service-only。':'运行 tensa install --auto 接入已检测到的客户端，或用 --service-only 仅安装服务。',
-      ...(auto||!dryRun?{exitCode:SELECTION_REQUIRED_EXIT_CODE}:{})
+      message:t('运行 tensa install --auto 接入已检测到的客户端，或用 --service-only 仅安装服务。'),
+      ...(!dryRun?{exitCode:SELECTION_REQUIRED_EXIT_CODE}:{})
     };
   }
   let launchState='';
@@ -1100,29 +1163,29 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       report.runtime={unreachable:true};
     }
     report.recentOutcomes=recentOutcomes(paths.stateDb);
-    try{report.geminiVersion=versionCheckText(parseVersionCheck(read(join(paths.stateDir,GEMINI_VERSION_FILE))));}catch{}
-    report.executables=registeredExecutables({agent,configs,home});
+    try{report.geminiVersion=versionCheckText(parseVersionCheck(read(join(paths.stateDir,GEMINI_VERSION_FILE))),t);}catch{}
+    report.executables=registeredExecutables({agent,configs,home,t});
     const missingExecs=report.executables.filter(x=>!x.ok);
     report.problems=missingExecs.map(x=>`${x.source}: ${x.role} ${x.path} is missing or not executable. Run --upgrade to re-register the current Node and plugin paths.`);
     report.warnings=[...l3.warnings];
     if(priorCodex&&!priorCodex.suspendedForRollback){
       if(!isReadableFile(join(pluginRoot,'dist/codex-hook.mjs')))
-        report.problems.push('缺少 dist/codex-hook.mjs，请重新安装完整发布包。');
+        report.problems.push(t('缺少 dist/codex-hook.mjs，请重新安装完整发布包。'));
       if(!report.configs.codexHook.registered)
-        report.problems.push('Codex 钩子配置异常，请运行 tensa hook status --codex');
+        report.problems.push(t('Codex 钩子配置异常，请运行 tensa hook status --codex'));
     }
     if(priorHook&&!priorHook.suspendedForRollback&&!isReadableFile(join(pluginRoot,'dist/claude-hook.mjs')))
-      report.problems.push('缺少 dist/claude-hook.mjs，请重新安装完整发布包。');
+      report.problems.push(t('缺少 dist/claude-hook.mjs，请重新安装完整发布包。'));
     const host=report.macAgentHost=await diagnoseHost({config,agent,pluginRoot,platform,mode,probe:geminiHost,probeAbi});
     host.useLegacyBridgeDir=Boolean(savedSettings?.platforms?.['gemini-desktop']?.useLegacyBridgeDir);
     if(geminiHost&&host.useLegacyBridgeDir){
       report.warnings.push('Gemini host is using the legacy bridge directory (useLegacyBridgeDir=true). Note: removing or renaming the old agy-subagents plugin causes Antigravity to clean up its legacy plugin_data directory; switch to the default Tensa bridge path when convenient.');
     }
-    if(stateError)report.problems.push('扩展安装清单损坏，请检查 '+statePath);
-    if(wantPlugin&&!validPlugin)report.problems.push('Antigravity 插件缺失或冲突，请检查 '+pluginLink);
+    if(stateError)report.problems.push(t`扩展安装清单损坏，请检查 ${statePath}`);
+    if(wantPlugin&&!validPlugin)report.problems.push(t`Antigravity 插件缺失或冲突，请检查 ${pluginLink}`);
     if(priorHook&&!priorHook.suspendedForRollback&&(!report.configs.claudeHook.registered||priorHook.stopHook!==report.configs.claudeHook.stopHook||
         !!priorRewake!==report.configs.claudeHook.wakes))
-      report.problems.push('Claude Hook 配置异常，请运行 tensa hook status --claude');
+      report.problems.push(t('Claude Hook 配置异常，请运行 tensa hook status --claude'));
     if(manifestError){
       report.manifestError=manifestError;
       report.problems.push(manifestError);
@@ -1131,8 +1194,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(geminiHost&&host.probe.status!=='ok')report.problems.push('mac-agent-host probe: '+host.probe.status);
     for(const [k,info] of Object.entries(report.configs)){
       if(info.corrupted&&clients.includes(k)){
-        const fix=k==='codex'?'请检查 TOML 语法。':'可备份并重建，运行 tensa install --'+k+' --force';
-        report.problems.push(`${k} config is corrupted: ${info.error||'invalid syntax'} ${fix}`);
+        const errText=info.error||'invalid syntax';
+        report.problems.push(k==='codex'
+          ? t`${k} config is corrupted: ${errText} 请检查 TOML 语法。`
+          : t`${k} config is corrupted: ${errText} 可备份并重建，运行 tensa install --${k} --force`);
       }
     }
     if(platform==='darwin'){
@@ -1171,7 +1236,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       if (!kind || !prev.entry) return true;
       // Host-owned settings and session activity change between invocations.
       // Validate only our entry (including the exact managed TOML block).
-      try { merge(before, kind, prev, false); return false; } catch { return true; }
+      try { merge(before, kind, prev, false, pluginRoot, false, t,node); return false; } catch { return true; }
     });
     const serviceOk=['healthy','sleeping'].includes(serviceState.status);
     report.checks=[
@@ -1258,7 +1323,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
   }
 
   // Informational checks run outside the installation and its rollback.
-  if(action==='--install'&&!dryRun)await addLoginChecks(nextPlist);
+  if(action==='--install'&&!dryRun&&loginDetails&&env.TENSA_OFFLINE_INSTALL!=='1')await addLoginChecks(nextPlist);
   return report;
 
   async function applyChanges(){
@@ -1296,7 +1361,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         deferFinalize:true
       });
       savedSettings=readOptionalJson(paths.settingsJson);
-      config=geminiConfig(home,paths,{settings:savedSettings});
+      config=geminiConfig(home,paths,{settings:savedSettings,node});
       const migratedManifestText=read(manifest);
       if(migratedManifestText!==null){
         old=migratedManifestText;
@@ -1325,6 +1390,23 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       buildReqs=residentBuildRequirements();
       if(!previousL3&&buildReqs.l3){
         ensureBuilt({pluginRoot,platform,verifyHelper,requireHost:true,requirements:buildReqs,skipAbiProbe:dryRun,probeAbi});
+      }
+    }
+    // A matching string in someone else's config is insufficient proof.
+    // Only adopt the exact file staged by this setup, including its inode,
+    // contents and original backup. Keep the normal merge checks in force.
+    const recovered=new Set();
+    if(setup&&!old&&!needsMigration){
+      for(const [path,item] of Object.entries(setup.written??{})){
+        const st=lstatSync(path,{throwIfNoEntry:false});
+        if(!st?.isFile()||st.dev!==item.dev||st.ino!==item.ino||st.nlink!==1||
+           hash(read(path,true))!==item.meta?.digest)continue;
+        const original=item.meta.original;
+        if(original!==null&&(!isAbsolute(original)||dirname(dirname(original))!==paths.backupsDir||
+            !/^install-[a-f0-9-]+$/.test(basename(dirname(original)))||!/^\d+$/.test(basename(original))||
+            hash(read(original,true))!==item.meta.originalHash))throw new CliError('file-conflict','Backup changed',{path});
+        prior.files[path]=item.meta;
+        recovered.add(path);
       }
     }
     const files={}, batch=[], backup=join(paths.backupsDir,'install-'+randomUUID());
@@ -1392,20 +1474,20 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         }
         if(kind!=='codex'){
           try{
-            before=decodeConfig(before,kind,path);
-            parseClientConfig(before,false,kind,path);
+            before=decodeConfig(before,kind,path,t);
+            parseClientConfig(before,false,kind,path,t);
           }
           catch(error){
             if(remove||!force||!selected.includes(kind)||error.code!=='config-json-invalid')throw error;
             if(!snapshot)throw Error('Configuration changed during install');
             if(originalConfigs[kind]!==path)throw new CliError('file-conflict','Unsafe symlink',{path:originalConfigs[kind]});
-            const {result,...meta}=merge(null,kind,null,false,pluginRoot);
+            const {result,...meta}=merge(null,kind,null,false,pluginRoot,false,t,node);
             files[path]={...meta,edited:false,digest:hash(result),original:null,originalHash:hash('')};
             batch.push({path,before,next:result,repair:kind,snapshot});
             return;
           }
         }
-        const {result,migrated,...meta}=merge(before,kind,prev,remove,pluginRoot,overrideManaged);
+        const {result,migrated,...meta}=merge(before,kind,prev,remove,pluginRoot,overrideManaged,t,node);
         // Preserve unrelated edits byte-for-byte. Keep the old digest so that
         // uninstall still detects the edit and only removes our managed entry.
         if(!overrideManaged && !remove && !migrated && prev && isDeepStrictEqual(meta.entry,prev.entry,true) && meta.block===prev.block){
@@ -1441,7 +1523,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if (!remove && skillClients.length && (!universalSkillText || !universalSkillText.trim())) {
       throw Error(`Missing or empty universal skill source: ${skillSource}`);
     }
-    nextPlist=servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,keepAlive:resident,pluginRoot});
+    nextPlist=servicePlist({home,label,dataDir:paths.root,existingPlist,settings:savedSettings,keepAlive:resident,pluginRoot,node});
     stage(agent,nextPlist);
     if(deploy){
       checkBridgeDirs();
@@ -1463,16 +1545,29 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       const plist=join(app,'Contents/Info.plist');
       const ownsLauncher=!!prior.files[executable];
       const retire=remove || launcher.legacy===true;
-      if(!ownsLauncher && (retire || !report.clients.length))continue;
+      if(!ownsLauncher && (retire || (!report.clients.length&&!auto)))continue;
       const resources=join(app,'Contents/Resources');
       bundles.push({app,executable,plist,ownsLauncher,retire,resources});
       executables.add(executable);
-      if(!ownsLauncher&&existsSync(app))throw Error('Unmanaged launcher '+app);
       for(const dir of [app,dirname(plist),dirname(executable),resources]){
         const st=lstatSync(dir,{throwIfNoEntry:false});
         if(st&&(!st.isDirectory()||(typeof process.getuid==='function'&&st.uid!==process.getuid())))throw Error('Unsafe launcher directory '+dir);
       }
-      stage(plist,retire?null:launcherPlist(pluginRoot),null,retire);
+      if(!ownsLauncher&&!recovered.has(plist)&&existsSync(app)){
+        const contents=dirname(plist);
+        const safeTemp=name=>{
+          if(!/^Info\.plist\.[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(name))return false;
+          const path=join(contents,name), st=lstatSync(path);
+          return st.isFile()&&st.nlink===1&&st.uid===process.getuid()&&st.size<=65536&&
+            launcherPlist(pluginRoot,node).startsWith(read(path));
+        };
+        if(setup?.phase!=='writing'||old||needsMigration||retire||
+          readdirSync(app).some(name=>name!=='Contents')||
+          (existsSync(contents)&&readdirSync(contents).some(name=>
+            ['MacOS','Resources'].includes(name)?readdirSync(join(contents,name)).length:!safeTemp(name))))
+          throw Error('Unmanaged launcher '+app);
+      }
+      stage(plist,retire?null:launcherPlist(pluginRoot,node),null,retire);
       stage(executable,retire?null:readFileSync(resolveLauncherBinaryPath(pluginRoot)),null,retire);
       if(launcher.legacy){
         const legacyIcon=join(resources,'Subagents.icns');
@@ -1483,7 +1578,25 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       }
     }
     stage(marker,json(resident?{label,keepAlive:true}:{label}));
-    const record=remove?null:json({label,clients,files});
+    const changedAt={...prior.clientsChangedAt};
+    const now=Date.now();
+    const changed=path=>recovered.has(path)||batch.some(item=>item.path===path);
+    for(const client of clients)if(changed(configs[client]))changedAt[client]=now;
+    if(changed(settingsPath))changedAt.claude=now;
+    if(changed(codexPath))changedAt.codex=now;
+    if(pluginChange||(!old&&setup?.pluginCreated&&plugin.ownership==='created'))changedAt.antigravity=now;
+    const firstInstalledAt=prior.firstInstalledAt??(setup&&!old&&!needsMigration?now:undefined);
+    let runtime;
+    if(!remove){
+      let real;
+      try{real=realpathSync(node);}catch{throw new CliError('runtime-missing','Missing runtime',{path:node});}
+      const managed=real===managedNodePath(existsSync(home)?realpathSync(home):home);
+      if(basename(real)!=='node'||!isExecutable(real))throw new CliError('runtime-missing','Missing runtime',{path:node});
+      const version=real===realpathSync(process.execPath)?process.versions.node:
+        execFileSync(real,['-p','process.versions.node'],{encoding:'utf8',timeout:5000}).trim();
+      runtime={kind:managed?'managed':'external',node:managed?real:node,version};
+    }
+    const record=remove?null:json({label,clients,files,runtime,firstInstalledAt,clientsChangedAt:changedAt});
     if(record!==old)batch.push({path:manifest,before:old,next:record,copy:join(backup,'manifest')});
     const legacySubagentsApp=join(home,'Applications','Subagents.app');
     const legacySubagentsPlist=join(legacySubagentsApp,'Contents/Info.plist');
@@ -1495,8 +1608,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     const cliLinkStat=lstatSync(cliLink,{throwIfNoEntry:false});
     const cliConflict=cliLinkStat&&!ownsCli();
     const cliNeedsLink=!transactional&&!remove&&existsSync(cliSource)&&
-      (!cliLinkStat||(cliConflict?force&&action==='--upgrade'&&!cliLinkStat.isDirectory():readlinkSync(cliLink)!==cliSource));
-    if(cliConflict&&!cliNeedsLink)report.warnings.push('已保留外部命令 '+cliLink);
+      (!cliLinkStat||(!cliConflict&&readlinkSync(cliLink)!==cliSource));
+    if(cliConflict)report.warnings.push(t`已保留外部命令 ${cliLink}`);
     report.changes=batch.map(x=>x.path);
     if(pluginChange)report.changes.push(pluginLink);
     if(!remove&&legacyAgent&&existsSync(legacyAgent))report.changes.push(legacyAgent);
@@ -1504,7 +1617,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
     if(cliNeedsLink||(remove&&ownsCli()))report.changes.push(cliLink);
     if(dryRun)return;
     if(action==='--install'){
-      report.restartApps=clients.filter(c=>report.changes.includes(configs[c]));
+      report.restartApps=clients.filter(c=>changed(configs[c]));
       if(report.changes.includes(settingsPath)&&!report.restartApps.includes('claude'))report.restartApps.push('claude');
       if(pluginChange)report.restartApps.push('antigravity');
       report.geminiAccessibility=Boolean((resident&&!wasResident)||(!old&&(report.paths.Gemini||report.paths.geminiLauncher)));
@@ -1562,15 +1675,35 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         mkdirSync(endpointDir,{recursive:true,mode:0o700});
         chmodSync(endpointDir,0o700);
       }
+      if(setup&&!old){
+        setup.phase='writing';
+        setup.selected=selected;
+        setup.written??={};
+        atomicJson(intentPath,setup);
+      }
       function applyItem(item){
-        if(!item.repair&&!isDeepStrictEqual(read(item.path),item.before))throw Error('Configuration changed during install');
+        function checkUnchanged(){
+          if(item.repair)return checkSnapshot(item.path,item.snapshot);
+          if(isDeepStrictEqual(read(item.path),item.before))return;
+          const client=Object.values(configs).includes(item.path)||item.path===settingsPath||item.path===codexPath;
+          if(client)throw new CliError('config-changed','Configuration changed during install',{path:item.path});
+          throw new CliError('file-conflict','File changed during install',{path:item.path});
+        }
+        checkUnchanged();
         if(item.repair){
           const backupPath=backupCorrupted(item.path,item.snapshot);
           item.originalBytes=item.snapshot.bytes;
           (report.repairedConfigs??=[]).push({client:item.repair,path:item.path,backupPath});
-          report.warnings.push(item.repair+' 损坏配置已备份至 '+backupPath);
+          report.warnings.push(t`${item.repair} 损坏配置已备份至 ${backupPath}`);
         }
-        write(item.path,item.next,fileMode(item.path),item.repair?()=>checkSnapshot(item.path,item.snapshot):undefined);
+        write(item.path,item.next,fileMode(item.path),temp=>{
+          if(setup&&!old&&files[item.path]){
+            const {dev,ino}=lstatSync(temp);
+            setup.written[item.path]={dev,ino,meta:files[item.path]};
+            atomicJson(intentPath,setup);
+          }
+          checkUnchanged();
+        });
         applied.push(item);
       }
       if(pluginChange){
@@ -1578,6 +1711,10 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         pluginApplied=true;
         if(pluginChange.next){
           pluginIdentity=lstatSync(pluginLink);
+          if(setup&&!old){
+            setup.pluginCreated={dev:pluginIdentity.dev,ino:pluginIdentity.ino,target:pluginRoot,enabled:true,ownership:'created'};
+            atomicJson(intentPath,setup);
+          }
           state.antigravity.dev=pluginIdentity.dev;
           state.antigravity.ino=pluginIdentity.ino;
           batch.find(item=>item.path===statePath).next=json(state);
@@ -1617,15 +1754,8 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
         mkdirSync(dirname(cliLink),{recursive:true,mode:0o755});
         const latest=lstatSync(cliLink,{throwIfNoEntry:false});
         if(latest?.ino!==cliLinkStat?.ino||latest?.dev!==cliLinkStat?.dev)throw Error('CLI changed during install');
-        if(cliConflict){
-          report.cliBackup=cliLink+'.backup-'+randomUUID();
-          renameSync(cliLink,report.cliBackup);
-        }
-        try{replaceLink(cliLink,cliSource);linked=true;}
-        catch(error){
-          if(report.cliBackup)renameSync(report.cliBackup,cliLink);
-          throw error;
-        }
+        replaceLink(cliLink,cliSource);
+        linked=true;
       }else if(remove&&ownsCli())unlinkSync(cliLink);
       if(!remove&&legacyService&&legacyAgent&&existsSync(legacyAgent)){
         let legacyLoaded=false;
@@ -1634,7 +1764,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
           ctl('bootout',legacyService);
           stoppedLegacyService=true;
         }
-        if(!stoppedLegacyService)report.warnings.push('未确认旧服务已卸载，保留 '+legacyAgent);
+        if(!stoppedLegacyService)report.warnings.push(t`未确认旧服务已卸载，保留 ${legacyAgent}`);
       }
       if(report.migration?.pendingFinalize){
         finalizeLegacyMigration(report.migration.pendingFinalize);
@@ -1644,7 +1774,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       if(stoppedLegacyService&&legacyAgent&&existsSync(legacyAgent)){
         try{
           if(lstatSync(legacyAgent).isFile())unlinkSync(legacyAgent);
-        }catch{report.warnings.push('保留旧服务清单 '+legacyAgent);}
+        }catch{report.warnings.push(t`保留旧服务清单 ${legacyAgent}`);}
       }
       for(const bundle of bundles)if(bundle.retire)tidyLauncher(bundle);
       if(hasUnmanagedLegacySubagentsApp){
@@ -1668,8 +1798,7 @@ export async function manage(args,{home=homedir(),paths=getDataPaths(home===home
       if(linked){
         try{
           if(readlinkSync(cliLink)!==cliSource)throw Error();
-          if(report.cliBackup)renameSync(report.cliBackup,cliLink);
-          else replaceLink(cliLink,oldCli);
+          replaceLink(cliLink,oldCli);
         }catch{failures.push(cliLink);}
       }
       if(overrideManaged&&batch.some(item=>item.before!==null))e.backupDir=backup;

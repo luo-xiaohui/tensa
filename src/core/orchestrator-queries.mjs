@@ -1,3 +1,4 @@
+import { CODEX_SIGNATURE_ERROR } from '../shared/executable.mjs';
 import { otherGeminiModel } from '../shared/gemini-models.mjs';
 import { resolveWaitTargets, waitForTargets } from './run-watch.mjs';
 import { STATUS_PHASES } from '../shared/status-phase.mjs';
@@ -5,7 +6,7 @@ import { isCompactBoundary } from './event-bus.mjs';
 import { supportsImages as codexSupportsImages } from '../backends/codex/config.mjs';
 import { buildHandoffPackage } from './handoff-builder.mjs';
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
-import { ACTIVE_BACKENDS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
+import { ACTIVE_BACKENDS, QUOTA_REFRESH_INTERVAL_MS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { publicVerificationPage } from '../shared/service-client.mjs';
 import { toVerificationSummary } from '../shared/verification-contract.mjs';
 import { extractBlockerFromRun } from '../shared/blocker.mjs';
@@ -14,7 +15,7 @@ import { redactText } from '../shared/redact.mjs';
 import { MODEL_CATALOG } from '../shared/model-catalog.mjs';
 import { minPermission } from '../shared/profiles.mjs';
 import { summarizeModels } from './host-scope.mjs';
-import { makeId, sessionOwnerKey } from './orchestrator-helpers.mjs';
+import { makeId } from './orchestrator-helpers.mjs';
 import { localVerification, maxGlobalConcurrent } from './orchestrator-slots.mjs';
 import { archiveReservation } from './orchestrator-worktree.mjs';
 
@@ -24,32 +25,12 @@ function worktreeCounts(session) {
   return { files: review?.files ?? null, additions: review?.additions ?? null, deletions: review?.deletions ?? null };
 }
 
-async function pendingWorktrees(orch, ownerKey = '', conversationId = '') {
-  // listActiveWorktrees is global. Check ownership before projecting paths, independently of list pagination.
-  const rows = await orch.db.call('listActiveWorktrees');
-  const filterConvId = typeof conversationId === 'string' ? conversationId.trim() : '';
-  const pending = [];
-  for (const row of rows.sort((a, b) => b.updated_at - a.updated_at)) {
-    const session = await orch.db.call('getSession', { sessionId: row.session_id, includeOwnerKey: true });
-    const wt = session?.worktree;
-    if (!wt || wt.status === 'cleaned' || sessionOwnerKey(session) !== ownerKey) continue;
-    if (filterConvId && String(session.conversationId || '').trim() !== filterConvId) continue;
-    pending.push({
-      sessionId: session.sessionId, status: wt.status, worktreePath: wt.worktree_path, branchName: wt.branch_name,
-      ...worktreeCounts(session), updatedAt: wt.updated_at
-    });
-    if (pending.length === 20) break;
-  }
-  return pending;
-}
-
-export async function list(orch, params) {
+export async function list(orch, params, { includeMeta = true } = {}) {
   const [res, catalog, probes, pending] = await Promise.all([
     orch.db.call('listSessions', params),
-    // Only a caller that checks the backends waits for them. A page that shows sessions must not.
-    orch.getModelCatalog({ wait: params.probe === true }),
-    params.probe ? orch.probeBackends() : null,
-    pendingWorktrees(orch, params.ownerKey, params.conversationId)
+    includeMeta ? orch.getModelCatalog({ wait: params.probe === true }) : null,
+    includeMeta && params.probe ? orch.probeBackends({ active: true }) : null,
+    includeMeta ? orch.db.call('listPendingWorktrees', { ownerKey: params.ownerKey, conversationId: params.conversationId }) : null
   ]);
   for (const session of res.sessions ?? []) {
     const active = orch.activeRuns?.get(session.latestRunId);
@@ -64,6 +45,7 @@ export async function list(orch, params) {
       }
     }
   }
+  if (!includeMeta) return res;
   res.pendingWorktrees = pending;
   res.modelCatalog = summarizeModels(catalog);
   res.capabilities = await orch.getBackendCapabilities(catalog);
@@ -283,14 +265,13 @@ export function publicBackendHealth({ lastRunId, lastSessionId, temporaryId, acc
 }
 
 export function getBackendHealth(orch) {
-  // Health reads double as the auth.json switch check (throttled to once per second).
-  orch.checkBackendAccount?.('codex', { reason: 'health' });
-  for (const backend of ['gemini-desktop', 'claude', 'agy']) {
+  // Health reads double as the account switch check (throttled to once per second).
+  for (const backend of ACTIVE_BACKENDS) {
     orch.checkBackendAccount?.(backend, { reason: 'health' });
     // Somebody is looking. The user's own work uses the same quota, so an old answer is asked again.
     const sync = orch.quotaSyncs?.[backend];
     // Not in the first seconds of a service, which may be a short-lived one.
-    if (sync && sync.now() >= sync.settledAt && !(sync.now() - orch.quotaGuard.rateLimits.get(backend)?.updatedAt < 15 * 60_000)) void sync.requestProbe({ reason: 'health' }).catch(() => {});
+    if (sync && sync.now() >= sync.settledAt && !(sync.now() - orch.quotaGuard.rateLimits.get(backend)?.updatedAt < QUOTA_REFRESH_INTERVAL_MS)) sync.probeSoon();
   }
   return orch.quotaGuard.getSnapshot(ACTIVE_BACKENDS);
 }
@@ -298,7 +279,7 @@ export function getBackendHealth(orch) {
 /** UI-only manual quota refresh. Never throws: failures come back as `{ ok: false, code, error }`. */
 export async function refreshBackendQuota(orch, { backend = 'codex', force = false } = {}) {
   try {
-    if (!['codex', 'claude', 'agy'].includes(backend)) {
+    if (!ACTIVE_BACKENDS.includes(backend)) {
       return { ok: false, code: 'unsupported-backend', error: '这个后端没有可以查询剩余额度的途径。' };
     }
     const sync = backend === 'codex' ? orch.codexQuotaSync : orch.quotaSyncs?.[backend];
@@ -308,10 +289,11 @@ export async function refreshBackendQuota(orch, { backend = 'codex', force = fal
     const health = publicBackendHealth(orch.quotaGuard.getSnapshot([backend])[backend]);
     const snapshot = { backend, account: health.account, quotaSync: health.quotaSync, quota: health.quota ?? null };
     if (result?.ok === false) {
-      return { ok: false, code: result.code || 'quota-probe-failed', error: '刷新额度失败，请稍后重试。', ...snapshot };
+      return { ok: false, code: result.code || 'quota-probe-failed', error: result.code === 'codex-signature-invalid' ? CODEX_SIGNATURE_ERROR : '刷新额度失败，请稍后重试。', ...snapshot };
     }
     return {
       ok: true, ...snapshot,
+      ...(result?.skipped ? { skipped: true, code: result.code } : {}),
       ...(result?.throttled ? { throttled: true } : {}), ...(result?.deferred ? { deferred: true } : {})
     };
   } catch (err) {
@@ -333,17 +315,28 @@ export function knownProbes(orch) {
   return orch.probeCache.value || {};
 }
 
-export async function probeBackends(orch, { force = false }) {
+export async function hasCodexHistory(orch) {
+  try {
+    const page = await orch.db.call('listSessions', { backend: 'codex', limit: 1 });
+    return Boolean(page.sessions?.length);
+  } catch { return false; }
+}
+
+export async function probeBackends(orch, { force = false, active = force } = {}) {
   // Several panels may open together. Share probes only within the same
   // settings generation, and retry negative results sooner than healthy ones.
   const cache = orch.probeCache;
-  if (cache.pending) return cache.pending;
-  if (!force && cache.value) {
-    const failed = Object.values(cache.value).some(probe => probe?.available === false &&
+  if (cache.pending) {
+    const pending = await cache.pending;
+    if (!active || !pending.codex?.skipped) return pending;
+    return probeBackends(orch, { force, active });
+  }
+  if (!force && cache.value && !(active && cache.value.codex?.skipped)) {
+    const failed = cache.value.codex?.skipped || Object.values(cache.value).some(probe => probe?.available === false &&
       probe.implemented !== false && probe.disabled !== true);
     if (Date.now() - cache.ts < (failed ? 10_000 : 60_000)) return cache.value;
   }
-  cache.pending = orch._probeBackends(force);
+  cache.pending = orch._probeBackends(force, active);
   try {
     const value = await cache.pending;
     if (orch.probeCache === cache) orch.probeCache = { ts: Date.now(), value };
@@ -353,15 +346,18 @@ export async function probeBackends(orch, { force = false }) {
   }
 }
 
-export async function _probeBackends(orch, forceRefresh) {
+export async function _probeBackends(orch, forceRefresh, active = forceRefresh) {
   const settings = orch.settingsStore.get();
   const entries = Object.entries(orch.backends).filter(([, adapter]) => typeof adapter.probe === 'function');
   const catalogPromise = orch.getModelCatalog().catch(() => MODEL_CATALOG);
   const last = orch.probeCache.value;
   const results = await Promise.all(entries.map(async ([name, adapter]) => {
     let probe;
-    try { probe = await adapter.probe(settings, { forceRefresh }); }
-    catch (err) { probe = { available: false, error: err?.message || String(err) }; }
+    try {
+      const options = { forceRefresh };
+      if (!active && name === 'codex') options.hasPriorUse = () => hasCodexHistory(orch);
+      probe = await adapter.probe(settings, options);
+    } catch (err) { probe = { available: false, error: err?.message || String(err) }; }
     // No answer in time says the Mac is busy, not that the program is gone or signed out.
     if (probe?.timedOut) {
       const error = '电脑正忙，没等到回答。稍后再查一次。';
@@ -424,11 +420,54 @@ export async function archiveSession(orch, { sessionId, archived }) {
       for (const runId of res.resolvedRunIds || []) orch.eventBus.notifyRunStatus(runId, 'interrupted', sessionId);
     }
     orch.eventBus.notifyRunStatus(`session_${sessionId}`, res.status, sessionId);
+    orch.eventBus.notifySessionsChanged?.({
+      action: res.status === 'archived' ? 'archived' : 'restored',
+      sessionIds: [sessionId]
+    });
     return res;
   } finally {
     if (isolated) isolated.reclaiming = false;
     orch.startingSessionRuns.delete(sessionId);
     if (res?.ok && res.status === 'idle') orch._scheduleFollowUp(sessionId);
+  }
+}
+
+export async function renameSession(orch, { sessionId, title }) {
+  const res = await orch.db.call('renameSession', { sessionId, title });
+  if (res?.ok) {
+    orch.eventBus.notifySessionsChanged?.({ action: 'renamed', sessionIds: [res.sessionId] });
+  }
+  return res;
+}
+
+export async function deleteSession(orch, { sessionId }) {
+  const safeId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!safeId) {
+    throw Object.assign(new Error('A sessionId is required.'), { code: 'invalid-params' });
+  }
+  const isolatedId = orch.activeSessionRuns.get(safeId);
+  const isolated = orch.unconfirmedRunsMeta.get(isolatedId);
+  if (isolated?.recovering || isolated?.reclaiming || orch.worktreeOpsInFlight.has(safeId)) {
+    throw Object.assign(new Error('Session recovery or worktree operation is in progress.'), { code: 'session-busy' });
+  }
+  if (
+    orch.activeSessionRuns.has(safeId)
+    || orch.startingSessionRuns.has(safeId)
+    || [...orch.activeRuns.values()].some(run => run.sessionId === safeId)
+    || [...orch.unconfirmedRunsMeta.values()].some(meta => meta.sessionId === safeId)
+  ) {
+    throw Object.assign(new Error('Cannot delete a session while a run is active.'), { code: 'session-active' });
+  }
+  orch.startingSessionRuns.add(safeId);
+  try {
+    const res = await orch.db.call('deleteSession', { sessionId: safeId });
+    if (res?.ok) {
+      orch.quotaSwitch?.clearSession(safeId);
+      orch.eventBus.notifySessionsChanged?.({ action: 'deleted', sessionIds: [safeId] });
+    }
+    return res;
+  } finally {
+    orch.startingSessionRuns.delete(safeId);
   }
 }
 
@@ -463,6 +502,10 @@ export async function clearFinishedSessions(orch, {
     for (const id of res.clearedSessionIds || []) orch.quotaSwitch?.clearSession(id);
     // One coalesced notification (stable key) instead of N per-session broadcasts
     orch.eventBus.notifyRunStatus('sessions_clear_finished', 'archived');
+    orch.eventBus.notifySessionsChanged?.({
+      action: 'archived',
+      sessionIds: Array.isArray(res.clearedSessionIds) ? res.clearedSessionIds : []
+    });
   }
   return {
     ok: true,
@@ -681,7 +724,7 @@ export async function wait(orch, {
     stillRunning,
     ...wakeInfo,
     ...(missedWakeups.length ? { missedWakeups } : {}),
-    ...(stillRunning.length > 0 ? { nextWaitHint: { runIds: stillRunning, waitMs: 30_000 } } : {})
+    ...(stillRunning.length > 0 ? { nextWaitHint: { runIds: stillRunning } } : {})
   };
 }
 

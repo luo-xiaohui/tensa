@@ -9,7 +9,7 @@ import { buildTrustedDesktopLaunchEnv } from '../../shared/env.mjs';
 export const DEADLOCK_RECOVERY_COOLDOWN_MS = 60_000;
 export const DEFAULT_MAX_DEADLOCK_RECOVERIES = 2;
 
-const INSTALLED_GEMINI_PROCESS_RE = String.raw`^/Applications/Gemini\.app/Contents/MacOS/Gemini$`;
+const INSTALLED_GEMINI_PROCESS_RE = String.raw`^(/Users/[^/]+)?/Applications/Gemini\.app/Contents/MacOS/Gemini$`;
 
 function escapeEre(text) {
   return String(text).replace(/[.^$*+?()[\]{}|\\]/g, '\\$&');
@@ -19,11 +19,12 @@ function normalizeAppPath(p) {
   return typeof p === 'string' ? p.replace(/\/+$/, '') : '';
 }
 
-export function assertConfiguredRecoveryLauncher(launcherAppPath) {
+/** Gemini itself, or the launcher if one is set. launchAndTrackPluginPid makes sure a launcher is never passed over. */
+export function recoveryLauncher(launcherAppPath) {
   const requested = normalizeAppPath(launcherAppPath);
-  if (!requested || !isValidAppBundlePath(requested) || requested === GEMINI_APP_PATH) {
+  if (!isValidAppBundlePath(requested)) {
     throw Object.assign(
-      new Error('自动恢复拒绝直接启动默认裸 /Applications/Gemini.app，请配置专用启动器 (launchGuards.launcherAppPath)。'),
+      new Error('找不到可以打开的 Gemini。'),
       { code: 'gemini-launcher-required' }
     );
   }
@@ -178,7 +179,7 @@ export async function launchAndTrackPluginPid(driver, launcherAppPath, beforePid
   if (configured && configured !== GEMINI_APP_PATH && rawRequested !== configured) {
     throw new Error(`Gemini Desktop launch requires configured launcher ${basename(configured)}`);
   }
-  const requested = assertConfiguredRecoveryLauncher(launcherAppPath);
+  const requested = recoveryLauncher(launcherAppPath);
   const launcherName = basename(requested);
   const launch = { beforeSet: new Set(beforePids), tracked: new Set(), ambiguous: !Array.isArray(beforePids) };
   const launcher = typeof driver?.launchAppBundle === 'function'
@@ -261,7 +262,7 @@ export async function recoverDeadlockedGemini(driver, {
     }
   }
   const preflight = await driver.ensureIpPreflight({ force: true });
-  const preflightLauncher = assertConfiguredRecoveryLauncher(preflight?.launcherAppPath);
+  const preflightLauncher = recoveryLauncher(preflight?.launcherAppPath);
   const launcherName = basename(preflightLauncher);
   onStatus?.(`双次采样证实插件启动的 Gemini.app (PID ${targetPid}) 陷入 ${reason || 'NSSpellChecker AB-BA 死锁'}，正在经 ${launcherName} 自动冷重启恢复…`);
   const beforeSignalStart = await driver._readProcessStartTimeAsync(targetPid);
@@ -283,7 +284,7 @@ export async function recoverDeadlockedGemini(driver, {
   if (signal?.aborted) return false;
   const relaunchPreflight = await driver.ensureIpPreflight({ force: true });
   if (signal?.aborted) return false;
-  const relaunchPath = assertConfiguredRecoveryLauncher(relaunchPreflight?.launcherAppPath);
+  const relaunchPath = recoveryLauncher(relaunchPreflight?.launcherAppPath);
   const existingPids = await driver._findGeminiAppPidsAsync(signal);
   return driver._launchAndTrackPluginPid(relaunchPath, existingPids, signal);
 }

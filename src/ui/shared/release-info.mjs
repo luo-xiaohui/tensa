@@ -2,12 +2,25 @@
 // React-agnostic: caller passes createElement as `h` (no hooks required).
 import { PLUGIN_VERSION, BUILD_ID, RELEASES } from '../../shared/release.mjs';
 import { renderStatusMark } from './status-mark.mjs';
+import { msg } from '../../i18n/core.mjs';
+import { getUiLocale, t } from '../../i18n/ui.mjs';
+
+// Only the link and shell-quoted absolute entry paths produced by cliCommand().
+export function trustedCliCommand(value) {
+  if (typeof value !== 'string' || /[\0\r\n]/.test(value)) return '';
+  if (value === '~/.local/bin/tensa' || /^\/[a-zA-Z0-9_./-]+\/bin\/tensa\.mjs$/.test(value)) return value;
+  if (value.startsWith("'/") && value.endsWith("/bin/tensa.mjs'") &&
+      !value.slice(1, -1).replaceAll("'\\''", '').includes("'")) return value;
+  return '';
+}
+
+const CHANGELOG_URL = 'https://github.com/luo-xiaohui/tensa/blob/main/CHANGELOG.md';
 
 const KIND_LABELS = Object.freeze({
-  feat: '新增',
-  improve: '优化',
-  fix: '修复',
-  refactor: '重构'
+  feat: msg`新增`,
+  improve: msg`优化`,
+  fix: msg`修复`,
+  refactor: msg`重构`
 });
 const outsidePress = new WeakMap();
 
@@ -15,7 +28,7 @@ const val = (v) => (v == null || v === '' ? null : String(v));
 const short = (v) => (val(v) ? val(v).slice(0, 8) : null);
 const fmtVer = (v) => {
   const s = val(v);
-  if (!s) return '未知';
+  if (!s) return t('未知');
   return /^v/i.test(s) ? s : `v${s}`;
 };
 const fmt = (version, build) => `${fmtVer(version)}${build ? ` (${short(build)})` : ''}`;
@@ -36,7 +49,7 @@ function compare(status) {
   const bgVer = val(status?.version), bgBuild = val(status?.buildId);
   const diff = (!!uiVer && !!bgVer && uiVer !== bgVer) || (!!uiBuild && !!bgBuild && uiBuild !== bgBuild);
   // Missing data is reported as unknown — never implied as "in sync".
-  const unknown = diff || status === null ? null : !bgVer ? '后台版本未知' : uiBuild && !bgBuild ? '后台构建未知' : null;
+  const unknown = diff || status === null ? null : !bgVer ? t('后台版本未知') : uiBuild && !bgBuild ? t('后台构建未知') : null;
   return { uiVer, uiBuild, bgVer, bgBuild, diff, unknown };
 }
 
@@ -102,7 +115,7 @@ function renderReleaseEntry(h, entry, idx) {
     const text = entry.trim();
     if (!text) return null;
     return h('li', { key: idx, className: 'asub-release-entry' },
-      h('span', { className: 'asub-release-tag', 'data-kind': 'other' }, '更新'),
+      h('span', { className: 'asub-release-tag', 'data-kind': 'other' }, t('更新')),
       h('span', { className: 'asub-release-entry-text' }, text));
   }
   const text = val(entry?.text);
@@ -110,25 +123,28 @@ function renderReleaseEntry(h, entry, idx) {
   const rawKind = val(entry?.type);
   const kind = rawKind && Object.hasOwn(KIND_LABELS, rawKind) ? rawKind : 'other';
   return h('li', { key: idx, className: 'asub-release-entry' },
-    h('span', { className: 'asub-release-tag', 'data-kind': kind }, KIND_LABELS[kind] || '更新'),
+    h('span', { className: 'asub-release-tag', 'data-kind': kind }, KIND_LABELS[kind] ? t.render(KIND_LABELS[kind]) : t('更新')),
     h('span', { className: 'asub-release-entry-text' }, text));
 }
 
-function renderReleaseItem(h, row, currentVer) {
-  const items = Array.isArray(row?.items) ? row.items.map((entry, idx) => renderReleaseEntry(h, entry, idx)).filter(Boolean) : [];
+function renderReleaseItem(h, row, currentVer, useEn = false) {
+  const localized = useEn && row?.en && typeof row.en === 'object' ? row.en : null;
+  const rawItems = localized && Array.isArray(localized.items) ? localized.items : row?.items;
+  const summaryText = localized && typeof localized.summary === 'string' ? localized.summary : row?.summary;
+  const items = Array.isArray(rawItems) ? rawItems.map((entry, idx) => renderReleaseEntry(h, entry, idx)).filter(Boolean) : [];
   const isCurrent = !!currentVer && row.version === currentVer && row.channel !== 'beta';
   const isBeta = row?.channel === 'beta';
   return h('li', { key: `${row.channel || 'stable'}:${row.version}`, className: 'asub-release-item', 'data-current': isCurrent ? 'true' : undefined, 'data-channel': isBeta ? 'beta' : 'stable' },
     h('div', { className: 'asub-release-item-head' },
       h('div', { className: 'asub-release-item-ver' },
         h('span', { className: 'asub-release-ver asub-release-mono' }, fmtVer(row.version)),
-        !isBeta && h('span', { className: 'asub-release-stable' }, '正式版'),
+        !isBeta && h('span', { className: 'asub-release-stable' }, t('正式版')),
         isBeta && h('span', { className: 'asub-release-beta' }, 'Beta'),
-        isCurrent && h('span', { className: 'asub-release-current' }, '当前')),
+        isCurrent && h('span', { className: 'asub-release-current' }, t('当前'))),
       row.date && h('time', { className: 'asub-release-date asub-release-mono', dateTime: row.date }, row.date)),
     items.length > 0
       ? h('ul', { className: 'asub-release-entries' }, items)
-      : row.summary && h('p', { className: 'asub-release-text' }, row.summary));
+      : summaryText && h('p', { className: 'asub-release-text' }, summaryText));
 }
 
 export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) {
@@ -140,7 +156,7 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
   const onCopyUpgrade = typeof opts.onCopyUpgrade === 'function' ? opts.onCopyUpgrade : null;
   const onDismissUpdate = typeof opts.onDismissUpdate === 'function' ? opts.onDismissUpdate : null;
   const mismatchNote = c.diff
-    ? `版本不一致 · 界面 ${fmt(c.uiVer, c.uiBuild)} · 后台 ${fmt(c.bgVer, c.bgBuild)}`
+    ? t`版本不一致 · 界面 ${fmt(c.uiVer, c.uiBuild)} · 后台 ${fmt(c.bgVer, c.bgBuild)}`
     : null;
 
   const latestVer = val(updateInfo?.latest?.version);
@@ -148,21 +164,21 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
   const showUpdateBar = Boolean(updateInfo?.hasUpdate && latestVer && latestVer !== dismissedVer);
   const isBusy = Boolean(updateInfo && (Number(updateInfo.activeRuns || 0) > 0 || updateInfo.upgradeReady === false));
   const releaseLink = safeHttpsUrl(updateInfo?.latest?.releaseUrl);
-  const currentVer = val(updateInfo?.currentVersion) || c.uiVer || '未知';
+  const currentVer = val(updateInfo?.currentVersion) || c.uiVer || t('未知');
   const network = updateInfo?.offline ? updateInfo.network : null;
   const summaryText = typeof network?.summary === 'string' ? network.summary.trim() : '';
   const hint = typeof network?.hint === 'string' ? network.hint.trim() : '';
   const checkNote = !showUpdateBar && updateInfo?.manualChecked
     ? (updateInfo.offline
-      ? summaryText || '暂无法连接更新源'
-      : (updateInfo.throttled ? '刚刚已检查' : '已是最新版本'))
+      ? summaryText || t('暂无法连接更新源')
+      : (updateInfo.throttled ? t('刚刚已检查') : t('已是最新版本')))
     : null;
 
   const summary = h('div', { className: 'asub-release-summary' },
     h('span', { className: 'asub-release-name' }, 'Tensa'),
     h('span', { className: 'asub-release-mono' }, fmtVer(c.uiVer)),
     c.uiBuild && h('span', { className: 'asub-release-muted asub-release-build', title: c.uiBuild },
-      '构建 ', h('span', { className: 'asub-release-mono' }, short(c.uiBuild))),
+      ...t.nodes`构建 ${h('span', { key: 'build', className: 'asub-release-mono' }, short(c.uiBuild))}`),
     c.unknown && h('span', { className: 'asub-release-muted' }, c.unknown),
     checkNote && h('span', { className: 'asub-release-muted', role: 'status', title: hint || undefined, 'data-testid': 'agysub-release-check-note' }, checkNote),
     h('div', { className: 'asub-release-actions' },
@@ -172,19 +188,20 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
         'data-testid': 'agysub-release-check-update',
         disabled: Boolean(updateInfo?.checking),
         onClick: () => onCheckUpdate()
-      }, updateInfo?.checking ? '检查中…' : '检查更新'),
+      }, updateInfo?.checking ? t('检查中…') : t('检查更新')),
       h('button', {
         type: 'button',
         className: 'asub-release-toggle',
         'aria-haspopup': 'dialog',
         'data-testid': 'agysub-release-open',
         onClick: (e) => openReleaseDialog(e.currentTarget)
-      }, '更新记录', chevron(h))),
+      }, t('更新记录'), chevron(h))),
     mismatchNote && h('span', { className: 'asub-release-note asub-release-warn', role: 'status' }, mismatchNote));
 
+  const cli = trustedCliCommand(status?.cliCommand);
   const upgradeCmd = latestVer && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(latestVer)
-    ? `tensa upgrade --version ${latestVer}`
-    : 'tensa upgrade';
+    ? `${cli} upgrade --version ${latestVer}`
+    : `${cli} upgrade`;
 
   const updateBanner = showUpdateBar
     ? h('div', {
@@ -193,7 +210,7 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
         'data-testid': 'agysub-release-update-bar'
       },
         h('div', { className: 'asub-release-update-row' },
-          h('span', { className: 'asub-release-update-ver asub-release-mono' }, `当前 ${fmtVer(currentVer)} → 最新 ${fmtVer(latestVer)}`),
+          h('span', { className: 'asub-release-update-ver asub-release-mono' }, t`当前 ${fmtVer(currentVer)} → 最新 ${fmtVer(latestVer)}`),
           h('div', { className: 'asub-release-update-actions' },
             releaseLink && h('a', {
               href: releaseLink,
@@ -201,54 +218,75 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
               rel: 'noopener noreferrer',
               className: 'asub-release-update-link',
               'data-testid': 'agysub-update-release-link'
-            }, '发布说明'),
-            onCopyUpgrade && h('button', {
+            }, t('发布说明')),
+            !cli && h('span', null, t('按 ⌘ 空格，搜索 Tensa 打开')),
+            cli && onCopyUpgrade && h('button', {
               type: 'button',
               className: 'asub-release-update-btn',
               'data-testid': 'agysub-update-copy-cmd',
               onClick: () => onCopyUpgrade(upgradeCmd)
-            }, updateInfo?.copiedUpgrade ? '已复制' : '复制升级命令'),
+            }, updateInfo?.copiedUpgrade ? t('已复制') : t('复制升级命令')),
             onDismissUpdate && h('button', {
               type: 'button',
               className: 'asub-release-update-dismiss',
               'data-testid': 'agysub-update-dismiss',
               onClick: () => onDismissUpdate(latestVer)
-            }, '隐藏此版本'))),
-        isBusy && h('div', {
+            }, t('隐藏此版本')))),
+        cli && isBusy && h('div', {
           className: 'asub-release-update-busy asub-release-warn',
           'data-testid': 'agysub-update-busy-note'
         },
           renderStatusMark(h, 'warn', { decorative: true }),
-          h('span', null, '当前有任务运行中，请待结束后再执行 ', h('code', { className: 'asub-release-mono' }, upgradeCmd))))
+          h('span', null, ...t.nodes`当前有任务运行中，请待结束后再执行 ${h('code', { key: 'cmd', className: 'asub-release-mono' }, upgradeCmd)}`)))
     : null;
 
-  const stableList = list.filter((r) => r?.channel !== 'beta');
-  const betaList = list.filter((r) => r?.channel === 'beta');
+  const isEn = getUiLocale().language === 'en';
+  const hasLocalized = isEn && list.some((r) => Boolean(r?.en));
+  const visibleList = hasLocalized ? list.filter((r) => Boolean(r?.en)) : list;
+  const omittedOlder = hasLocalized && visibleList.length < list.length;
+  const stableList = visibleList.filter((r) => r?.channel !== 'beta');
+  const betaList = visibleList.filter((r) => r?.channel === 'beta');
   const betaRange = betaList.length > 1
     ? `${betaList[0].version} → ${betaList[betaList.length - 1].version}`
     : (betaList[0]?.version || '');
 
+  const archiveNote = omittedOlder
+    ? h('p', { className: 'asub-release-archive asub-release-muted', 'data-testid': 'agysub-release-archive-note' },
+        ...t.nodes`更早版本的更新记录请见 GitHub 上的 ${h('a', {
+          key: 'changelog',
+          href: CHANGELOG_URL,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          className: 'asub-release-archive-link'
+        }, 'CHANGELOG.md')}。`)
+    : null;
+
   let body;
-  if (!list.length) {
-    body = h('p', { className: 'asub-release-empty asub-release-muted' }, '暂无更新记录');
+  if (!visibleList.length) {
+    body = h('p', { className: 'asub-release-empty asub-release-muted' }, t('暂无更新记录'));
   } else if (stableList.length > 0 && betaList.length > 0) {
     body = h('div', { className: 'asub-release-groups' },
       h('ol', { className: 'asub-release-list asub-release-stable-list', 'data-testid': 'agysub-release-stable-list' },
-        stableList.map((r) => renderReleaseItem(h, r, c.uiVer))),
+        stableList.map((r) => renderReleaseItem(h, r, c.uiVer, hasLocalized))),
       h('details', { className: 'asub-disclosure asub-release-beta-group', 'data-testid': 'agysub-release-beta-group' },
         h('summary', { className: 'asub-disclosure-summary asub-release-group-head' },
           chevron(h, 'asub-disclosure-chev'),
-          h('span', { className: 'asub-release-group-title' }, `历史 Beta 版本（${betaRange} · 共 ${betaList.length} 版）`)),
+          h('span', { className: 'asub-release-group-title' }, t`历史 Beta 版本（${betaRange} · 共 ${betaList.length} 版）`)),
         h('ol', { className: 'asub-release-list asub-release-beta-list' },
-          betaList.map((r) => renderReleaseItem(h, r, c.uiVer)))));
+          betaList.map((r) => renderReleaseItem(h, r, c.uiVer, hasLocalized)))),
+      archiveNote);
+  } else if (archiveNote) {
+    body = h('div', { className: 'asub-release-groups' },
+      h('ol', { className: 'asub-release-list' }, visibleList.map((r) => renderReleaseItem(h, r, c.uiVer, hasLocalized))),
+      archiveNote);
   } else {
-    body = h('ol', { className: 'asub-release-list' }, list.map((r) => renderReleaseItem(h, r, c.uiVer)));
+    body = h('ol', { className: 'asub-release-list' }, visibleList.map((r) => renderReleaseItem(h, r, c.uiVer, hasLocalized)));
   }
 
   const dialog = h('dialog', {
     className: 'asub-release-dialog',
     closedby: 'any',
-    'aria-label': '更新记录',
+    'aria-label': t('更新记录'),
     'data-testid': 'agysub-release-dialog',
     onPointerDown: handleDialogPointerDown,
     onPointerUp: handleDialogPointerUp,
@@ -257,13 +295,13 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
     h('header', { className: 'asub-release-head' },
       h('div', { className: 'asub-release-head-row' },
         h('div', { className: 'asub-release-head-title' },
-          h('h2', { className: 'asub-release-title' }, '更新记录'),
+          h('h2', { className: 'asub-release-title' }, t('更新记录')),
           h('span', { className: 'asub-release-meta asub-release-mono', title: c.uiBuild || undefined },
             `${fmtVer(c.uiVer)}${c.uiBuild ? ` · ${short(c.uiBuild)}` : ''}`)),
         h('button', {
           type: 'button',
           className: 'asub-release-close',
-          'aria-label': '关闭更新记录',
+          'aria-label': t('关闭更新记录'),
           'data-testid': 'agysub-release-close',
           autoFocus: true,
           onClick: (e) => closeReleaseDialog(e.currentTarget)
@@ -271,7 +309,7 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
       mismatchNote && h('p', { className: 'asub-release-dialog-warn asub-release-warn', role: 'status' }, renderStatusMark(h, 'warn', { decorative: true }), h('span', null, mismatchNote))),
     h('div', { className: 'asub-release-body' }, body),
     h('footer', { className: 'asub-release-foot' },
-      h('span', { className: 'asub-release-count asub-release-muted' }, list.length ? `共 ${list.length} 个版本` : '暂无记录'),
+      h('span', { className: 'asub-release-count asub-release-muted' }, visibleList.length ? t`共 ${visibleList.length} 个版本` : t('暂无记录')),
       h('form', { method: 'dialog', className: 'asub-release-foot-form' },
         h('button', {
           type: 'submit',
@@ -285,7 +323,7 @@ export function renderReleaseInfo(h, status, releases = RELEASES, options = {}) 
               closeReleaseDialog(e.currentTarget);
             }
           }
-        }, '关闭'))));
+        }, t('关闭')))));
 
   return updateBanner
     ? h('div', { className: 'asub-release' }, summary, dialog, updateBanner)
@@ -367,6 +405,9 @@ export const RELEASE_STYLES = `
 .asub-release-tag[data-kind="improve"]{color:color-mix(in srgb,var(--success,#16a34a) 84%,var(--foreground));background:color-mix(in srgb,var(--success,#16a34a) 10%,transparent);border-color:color-mix(in srgb,var(--success,#16a34a) 22%,transparent)}
 .asub-release-tag[data-kind="fix"]{color:var(--asub-ctx-warn,#9a5b00);background:color-mix(in srgb,var(--asub-ctx-warn,#9a5b00) 11%,transparent);border-color:color-mix(in srgb,var(--asub-ctx-warn,#9a5b00) 24%,transparent)}
 .asub-release-entry-text{font-size:13px;line-height:1.58;color:var(--foreground);min-width:0;overflow-wrap:anywhere}
+.asub-release-archive{margin:0;padding-top:14px;border-top:1px solid var(--asub-hairline-soft,var(--border));font-size:12px;line-height:1.55}
+.asub-release-archive-link{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}
+.asub-release-archive-link:hover{color:var(--primary,var(--foreground))}
 .asub-release-empty{margin:0;padding:24px 0;text-align:center}
 .asub-release-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 20px;border-top:1px solid var(--asub-hairline-soft,var(--border));background:var(--asub-surface-2,color-mix(in srgb,var(--foreground) 2.5%,var(--card,var(--background))))}
 .asub-release-count{font-size:12px;font-variant-numeric:tabular-nums}

@@ -168,7 +168,7 @@ export function createHostAdapter(bindings) {
         continue;
       }
       const spec = entry.trajectoryMetadata?.subagentSpec || {};
-      const title = String(spec.role || entry.summary || spec.typeName || '子智能体').trim() || '子智能体';
+      const title = String(spec.role || entry.summary || spec.typeName || '').trim();
       const role = String(spec.role || spec.typeName || '').trim();
       const typeName = String(spec.typeName || '').trim();
       const status = resolveNativeStatus(entry, id, runningIds);
@@ -212,7 +212,7 @@ export function createHostAdapter(bindings) {
         id,
         parentId: convId,
         rootConversationId: convId,
-        title: rawTitle || '子智能体',
+        title: rawTitle,
         role: '',
         typeName: '',
         status,

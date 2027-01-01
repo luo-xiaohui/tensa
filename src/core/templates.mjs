@@ -8,7 +8,7 @@ import { FALLBACK_BACKEND_ORDER, freshProbes } from '../shared/backend-fallback.
 import { quotaModel } from '../shared/gemini-models.mjs';
 import { inferModelFamily } from '../shared/handoff-contract.mjs';
 import { resolveModelAndEffort } from '../shared/profiles.mjs';
-import { joinTask } from '../shared/template-contract.mjs';
+import { joinTask } from '../shared/task.mjs';
 
 export const REVIEW_FAMILY = Symbol('reviewFamily');
 

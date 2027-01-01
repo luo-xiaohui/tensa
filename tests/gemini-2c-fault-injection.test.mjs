@@ -18,19 +18,22 @@ import { countAttachmentMarkers, pickTaggedSelectedConversation, resolveNewConve
 import { desktopStop } from '../src/backends/gemini-desktop/cancellation-reconciler.mjs';
 import { cancellationProof } from '../src/backends/gemini-desktop/cancellation-proof.mjs';
 import { createNativeDriver, NATIVE_SWIFT_SOURCE } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { compileCachedSwift } from './helpers/swift-cache.mjs';
 
 // Use production AX decisions on macOS. Other platforms exercise the same Node
 // transactions against the portable window model without requiring an Apple SDK.
 let fixtureBinary;
 if (process.platform === 'darwin') {
-  const dir = mkdtempSync(join(tmpdir(), '2c-ax-'));
-  test.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   test.before(() => {
-    fixtureBinary = join(dir, 'ax');
-    const source = join(dir, 'main.swift');
-    writeFileSync(source, readFileSync(NATIVE_SWIFT_SOURCE));
-    execFileSync('/usr/bin/swiftc', ['-Onone', '-D', 'TENSA_AX_FIXTURE', '-module-cache-path', join(dir, 'cache'),
-      source, fileURLToPath(new URL('./fixtures/gemini-2c-ax.swift', import.meta.url)), '-o', fixtureBinary], { timeout: 300_000 });
+    const built = compileCachedSwift({
+      name: 'gemini-2c-ax-fixture',
+      sources: [fileURLToPath(new URL('./fixtures/gemini-2c-ax.swift', import.meta.url))],
+      inlineSources: [{ filename: 'main.swift', content: readFileSync(NATIVE_SWIFT_SOURCE, 'utf8') }],
+      flags: ['-Onone', '-D', 'TENSA_AX_FIXTURE'],
+      swiftc: '/usr/bin/swiftc'
+    });
+    assert.equal(built.ok, true, built.stderr || built.stdout || built.reason);
+    fixtureBinary = built.binaryPath;
   });
 }
 

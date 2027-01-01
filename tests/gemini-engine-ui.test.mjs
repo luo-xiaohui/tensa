@@ -5,8 +5,7 @@ import test from 'node:test';
 import { createUiKit } from '../src/ui/native/bindings.mjs';
 import {
   buildGeminiDiagnostics,
-  createSettingsView,
-  normalizeGeminiDesktopDriver
+  createSettingsView
 } from '../src/ui/native/components/settings-view.mjs';
 
 function createMiniReact() {
@@ -198,12 +197,6 @@ function createStore({ geminiOverrides = {}, probeOverrides = {}, probing = fals
   };
   return { store, saves };
 }
-
-test('legacy and missing Gemini preferences normalize to native in the UI', () => {
-  for (const value of ['auto','cua','CUA','  NATIVE ','unknown','',null,undefined]) {
-    assert.equal(normalizeGeminiDesktopDriver(value),'native');
-  }
-});
 
 test('buildGeminiDiagnostics reflects driver, toggles, probe health, and error detail', () => {
   const ready = buildGeminiDiagnostics({

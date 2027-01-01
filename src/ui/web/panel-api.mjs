@@ -1,3 +1,5 @@
+import { t } from '../../i18n/ui.mjs';
+
 // Keep the embedded view on host-mediated resources and negotiated MCP tools.
 // It never exchanges browser tickets or talks to the loopback HTTP service.
 const tools = { 'runs.start':'subagent_run', 'runs.abort':'subagent_abort', 'runs.fork':'subagent_fork' };
@@ -48,7 +50,7 @@ const followUps = {
   'runs.queue.retry': ({ sessionId, itemId, expectedRevision }) => ({ operation: 'enqueue_resume', sessionId, queueItemId: itemId,
     ...(expectedRevision ? { expectedRevision } : {}) })
 };
-const unavailable = () => { throw Error('请在本机工作台完成此操作。'); };
+const unavailable = () => { throw Error(t('请在本机工作台完成此操作。')); };
 
 export function capabilities(app) {
   const host = app.getHostCapabilities();
@@ -61,7 +63,10 @@ export function capabilities(app) {
 }
 
 export function applyTheme(element, {theme} = {}) {
-  if (theme === 'dark' || theme === 'light') element.style.colorScheme = theme;
+  if (theme === 'dark' || theme === 'light') {
+    element.style.colorScheme = theme;
+    element.dataset.theme = theme;
+  }
 }
 
 const FIRST_LIST_MS = 1500;
@@ -72,10 +77,11 @@ const FIRST_LIST_FRESH_MS = 5000;
 function ownPart(list, conversationId) {
   if (list.conversationId === conversationId) return list;
   if (list.conversationId) return null;
-  const sessions = list.sessions.filter(s => s.conversationId === conversationId);
+  const own = list.sessions.filter(s => s.conversationId === conversationId);
+  const sessions = [...own, ...list.sessions.filter(s => s.conversationId !== conversationId && s.hasActiveRun)];
   const partial = Boolean(list.nextCursor);
   // Older sessions may be missing: show what is there and let the panel ask for the rest right away.
-  return sessions.length || !partial ? { ...list, conversationId, sessions, nextCursor: null, partial } : null;
+  return own.length || !partial ? { ...list, conversationId, sessions, nextCursor: null, partial } : null;
 }
 
 /** When the panel got where, in ms after its first byte. A slow opening is either the handshake or a read, both up to the host. */
@@ -84,19 +90,32 @@ export function markPanel(name) {
   panelMarks[name] ??= Math.round(performance.now());
 }
 
+export const toRpcErrorReply=e=>({
+  error:e?.message||String(e||t('RPC 请求失败')),
+  code:e?.code,
+  transport:e?.transport,
+  retryAfterMs:e?.retryAfterMs,
+  overlappingDirtyFiles:e?.overlappingDirtyFiles,
+  ignoredFiles:e?.ignoredFiles,
+  ignoredFileCount:e?.ignoredFileCount,
+  ignoredFilesTruncated:e?.ignoredFilesTruncated,
+  targetDirtyCount:e?.targetDirtyCount
+});
+
 function panelTransportError(error, write) {
   const message = String(error?.message || error);
   const timeout = /timed?[- ]?out|ETIMEDOUT|超时/i.test(message + ' ' + error?.code);
   if (!timeout && panelFailure(error) !== 'reconnecting') return error;
-  const reason = timeout ? '请求超时' : '与后台的连接已断开';
-  const next = write ? '操作结果未确认，请重新打开面板核对，未自动重发。' : '请稍后重新打开面板。';
-  return Object.assign(new Error(reason + '，' + next, { cause: error }), {
-    code: error?.code, retryAfterMs: error?.retryAfterMs
+  const text = timeout
+    ? (write ? t('请求超时，操作结果未确认，请重新打开面板核对，未自动重发。') : t('请求超时，请稍后重新打开面板。'))
+    : (write ? t('与后台的连接已断开，操作结果未确认，请重新打开面板核对，未自动重发。') : t('与后台的连接已断开，请稍后重新打开面板。'));
+  return Object.assign(new Error(text, { cause: error }), {
+    code: error?.code, retryAfterMs: error?.retryAfterMs, transport: timeout ? 'timeout' : 'disconnect'
   });
 }
 
 function toolReplyError(result) {
-  const error = Object.assign(Error(result?.error || '宿主未确认操作，请先检查任务状态。'), {
+  const error = Object.assign(Error(result?.error || t('宿主未确认操作，请先检查任务状态。')), {
     code: result?.code || 'outcome-unknown', retryAfterMs: result?.retryAfterMs
   });
   return panelTransportError(error, true);
@@ -124,7 +143,7 @@ export function createPanelCall(app, { onCapabilitiesChanged } = {}) {
   let first = null, opening = null, statusPromise = null;
   async function read(method, params) {
     const data = new TextEncoder().encode(JSON.stringify({method,params}));
-    if (data.length > 6144) throw Error('面板查询过长。');
+    if (data.length > 6144) throw Error(t('面板查询过长。'));
     const key = btoa(String.fromCharCode(...data)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
     let response;
     try { response = await app.readServerResource({uri:'agy-view://local/'+key}); }
@@ -162,7 +181,7 @@ export function createPanelCall(app, { onCapabilitiesChanged } = {}) {
     if (method === 'worktree.apply' && (!['merge','apply'].includes(params.mode) || !params.expectedSnapshotHash ||
         !params.expectedTargetHead || !params.expectedTargetRef) ||
         method === 'worktree.cleanup' && (!params.expectedSnapshotHash || !params.expectedCleanupHash)) {
-      throw Error('复核信息不完整，请刷新改动后再确认。');
+      throw Error(t('复核信息不完整，请刷新改动后再确认。'));
     }
     if (dedicated.has(method) && !(method === 'runs.steer' && !params.itemId)) {
       if (!caps.write || !supported.has(method)) unavailable();
@@ -287,12 +306,12 @@ export function panelDisplay(app, notify) {
   }
   update(app.getHostContext());
   return {update, async toggle() {
-    if (!fullscreen) throw Error('当前宿主不支持展开。');
+    if (!fullscreen) throw Error(t('当前宿主不支持展开。'));
     const token = revision;
     const mode = expanded ? 'inline' : 'fullscreen';
     const result = await app.requestDisplayMode({mode});
     if (token !== revision) return;
-    if (result.mode !== mode) throw Error('宿主未切换显示模式。');
+    if (result.mode !== mode) throw Error(t('宿主未切换显示模式。'));
     update({displayMode:mode});
   }};
 }

@@ -6,7 +6,6 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  BACKEND_COLOR_FAMILY,
   BACKEND_FULL_LABEL,
   BACKEND_LABEL,
   resolveStepDisplay
@@ -194,8 +193,6 @@ test('Native UI v7 iron rules: zero forbidden APIs, zero node:* imports, overvie
 test('agy metadata, emerald brand anchor, @container 2x2 health grid, and orbital SVG icon', () => {
   assert.equal(BACKEND_LABEL.agy, 'Antigravity');
   assert.equal(BACKEND_FULL_LABEL.agy, 'Antigravity CLI');
-  assert.equal(BACKEND_COLOR_FAMILY.agy, 'emerald');
-  assert.equal(BACKEND_COLOR_FAMILY['gemini-desktop'], 'emerald');
   assert.deepEqual(BACKEND_KEYS, ['claude', 'codex', 'agy', 'gemini-desktop']);
 
   // Brand token reuses emerald (--asub-brand-gemini)

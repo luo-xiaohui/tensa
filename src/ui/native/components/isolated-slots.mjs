@@ -6,6 +6,7 @@
  * missing sessionId, null slots, or unknown backend identifiers.
  */
 
+import { t } from '../../../i18n/ui.mjs';
 import { BACKEND_LABEL } from '../shared.mjs';
 
 export function createIsolatedSlotsNotice({ UI, store }) {
@@ -65,12 +66,12 @@ export function createIsolatedSlotsNotice({ UI, store }) {
       try {
         const res = await store.releaseIsolatedSlots(params);
         if (res?.ok === false) {
-          throw new Error(res.error || '清理未响应任务失败，请重试。');
+          throw new Error(res.error || t('清理未响应任务失败，请重试。'));
         }
         if (mountedRef.current) setConfirmAll(false);
       } catch (err) {
         if (mountedRef.current) {
-          setReleaseError(err?.message || '清理未响应任务失败，请重试。');
+          setReleaseError(err?.message || t('清理未响应任务失败，请重试。'));
         }
       } finally {
         if (mountedRef.current) setBusyKey('');
@@ -112,25 +113,25 @@ export function createIsolatedSlotsNotice({ UI, store }) {
       'data-testid': testId
     },
       h('div', { className: 'asub-isolated-head' },
-        h('span', { className: 'asub-isolated-text' }, `${list.length} 个后台任务停止未响应`),
+        h('span', { className: 'asub-isolated-text' }, t`${list.length} 个后台任务停止未响应`),
         canRelease && !confirmAll && h('button', {
           type: 'button',
           className: 'asub-isolated-release-all',
           'data-testid': 'agysub-isolated-release-all',
           disabled: disabled || Boolean(busyKey),
-          title: '清理所有未响应任务（标记为已中止并保留历史记录）',
+          title: t('清理所有未响应任务（标记为已中止并保留历史记录）'),
           onClick: e => {
             e?.stopPropagation?.();
             setReleaseError('');
             setConfirmAll(true);
           }
-        }, '全部清理')
+        }, t('全部清理'))
       ),
       canRelease && confirmAll && h('div', {
         className: 'asub-isolated-confirm',
         'data-testid': 'agysub-isolated-release-all-confirm'
       },
-        h('span', { className: 'asub-isolated-confirm-hint' }, '将标记为已中止并保留历史记录；若后台进程仍在运行需自行关闭'),
+        h('span', { className: 'asub-isolated-confirm-hint' }, t('将标记为已中止并保留历史记录；若后台进程仍在运行需自行关闭')),
         h('div', { className: 'asub-isolated-confirm-actions' },
           h('button', {
             type: 'button',
@@ -141,7 +142,7 @@ export function createIsolatedSlotsNotice({ UI, store }) {
               e?.stopPropagation?.();
               void runRelease('__all__', { all: true });
             }
-          }, busyKey === '__all__' ? '清理中…' : '确认清理'),
+          }, busyKey === '__all__' ? t.in('隔离槽位', '清理中…') : t.in('隔离槽位', '确认清理')),
           h('button', {
             type: 'button',
             className: 'asub-isolated-cancel-btn',
@@ -151,7 +152,7 @@ export function createIsolatedSlotsNotice({ UI, store }) {
               e?.stopPropagation?.();
               setConfirmAll(false);
             }
-          }, '取消')
+          }, t('取消'))
         )
       ),
       releaseError && h('div', {
@@ -163,7 +164,7 @@ export function createIsolatedSlotsNotice({ UI, store }) {
         h('button', {
           type: 'button',
           className: 'asub-isolated-error-close',
-          'aria-label': '关闭清理错误提示',
+          'aria-label': t('关闭清理错误提示'),
           onClick: e => {
             e?.stopPropagation?.();
             setReleaseError('');
@@ -176,7 +177,7 @@ export function createIsolatedSlotsNotice({ UI, store }) {
             ? sessions.find(s => s && s.sessionId === slot.sessionId)
             : null;
           const backendText = slot.backend ? (backendLabels?.[slot.backend] || slot.backend) : '';
-          const label = matched?.title || matched?.role || backendText || slot.sessionId || `任务 ${i + 1}`;
+          const label = matched?.title || matched?.role || backendText || slot.sessionId || t`任务 ${i + 1}`;
           const itemKey = String(slot.runId || slot.sessionId || `slot-${i}`);
           const isArmed = armedKey === itemKey;
           const isBusy = busyKey === itemKey;
@@ -186,16 +187,16 @@ export function createIsolatedSlotsNotice({ UI, store }) {
             'data-testid': 'agysub-isolated-release-one',
             'data-armed': isArmed ? 'true' : undefined,
             disabled: disabled || Boolean(busyKey),
-            title: isArmed ? '再次点击确认移除此未响应任务' : `移除未响应任务 ${label}`,
+            title: isArmed ? t('再次点击确认移除此未响应任务') : t`移除未响应任务 ${label}`,
             onClick: e => handleReleaseOneClick(e, slot, itemKey)
-          }, isBusy ? '移除中…' : isArmed ? '确认移除?' : '移除');
+          }, isBusy ? t('移除中…') : isArmed ? t('确认移除?') : t('移除'));
 
           if (!slot.sessionId) {
             return h('span', { key: itemKey, className: 'asub-isolated-chip-group' },
               h('span', {
                 className: 'asub-isolated-label',
                 'data-testid': 'agysub-isolated-label',
-                title: '无关联会话记录，可点击全部清理或重启后台服务'
+                title: t('无关联会话记录，可点击全部清理或重启后台服务')
               }, label),
               releaseBtn
             );
@@ -205,19 +206,19 @@ export function createIsolatedSlotsNotice({ UI, store }) {
               type: 'button',
               className: 'asub-isolated-jump',
               'data-testid': jumpTestId,
-              title: '查看对应会话',
+              title: t('查看对应会话'),
               onClick: e => {
                 e?.stopPropagation?.();
                 if (!disabled) onJump?.(slot, label);
               }
-            }, `查看 ${label}`),
+            }, t`查看 ${label}`),
             releaseBtn
           );
         }),
         overflow > 0 && h('span', {
           className: 'asub-isolated-overflow',
           'data-testid': 'agysub-isolated-overflow',
-          title: `另有 ${overflow} 个未响应任务`
+          title: t`另有 ${overflow} 个未响应任务`
         }, `+${overflow}`)
       )
     );

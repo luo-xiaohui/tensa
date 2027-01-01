@@ -9,6 +9,7 @@ import {buildId} from '../scripts/build-info.mjs';
 import {PLUGIN_VERSION, RELEASES} from '../src/shared/release.mjs';
 import {renderReleaseInfo, RELEASE_STYLES} from '../src/ui/shared/release-info.mjs';
 import {ensureNativeStyles, STYLE_ID} from '../src/ui/native/styles.mjs';
+import {setUiPreference} from '../src/i18n/ui.mjs';
 const root = resolve(import.meta.dirname, '..');
 
 test('release history matches the shipped version, is newest first, and has valid entries', () => {
@@ -32,6 +33,19 @@ test('release history matches the shipped version, is newest first, and has vali
       assert.ok(validTypes.has(item.type), `unexpected item type "${item.type}" in ${row.version}`);
       assert.ok(typeof item.text === 'string' && item.text.trim(), `empty item text in ${row.version}`);
       assert.doesNotMatch(item.text, /[<>]/, `release ${row.version} item must not contain raw angle brackets`);
+    }
+    if (row.channel !== 'beta' && row.version.localeCompare('1.3.0', 'en', { numeric: true }) >= 0) {
+      assert.ok(row.en && typeof row.en === 'object', `release ${row.version} should include en localization`);
+      assert.ok(typeof row.en.summary === 'string' && row.en.summary.trim(), `empty en summary in ${row.version}`);
+      assert.doesNotMatch(row.en.summary, /[<>]/, `release ${row.version} en summary must not contain raw angle brackets`);
+      assert.doesNotMatch(row.en.summary, /\p{Script=Han}/u, `release ${row.version} en summary must not contain Han characters`);
+      assert.ok(Array.isArray(row.en.items) && row.en.items.length > 0, `release ${row.version} should provide en items`);
+      for (const item of row.en.items) {
+        assert.ok(validTypes.has(item.type), `unexpected en item type "${item.type}" in ${row.version}`);
+        assert.ok(typeof item.text === 'string' && item.text.trim(), `empty en item text in ${row.version}`);
+        assert.doesNotMatch(item.text, /[<>]/, `release ${row.version} en item must not contain raw angle brackets`);
+        assert.doesNotMatch(item.text, /\p{Script=Han}/u, `release ${row.version} en item must not contain Han characters`);
+      }
     }
   }
 });
@@ -105,6 +119,26 @@ test('release modal dialog shows all history, mismatch, missing status, tags and
   const manyHtml = view({version: PLUGIN_VERSION}, many);
   for (let i = 0; i < 8; i++) assert.ok(manyHtml.includes(`entry-${i}`), `missing entry-${i}`);
   assert.ok(manyHtml.includes('共 8 个版本'));
+  assert.doesNotMatch(old, /agysub-release-archive-note/);
+});
+
+test('English release dialog renders 1.3.0+ in English and links older releases to CHANGELOG.md', t => {
+  t.after(() => setUiPreference('zh-CN'));
+  setUiPreference('en');
+  const html = renderToStaticMarkup(renderReleaseInfo(createElement, {version: PLUGIN_VERSION}));
+  const localizedCount = RELEASES.filter((r) => Boolean(r.en)).length;
+  assert.ok(localizedCount >= 6);
+  assert.match(html, /data-kind="feat">New<\/span>/);
+  assert.match(html, /data-kind="improve">Improved<\/span>/);
+  assert.match(html, /data-kind="fix">Fixed<\/span>/);
+  assert.ok(html.includes(RELEASES[0].en.items[0].text));
+  assert.ok(html.includes('v1.3.0'));
+  assert.ok(!html.includes('v1.2.2'), 'older releases below 1.3.0 should not be listed in English UI');
+  assert.doesNotMatch(html, /agysub-release-beta-group/, 'pre-1.0 betas should not be listed in English UI');
+  assert.match(html, /data-testid="agysub-release-archive-note"/);
+  assert.ok(html.includes('https://github.com/luo-xiaohui/tensa/blob/main/CHANGELOG.md'));
+  assert.ok(html.includes(`${localizedCount} releases`));
+  assert.doesNotMatch(html, /\p{Script=Han}/u, 'English release dialog must not contain Chinese characters');
 });
 
 test('release dialog opens via showModal and closes via light-dismiss fallback only on full outside click', () => {

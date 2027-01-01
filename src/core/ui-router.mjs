@@ -19,11 +19,14 @@ import { panelPreferences, externalRunParams, validManagedTarget, checkQueueScop
 import { collectRecentWorkspaces } from './recent-workspaces.mjs';
 import { readConversationTitles } from './conversation-titles.mjs';
 import { sendMacNotification } from './notifications.mjs';
+import { createNotificationTranslator } from '../i18n/notifications.mjs';
 import { AttentionDismissals } from './attention-dismissals.mjs';
+import { PinnedSessions } from './pinned-sessions.mjs';
 import { gitExec } from './worktree-manager.mjs';
 import { captureRunSnapshot } from './handoff-snapshot.mjs';
 import { ModelPricingService } from './model-pricing.mjs';
 import { UpdateCheckService } from './update-check-service.mjs';
+import { dismissOnboarding, getOnboardingStatus, markGeminiAsked, startTrialRun } from './onboarding.mjs';
 
 async function gitStatus(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return { isRepo: false };
@@ -84,6 +87,9 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'codex.history.inspect', 'codex.history.organize',
   'sessions.handoffSummary',
   'sessions.archive',
+  'sessions.rename',
+  'sessions.pin',
+  'sessions.delete',
   'sessions.clearFinished',
   'sessions.previewArchive',
   'sessions.dismissAttention',
@@ -130,7 +136,12 @@ export const SUPPORTED_UI_RPC_METHODS = Object.freeze([
   'slots.releaseIsolated',
   'daemon.restartIfIdle',
   'update.status',
-  'update.check'
+  'update.check',
+  'onboarding.status',
+  'onboarding.dismiss',
+  'onboarding.trial',
+  'gemini.access.request',
+  'gemini.access.reveal'
 ]);
 
 const isSpaceWrite = method => method === 'gemini.space.isolate' || method === 'gemini.space.recall';
@@ -143,7 +154,7 @@ export function spaceRpcTimeout(request) {
 }
 
 const switchMethod = method => method === 'quota.awaitSwitch' || method === 'quota.cancelAwaitSwitch';
-export const isMutation = method => switchMethod(method) || method === 'codex.history.organize' || /^(templates\.(save|remove)|sessions\.(archive|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|prepareConnector|cancelConnectorSetup|space\.(isolate|recall))|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
+export const isMutation = method => switchMethod(method) || method === 'codex.history.organize' || /^(templates\.(save|remove)|sessions\.(archive|rename|pin|delete|clearFinished|dismissAttention)|runs\.(start|enqueue|steer|fork|abort|queue\.(cancel|retry|update))|worktree\.(cleanup|apply)|storage\.(cleanupWorktrees|cleanupBackups)|settings\.save|backend\.(clearCooldown|scheduleQuotaReminder|cancelQuotaReminder|refreshQuota)|gemini\.(authorizeFolder|prepareConnector|cancelConnectorSetup|space\.(isolate|recall)|access\.(request|reveal))|onboarding\.(dismiss|trial)|slots\.releaseIsolated|daemon\.restartIfIdle)$/.test(method);
 
 export function sanitizeConflict(conflict) {
   if (!conflict || typeof conflict !== 'object' || Array.isArray(conflict)) return null;
@@ -212,6 +223,14 @@ async function bindReviewModel(orch, request, sourceRunId) {
   Object.defineProperty(request, REVIEW_MODEL, { value:Object.freeze({ expectedModel, sourceFamily }) });
 }
 
+export async function updateSettings({ settingsStore, orchestrator, macAgentController, eventBus = orchestrator.eventBus }, { patch, expectedVersion }) {
+  const updated = settingsStore.update(patch || {}, expectedVersion);
+  orchestrator.onSettingsUpdated?.(updated);
+  await macAgentController?.onSettingsUpdated(updated);
+  if (patch?.global?.uiLanguage !== undefined) eventBus?.notifyUiLanguage?.(updated.global.uiLanguage, updated.version);
+  return updated;
+}
+
 export class UiRpcRouter {
   constructor(options = {}) {
     Object.assign(this, options);
@@ -262,13 +281,25 @@ export class UiRpcRouter {
     return stateDir ? (this.orchestrator.attentionDismissals ??= new AttentionDismissals(stateDir)) : null;
   }
 
+  _pinned() {
+    const stateDir = !this.remote && this.orchestrator?.paths?.stateDir;
+    return stateDir ? (this.orchestrator.pinnedSessions ??= new PinnedSessions(stateDir)) : null;
+  }
+
   _withConversationTitles(page) {
     if (!page?.sessions?.length) return page;
     const dismissals = this._attention();
-    if (dismissals?.items.size) {
+    const pinned = this._pinned();
+    if (dismissals?.items.size || pinned?.items.size) {
       page = { ...page, sessions: page.sessions.map(s => {
-        const attentionDismissedRunId = dismissals.runFor(s.sessionId);
-        return attentionDismissedRunId ? { ...s, attentionDismissedRunId } : s;
+        const attentionDismissedRunId = dismissals?.runFor(s.sessionId) || '';
+        const pinnedAt = pinned?.pinnedAt(s.sessionId) ?? null;
+        if (!attentionDismissedRunId && pinnedAt === null) return s;
+        return {
+          ...s,
+          ...(attentionDismissedRunId ? { attentionDismissedRunId } : {}),
+          ...(pinnedAt !== null ? { pinned: true, pinnedAt } : {})
+        };
       }) };
     }
     const ids = page.sessions.filter(s => s.conversationId && !s.conversationTitle).map(s => s.conversationId);
@@ -281,29 +312,59 @@ export class UiRpcRouter {
     }) };
   }
 
-  async listSessions(params) {
+  /** `others` adds what the same app runs in its other conversations. The panel lists that in a group of its own. */
+  async listSessions({ others, ...params }) {
+    const own = this._listOwnSessions(params);
+    if (!others) return own;
+    const [page, active] = await Promise.all([own, this.orchestrator.list(
+      { ownerKey: params.ownerKey, activeOnly: true, excludeArchived: true, limit: 100 }, { includeMeta: false })]);
+    const rest = (active.sessions || []).filter(s => s.conversationId !== params.conversationId);
+    return rest.length ? this._withConversationTitles({ ...page, sessions: [...page.sessions, ...rest] }) : page;
+  }
+
+  async _listOwnSessions(params) {
     const managed = await this.orchestrator.list(params);
     if (!this._nativeEnabled()) return this._withConversationTitles(managed);
     const limit = Math.min(Number(params.limit) || 60, LIMITS.MAX_LIST_LIMIT);
     const native = await this.hostNativeSubagents.list({ ...params, limit, chronological: true });
-    if (!native.sessions.length) return this._withConversationTitles(managed);
+    const nativeArchivedTotal = !params.cursor && Number.isInteger(managed.archivedTotal)
+      ? Number(this.hostNativeSubagents.countArchived?.({ conversationId: params.conversationId, ownerKey: params.ownerKey, hostKind: params.hostKind, backend: params.backend }) || 0)
+      : 0;
+    if (!native.sessions.length) {
+      return this._withConversationTitles(nativeArchivedTotal
+        ? { ...managed, archivedTotal: managed.archivedTotal + nativeArchivedTotal }
+        : managed);
+    }
     const rows = [...managed.sessions, ...native.sessions].sort(compareRecent);
     const sessions = rows.slice(0, limit);
     const last = sessions.at(-1);
     const more = managed.nextCursor || native.hasMore || rows.length > limit;
-    return this._withConversationTitles({ ...managed, sessions, nextCursor: more && last ? `${last.updatedAt}:${last.sessionId}` : null });
+    return this._withConversationTitles({
+      ...managed,
+      sessions,
+      nextCursor: more && last ? `${last.updatedAt}:${last.sessionId}` : null,
+      ...(Number.isInteger(managed.total) && { total: managed.total + native.total }),
+      ...(Number.isInteger(managed.archivedTotal) && { archivedTotal: managed.archivedTotal + nativeArchivedTotal })
+    });
   }
 
   async _overviewPage(params) {
-    return this._withConversationTitles(await this._readOverviewPage(params));
+    return this._withConversationTitles(await this._readOverviewPage(params, { includeMeta: false }));
   }
 
-  async _readOverviewPage(params) {
+  async _readOverviewPage(params, options) {
     if (this.remote) return this.remote('ui.snapshot', { ...params, currentOnly: true });
-    const page = await this.orchestrator.list(params);
+    const page = await this.orchestrator.list(params, options);
     if (!this._nativeEnabled()) return page;
     const native = await this.hostNativeSubagents.list(params);
-    return { ...page, sessions: mergeOverview(page.sessions, native.sessions) };
+    const nativeArchivedTotal = !params.cursor && Number.isInteger(page.archivedTotal)
+      ? Number(this.hostNativeSubagents.countArchived?.({ conversationId: params.conversationId, ownerKey: params.ownerKey, hostKind: params.hostKind, backend: params.backend }) || 0)
+      : 0;
+    return {
+      ...page,
+      sessions: mergeOverview(page.sessions, native.sessions),
+      ...(Number.isInteger(page.archivedTotal) && { archivedTotal: page.archivedTotal + nativeArchivedTotal })
+    };
   }
 
   async _listOverview(conversationId = '', limit = OVERVIEW_LIMIT, { includeArchived = false, ...filters } = {}) {
@@ -316,7 +377,9 @@ export class UiRpcRouter {
       const rows = [];
       let cursor = '';
       do {
-        const page = await this.orchestrator.list({ ...filters, activeOnly: true, excludeArchived: includeArchived !== true, limit: 100, cursor });
+        const page = await this.orchestrator.list({
+          ...filters, activeOnly: true, excludeArchived: includeArchived !== true, limit: 100, cursor
+        }, { includeMeta: false });
         rows.push(...(page.sessions || []));
         cursor = page.nextCursor;
       } while (cursor);
@@ -325,8 +388,8 @@ export class UiRpcRouter {
     const [recent, active, archived, current] = await Promise.all([
       this._readOverviewPage({ ...filters, excludeArchived: true, limit }),
       activePages(),
-      includeArchived === true ? this._readOverviewPage({ ...filters, status: 'archived', limit }) : null,
-      conversationId ? this._readOverviewPage({ ...filters, conversationId, excludeArchived: true, includeCleanedWorktree: true, limit }) : null
+      includeArchived === true ? this._readOverviewPage({ ...filters, status: 'archived', limit }, { includeMeta: false }) : null,
+      conversationId ? this._readOverviewPage({ ...filters, conversationId, excludeArchived: true, includeCleanedWorktree: true, limit }, { includeMeta: false }) : null
     ]);
     return this._withConversationTitles({ ...recent, sessions: mergeOverview(recent.sessions, current?.sessions, active, archived?.sessions) });
   }
@@ -337,7 +400,8 @@ export class UiRpcRouter {
     const timing = isSpaceWrite(method) && Number.isFinite(deadlineMs) ? { deadlineMs } : undefined;
     let reply;
     try {
-      if (switchMethod(method) && (sess.isConsoleSession === false || (sess.hostKind ?? this.hostKind) !== 'workbench')) {
+      const sessionManageMethod = method === 'sessions.rename' || method === 'sessions.pin' || method === 'sessions.delete';
+      if ((switchMethod(method) || sessionManageMethod) && (sess.isConsoleSession === false || sess.embedded === true || (sess.hostKind ?? this.hostKind) !== 'workbench')) {
         throw Object.assign(new Error('请在本机工作台执行此操作。'), { code: 'forbidden-method' });
       }
       const history = method === 'codex.history.inspect' || method === 'codex.history.organize';
@@ -349,6 +413,13 @@ export class UiRpcRouter {
         if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== (inspect ? 0 : 1)
             || (!inspect && (!Object.hasOwn(params, 'action') || !['archive_completed', 'move_to_section'].includes(params.action)))) {
           throw Object.assign(new Error('请重新选择整理方式。'), { code: 'invalid-params' });
+        }
+      }
+      const isOnboardingRpc = method.startsWith('onboarding.') || method.startsWith('gemini.access.');
+      if (isOnboardingRpc) {
+        const wrongHost = (sess.hostKind ?? this.hostKind) !== 'workbench';
+        if (sess.isConsoleSession === false || wrongHost) {
+          throw Object.assign(new Error('This action is only available in the standalone workbench.'), { code: 'forbidden-method' });
         }
       }
       const connector = CONNECTOR_SETUP_METHODS.includes(method);
@@ -404,7 +475,7 @@ export class UiRpcRouter {
             sess.includeArchived = !!params.includeArchived;
           }
         }
-        const scope = switchMethod(method) || method === 'status.get' || connector || history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
+        const scope = switchMethod(method) || sessionManageMethod || method === 'status.get' || connector || isOnboardingRpc || history || queue || handoff || method === 'runs.start' || method === 'runs.fork' || method === 'runs.verify' ? { hostKind: authenticatedHost } : {};
         reply = await this.remote('ui.rpc', {method, params, ...scope, ...timing});
         if (method === 'sessions.list') reply = this._withConversationTitles(reply);
         if (revision) reply.revision = revision;
@@ -458,7 +529,8 @@ export class UiRpcRouter {
       } else if (method === 'notifications.test') {
         const hostKind = VALID_UI_HOST_KINDS.includes(sess.hostKind) && sess.hostKind !== 'workbench'
           ? sess.hostKind : (this.hostKind || 'antigravity');
-        sendMacNotification('Tensa · 测试通知', '点击通知切回对应主 Agent，或展开点「在控制台查看」。', {
+        const t = createNotificationTranslator(this.settingsStore?.get?.());
+        sendMacNotification(t('Tensa · 测试通知'), t('点击通知切回对应主 Agent，或展开点「在控制台查看」。'), {
           hostKind,
           status: 'test',
           id: `test:${Date.now()}`
@@ -545,12 +617,43 @@ export class UiRpcRouter {
             sessionId: params.sessionId,
             archived: params.archived
           });
+          if (reply?.ok) {
+            this.orchestrator?.eventBus?.notifySessionsChanged?.({
+              action: reply.status === 'archived' ? 'archived' : 'restored',
+              sessionIds: [params.sessionId]
+            });
+          }
         } else {
           reply = await this.orchestrator.archiveSession({
             sessionId: params.sessionId,
             archived: params.archived
           });
         }
+        this.scheduleSnapshotPush();
+      } else if (method === 'sessions.rename') {
+        reply = await this.orchestrator.renameSession({
+          sessionId: params.sessionId,
+          title: params.title
+        });
+        this.scheduleSnapshotPush();
+      } else if (method === 'sessions.pin') {
+        const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+        if (!sessionId) throw Object.assign(new Error('A sessionId is required.'), { code: 'invalid-params' });
+        const existing = await this.orchestrator.db.call('getSession', { sessionId });
+        if (!existing) throw Object.assign(new Error(`Session "${sessionId}" not found.`), { code: 'session-not-found' });
+        const pinned = this._pinned();
+        if (!pinned) throw Object.assign(new Error('Pinned state is unavailable.'), { code: 'not-supported' });
+        const nextPinned = params.pinned !== false;
+        pinned.set(sessionId, nextPinned);
+        this.orchestrator?.eventBus?.notifySessionsChanged?.({
+          action: nextPinned ? 'pinned' : 'unpinned',
+          sessionIds: [sessionId]
+        });
+        reply = { ok: true, sessionId, pinned: nextPinned, pinnedAt: pinned.pinnedAt(sessionId) };
+        this.scheduleSnapshotPush();
+      } else if (method === 'sessions.delete') {
+        reply = await this.orchestrator.deleteSession({ sessionId: params.sessionId });
+        if (reply?.ok) this._pinned()?.remove(params.sessionId);
         this.scheduleSnapshotPush();
       } else if (method === 'sessions.clearFinished' || method === 'sessions.previewArchive') {
         if (params.hostKind !== undefined && !VALID_UI_HOST_KINDS.includes(params.hostKind)) {
@@ -605,6 +708,12 @@ export class UiRpcRouter {
               : { ok: true, clearedCount: 0, clearedSessionIds: [] };
             const archivedNative = this.hostNativeSubagents.archiveMany(nativeIds);
             const clearedSessionIds = [...(dbRes?.clearedSessionIds || []), ...archivedNative];
+            if (archivedNative.length > 0) {
+              this.orchestrator?.eventBus?.notifySessionsChanged?.({
+                action: 'archived',
+                sessionIds: clearedSessionIds
+              });
+            }
             reply = { ok: true, clearedCount: clearedSessionIds.length, clearedSessionIds };
           }
         }
@@ -739,9 +848,7 @@ export class UiRpcRouter {
           modelCatalog: await this.orchestrator.getModelCatalog?.() || MODEL_CATALOG
         };
       } else if (method === 'settings.save') {
-        const updated = this.settingsStore.update(params.patch || {}, params.expectedVersion);
-        this.orchestrator.onSettingsUpdated?.(updated);
-        reply = { settings: updated };
+        reply = { settings: await updateSettings(this, params) };
         if (params.patch?.global?.showHostNativeSubagents !== undefined) this.scheduleSnapshotPush();
       } else if (method === 'probes.get') {
         reply = { probes: await this.orchestrator.probeBackends({ force: params?.force === true }) };
@@ -845,6 +952,42 @@ export class UiRpcRouter {
           ...(dismissVersion !== undefined ? { dismissVersion } : {}),
           ...(typeof params?.autoCheckDaily === 'boolean' ? { autoCheckDaily: params.autoCheckDaily } : {})
         });
+      } else if (method === 'onboarding.status') {
+        reply = await getOnboardingStatus({
+          orchestrator: this.orchestrator,
+          settingsStore: this.settingsStore,
+          macAgentController: this.macAgentController,
+          dataDir: this.orchestrator?.paths?.root,
+          force: params?.force === true
+        });
+      } else if (method === 'onboarding.dismiss') {
+        const next = dismissOnboarding(this.orchestrator?.paths?.root);
+        reply = { ok: true, state: next.state };
+      } else if (method === 'onboarding.trial') {
+        reply = await startTrialRun({
+          orchestrator: this.orchestrator,
+          settingsStore: this.settingsStore,
+          macAgentController: this.macAgentController,
+          dataDir: this.orchestrator?.paths?.root,
+          retryBackend: typeof params?.retryBackend === 'string' ? params.retryBackend : '',
+          uiLanguage: typeof params?.uiLanguage === 'string' ? params.uiLanguage : ''
+        });
+        this.scheduleSnapshotPush();
+      } else if (method === 'gemini.access.request') {
+        markGeminiAsked(this.orchestrator?.paths?.root);
+        const backend = this.orchestrator?.backends?.['gemini-desktop'];
+        if (typeof backend?.requestAccess === 'function') {
+          reply = await backend.requestAccess();
+        } else {
+          reply = { ok: false, code: 'not-supported' };
+        }
+      } else if (method === 'gemini.access.reveal') {
+        const backend = this.orchestrator?.backends?.['gemini-desktop'];
+        if (typeof backend?.revealAccessTarget === 'function') {
+          reply = await backend.revealAccessTarget();
+        } else {
+          reply = { ok: false, code: 'not-supported' };
+        }
       } else {
         throw new Error(`Unsupported RPC method: ${method}`);
       }

@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createNativeDriver, NATIVE_SWIFT_SOURCE } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { existsSync } from 'node:fs';
+import { createNativeDriver, DEFAULT_NATIVE_HELPER, NATIVE_SWIFT_SOURCE } from '../src/backends/gemini-desktop/native-driver.mjs';
+import { compileCachedSwift } from './helpers/swift-cache.mjs';
 import { parseSidebar, parseConversationState } from '../src/backends/gemini-desktop/ax-parsers.mjs';
 
 const SIDEBAR = [
@@ -217,37 +216,39 @@ test('runtime methods are explicit and unknown properties stay private', async (
 });
 
 test('swift helper compiles with system swiftc and its tree format matches Node parsers', { skip: !existsSync('/usr/bin/swiftc') && 'no swiftc' }, () => {
-  const dir = mkdtempSync(join(tmpdir(), 'gnd-'));
-  try {
-    const bin = join(dir, 'gemini-native-driver');
-    execFileSync('/usr/bin/swiftc', ['-Onone', '-module-cache-path', join(dir, 'mc'), NATIVE_SWIFT_SOURCE, '-o', bin], { stdio: 'pipe', timeout: 300_000 });
-    const out = JSON.parse(execFileSync(bin, ['self-test'], { encoding: 'utf8' }));
-    assert.deepEqual(out.failures, []);
-    assert.equal(out.ok, true);
-    // The compiled helper runs the production focus flow against synthetic AX snapshots.
-    for (const scenario of ['first', 'late', 'third', 'unknown', 'wrong-title', 'draft', 'approval',
-      'menu', 'sheet', 'dialog', 'busy', 'missing', 'disabled', 'duplicate', 'namesake', 'offscreen-namesake',
-      'window-changed', 'row-unavailable', 'send-partial', 'left-customize']) {
-      assert.equal(out.focusPressCounts[scenario], 1, scenario);
-    }
-    for (const scenario of ['swallowed', 'both-ignored', 'inspect-partial', 'customize']) {
-      assert.equal(out.focusPressCounts[scenario], 2, scenario);
-    }
-    const rows = parseSidebar(out.md);
-    assert.deepEqual(rows.map(r => r.convId), ['c1', 'c2']);
-    assert.equal(rows[0].status, 'In progress');
-    const parsed = parseConversationState(out.md);
-    assert.equal(parsed.running, true);
-    assert.equal(parsed.popupCount, 1);
-    assert.equal(parsed.action, 'ls -la');
-    const empty = JSON.parse(execFileSync(bin, ['send'], { input: JSON.stringify({ mode: 'new', text: '' }), encoding: 'utf8' }));
-    assert.equal(empty.code, 'empty-text');
-    assert.equal(empty.phase, 'before-send');
-    // Unknown command: usage error, exit 2, no AX access.
-    assert.throws(() => execFileSync(bin, ['bogus'], { input: '{}', stdio: 'pipe' }), e => e.status === 2);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  const built = compileCachedSwift({
+    name: 'gemini-native-driver',
+    sources: [NATIVE_SWIFT_SOURCE],
+    flags: ['-Onone'],
+    productionDistPath: DEFAULT_NATIVE_HELPER,
+    swiftc: '/usr/bin/swiftc'
+  });
+  assert.equal(built.ok, true, built.stderr || built.stdout || built.reason);
+  const bin = built.binaryPath;
+  const out = JSON.parse(execFileSync(bin, ['self-test'], { encoding: 'utf8' }));
+  assert.deepEqual(out.failures, []);
+  assert.equal(out.ok, true);
+  // The compiled helper runs the production focus flow against synthetic AX snapshots.
+  for (const scenario of ['first', 'late', 'third', 'unknown', 'wrong-title', 'draft', 'approval',
+    'menu', 'sheet', 'dialog', 'busy', 'missing', 'disabled', 'duplicate', 'namesake', 'offscreen-namesake',
+    'window-changed', 'row-unavailable', 'send-partial', 'left-customize']) {
+    assert.equal(out.focusPressCounts[scenario], 1, scenario);
   }
+  for (const scenario of ['swallowed', 'both-ignored', 'inspect-partial', 'customize']) {
+    assert.equal(out.focusPressCounts[scenario], 2, scenario);
+  }
+  const rows = parseSidebar(out.md);
+  assert.deepEqual(rows.map(r => r.convId), ['c1', 'c2']);
+  assert.equal(rows[0].status, 'In progress');
+  const parsed = parseConversationState(out.md);
+  assert.equal(parsed.running, true);
+  assert.equal(parsed.popupCount, 1);
+  assert.equal(parsed.action, 'ls -la');
+  const empty = JSON.parse(execFileSync(bin, ['send'], { input: JSON.stringify({ mode: 'new', text: '' }), encoding: 'utf8' }));
+  assert.equal(empty.code, 'empty-text');
+  assert.equal(empty.phase, 'before-send');
+  // Unknown command: usage error, exit 2, no AX access.
+  assert.throws(() => execFileSync(bin, ['bogus'], { input: '{}', stdio: 'pipe' }), e => e.status === 2);
 });
 
 test('isolated text dispatch refuses residual and unverified folders before send', async () => {

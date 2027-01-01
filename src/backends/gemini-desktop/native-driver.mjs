@@ -273,6 +273,7 @@ const NATIVE_ERROR_META_KEYS = [
   'modelSwitchAttempted',
   'navigationAttempted',
   'navigationOnlyMutation',
+  'untouchedInventory',
   'inputBusyRetrySafe',
   'sendState',
   'pressReported',
@@ -395,7 +396,7 @@ function formatNativeError(res) {
     case 'conversation-too-long':
       return '当前会话过长，辅助功能树被截断，为防止误操作已中止发送。';
     case 'gemini-launcher-required':
-      return '未配置可用的 Gemini 启动器路径，已拒绝直接裸启动 Gemini.app。';
+      return '找不到可以打开的 Gemini。';
     case 'gemini-deadlock-detected':
       return res?.error || '检测到 Gemini.app 处于死锁状态，已拒绝强杀非插件启动的实例。';
     default:
@@ -436,8 +437,14 @@ export function createNativeDriver(runtime, opts = {}) {
     const stage = cmd === 'prepare-connector' ? receipt?.stage ?? cmd : cmd;
     if (inventoryRefusal(receipt)) {
       invalidateInventory();
+      // Only the raw prepare receipt can prove this, before defaults and stage remapping.
+      const untouchedInventory = cmd === 'prepare' && receipt.code === 'window-inventory-incomplete'
+        && receipt.ok === false && receipt.phase === 'before-send' && receipt.submitted === false
+        && receipt.uiMutated === false && receipt.navigationAttempted === false
+        && receipt.modelSwitchAttempted === false && receipt.pasteAttempted === false
+        && receipt.folderSelectionAttempted === false && receipt.folderMutationAttempted === false;
       return { phase: 'before-send', submitted: false, uiMutated: false, ...receipt,
-        stage, ok: false, fallbackSafe: false, discoveryComplete: false };
+        untouchedInventory, stage, ok: false, fallbackSafe: false, discoveryComplete: false };
     }
     return receipt?.ok === false ? { ...receipt, stage } : receipt;
   };
@@ -660,7 +667,7 @@ export function createNativeDriver(runtime, opts = {}) {
             || (typeof runtime.launcherAppPath === 'string' && runtime.launcherAppPath.trim())
             || '';
           if (!launcherPath) {
-            throw Object.assign(new Error('未配置可用的 Gemini 启动器路径，已拒绝直接裸启动 Gemini.app。'), {
+            throw Object.assign(new Error('找不到可以打开的 Gemini。'), {
               ok: false,
               code: 'gemini-launcher-required',
               phase: 'before-send',
@@ -1139,6 +1146,26 @@ export function createNativeDriver(runtime, opts = {}) {
     spaceStatus: args => spaceOperation('space-status', args),
     isolateSpace: args => spaceOperation('isolate-space', args),
     recallSpace: args => spaceOperation('recall-space', args),
+    async requestAccess({ signal = null, timeoutMs = 5000 } = {}) {
+      if (!available()) return { ok: false, trusted: false, code: 'native-unavailable' };
+      try {
+        const res = await run('request-access', {}, { timeoutMs, signal });
+        return {
+          ok: res?.ok === true,
+          trusted: res?.trusted === true,
+          ...(typeof res?.prompted === 'boolean' ? { prompted: res.prompted } : {}),
+          ...(res?.code ? { code: res.code } : {}),
+          ...(res?.error ? { error: res.error } : {})
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          trusted: false,
+          code: err?.code || 'native-helper-failed',
+          error: err?.message || String(err)
+        };
+      }
+    },
     nativeStats: stats,
     isNativeAvailable: available,
 
@@ -1545,6 +1572,24 @@ export function createNativeDriver(runtime, opts = {}) {
         ...pickNativeMeta(snapshot), ok: false, code: snapshot?.code || 'snapshot-failed',
         backend: 'native', fallbackSafe: isZeroMutationFailure(snapshot)
       });
+    },
+
+    /** The raw texts of Settings → Usage limits. Runs hold the controls for seconds at a time, so `waitMs` is enough to get a turn. */
+    async readUsageLimits({ allowOpen = false, fresh = false, timeoutMs, signal, waitMs = 0, routine = false }) {
+      const read = () => run('usage-limits', { allowOpen, fresh }, { timeoutMs, signal });
+      const busy = { skipped: true, code: 'gemini-busy' };
+      if (!waitMs) {
+        const attempt = await runtime.tryWithGuiLock(read);
+        return attempt.acquired ? attempt.value : busy;
+      }
+      const patience = AbortSignal.timeout(waitMs);
+      let admitted = false;
+      try {
+        return await runtime.withGuiLock(read, signal ? AbortSignal.any([signal, patience]) : patience, null, () => { admitted = true; }, { routine });
+      } catch (err) {
+        if (!admitted && patience.aborted && !signal?.aborted) return busy;
+        throw err;
+      }
     },
 
     /** Read-only view for the check after an update. Never launches or focuses. */

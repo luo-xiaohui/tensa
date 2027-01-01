@@ -1,3 +1,16 @@
+export const LIVE_RUN_STATUSES = Object.freeze(['queued', 'starting', 'running', 'cancelling']);
+
+export const TERMINAL_RUN_STATUSES = new Set([
+  'completed',
+  'failed',
+  'paused_quota',
+  'interrupted',
+  'cancelled',
+  'input_required',
+  'auth_required',
+  'cancel_unconfirmed'
+]);
+
 export const QUOTA_PAUSE_CODES = Object.freeze(['quota-exceeded', 'backend-quota-cooldown', 'model-quota-exceeded']);
 
 export const STATUS_PHASES = new Set([

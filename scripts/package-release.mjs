@@ -72,7 +72,7 @@ async function collect(name) {
   const stat = lstatSync(join(root, name));
   if (stat.isDirectory()) {
     for (const child of readdirSync(join(root, name)).sort()) {
-      if (child.startsWith('.') || excluded.has(child) || child.includes('.tmp.')) continue;
+      if ((child.startsWith('.') && child !== '.claude-plugin') || excluded.has(child) || child.includes('.tmp.')) continue;
       if (name === 'scripts' && !runtimeScripts.has(child)) continue;
       if (name === 'dist' && !distFiles.has(child)) continue;
       await collect(name + '/' + child);
@@ -98,6 +98,12 @@ async function collect(name) {
       }
     }
     data = result.outputFiles[0].contents;
+    // esbuild discards the shell commands as JS comments. Restore them after bundling.
+    if (name === 'bin/tensa.mjs') {
+      const header = read(name).toString().split('\n\n', 1)[0];
+      if (!header.startsWith('#!/bin/sh\n') || !header.includes('exec /bin/sh')) throw Error('Missing CLI launcher');
+      data = Buffer.from(header + '\n\n' + result.outputFiles[0].text.replace(/^#![^\n]*\n/, ''));
+    }
   }
   append(name, data, stat.mode & 0o111);
 }

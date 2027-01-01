@@ -1,0 +1,20 @@
+[
+  {
+    "id": "ORD-101",
+    "memberTier": "standard",
+    "amount": 80,
+    "currency": "CNY"
+  },
+  {
+    "id": "ORD-102",
+    "memberTier": "standard",
+    "amount": 100,
+    "currency": "CNY"
+  },
+  {
+    "id": "ORD-103",
+    "memberTier": "VIP",
+    "amount": 60,
+    "currency": "CNY"
+  }
+]

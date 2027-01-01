@@ -10,7 +10,7 @@ import { createUsageInsightsPanel } from '../src/ui/native/components/usage-insi
 import { createBlockerQuestionCard, getBlockerQuestion } from '../src/ui/native/components/blocker-question-card.mjs';
 import { createSharedWidgets, isRunningStatus, statusTone } from '../src/ui/native/shared.mjs';
 import { createRpcStore } from '../src/ui/native/rpc-store.mjs';
-import { STATUS_META, classifyStatusLane } from '../src/ui/shared/status-meta.mjs';
+import { STATUS_META } from '../src/ui/shared/status-meta.mjs';
 import {
   connect as panelConnect,
   dispose as panelDispose,
@@ -201,7 +201,6 @@ test('starting status is complete in shared.mjs and status-meta.mjs', () => {
   const classes = findAll(iconTree, n => typeof n.props?.className === 'string').map(n => n.props.className);
   assert.ok(classes.some(c => c.includes('asub-spin')), 'StatusIcon for starting should spin');
   assert.deepEqual(STATUS_META.starting, { label: '启动中', cls: 'pill-running' });
-  assert.equal(classifyStatusLane({ status: 'starting' }), 'active');
 });
 
 test('rpc-store: usage.insights capability gate, settingsRevision/statusRevision races, and state.status null guard', async t => {

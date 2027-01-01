@@ -1,3 +1,4 @@
+import { t, useUiLocale } from '../../../i18n/ui.mjs';
 import { extractBlockerFromRun, formatBlockerReply } from '../../../shared/blocker.mjs';
 
 const excluded = new Set(['waiting_approval', 'approval_required', 'auth_required', 'paused_quota',
@@ -48,6 +49,7 @@ function remember(key, entry) {
 
 export function createBlockerQuestionCard({ R, h }) {
   return function BlockerQuestionCard({ sessionId, runId, blocker, sending, sendPrompt, fill, onChange }) {
+    useUiLocale(R);
     const prefix = R.useId?.() ?? 'asub-question-' + blocker.questionId;
     const headingId = prefix + '-heading';
     const key = sessionId && blocker.questionId ? JSON.stringify([sessionId, blocker.questionId]) : null;
@@ -108,7 +110,7 @@ export function createBlockerQuestionCard({ R, h }) {
     }
     function reply() {
       if (!currentDraft()) return '';
-      const text = formatBlockerReply(blocker, answers);
+      const text = formatBlockerReply(blocker, answers, t);
       setEmpty(!text);
       return text;
     }
@@ -140,13 +142,13 @@ export function createBlockerQuestionCard({ R, h }) {
       className: 'asub-blocker-card', 'data-testid': 'agysub-blocker-card',
       'aria-labelledby': headingId, onSubmit: submit
     },
-      h('strong', { id: headingId }, '子智能体等待答复'),
+      h('strong', { id: headingId }, t('等待你答复')),
       blocker?.summary && blocker.summary !== firstQuestion && h('div', null, blocker.summary),
       ...questions.map((q, i) => {
         const name = prefix + '-q' + i;
         const { selected = [], custom = '' } = answers[q.id] || {};
         return h('fieldset', { key: q.id, ref: el => { fieldsetRefs.current[i] = el; }, disabled: sending },
-          h('legend', null, (i + 1) + '. ' + q.question + (q.multiSelect ? '（可多选）' : '')),
+          h('legend', null, q.multiSelect ? t`${i + 1}. ${q.question}（可多选）` : `${i + 1}. ${q.question}`),
           ...(Array.isArray(q.options) ? q.options : []).map((opt, j) => {
             const id = name + '-opt' + j;
             return h('div', { key: opt.id, className: 'asub-blocker-option' },
@@ -160,7 +162,7 @@ export function createBlockerQuestionCard({ R, h }) {
             );
           }),
           q.allowCustom !== false && h('div', { className: 'asub-blocker-custom' },
-            h('label', { htmlFor: name + '-custom' }, '补充说明'),
+            h('label', { htmlFor: name + '-custom' }, q.options?.length ? t('补充说明') : t('你的答复')),
             h('input', {
               ref: el => { customInputRefs.current[i] = el; },
               type: 'text', id: name + '-custom', value: custom, autoComplete: 'off',
@@ -201,20 +203,20 @@ export function createBlockerQuestionCard({ R, h }) {
       }),
       blocker.requestedImages?.length > 0 && h('div', { className: 'asub-blocker-images' },
         ...blocker.requestedImages.map(path => h('code', { key: path }, path)),
-        h('div', null, '如需附带图片，请确认路径后在原宿主或新任务中附上')
+        h('div', null, t('如需附带图片，请确认路径后在原宿主或新任务中附上'))
       ),
-      blocker.truncated && h('div', { className: 'asub-composer-notice' }, '问题或选项较多，已仅展示前 5 问 / 6 项'),
-      empty && h('div', { role: 'alert' }, '请至少选择一个选项或输入补充说明'),
+      blocker.truncated && h('div', { className: 'asub-composer-notice' }, t('问题或选项较多，已仅展示前 5 问 / 6 项')),
+      empty && h('div', { role: 'alert' }, t('请至少选择一个选项或输入补充说明')),
       h('div', { className: 'asub-composer-actions' },
         h('button', {
           type: 'submit', className: 'asub-btn asub-btn-primary asub-btn-sm',
           'data-testid': 'agysub-blocker-submit', disabled: sending
-        }, '发送答复'),
+        }, t('发送答复')),
         h('button', {
           type: 'button', className: 'asub-btn asub-btn-secondary asub-btn-sm',
           'data-testid': 'agysub-blocker-fill', disabled: sending,
           onClick: () => { const text = reply(); if (text) fill(text); }
-        }, '填入输入框编辑')
+        }, t('填入输入框编辑'))
       )
     );
   };

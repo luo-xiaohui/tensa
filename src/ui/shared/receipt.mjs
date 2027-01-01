@@ -1,3 +1,5 @@
+import { t } from '../../i18n/ui.mjs';
+
 // Receipt ledger for write requests whose outcome may be unknown (lost reply,
 // reload mid-flight). It only remembers "a request with this digest was sent
 // with this idempotency key and never confirmed". It never replays anything:
@@ -9,7 +11,7 @@
 export const DEFINITIVE_REFUSALS = new Set([
   'host-scope-denied','queue-full','host-rate-limit','duplicate-dispatch',
   'invalid-params','invalid-prompt','invalid-cwd','cwd-required','invalid-permission',
-  'backend-unavailable','backend-disabled','daemon-stopping','worktree-op-in-progress',
+  'backend-unavailable','backend-disabled','backend-quota-cooldown','daemon-stopping','worktree-op-in-progress',
   'invalid-fork-args','unsupported-permission','cwd-write-conflict','quota-retry-conflict',
   'dirty-source-requires-choice','verify-invalid-input',
   'template-not-found','template-invalid','template-name-taken','template-limit',
@@ -35,7 +37,7 @@ const hex = buf => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(
 
 async function sha256(text) {
   const subtle = globalThis.crypto?.subtle;
-  if (!subtle) throw Object.assign(Error('当前环境不支持 SHA-256 摘要。'), { code: 'digest-unavailable' });
+  if (!subtle) throw Object.assign(Error(t('当前环境不支持 SHA-256 摘要。')), { code: 'digest-unavailable' });
   return hex(await subtle.digest('SHA-256', new TextEncoder().encode(text)));
 }
 
@@ -132,6 +134,14 @@ export function createReceiptLedger({ scope, namespace = 'native', storage = nul
     async begin(method, params) {
       return record(await digestOf(method, params));
     },
+    findPending(method, candidates) {
+      if (!persistent) {
+        const { entries } = load();
+        return candidates.find(params => entries[memoryDigest(method, params)]);
+      }
+      return Promise.all(candidates.map(params => this.has(method, params)))
+        .then(matches => candidates.find((_, i) => matches[i]));
+    },
     async has(method, params) {
       const digest = await digestOf(method, params);
       return Boolean(load().entries[digest]);
@@ -169,7 +179,7 @@ export function sendWithReceipt(ledger, method, params, send, accept) {
   // Memory ledgers send in the same tick as the click, like a plain request.
   const ticket = ledger.beginNow?.(method, params);
   return ticket ? dispatchWithTicket(ledger, ticket, params, send, accept)
-    : ledger.begin(method, params).then(t => dispatchWithTicket(ledger, t, params, send, accept));
+    : ledger.begin(method, params).then(item => dispatchWithTicket(ledger, item, params, send, accept));
 }
 
 // Keep the exact ticket even if other requests evict this entry before a manual retry.
@@ -182,7 +192,7 @@ async function dispatchWithTicket(ledger, ticket, params, send, accept) {
   let result;
   try {
     result = await send({ ...params, idempotencyKey: ticket.key });
-    if (!accept(result)) throw Object.assign(Error('未收到派发回执。'), { code: 'outcome-unknown' });
+    if (!accept(result)) throw Object.assign(Error(t('未收到派发回执。')), { code: 'outcome-unknown' });
   } catch (error) {
     const pending = ledger.settle(ticket, error);
     try { error.receiptPending = pending; } catch {}

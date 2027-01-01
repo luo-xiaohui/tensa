@@ -152,7 +152,9 @@ const TRANSIENT_RETRY_DELAY_MS = 2000;
  */
 export function canRetryTransientBeforeSend(res) {
   return Boolean(res) && res.ok === false && res.stage === 'prepare' && res.phase === 'before-send'
-    && TRANSIENT_BEFORE_SEND_CODES.has(res.code)
+    && (TRANSIENT_BEFORE_SEND_CODES.has(res.code)
+      || (res.code === 'window-inventory-incomplete' && res.untouchedInventory === true
+        && res.submitted === false && res.uiMutated === false && res.navigationAttempted === false))
     && stoppedBeforeSend(res) && !uncertainSubmission(res)
     && res.pressReported == null && (res.sendState == null || res.sendState === 'not-sent')
     && res.textWritten !== true && res.clickedStop !== true

@@ -256,7 +256,7 @@ test('TCC responsible-process diagnosis reports standalone realpath or host app 
     const hostWarn = hostProbe.warnings.find(w => w.includes('Native AX 未获辅助功能权限'));
     assert.ok(hostWarn);
     assert.match(hostWarn, /推断负责进程：/);
-    assert.match(hostWarn, /请先点 − 删除再点 \+ 重新添加/);
+    assert.doesNotMatch(hostWarn, /删除/, 'nothing says the switch is stale');
     assert.match(hostProbe.error || '', /Native AX 未获辅助功能权限/);
 
     // Standalone mode
@@ -265,8 +265,7 @@ test('TCC responsible-process diagnosis reports standalone realpath or host app 
     const standaloneWarn = standaloneProbe.warnings.find(w => w.includes('Native AX 未获辅助功能权限'));
     assert.ok(standaloneWarn);
     assert.ok(standaloneWarn.includes(realpathSync(process.execPath)));
-    assert.match(standaloneWarn, /Homebrew/);
-    assert.match(standaloneWarn, /请先点 − 删除再点 \+ 重新添加/);
+    assert.doesNotMatch(standaloneWarn, /删除/);
     assert.match(standaloneProbe.error || '', /Native AX 未获辅助功能权限/);
   } finally {
     process.argv = origArgv;

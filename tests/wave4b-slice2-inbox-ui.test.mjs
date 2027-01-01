@@ -174,7 +174,7 @@ test('SidebarNavLink shows only total running subagents and ignores unread or hi
   const { SidebarNavLink } = createHostSurfaces({ UI, Widgets: { StatusIcon: 'i' }, store, adapter: { currentConversationId: () => 'c1' }, actions: {} });
   const badge = findAll(expand(R.createElement(SidebarNavLink, {})), n => n.props.className === 'asub-nav-badge')[0];
   assert.equal(textOf(badge), '1');
-  assert.equal(badge.props.title, '1 个子智能体运行中');
+  assert.equal(badge.props.title, '1 个子代理运行中');
   assert.equal(badge.props['data-tone'], undefined);
   store.handlePush({ kind: 'snapshot', activeRuns: 0, sessions: [row('f1', 'failed', { conversationId: 'c2' })] });
   assert.equal(findAll(expand(R.createElement(SidebarNavLink, {})), n => n.props.className === 'asub-nav-badge').length, 0);

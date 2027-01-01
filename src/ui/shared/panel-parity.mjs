@@ -18,6 +18,7 @@ export const methods = {
   'workspaces.gitStatus':'yes', 'workspaces.recent':'yes', 'workspaces.pickDirectory':'folder',
   'attention.activateTarget':'yes', 'notifications.test':'system',
   'sessions.list':'yes', 'sessions.detail':'yes', 'sessions.handoffSummary':'yes', 'sessions.archive':'yes',
+  'sessions.delete':'archive', 'sessions.pin':'archive', 'sessions.rename':'archive',
   'sessions.clearFinished':'yes', 'sessions.previewArchive':'yes', 'sessions.dismissAttention':'local',
   'codex.history.inspect':'system', 'codex.history.organize':'system',
   'runs.start':'yes', 'runs.fork':'yes', 'runs.enqueue':'yes', 'runs.steer':'yes', 'runs.queue.get':'yes',
@@ -29,9 +30,11 @@ export const methods = {
   'storage.inventory':'storage', 'storage.cleanupWorktrees':'storage', 'storage.cleanupBackups':'storage',
   'backend.clearCooldown':'system', 'backend.scheduleQuotaReminder':'yes', 'backend.cancelQuotaReminder':'yes',
   'backend.refreshQuota':'yes', 'quota.awaitSwitch':'yes', 'quota.cancelAwaitSwitch':'yes',
+  'gemini.access.request':'system', 'gemini.access.reveal':'system',
   'gemini.space.status':'system', 'gemini.space.isolate':'system', 'gemini.space.recall':'system',
   'gemini.prepareConnector':'system', 'gemini.connectorSetupStatus':'system', 'gemini.cancelConnectorSetup':'system',
   'gemini.authorizeFolder':'folder', 'gemini.folderAuthorization':'folder',
+  'onboarding.status':'system', 'onboarding.dismiss':'system', 'onboarding.trial':'system',
   'claude.wake.status':'yes', 'claude.wake.set':'admin', 'codex.remind.status':'yes', 'codex.remind.set':'admin', 'slots.releaseIsolated':'system',
   'daemon.restartIfIdle':'system', 'update.status':'system', 'update.check':'system'
 };
@@ -59,7 +62,7 @@ export const controls = {
   'native/components/overview-and-aux': `
     Click.sidebar-trigger/native PointerEnter.schedulePrefetchDetail/native
     PointerLeave.cancelPrefetch/native PointerDown.prefetchDetailNow/native Click.if/native
-    Click.handleApproval/native Click.ov-release-slot/native Click.handleAbortClick/native
+    Click.handleApproval/native Click.ov-release-slot/native
     Click.inline/native Click.overview-toggle-swept/native Click.overview-clear/native
     Click.setApprovalError/native Click.setAbortError/native Jump.actions.openInAuxPane/native
     Open.actions/native Click.overview-load-more-history/native Click.aux-tab/native
@@ -78,18 +81,21 @@ export const controls = {
     KeyDown.if/folder Click.handlers.handleManualAdd/folder Click.handlers.remove/folder onKeyDown
     onBack CheckUpdate.inline/system CopyUpgrade.handleCopyUpgrade/system
     DismissUpdate.handleDismissUpdate/system Click.requestBack Click.settings-page-
-    Click.panel-open-settings Click.page-reprobe/system Click.settingsPage.open Click.health-
+    Click.panel-open-settings Click.open-onboarding/system Click.page-reprobe/system Click.settingsPage.open Click.health-
     KeyDown.health- Message.setMsg Click.health-clear-cooldown-/system
     Click.health-gemini-space/system Click.health-refresh-quota- Toggle.setChecksOpenOverride/system
-    Click.local-tools-action/system Click.daemon-restart-btn/system Click.daemon-details-toggle
-    Click.const/system Jump.if/system Click.copy-diagnostics-summary
+    Click.gemini-access-request/system Click.gemini-access-reveal/system
+    Click.local-tools-action/system Click.daemon-restart-btn/system Click.copyToClipboard/system
+    Click.daemon-details-toggle Jump.navigateToSession/system Click.copy-diagnostics-summary
     CheckedChange.toggle-auto-check-daily/system NavigateSession.navigateToSession
-    Change.default-backend-select/admin Click.default-backend-quick-switch/admin Change.const/admin
+    Change.ui-language/admin Change.default-backend-select/admin Click.default-backend-quick-switch/admin Change.const/admin
     Change.patchDraft/admin CheckedChange.patchDraft/admin
     CheckedChange.toggle-desktop-notifications/admin Change.select-desktop-notifications/admin
     Click.test-notification/system Change.select-quota-display-mode/admin
     CheckedChange.toggle-host-native/admin Change.global-max-concurrent/admin Blur.const/admin
-    Change.const/admin ToggleCollapse.setCollapsedOverrides CheckedChange.patchDraft/admin
+    Change.const/admin Change.hard-timeout-/admin Change.idle-timeout-/admin
+    CheckedChange.inherit-proxy-/admin CheckedChange.isolate-env-/admin
+    ToggleCollapse.setCollapsedOverrides CheckedChange.patchDraft/admin
     Change.const/admin Change.patchDraft/admin Change.patchDraft/admin Change.const/admin
     Change.patchDraft/admin Change.patchDraft/admin CheckedChange.patchDraft/admin
     CheckedChange.patchDraft/admin Change.agy-max-concurrent/admin Blur.const/admin
@@ -102,16 +108,14 @@ export const controls = {
     Change.const/admin Click.switch-default-bridge/admin Click.gemini-image-folders-toggle/folder
     CheckedChange.gemini-vision-autoconnect/admin Change.gemini-guard-launcher/admin Blur.const/admin
     Change.gemini-guard-tun/admin Blur.const/admin Change.gemini-guard-tz/admin Blur.const/admin
-    Change.hard-timeout-/admin Change.idle-timeout-/admin CheckedChange.inherit-proxy-/admin
-    CheckedChange.isolate-env-/admin Change.hard-timeout-/admin Change.idle-timeout-/admin
-    CheckedChange.inherit-proxy-/admin CheckedChange.isolate-env-/admin Change.claude-cache-ttl/admin
+    Change.claude-cache-ttl/admin
     Change.claude-compact-window/admin Blur.const/admin CheckedChange.patchDraft/admin
     Change.codex-service-tier/admin Change.setCustomTier/admin Click.settings-continue-edit/admin
     Click.settings-discard-back/admin Click.resetDraft/admin Click.settings-save/admin`,
   'native/components/storage-cleanup-panel': `
     onClick/storage onClick/storage Change.storage-force/storage Change.setPending/storage`,
   'native/components/usage-insights-panel': `
-    onChange Click.onChange MouseLeave.setActive MouseEnter.setActive Click.usage-sort- onRefresh/admin onAuto/admin
+    onChange Click.onChange Focus.if Blur.setActive MouseLeave.if KeyDown.if MouseEnter.setActive Click.usage-sort- onRefresh/admin onAuto/admin
     Change.onAuto/admin Click.usage-prices-refresh/admin onNavigateSession Change.setBackend
     Change.setDays Click.usage-refresh Click.usage-kpi- Click.usage-tab- Refresh.updatePrices/admin
     Auto.updatePrices/admin Click.usage-session-`,
@@ -136,18 +140,27 @@ export const controls = {
     Click.if Click.ws-dock/native Click.ws-fork-lineage Click.copyText Click.ws-diag-copy
     Click.setDiagOpen`,
   'native/components/workspace-sidebar': `
-    onKey onBack Click.ws-back Click.ws-history-toggle Click.select Focus.setTabStop
+    onKey onCommit/archive onCancel/archive Click.rename-input/archive MouseDown.e.stopPropagation/archive
+    Change.rename-input/archive Blur.finish/archive KeyDown.if/archive onClose/archive onPin/archive
+    onRename/archive onFork/archive onCopyCwd/archive onArchive/archive onDelete/archive
+    onPointer/archive onPointer/archive KeyDown.row-menu/archive Click.row-menu-/archive
+    Open.onOpenHealth/system onBack Click.ws-back Click.ws-history-toggle Click.select Focus.setTabStop
     KeyDown.hist-filters onSearchOpen onOpenHealth/system onDismissAttention/local Click.page.more
     Click.embedded-history-toggle Click.embedded-sweep Click.ws-dismiss-attention
-    PointerEnter.schedulePrefetch PointerLeave.cancelHoverPrefetch PointerDown.prefetchNow Click.pick
-    Click.setHostFilter/host Click.const/archive Click.ws-clear/archive Home.shell.onHome
-    ReturnHost.shell.onBack/native Click.new-run-btn Click.shell.onSettings KeyDown.onSearchKeyDown
-    PointerDown.setKbdNav Blur.setKbdNav Focus.if Change.setSearch Click.side-filter Open.onOpenHealth/system
-    Click.page-dock/native`,
+    Commit.shellManage.onRenameSession/archive Cancel.shellManage.setRenaming/archive
+    ContextMenu.canRowMenu/archive PointerEnter.schedulePrefetch PointerLeave.cancelHoverPrefetch
+    PointerDown.prefetchNow Click.if Click.row-more/archive Click.setHostFilter/host
+    Click.ws-clear/archive Click.const/archive Home.shell.onHome ReturnHost.shell.onBack/native
+    Click.archived-back/archive Click.new-run-btn Click.shellManage.setArchivedView/archive Click.undo-archive/archive
+    Click.shell.onSettings KeyDown.onSearchKeyDown PointerDown.setKbdNav Blur.setKbdNav Focus.if
+    Change.setSearch Click.side-filter Scroll.canRowMenu/archive Click.page-dock/native
+    Close.shellManage.setRowMenu/archive Pin.shellManage.onPinSession/archive
+    Rename.shellManage.setRenaming/archive Fork.shellManage.onForkSession/archive
+    CopyCwd.shellManage.onCopyCwd/archive Archive.shellManage.onArchiveSession/archive
+    Delete.shellManage.onDeleteSession/archive`,
   'native/components/workspace-turn': `
     Click.user-steer Click.ctx.recover Click.errObj.retry Click.errObj.direct
-    Click.action-error-close onCopy onCopy Click.ctx.toggleExpandedTool Click.pre-copy Click.pre-copy
-    Click.pre-copy Scroll.boundedScroll Click.e.preventDefault Click.e.preventDefault Click.pre-copy
+    Click.action-error-close onCopy onCopy Click.pre-copy
     Click.pre-copy Click.pre-copy Click.e.preventDefault Click.ctx.setTraceFilter
     Click.ctx.setTraceFilter Click.ctx.setTraceFilter Click.trace-expand-earlier
     Click.trace-collapse-earlier Click.ctx.toggleExpandedThinking Click.ctx.toggleExpandedTool
@@ -158,6 +171,9 @@ export const controls = {
     onOpenNewRunDraft onSelectionChange onSearchOpen onOpenHealth/system Scroll.onStreamScroll
     StickChange.setStickToBottom onSearchShortcut onOpenNewRunDraft Click.ws-worktree-btn onClose
     onToggleFullscreen/native onSelectionChange Back.panelHead Home.goHome New.adapter
+    UndoArchive.handleUndoArchive/archive PinSession.handlePinSession/archive RenameSession.handleRenameSession/archive
+    ArchiveSession.handleRowArchiveSession/archive DeleteSession.handleDeleteSession/archive
+    ForkSession.handleRowForkSession/archive CopyCwd.handleRowCopyCwd/archive
     MouseDown.e.preventDefault Click.e.preventDefault Click.ws-history-scrim onSearchOpen onOpenHealth/system
     DismissAttention.canDismissAttention/local Sweep.handleEmbeddedSweep/local
     ToggleHistory.setShowAllHistory OpenSession.selectSession Scroll.onStreamScroll
@@ -178,7 +194,8 @@ export const controls = {
     Copy.copyCallback Click.onCopy onCopy onCopy onCopy onCopy onCopy onCopy onCopy`,
   'shared/home-composer': `
     onOpenSession onOpenHealth/system Submitted.if Click.template-item- Click.template-delete-/template
-    Click.template-delete-confirm-/template Click.e/template Submit.e.preventDefault
+    Click.template-delete-confirm-/template Click.e/template Dismiss.if/system TrialStarted.if/system
+    VisibilityChange.setOnboardingVisible/system Submit.e.preventDefault
     Change.form.editPrompt KeyDown.if Close.setConfirmDeleteId KeyDown.if Click.form.retryTemplates
     Click.template-clear Click.template-save-open/template Click.form.chooseHost/host
     Click.form.chooseCwd Click.close/folder Change.form.chooseCwd KeyDown.if
@@ -188,7 +205,8 @@ export const controls = {
     Submit.save-template-modal/template Click.setSaveModalOpen/template Change.setSaveName/template
     Change.setSaveWhen/template Change.setSaveInstructions/template Click.setSaveModalOpen/template`,
   'shared/hover-tip': `
-    PointerEnter.show PointerLeave.hide PointerDown.hide Blur.hide Focus.if`,
+    PointerEnter.show PointerLeave.hide PointerDown.hide Blur.hide Focus.if
+    PointerEnter.clearTimeout PointerLeave.leave PointerDown.leave Blur.leave`,
   'shared/new-run-dialog': `
     onClose onSubmitted onRefreshError Click.worktree-base- Click.verify-toggle Change.verify-input
     onClose Click.new-run-shade KeyDown.new-run-dialog Submit.new-run-dialog Click.onClose
@@ -198,6 +216,14 @@ export const controls = {
     Click.handlePickDirectory/folder Click.chooseCwd Change.choosePermission Change.toggleWorktree
     Change.toggleWebSearch Change.editPrompt Click.form.retryTemplates Click.form.clearTemplate
     Click.onClose`,
+  'shared/onboarding': `
+    onDismiss/system onTrialStarted/system onVisibilityChange/system
+    Click.onboard-copy-login/system Click.onboard-gemini-reveal/system
+    Click.onboard-gemini-request/system Click.onboard-trial/system
+    Click.onboard-recheck/system Click.onboard-copy-codex/system
+    Click.onboard-copy-claude/system Click.onboard-copy-claude/system
+    Click.onboard-gemini-reveal/system Click.onboard-gemini-request/system
+    Click.onboard-dismiss/system`,
   'shared/release-info': `
     Click.release-check-update/system Click.release-open/system Click.update-copy-cmd/system
     Click.update-dismiss/system PointerDown.handleDialogPointerDown/system
@@ -222,7 +248,7 @@ export const controls = {
     RefreshError.setError Click.rememberSection/browser`,
   'web/navigation': `
     onCopy Click.handleCopy key Click.panel-more onClick Click.panel-more- Click.launch Click.reload
-    Click.reload Copy.copyText Copy.copyText`,
+    Click.reload Copy.copyText`,
   'shared/api': `
     onReady/browser onBatch/browser onStateChange/browser onAuthError/browser`,
   'web/panel-api': `

@@ -1,3 +1,4 @@
+import { uiPreference } from '../i18n/locale.mjs';
 import { panelInput, panelReads } from '../shared/panel-contract.mjs';
 import { createHash } from 'node:crypto';
 import { ACTIVE_BACKENDS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
@@ -171,9 +172,10 @@ export function hostResult(peer, method, result, scopedParams, canWake = false) 
     }
     return panel;
   }
-  if (peer && method === 'subagent_run' && result?.queued?.item) {
+  const queuedItem = method === 'subagent_run' && result?.queued?.item;
+  if (peer && queuedItem) {
     // Other pending prompts and UI-only queue details don't belong in an MCP receipt.
-    const { itemId, commandId, revision, notifyParent, position } = result.queued.item;
+    const { itemId, commandId, revision, notifyParent, position } = queuedItem;
     result = { ...result, queued: {
       item: { itemId, commandId, revision, notifyParent, position },
       deduplicated: Boolean(result.queued.deduplicated)
@@ -190,6 +192,8 @@ export function hostResult(peer, method, result, scopedParams, canWake = false) 
     if (method === 'subagent_run' && ['worktree_apply', 'worktree_cleanup', 'enqueue_cancel', 'enqueue_resume'].includes(scopedParams?.operation)) {
       return { ...result, hostKind: peer.hostKind };
     }
+    if (queuedItem?.error) return { ...result, hostKind: peer.hostKind, wakeArmed: false, wakeMode: 'blocking_wait',
+      wakeFallbackReason: queuedItem.error.code || 'follow-up-paused' };
     const waited = method === 'subagent_wait' ? result : result?.waitResult;
     if (canWake && (waited ? waited.stillRunning?.length > 0 : !TERMINAL_RUN_STATUSES.has(result?.status)))
       return { ...result, hostKind: peer.hostKind, wakeArmed: true, wakeMode: 'claude-hook', wakeFallbackReason: null };
@@ -265,7 +269,7 @@ export async function scopePanel(db, peer, {method,params={}}, verifiedAttributi
       scoped.history=true;
       scoped.cursor=typeof params.cursor==='string'?params.cursor:'';
       scoped.excludeArchived=params.status!=='archived';
-    }
+    }else if(scoped.conversationId&&!scoped.query&&!scoped.backend&&!scoped.status)scoped.others=true;
     return {method,params:scoped};
   }
   if (method === 'runs.handoff') {
@@ -338,7 +342,8 @@ export function panelPreferences(settings,hostKind,probes={},summary=probes.pane
       defaultEffort:typeof p.defaultEffort==='string'&&SAFE_TOKEN_RE.test(p.defaultEffort)?p.defaultEffort:'',
       defaultPermission:permission(p.defaultPermission),permissionCeiling:permission(p.permissionCeiling)};
   }
-  const preferences={hostKind,global:{defaultBackend:ACTIVE_BACKENDS.includes(defaultBackend)?defaultBackend:'',
+  const preferences={hostKind,settingsVersion:Number.isSafeInteger(settings.version)?settings.version:0,global:{defaultBackend:ACTIVE_BACKENDS.includes(defaultBackend)?defaultBackend:'',
+    uiLanguage:uiPreference(settings.global.uiLanguage),
     quotaDisplayMode:settings.global.quotaDisplayMode === 'used' ? 'used' : 'remaining',
     showHostNativeSubagents:settings.global.showHostNativeSubagents!==false,
     defaultPermission:permission(defaultPermission),permissionCeiling:permission(permissionCeiling),

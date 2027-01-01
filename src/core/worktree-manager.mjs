@@ -2011,7 +2011,6 @@ export class WorktreeManager {
       if (typeof assertSessionIdle === 'function') await assertSessionIdle();
 
       let backupSnap = null;
-      let scanFailure = null;
       const { repoCommonDir: currentRepo } = await this.inspectRepoIdentity(sourceCwd);
       if (currentRepo !== realpathSync(repoCommonDir)) {
         throw Object.assign(new Error('Source repository changed before cleanup.'), { code: 'target-repo-mismatch' });
@@ -2112,8 +2111,7 @@ export class WorktreeManager {
         try { unlinkSync(this._dependencyManifestPath(wtPath)); } catch {}
       }
       return {
-        ok: true, cleaned: true, ...(keptBranch && { keptBranch }), backupSnapshotHash: backupSnap?.snapshotHash || scanFailure?.snapshotHash || '',
-        ...(scanFailure && { detail: { scanErrorCode: scanFailure.code } })
+        ok: true, cleaned: true, ...(keptBranch && { keptBranch }), backupSnapshotHash: backupSnap?.snapshotHash || ''
       };
     }));
   }

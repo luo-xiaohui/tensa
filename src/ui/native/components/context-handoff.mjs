@@ -1,3 +1,5 @@
+import { msg } from '../../../i18n/core.mjs';
+import { t } from '../../../i18n/ui.mjs';
 import { sendWithReceipt } from '../../shared/receipt.mjs';
 import { fmtPct } from '../shared.mjs';
 import { renderSummaryDialog } from './handoff-dialog.mjs';
@@ -49,7 +51,7 @@ export function useContextHandoff(R, {
       if (pending.current !== request || !current()) return;
       if (summary?.sessionId !== selectedId || summary.backend !== backend
           || (summary.mode && summary.mode !== 'context') || typeof summary.summaryPrompt !== 'string') {
-        throw new Error('交接草稿与当前会话不匹配，请刷新后重试。');
+        throw new Error(t('交接草稿与当前会话不匹配，请刷新后重试。'));
       }
       const fp = session.startFingerprint;
       setDraft({
@@ -60,7 +62,7 @@ export function useContextHandoff(R, {
           || session.worktree || fp?.worktreePath || fp?.worktree || fp?.worktreeBase)
       });
     } catch (err) {
-      if (pending.current === request && current()) setActionError(failAction(err, '加载交接草稿失败'));
+      if (pending.current === request && current()) setActionError(failAction(err, msg('加载交接草稿失败')));
     } finally {
       if (pending.current === request) {
         pending.current = null;
@@ -92,7 +94,7 @@ export function useContextHandoff(R, {
       await loadDetailSafe(accepted.sessionId);
       void store.refreshSessions().catch(() => {});
     } catch (err) {
-      if (current()) setActionError(failAction(err, '新开会话交接失败'));
+      if (current()) setActionError(failAction(err, msg('新开会话交接失败')));
     } finally {
       if (submitting.current) {
         submitting.current = false;
@@ -123,8 +125,8 @@ export function renderContextHandoff(UI, handoff, cwPct, sending, warningPct = c
   if (compactDisabled !== true || cwPct == null || !(warningPct >= 80) || handoff.dismissed) return null;
   const { h, Button } = UI;
   return h('div', { className: 'asub-ctx-banner asub-tel-hint', 'data-tone': 'warn', 'data-testid': 'agysub-ctx-handoff-banner' },
-    h('span', null, `自动整理已关闭，上下文已达 ${fmtPct(cwPct)}，建议带摘要开新会话`),
-    h(Button, { size: 'sm', variant: 'ghost', onClick: handoff.open, disabled: sending }, '带摘要开新会话'),
-    h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': '关闭本轮交接提醒', onClick: handoff.dismiss }, '×')
+    h('span', null, t`自动整理已关闭，上下文已达 ${fmtPct(cwPct)}，建议带摘要开新会话`),
+    h(Button, { size: 'sm', variant: 'ghost', onClick: handoff.open, disabled: sending }, t('带摘要开新会话')),
+    h('button', { type: 'button', className: 'asub-aux-tab-close', 'aria-label': t('关闭本轮交接提醒'), onClick: handoff.dismiss }, '×')
   );
 }

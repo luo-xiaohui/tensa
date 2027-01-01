@@ -165,7 +165,10 @@ test('#20 UI reminders survive restart, cancel cleanly and fire only once withou
   notifier.notify(notify.mock.calls[0].arguments[0]);
   assert.deepEqual(sent, ['已进入限额冷却', '限额预计已恢复，可手动继续任务']);
   const blockersSent = [];
-  const blockersNotifier = createDesktopNotifier({ send: (_, text) => blockersSent.push(text) });
+  const blockersNotifier = createDesktopNotifier({
+    settingsStore: { get: () => ({ global: { uiLanguage: 'zh-CN' } }) },
+    send: (_, text) => blockersSent.push(text)
+  });
   blockersNotifier.notify({ status: 'paused_quota', backend: 'codex', sessionId: 's1' });
   blockersNotifier.notify({ status: 'paused_quota', backend: 'codex', sessionId: 's2' });
   blockersNotifier.notify({ status: 'cancel_unconfirmed', backend: 'codex', sessionId: 's3' });

@@ -1,9 +1,11 @@
+import { t, setHostLocale } from '../../i18n/ui.mjs';
 import {App} from '@modelcontextprotocol/ext-apps';
+import {LIVE_RUN_STATUSES} from '../../shared/status-phase.mjs';
 import {PLUGIN_VERSION} from '../../shared/release.mjs';
 const app=new App({name:'tensa',title:'Tensa',version:PLUGIN_VERSION},{},{autoResize:false});
 import {applyTheme, capabilities, createPanelCall, markPanel, panelDisplay, panelFailure, requestLocalSettings} from './panel-api.mjs';
 
-const ACTIVE_RUN_STATUSES=new Set(['queued','starting','running','cancelling','cancel_unconfirmed']);
+const ACTIVE_RUN_STATUSES=new Set([...LIVE_RUN_STATUSES,'cancel_unconfirmed']);
 const POLL_ACTIVE_SELECTED_MS=2000;
 const POLL_ACTIVE_BACKGROUND_MS=5000;
 const POLL_IDLE_MS=18000;
@@ -294,19 +296,21 @@ export async function connect(hostApp=app){
     applyToolResultBinding(result);
   };
   hostApp.onhostcontextchanged = ctx => {
+    setHostLocale(ctx?.locale);
     if(typeof document!=='undefined')applyTheme(document.documentElement,ctx);
     display?.update(ctx);
     if(capabilities(hostApp).read)syncInlineAutoResize(ctx,{hostApp});
   };
   try {
     await Promise.race([hostApp.connect(),new Promise((_,reject)=>{
-      timer=setTimeout(()=>reject(Error('宿主连接超时。')),10000);
+      timer=setTimeout(()=>reject(Error(t('宿主连接超时。'))),10000);
     })]);
     markPanel('connectedMs');
     const ctx=hostApp.getHostContext?.();
+    setHostLocale(ctx?.locale);
     if(typeof document!=='undefined')applyTheme(document.documentElement,ctx);
     const caps=capabilities(hostApp);
-    if(!caps.read)return {ok:false,error:'当前宿主不支持面板读取，请打开本机工作台。'};
+    if(!caps.read)return {ok:false,error:t('当前宿主不支持面板读取，请打开本机工作台。')};
     syncInlineAutoResize(ctx,{hostApp});
     return {ok:true,readOnly:!caps.write};
   } finally {clearTimeout(timer);}

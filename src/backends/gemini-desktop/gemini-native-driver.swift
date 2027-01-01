@@ -10,7 +10,9 @@
 //   detach-folder {pid, windowId, mode?, convId, folder | folders, ...}
 //   stop     {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?}
 //   inspect  {pid, windowId, convId, expectedTitle?, shortTag?, taskRoot?, allowFocus?, onlyWhenBackground?}
+//   usage-limits {allowOpen, fresh}  settings only, never launches Gemini
 //   probe                           read-only, no prompt or launch
+//   request-access                  explicit user action: prompt Accessibility only when untrusted
 //   session-state                   read-only atomic lock/display-sleep/console snapshot
 //   keep-display-awake [maxMs]      hold PreventUserIdleDisplaySleep until stdin EOF or cap
 //   observe  {pid, parentPid, windowId, intervalMs, durationMs, maxElements, debounceMs, maxWaitMs}
@@ -1058,7 +1060,8 @@ func sendConfirmed(pressed: Bool, started: Bool, emptied: Bool, elapsed: TimeInt
     return newTask ? tagged || (settled && newConversationSelected) : started || settled
 }
 
-func isTooltip(_ subrole: String) -> Bool { subrole.lowercased() == "axtooltip" }
+// A hover label is a window of its own: with this subrole, or on current macOS with the role AXHelpTag and no subrole.
+func isTooltip(_ name: String) -> Bool { ["axtooltip", "axhelptag"].contains(name.lowercased()) }
 
 func isBlockingDialogWindow(subrole: String, ident: String, nodes: [NodeInfo]) -> Bool {
     guard ["axdialog", "axsystemdialog"].contains(subrole.lowercased()), ident != "open-panel" else { return false }
@@ -1544,6 +1547,8 @@ func matchesExpectedStartUs(_ actual: UInt64?, _ expected: UInt64?, exact: Bool 
 
 // App-level AX reads have their own error classification. Never feed them to a node breaker.
 struct GeminiInventory {
+    var settings: AXUIElement?
+    var settingsUncertain = false
     var windows: [AXUIElement] = []
     var main: AXUIElement?
     var focused: AXUIElement?
@@ -1566,6 +1571,88 @@ func sameAXWindow(_ equal: Bool, _ pid: pid_t, _ id: UInt32?, _ other: pid_t, _ 
 
 func blockingWindow(_ role: String, _ subrole: String, _ ident: String) -> Bool {
     ident == "open-panel" || [role, subrole].contains { ["axdialog", "axsheet", "axsystemdialog"].contains($0.lowercased()) }
+}
+
+// The title changes with the settings page. Look only in the window chrome, never down a chat history.
+func isSettingsWindow<E>(_ window: E, read: (E) throws -> (String, String, [E])) rethrows -> Bool {
+    var queue = [window]
+    var i = 0
+    while i < queue.count && i < 128 {
+        let (id, role, children) = try read(queue[i])
+        if id == "settings_search_field" { return true }
+        if id == "new_chat_button" || id.hasPrefix("chat-input-mode-") || id.hasPrefix("sidebar.conversation.") { return false }
+        if role != "AXOutline" && role != "AXWebArea" && role != "AXRow" { queue += children }
+        i += 1
+    }
+    return false
+}
+
+let windowAttributes = [kAXIdentifierAttribute, kAXRoleAttribute, kAXChildrenAttribute] as CFArray
+func settingsWindow(_ window: AXUIElement, deadline: Date) throws -> Bool {
+    try isSettingsWindow(window) { element in
+        try prepareRead(element, deadline: deadline)
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, windowAttributes, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
+              let values = raw as? [AnyObject], values.count == 3 else { throw ReadFailure.ipc }
+        return (try checkedValue(values[0]) as? String ?? "", try checkedValue(values[1]) as? String ?? "",
+                try elementList(checkedValue(values[2], isChildren: true)))
+    }
+}
+
+// AXWindows lists the windows of the current desktop only, and the main window only counts while it was the last one in use.
+// A full-screen Gemini drops out of both once its settings window was used. It still answers under its own element number.
+typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+typealias ElementForTokenFn = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
+let spacesOfWindow: ((Int) -> Int)? = {
+    guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+          let main = dlsym(sky, "CGSMainConnectionID"), let copy = dlsym(sky, "CGSCopySpacesForWindows") else { return nil }
+    let connection = unsafeBitCast(main, to: (@convention(c) () -> Int32).self)()
+    let spaces = unsafeBitCast(copy, to: SpacesForWindowsFn.self)
+    return { (spaces(connection, 7, [$0] as CFArray)?.takeRetainedValue() as? [Any])?.count ?? 0 }
+}()
+let elementForToken: ElementForTokenFn? = {
+    guard let h = dlopen(nil, RTLD_LAZY), let s = dlsym(h, "_AXUIElementCreateWithRemoteToken") else { return nil }
+    return unsafeBitCast(s, to: ElementForTokenFn.self)
+}()
+
+/// Main-sized windows that are off screen yet still belong to a desktop. A closed window belongs to none.
+func otherDesktopWindowIds(_ rows: [[String: Any]], pid: pid_t, spaces: (Int) -> Int) -> Set<UInt32> {
+    Set(rows.compactMap { row in
+        guard row[kCGWindowOwnerPID as String] as? pid_t == pid, row[kCGWindowLayer as String] as? Int == 0,
+              row[kCGWindowIsOnscreen as String] as? Bool != true,
+              let bounds = row[kCGWindowBounds as String] as? [String: Double],
+              (bounds["Width"] ?? 0) >= 480, (bounds["Height"] ?? 0) >= 360,
+              let id = row[kCGWindowNumber as String] as? Int, id > 0, spaces(id) > 0 else { return nil }
+        return UInt32(id)
+    })
+}
+
+func elementToken(_ pid: pid_t, _ number: UInt64) -> Data {
+    var token = Data()
+    withUnsafeBytes(of: pid) { token.append(contentsOf: $0) }
+    withUnsafeBytes(of: Int32(0)) { token.append(contentsOf: $0) }
+    withUnsafeBytes(of: Int32(0x636f636f)) { token.append(contentsOf: $0) }
+    withUnsafeBytes(of: number) { token.append(contentsOf: $0) }
+    return token
+}
+
+func otherDesktopWindows(_ pid: pid_t, deadline: Date, windowId: (AXUIElement) -> UInt32?) -> [AXUIElement] {
+    guard let spaces = spacesOfWindow, let make = elementForToken,
+          let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+    var wanted = otherDesktopWindowIds(rows, pid: pid, spaces: spaces)
+    var found: [AXUIElement] = []
+    // Ten thousand numbers take 0.7 s, and a busy Gemini needs most of the first tenth before it answers at all.
+    let end = min(deadline.addingTimeInterval(-0.1), Date().addingTimeInterval(1))
+    var number: UInt64 = 0
+    while !wanted.isEmpty && number < 10_000 && Date() < end {
+        defer { number += 1 }
+        guard let element = make(elementToken(pid, number) as CFData)?.takeRetainedValue() else { continue }
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
+              role as? String == kAXWindowRole, let id = windowId(element), wanted.remove(id) != nil else { continue }
+        found.append(element)
+    }
+    return found
 }
 
 func geminiInventory(_ pid: pid_t, deadline: Date, probeOnly: Bool = false, checkSheets: Bool = false) -> GeminiInventory {
@@ -1594,21 +1681,30 @@ func geminiInventory(_ pid: pid_t, deadline: Date, probeOnly: Bool = false, chec
         all += [result.main, result.focused].compactMap { $0 }
     }
     var ids: [UInt32?] = []
-    for w in all {
+    func take(_ w: AXUIElement) {
         var owner: pid_t = 0
         guard prepareAX(w, until: deadline), AXUIElementGetPid(w, &owner) == .success, owner == pid else {
             result.complete = false
-            continue
+            return
         }
         let id = axElementWindowId(w)
-        if result.windows.indices.contains(where: { sameAXWindow(CFEqual(result.windows[$0], w), pid, ids[$0], owner, id) }) { continue }
+        if result.windows.indices.contains(where: { sameAXWindow(CFEqual(result.windows[$0], w), pid, ids[$0], owner, id) }) { return }
+        let role = read(w, kAXRoleAttribute) as? String ?? ""
         let subrole = read(w, kAXSubroleAttribute) as? String ?? ""
-        if isTooltip(subrole) { result.tooltipSeen = true; continue }
+        if isTooltip(role) || isTooltip(subrole) { result.tooltipSeen = true; return }
+        if let settings = result.settings, CFEqual(settings, w) { return }
+        let settings = try? settingsWindow(w, deadline: deadline)
+        if settings == nil { result.settingsUncertain = true }
+        if settings == true {
+            result.settings = w
+            if let main = result.main, CFEqual(main, w) { result.main = nil }
+            if let focus = result.focused, CFEqual(focus, w) { result.focused = nil }
+            return
+        }
         result.windows.append(w)
         ids.append(id)
-        if probeOnly { continue }
+        if probeOnly { return }
         result.minimized.append(read(w, kAXMinimizedAttribute) as? Bool)
-        let role = read(w, kAXRoleAttribute) as? String ?? ""
         let ident = read(w, kAXIdentifierAttribute) as? String ?? ""
         let sheets = read(w, "AXSheets") as? [AXUIElement] ?? []
         let modal = read(w, kAXModalAttribute) as? Bool
@@ -1622,6 +1718,11 @@ func geminiInventory(_ pid: pid_t, deadline: Date, probeOnly: Bool = false, chec
             }
         }
         if role.isEmpty || subrole.isEmpty { result.complete = false }
+    }
+    all.forEach(take)
+    if result.windows.isEmpty {
+        otherDesktopWindows(pid, deadline: deadline, windowId: axElementWindowId).forEach(take)
+        if result.windows.count == 1 { result.main = result.windows[0] }
     }
     return result
 }
@@ -1682,12 +1783,18 @@ func verifiedInventory(_ pid: pid_t, deadline: Date, checkSheets: Bool = false,
                        allowInitializing: Bool = false) throws -> GeminiInventory {
     let first = geminiInventory(pid, deadline: deadline, checkSheets: checkSheets)
     if first.complete && !first.windows.isEmpty { return first }
+    if first.complete && first.settings != nil {
+        throw DriverError.code("gemini-window-not-found", "Only Gemini Settings is open")
+    }
     let empty = allowInitializing && first.normalEmpty && initializingInventory(first, cgCount: cgWindows(pid)?.count)
     let before = first.normalEmpty && !empty ? mainEvidence(pid, deadline: deadline) : nil
     guard deadline.timeIntervalSinceNow > 0.12 else { throw DriverError.code(incompleteInventory, "AX inventory expired") }
     Thread.sleep(forTimeInterval: 0.1)
     let next = geminiInventory(pid, deadline: deadline, checkSheets: checkSheets)
     if next.complete && !next.windows.isEmpty { return next }
+    if next.complete && next.settings != nil {
+        throw DriverError.code("gemini-window-not-found", "Only Gemini Settings is open")
+    }
     if empty && initializingInventory(next, cgCount: cgWindows(pid)?.count) { return next }
     let code = missingWindowCode(first, next, before, before == nil ? nil : mainEvidence(pid, deadline: deadline))
     throw DriverError.code(code, "Gemini window inventory unavailable")
@@ -2176,6 +2283,7 @@ final class OperationContext {
         case "prepare", "choose-folder", "prepare-connector": seconds = 28
         case "paste-image": seconds = 32.0
         case "discover": seconds = 9
+        case "usage-limits": seconds = 4
         case "space-status": seconds = 3
         case "isolate-space", "recall-space": seconds = 18
         case "observe": seconds = Double(min(max(durationMs, 0), 600_000)) / 1000
@@ -2336,6 +2444,150 @@ func fail(_ code: String, _ msg: String, phase: String = "before-send", ctx: Ope
         r["fallbackSafe"] = false
     }
     return r
+}
+
+private let usagePages: Set<String> = ["usage limits", "使用限额", "使用限制", "使用量限制", "用量限制", "用量上限",
+                                      "使用上限", "使用量上限", "使用額度", "使用限額", "用量限額"]
+private let reloadLabels: Set<String> = ["reload", "刷新", "重新加载", "重新載入"]
+
+enum UsageAction { case open, missing, busy, fresh, select, reload }
+
+func usageAction(present: Bool, inUse: Bool, onPage: Bool, allowOpen: Bool, fresh: Bool) -> UsageAction {
+    if !present { return allowOpen ? .open : .missing }
+    if inUse && !onPage { return .busy }
+    if fresh { return .fresh }
+    return onPage ? .reload : .select
+}
+
+/// Gemini comes forward when its settings open, and ignores requests to minimize them. So the window stays open
+/// behind the chat, where it can be read without a further change of focus.
+private func openSettings(_ app: NSRunningApplication, ctx: OperationContext) -> AXUIElement? {
+    let pid = app.processIdentifier
+    func item(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth <= 4, prepareAX(el, until: ctx.deadline) else { return nil }
+        if attr(el, kAXRoleAttribute) as? String == "AXMenuItem" {
+            return attr(el, "AXMenuItemCmdChar") as? String == "," ? el : nil
+        }
+        for child in attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+            if let found = item(child, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+    let root = AXUIElementCreateApplication(pid)
+    guard prepareAX(root, until: ctx.deadline), let bar = attr(root, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID(),
+          let settings = item(bar as! AXUIElement, depth: 0), ctx.deadline.timeIntervalSinceNow > 1.5 else { return nil }
+    ctx.rememberUserWindow(besides: pid)
+    _ = press(settings)
+    var window: AXUIElement?
+    _ = ctx.poll(1.6, every: 0.04) { end in
+        window = geminiInventory(pid, deadline: end, probeOnly: true).settings
+        return window != nil
+    }
+    // giveFrontBack leaves an active Gemini alone. Here only the press above can have activated it.
+    // It is still coming forward at this point, so once is not enough.
+    if let user = ctx.userWindow {
+        ctx.userWindow = nil
+        var settled = 0
+        _ = ctx.poll(1.6, every: 0.1) { _ in
+            if userInteractedSince(user.inputBaseline) || processStartUs(user.pid) != user.startUs { return true }
+            settled = topWindow()?.number == user.number && !app.isActive ? settled + 1 : 0
+            if settled == 0 {
+                _ = AXUIElementPerformAction(user.element, kAXRaiseAction as CFString)
+                _ = NSRunningApplication(processIdentifier: user.pid)?.activate(options: [])
+            }
+            // The run loop brings isActive up to date.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            return settled == 3
+        }
+    }
+    return window
+}
+
+/// The value of TZ in an argument block as KERN_PROCARGS2 gives it: count, path, padding, arguments, environment.
+func timeZoneVariable(_ block: [UInt8]) -> String? {
+    guard block.count > 4 else { return nil }
+    let count = block.withUnsafeBytes { Int($0.load(as: Int32.self)) }
+    let parts = block.dropFirst(4).split(separator: 0, omittingEmptySubsequences: true).dropFirst(1 + max(0, count))
+    let found = parts.first { $0.starts(with: Array("TZ=".utf8)) }.map { String(decoding: $0.dropFirst(3), as: UTF8.self) }
+    return found.map { $0.hasPrefix(":") ? String($0.dropFirst()) : $0 }
+}
+
+/// The zone Gemini shows its times in: its own, if it was started with one, otherwise that of the system.
+/// Ours may differ, because a service inherits the environment of whatever started it.
+func shownTimeZone(_ pid: pid_t) -> String {
+    var mib = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+    if sysctl(&mib, 3, nil, &size, nil, 0) == 0 {
+        var block = [UInt8](repeating: 0, count: size)
+        if sysctl(&mib, 3, &block, &size, nil, 0) == 0, let own = timeZoneVariable(Array(block.prefix(size))), !own.isEmpty { return own }
+    }
+    let link = (try? FileManager.default.destinationOfSymbolicLink(atPath: "/etc/localtime")) ?? ""
+    return link.components(separatedBy: "zoneinfo/").dropFirst().last ?? ""
+}
+
+func usageLimits(_ args: [String: Any], ctx: OperationContext) -> [String: Any] {
+    var result = readUsageLimits(args, ctx: ctx)
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+    if apps.count == 1 { result["timeZone"] = shownTimeZone(apps[0].processIdentifier) }
+    return result
+}
+
+private func readUsageLimits(_ args: [String: Any], ctx: OperationContext) -> [String: Any] {
+    func skip(_ code: String) -> [String: Any] { ["ok": true, "skipped": true, "code": code] }
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").filter { !$0.isTerminated }
+    guard apps.count == 1, let app = apps.first else { return skip("gemini-not-running") }
+    guard AXIsProcessTrusted(), sessionBlockCode(readSessionState()) == nil else { return skip("gemini-unavailable") }
+    let inventory = geminiInventory(app.processIdentifier, deadline: ctx.deadline)
+    let existing = inventory.settings
+    func onPage(_ w: AXUIElement) -> Bool { usagePages.contains((attr(w, kAXTitleAttribute) as? String ?? "").lowercased()) }
+    let action = usageAction(present: existing != nil, inUse: app.isActive,
+                             onPage: existing.map(onPage) ?? false, allowOpen: args["allowOpen"] as? Bool == true,
+                             fresh: args["fresh"] as? Bool == true)
+    let window: AXUIElement
+    switch action {
+    case .missing: return skip("settings-closed")
+    case .busy: return skip("settings-in-use")
+    case .fresh: return skip("quota-fresh")
+    case .open:
+        guard inventory.complete, !inventory.blocked, !inventory.settingsUncertain,
+              inventory.errors[kAXWindowsAttribute] == .success else { return skip("gemini-busy") }
+        guard let opened = openSettings(app, ctx: ctx)
+            else { return ctx.failure("settings-open-failed", "Settings did not open") }
+        window = opened
+    case .select, .reload:
+        guard let existing else { return skip("settings-closed") }
+        window = existing
+    }
+    func page() -> LiveTree { readTree(window, maxElements: 400, deadline: ctx.deadline, fullWindow: true) }
+    if !onPage(window) {
+        let tree = page()
+        guard let index = tree.first({ $0.role == "AXOutline" }) else { return skip("usage-unavailable") }
+        let outline = tree.elements[index]
+        let rows = attr(outline, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        guard let row = rows.first(where: { row in
+            guard prepareAX(row, until: ctx.deadline), attr(row, kAXRoleAttribute) as? String == "AXRow" else { return false }
+            return readTree(row, maxElements: 32, deadline: ctx.deadline).nodes.contains { usagePages.contains($0.desc.lowercased()) }
+        }) else { return skip("usage-unavailable") }
+        guard prepareAX(outline, until: ctx.deadline) else { return skip("usage-unavailable") }
+        guard AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success,
+              ctx.poll(0.8, every: 0.08, { _ in onPage(window) }) else { return skip("usage-unavailable") }
+    }
+    var texts: [String] = []
+    var reloaded = false
+    _ = ctx.poll(2.6, every: 0.12) { _ in
+        guard onPage(window) else { return true }
+        let tree = page()
+        // The toolbar wraps the button in another of the same name that ignores the press.
+        if !reloaded, let index = tree.nodes.lastIndex(where: { $0.role == "AXButton" && reloadLabels.contains($0.desc.lowercased()) }),
+           prepareAX(tree.elements[index], until: ctx.deadline), press(tree.elements[index]) {
+            reloaded = true
+            Thread.sleep(forTimeInterval: min(1.0, max(0, ctx.deadline.timeIntervalSinceNow - 0.3)))
+            return false
+        }
+        texts = tree.nodes.filter { $0.role == "AXStaticText" && !$0.inSidebar }.map(\.value)
+        return texts.count >= 6
+    }
+    guard onPage(window) else { return skip("settings-in-use") }
+    return ["ok": true, "texts": texts]
 }
 
 func discover(_ ctx: OperationContext) -> [String: Any] {
@@ -4678,6 +4930,24 @@ func probe() -> [String: Any] {
             "elapsedMs": Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000]
 }
 
+func evaluateAccessRequest(checkTrusted: () -> Bool, promptTrusted: () -> Bool) -> [String: Any] {
+    if checkTrusted() {
+        return ["ok": true, "trusted": true, "prompted": false]
+    }
+    let trusted = promptTrusted()
+    return ["ok": true, "trusted": trusted, "prompted": true]
+}
+
+func requestAccess() -> [String: Any] {
+    evaluateAccessRequest(
+        checkTrusted: { AXIsProcessTrusted() },
+        promptTrusted: {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            return AXIsProcessTrustedWithOptions(options)
+        }
+    )
+}
+
 struct RefreshBatch {
     let debounceMs: Int
     let maxWaitMs: Int
@@ -5607,6 +5877,28 @@ func testFocusPressFlow(_ check: (Bool, String) -> Void) -> [String: Int] {
 func selfTest() -> [String: Any] {
     var failures: [String] = []
     func check(_ c: Bool, _ name: String) { if !c { failures.append(name) } }
+    let chrome = [("", "AXWindow", [1]), ("", "AXGroup", [2]), ("settings_search_field", "AXTextField", []),
+                  ("", "AXWindow", [4]), ("sidebar_toggle", "AXButton", [])]
+    let procargs = withUnsafeBytes(of: Int32(2)) { Array($0) } + Array("/App\0\0\0App\0TZ=Arg/Zone\0HOME=/x\0TZ=:Asia/Tokyo\0".utf8)
+    check(timeZoneVariable(procargs) == "Asia/Tokyo", "zone-from-environment")
+    check(timeZoneVariable(Array(procargs.prefix(procargs.count - 15))) == nil, "zone-not-set")
+    func row(_ id: Int, _ width: Double, onScreen: Bool = false, owner: pid_t = 7) -> [String: Any] {
+        [kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: 0, kCGWindowNumber as String: id,
+         kCGWindowIsOnscreen as String: onScreen, kCGWindowBounds as String: ["Width": width, "Height": 900.0]]
+    }
+    check(otherDesktopWindowIds([row(1, 1440), row(2, 1440), row(3, 90), row(4, 1440, onScreen: true), row(5, 1440, owner: 8)],
+                                pid: 7, spaces: { $0 == 2 ? 0 : 1 }) == [1], "other-desktop-window")
+    check(Array(elementToken(7, 42)) == [7, 0, 0, 0, 0, 0, 0, 0, 0x6f, 0x63, 0x6f, 0x63, 42, 0, 0, 0, 0, 0, 0, 0], "element-token")
+    check([0, 3].filter { !isSettingsWindow($0, read: { chrome[$0] }) } == [3], "settings-excluded")
+    for open in [false, true] {
+        func decision(_ present: Bool, _ inUse: Bool, _ usage: Bool, _ fresh: Bool = false) -> UsageAction {
+            usageAction(present: present, inUse: inUse, onPage: usage, allowOpen: open, fresh: fresh)
+        }
+        check(decision(false, false, false, true) == (open ? .open : .missing), "settings-missing")
+        check(decision(true, true, false) == .busy && decision(true, true, true) == .reload, "settings-in-use")
+        check(decision(true, false, false) == .select && decision(true, false, true) == .reload, "settings-behind")
+        check(decision(true, false, false, true) == .fresh, "settings-fresh")
+    }
     testConnector(check)
     let focusPressCounts = testFocusPressFlow(check)
     var batch = RefreshBatch([:])
@@ -6930,7 +7222,7 @@ func selfTest() -> [String: Any] {
           && attachmentChipIndices(in: [image, hover]) == [0]
           && attachmentChipIndices(in: [image, hover, photo]) == [0, 2], "F10-hover-and-history-count")
     check(["AXTooltip", "AXStandardWindow"].filter { !isTooltip($0) } == ["AXStandardWindow"]
-          && ["AXToolTip"].allSatisfy(isTooltip) && !isTooltip("AXDialog") && awaitsApproval(approval)
+          && ["AXToolTip", "AXHelpTag"].allSatisfy(isTooltip) && !isTooltip("AXDialog") && awaitsApproval(approval)
           && isBlockingDialogWindow(subrole: "AXDialog", ident: "", nodes: approval)
           && isBlockingDialogWindow(subrole: "AXSystemDialog", ident: "", nodes: approval)
           && !isBlockingDialogWindow(subrole: "AXDialog", ident: "open-panel", nodes: approval)
@@ -6953,6 +7245,17 @@ func selfTest() -> [String: Any] {
           && preflightExtra("tree-incomplete", LiveTree(timedOut: true))["reason"] as? String == "timed-out"
           && preflightExtra("approval-pending", LiveTree(timedOut: true)).isEmpty,
           "tree-incomplete-reason")
+
+    // Onboarding Block D: request-access prompt gating (never prompts when already trusted)
+    var accessPromptCalls = 0
+    let alreadyTrusted = evaluateAccessRequest(checkTrusted: { true }, promptTrusted: { accessPromptCalls += 1; return true })
+    let deniedAfterPrompt = evaluateAccessRequest(checkTrusted: { false }, promptTrusted: { accessPromptCalls += 1; return false })
+    let grantedAfterPrompt = evaluateAccessRequest(checkTrusted: { false }, promptTrusted: { accessPromptCalls += 1; return true })
+    check(accessPromptCalls == 2
+          && alreadyTrusted["ok"] as? Bool == true && alreadyTrusted["trusted"] as? Bool == true && alreadyTrusted["prompted"] as? Bool == false
+          && deniedAfterPrompt["ok"] as? Bool == true && deniedAfterPrompt["trusted"] as? Bool == false && deniedAfterPrompt["prompted"] as? Bool == true
+          && grantedAfterPrompt["ok"] as? Bool == true && grantedAfterPrompt["trusted"] as? Bool == true && grantedAfterPrompt["prompted"] as? Bool == true,
+          "request-access-prompt-gate")
 
     let md = nodes.enumerated().map { renderLine($0.offset, $0.element) }.joined(separator: "\n")
     return ["ok": failures.isEmpty, "failures": failures, "waveAChecks": waveAChecks, "focusPressCounts": focusPressCounts, "md": md]
@@ -7076,6 +7379,7 @@ if command == "self-test" || command == "--self-test" {
     exit((result["ok"] as? Bool) == true ? 0 : 1)
 }
 if command == "probe" { out(probe()); exit(0) }
+if command == "request-access" { out(requestAccess()); exit(0) }
 if command == "session-state" { out(readSessionState()); exit(0) }
 if command == "keep-display-awake" {
     let maxMs = args.count > 2 ? (Int(args[2]) ?? 7_200_000) : 7_200_000
@@ -7093,6 +7397,7 @@ let preUiFallbackCodes: Set<String> = [
 ]
 do {
     switch command {
+    case "usage-limits": out(usageLimits(a, ctx: ctx))
     case "space-status", "isolate-space", "recall-space": out(spaceCommand(command, a, ctx: ctx))
     case "snapshot":
         let window = try DriverWindow(a, ctx: ctx)

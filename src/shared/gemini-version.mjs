@@ -1,5 +1,8 @@
-export const CONTROL_NAMES = Object.freeze({ composer: '输入框', model: '模型按钮', newChat: '新对话按钮' });
-export const TASK_NAMES = Object.freeze({ new: '新任务', reply: '续聊', image: '贴图' });
+import { createTranslator, msg } from '../i18n/core.mjs';
+
+export const CONTROL_NAMES = Object.freeze({ composer: msg('输入框'), model: msg('模型按钮'), newChat: msg('新对话按钮') });
+export const TASK_NAMES = Object.freeze({ new: msg('新任务'), reply: msg('续聊任务'), image: msg('贴图') });
+const chinese = createTranslator({ locale: 'zh-CN' });
 
 /** Inside the state directory. */
 export const GEMINI_VERSION_FILE = 'gemini-version-check.json';
@@ -24,13 +27,14 @@ export function parseVersionCheck(text) {
 }
 
 /** One line for the settings page and for `tensa doctor`. */
-export function versionCheckText(state) {
+export function versionCheckText(state, t = chinese) {
   if (!state?.version) return '';
-  const missing = (state.missing || []).map(name => CONTROL_NAMES[name]).join('、');
-  const worked = Object.keys(TASK_NAMES).filter(kind => state.tasks?.[kind]).map(kind => TASK_NAMES[kind]).join('、');
+  const names = (table, keys) => keys.map(key => t.render(table[key])).join(t('、'));
+  const missing = names(CONTROL_NAMES, state.missing || []);
+  const worked = names(TASK_NAMES, Object.keys(TASK_NAMES).filter(kind => state.tasks?.[kind]));
   if (state.result === 'problem') {
-    return `Gemini ${state.version}：界面里认不出${missing}，派任务可能失败。${worked ? `不过这个版本上真实成功过${worked}。` : ''}`;
+    return t`Gemini ${state.version}：界面里认不出${missing}，派任务可能失败。` + (worked ? t`不过这个版本上真实成功过${worked}。` : '');
   }
-  const look = state.result === 'passed' ? '界面检查通过' : '界面还没检查';
-  return `Gemini ${state.version}：${look}；${worked ? `真实成功过${worked}` : '还没有真实任务成功过'}。`;
+  const look = state.result === 'passed' ? t('界面检查通过') : t('界面还没检查');
+  return worked ? t`Gemini ${state.version}：${look}；真实成功过${worked}。` : t`Gemini ${state.version}：${look}；还没有真实任务成功过。`;
 }

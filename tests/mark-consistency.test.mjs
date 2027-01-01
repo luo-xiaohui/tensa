@@ -117,7 +117,7 @@ test('brand mark is frameless in rendered SVG, logo.svg, and native/web containe
   const logoSvg = read('assets/logo.svg');
   assert.doesNotMatch(logoSvg, /<rect|<image|<style|href=|url\(|@import|@media/i);
 
-  for (const sel of ['.asub-brand-icon', '.asub-ws-empty-icon']) {
+  for (const sel of ['.asub-ws-empty-icon']) {
     const body = extractCssRuleBody(NATIVE_STYLES, sel);
     assert.ok(body, `native styles define ${sel}`);
     assert.doesNotMatch(body, /background|border|box-shadow/i, `${sel} stays frameless`);

@@ -164,14 +164,15 @@ test('dry runs preserve action and refuse pending journals without locking or re
   assert.deepEqual(readdirSync(tensaHome), ['transaction.json']);
 });
 
-test('link transaction backs up foreign CLI only under force and rolls verified service forward', t => {
+test('link transaction preserves foreign CLI even under force and rolls verified service forward', t => {
   const { current, tensaHome, cliLink } = setup(t);
   const targetVersionDir = join(tensaHome, 'versions/1.0.0');
   fixture(targetVersionDir);
   put(cliLink, 'external');
   symlinkSync('old', current);
   const opts = { tensaHome, cliLink, targetVersionDir, version: '1.0.0' };
-  assert.throws(() => swapVersionSymlinksAtomic(opts), { code: 'cli-conflict' });
+  assert.ok(swapVersionSymlinksAtomic(opts).cliWarning);
+  recoverPendingTransaction(tensaHome);
   assert.equal(read(cliLink), 'external');
   const swap = () => swapVersionSymlinksAtomic({ ...opts, force: true });
   assert.equal(swap().phase, 'links-swapped');
@@ -183,8 +184,7 @@ test('link transaction backs up foreign CLI only under force and rolls verified 
   advanceTransaction(tensaHome, tx, 'service-verified');
   assert.equal(recoverPendingTransaction(tensaHome).phase, 'committed');
   assert.equal(readlinkSync(current), targetVersionDir);
-  assert.equal(read(tx.cliBackup), 'external');
-  assert.equal(readlinkSync(cliLink), join(current, 'bin/tensa.mjs'));
+  assert.equal(read(cliLink), 'external');
   assert.equal(recoverPendingTransaction(tensaHome), null);
 });
 
@@ -325,7 +325,7 @@ test('release dry run, forced repair, WAL downgrade gate, rollback integrity, he
   } }), /health/);
   assert.deepEqual(calls, [false, true]);
   assert.equal(readlinkSync(current), one.targetVersionDir);
-  const result = await rollbackRelease({ ...opts, probeNativeAx: async () => ({ ok: true, axTrusted: false }) });
+  const result = await rollbackRelease({ ...opts, env: { ...process.env, TENSA_LANG: 'zh-CN' }, probeNativeAx: async () => ({ ok: true, axTrusted: false }) });
   assert.equal(readlinkSync(current), two.targetVersionDir);
   assert.match(result.accessibilityWarning, /辅助功能/);
 });
@@ -617,9 +617,9 @@ test('replaceVersion swaps the same version number without forcing edited files 
   rmSync(cli);
   put(cli, 'user command');
   stage('1.0.0', 8, undefined, dir => put(join(dir, 'dist/mcp-server.mjs'), 'third build'));
-  await assert.rejects(upgradeRelease({ ...options, expectedSha256: release.expectedSha256 }), { code: 'cli-conflict' });
+  assert.ok((await upgradeRelease({ ...options, expectedSha256: release.expectedSha256 })).warnings.length);
   assert.equal(read(cli), 'user command');
-  assert.equal(read(join(result.targetVersionDir, 'dist/mcp-server.mjs')), 'second build');
+  assert.equal(read(join(result.targetVersionDir, 'dist/mcp-server.mjs')), 'third build');
 });
 
 test('force upgrade and recovery repair edited managed files and retain the user backup', async t => {
@@ -819,4 +819,19 @@ test('non-force upgrade failure preserves force=false during restore; empty/popu
       assert.equal(read(agent), 'legacy');
     }
   }
+});
+
+test('G3 upgrade and rollback preserve a foreign command and warn', async t => {
+  const {home,stage,release} = releaseFixture(t);
+  const cli = join(home,'.local/bin/tensa');
+  put(cli,'external');
+  for(const version of ['1.0.0','1.0.1']) {
+    stage(version);
+    const result = await upgradeRelease(release);
+    assert.ok(result.warnings.some(line=>line.includes(cli)));
+    assert.equal(read(cli),'external');
+  }
+  const result = await rollbackRelease(release);
+  assert.ok(result.warnings.some(line=>line.includes(cli)));
+  assert.equal(read(cli),'external');
 });

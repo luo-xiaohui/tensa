@@ -5,9 +5,9 @@ import {
   geminiDisplayEvents,
   formatRelativeTarget
 } from '../src/ui/native/gemini-display.mjs';
+import { classifyTraceToolKind } from '../src/ui/native/activity-trace.mjs';
 import {
   buildRunSegments,
-  classifyToolKind,
   toolIconName,
   formatToolDuration,
   shortToolAction,
@@ -250,11 +250,11 @@ test('M2-3: formatRelativeTarget crops cwd prefix and middle-elides long paths (
   assert.equal(formatRelativeTarget('', '/Users/example/repo'), '');
 });
 
-test('M2-4: job_* tools map to terminal, formatToolDuration handles <1s ms, formatToolMetrics & shortToolAction work', () => {
-  assert.equal(classifyToolKind('job_start'), 'terminal');
-  assert.equal(classifyToolKind('job_status'), 'terminal');
-  assert.equal(classifyToolKind('job_kill'), 'terminal');
-  assert.equal(classifyToolKind('job_list'), 'terminal');
+test('M2-4: job_* tools map to command/terminal, formatToolDuration handles <1s ms, formatToolMetrics & shortToolAction work', () => {
+  assert.equal(classifyTraceToolKind('job_start'), 'command');
+  assert.equal(classifyTraceToolKind('job_status'), 'command');
+  assert.equal(classifyTraceToolKind('job_kill'), 'command');
+  assert.equal(classifyTraceToolKind('job_list'), 'command');
   assert.equal(toolIconName('job_start'), 'terminal');
   assert.equal(toolIconName('job_list'), 'terminal');
   assert.equal(toolIconName('job_kill'), 'terminal');

@@ -17,6 +17,7 @@ function fixture(t) {
   const env = { HOME: home, PATH: bin, ANTIGRAVITY_SIDECAR_UI_TOKEN: 'private', HTTPS_PROXY: 'http://localhost:1234' };
   const check = (opts = {}) => checkLogins({
     env, settings: { platforms: { claude: { inheritProxy: false } } },
+    applicationsDirs: [],
     detectBin: (name, options) => detectToolBin(name, { ...options, system: [], execPath: '' }),
     ...opts
   });
@@ -24,7 +25,7 @@ function fixture(t) {
 }
 
 test('uses service PATH, cwd and backend policy, retains only status and a fixed repair command', async t => {
-  const { fake, check } = fixture(t);
+  const { home, fake, check } = fixture(t);
   fake('claude', `
     [ "$*" = "auth status --json" ] && [ "$PWD" -ef "$HOME" ] && [ -z "$HTTPS_PROXY$ANTIGRAVITY_SIDECAR_UI_TOKEN" ] || exit 9
     echo '{"loggedIn":false,"email":"private@example.org","orgName":"secret-team"}'
@@ -33,12 +34,14 @@ test('uses service PATH, cwd and backend policy, retains only status and a fixed
     [ "$*" = "login status" ] && [ "$HTTPS_PROXY" = http://localhost:1234 ] || exit 9
     echo 'Logged in using an API key - private' >&2`);
   assert.deepEqual(await check(), {
-    claude: { loggedIn: false, fix: 'claude auth login' }, codex: { loggedIn: true }
+    claude: { loggedIn: false, source: 'cli', fix: join(home,'bin/claude') + ' auth login' },
+    codex: { loggedIn: true, source: 'cli' }
   });
   fake('claude', `echo '{"loggedIn":true,"orgId":"private"}'`);
   fake('codex', "echo 'Not logged in' >&2; exit 1");
   assert.deepEqual(await check(), {
-    claude: { loggedIn: true }, codex: { loggedIn: false, fix: 'codex login' }
+    claude: { loggedIn: true, source: 'cli' },
+    codex: { loggedIn: false, source: 'cli', fix: join(home,'bin/codex') + ' login' }
   });
 });
 
@@ -53,7 +56,10 @@ test('missing, malformed and failed probes stay unknown, uninstalled tools stay 
   ]) {
     fake('claude', claude);
     fake('codex', codex);
-    assert.deepEqual(await check(), { claude: { loggedIn: null }, codex: { loggedIn: null } });
+    assert.deepEqual(await check(), {
+      claude: { loggedIn: null, source: 'cli' },
+      codex: { loggedIn: null, source: 'cli' }
+    });
   }
 });
 
@@ -77,7 +83,7 @@ test('agy is never invoked and Gemini reports only local record presence', async
   assert.equal(existsSync(join(home, 'agy-called')), false);
 });
 
-test('both 3s timeouts run in parallel and kill descendants ignoring TERM', async t => {
+test('both 3s timeouts run in parallel, mark timedOut separately from signed-out, and kill descendants ignoring TERM', async t => {
   const { home, fake, check } = fixture(t);
   for (const name of ['claude', 'codex']) {
     fake(name, `trap '' TERM
@@ -88,10 +94,27 @@ test('both 3s timeouts run in parallel and kill descendants ignoring TERM', asyn
   const start = Date.now();
   const result = await check();
   const elapsed = Date.now() - start;
-  assert.deepEqual(result, { claude: { loggedIn: null }, codex: { loggedIn: null } });
+  assert.deepEqual(result, {
+    claude: { loggedIn: null, timedOut: true, source: 'cli' },
+    codex: { loggedIn: null, timedOut: true, source: 'cli' }
+  });
   assert.ok(elapsed >= 2850 && elapsed < 5000, String(elapsed));
   for (const name of ['claude', 'codex']) {
     const pid = Number(readFileSync(join(home, name + '.pid'), 'utf8'));
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   }
+});
+
+test('C11 quoted login fix runs from a terminal with no PATH, ChatGPT directs sign-in to the app',async t=>{
+  const {home,check}=fixture(t);
+  const bin=join(home,"a b'c");
+  mkdirSync(bin);
+  const command=join(bin,'codex');
+  writeFileSync(command,'#!/bin/sh\nif [ "$*" = login ]; then echo fixed; exit 0; fi\necho "Not logged in"; exit 1\n',{mode:0o700});
+  const result=await check({resolveCommand:key=>key==='codex'?command:null});
+  const {execFileSync}=await import('node:child_process');
+  assert.equal(execFileSync('/bin/sh',['-c',result.codex.fix],{env:{HOME:home,PATH:''},encoding:'utf8'}).trim(),'fixed');
+  const text=formatDoctorResult({loginChecks:{codex:{loggedIn:false,fixApp:'ChatGPT'}}});
+  assert.match(text,/ChatGPT/);
+  assert.doesNotMatch(text,/undefined/);
 });

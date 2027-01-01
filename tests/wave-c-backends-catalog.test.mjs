@@ -566,32 +566,20 @@ test('P2: run-pre-tool-hook.sh keeps fast path and selects highest numeric nvm N
   assert.equal(fastOut.trim(), '{"decision":"allow"}');
 
   // Numeric nvm comparison: v24.10.0 beats v24.9.0, and v22.14.0 is ignored
-  for (const [ver, tag] of [['v22.14.0', '22'], ['v24.9.0', '24.9'], ['v24.10.0', '24.10']]) {
-    const binDir = join(fakeHome, '.nvm', 'versions', 'node', ver, 'bin');
-    mkdirSync(binDir, { recursive: true });
-    writeFileSync(join(binDir, 'node'), `#!/bin/sh\nif [ "$1" = "-v" ]; then echo "${ver}"; exit 0; fi\necho "picked:${tag}"\n`, { mode: 0o755 });
+  // Exercise the shared launcher through the hook instead of parsing shell functions.
+  const binDir = join(dir, 'scripts');
+  mkdirSync(binDir);
+  mkdirSync(join(dir, 'dist'));
+  writeFileSync(join(dir, 'dist/pre-tool-hook.mjs'), '// test');
+  for (const file of ['run-pre-tool-hook.sh','run-node.sh'])
+    writeFileSync(join(binDir, file), readFileSync(new URL('../scripts/' + file, import.meta.url)));
+  for (const version of ['22.14.0', '24.9.0', '24.10.0']) {
+    const path = join(fakeHome, '.nvm/versions/node/v' + version, 'bin/node');
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, '#!/bin/sh\nif [ "$1" = -p ]; then echo ' + version + '; else echo picked:' + version + '; fi\n', { mode: 0o755 });
   }
-  const hookSrc = readFileSync(scriptPath, 'utf8');
-  // Extract find_node & helpers to test selection directly
-  const picked = execFileSync('/bin/sh', ['-c', `${hookSrc.slice(hookSrc.indexOf('node_is_ge_24()'), hookSrc.indexOf('NODE_BIN='))}\nfind_node`], {
-    encoding: 'utf8',
-    env: { PATH: '/usr/bin:/bin', HOME: fakeHome }
-  }).trim();
-  assert.equal(picked, join(fakeHome, '.nvm', 'versions', 'node', 'v24.10.0', 'bin', 'node'));
-
-  // Only v22 installed -> fails selection (returns non-zero)
-  const fakeHome22 = join(dir, 'home22');
-  const bin22 = join(fakeHome22, '.nvm', 'versions', 'node', 'v22.14.0', 'bin');
-  mkdirSync(bin22, { recursive: true });
-  writeFileSync(join(bin22, 'node'), '#!/bin/sh\necho "v22.14.0"\n', { mode: 0o755 });
-  let failed = false;
-  try {
-    execFileSync('/bin/sh', ['-c', `${hookSrc.slice(hookSrc.indexOf('node_is_ge_24()'), hookSrc.indexOf('NODE_BIN='))}\nfind_node`], {
-      encoding: 'utf8',
-      env: { PATH: '/usr/bin:/bin', HOME: fakeHome22 }
-    });
-  } catch {
-    failed = true;
-  }
-  assert.equal(failed, true);
+  const picked = execFileSync('/bin/sh', [join(binDir, 'run-pre-tool-hook.sh')], {
+    input: '{"tool":"subagent_run"}', encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: fakeHome }
+  });
+  assert.equal(picked.trim(), 'picked:24.10.0');
 });
