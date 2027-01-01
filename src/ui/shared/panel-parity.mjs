@@ -219,7 +219,7 @@ export const controls = {
   'shared/onboarding': `
     onDismiss/system onTrialStarted/system onVisibilityChange/system
     Click.onboard-copy-login/system Click.onboard-gemini-reveal/system
-    Click.onboard-gemini-request/system Click.onboard-trial/system
+    Click.onboard-gemini-request/system Click.onboard-wake/system Click.onboard-trial/system
     Click.onboard-recheck/system Click.onboard-copy-codex/system
     Click.onboard-copy-claude/system Click.onboard-copy-claude/system
     Click.onboard-gemini-reveal/system Click.onboard-gemini-request/system

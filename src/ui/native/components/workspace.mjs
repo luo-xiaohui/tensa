@@ -227,6 +227,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const [undoToast, setUndoToast] = R.useState(null);
     const undoTimerRef = R.useRef(null);
     const [pendingForkSessionId, setPendingForkSessionId] = R.useState('');
+    const [composerFor, setComposerFor] = R.useState([]);
     R.useEffect(() => () => {
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
     }, []);
@@ -1493,6 +1494,18 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
     const canAct = Boolean(interactive && isLatestRun && !isRunning && !detailRunning
       && !isInboxRunning(selectedRow) && !composerDisabledReason);
     const blocker = canAct ? getBlockerQuestion(latestRun, latestEvents, selectedRow) : null;
+    const blockerKey = blocker ? JSON.stringify([selectedId, latestRunId, blocker.questionId]) : '';
+    // The question has fields of its own. Keep the box for follow-ups away until somebody asks for it or has text in it.
+    const opened = composerFor.includes(blockerKey);
+    const answering = Boolean(blocker) && !opened && !draft.trim() && quotes.length === 0 && !forkArmed;
+    const keepComposer = () => setComposerFor(prev => prev.includes(blockerKey) ? prev : [...prev, blockerKey].slice(-32));
+    // Once it is there it stays, also when its text is deleted again.
+    R.useEffect(() => { if (blocker && !answering && !opened) keepComposer(); });
+    function openComposer(text) {
+      keepComposer();
+      if (text) restoreDraftForSession(selectedId, text);
+      setTimeout(() => inputRef.current?.focus?.(), 0);
+    }
     const contextHandoff = useContextHandoff(R, {
       openHandoff: unified ? openHandoff : null,
       eligible: canAct && quota.supportsHandoffSummary && !isSessionQuotaFailed,
@@ -2136,7 +2149,7 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
               text: armedAction.params.prompt } : null,
             scroll, quota, resumeAfterQuota, handoff: activeTransfer ? null : handoff, quotaRetryBusy, selectSession,
             contextHandoff: activeTransfer ? null : contextHandoff, blocker,
-            fillReply: text => restoreDraftForSession(selectedId, text), onAnswerChange: invalidateAnswer, usageSummary,
+            answering, openComposer, onAnswerChange: invalidateAnswer, usageSummary,
             wakeParent: { showWakeParent, effectiveWakeParent, toggleWakeParent: () => {
               clearPendingFresh(selectedId);
               invalidateTransfer();

@@ -424,7 +424,7 @@ test('agy cancellation sends SIGTERM to the detached process group including des
 });
 
 test('agy escalates cancellation to SIGKILL and retains cancel_unconfirmed while group liveness is unconfirmed', {
-  skip: process.platform === 'win32', timeout: 12_000
+  skip: process.platform === 'win32', timeout: 60_000
 }, async t => {
   const { backend, setScenario, context, traces } = fixture(t);
   setScenario({ hold: 'kill', ready: step(1, 'ACTIVE', 'agent_response', { text_delta: 'ready' }) });

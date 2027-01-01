@@ -114,6 +114,9 @@ export function createOnboardingChecklist({ UI }) {
     const [copiedKey, setCopiedKey] = R.useState('');
     const [localGeminiAsked, setLocalGeminiAsked] = R.useState(false);
     const [feedback, setFeedback] = R.useState(null);
+    // null until the answer is in. It changes ~/.claude/settings.json, so it is only ever switched on here by a click.
+    const [wake, setWake] = R.useState(null);
+    const [wakePending, setWakePending] = R.useState(false);
 
     const lastCheckAtRef = R.useRef(0);
     const inFlightRef = R.useRef(false);
@@ -186,6 +189,27 @@ export function createOnboardingChecklist({ UI }) {
       window.addEventListener('focus', onFocus);
       return () => window.removeEventListener('focus', onFocus);
     }, [shouldShow, supported, fetchStatus]);
+
+    const asksWake = shouldShow && store?.supportsMethod?.('claude.wake.set') === true &&
+      Array.isArray(status.hosts) && status.hosts.some(item => item.id === 'claude' || item.id === 'claude-desktop');
+
+    R.useEffect(() => {
+      if (!asksWake) return;
+      store.request('claude.wake.status', {}, { timeoutMs: 25_000 })
+        .then(res => { if (mountedRef.current && res?.ok) setWake({ enabled: res.enabled === true, here: false }); }, () => {});
+    }, [asksWake, store]);
+
+    async function handleEnableWake() {
+      if (wakePending) return;
+      setWakePending(true);
+      setFeedback(null);
+      let res = null;
+      try { res = await store.request('claude.wake.set', { enabled: true }, { timeoutMs: 25_000 }); } catch {}
+      if (!mountedRef.current) return;
+      setWakePending(false);
+      if (res?.ok && res.enabled) setWake({ enabled: true, here: true });
+      else setFeedback({ tone: 'err', text: t`没改成功。在终端运行 tensa hook status --${'claude'} 看原因。` });
+    }
 
     async function copyText(key, text) {
       if (!text) return;
@@ -357,7 +381,26 @@ export function createOnboardingChecklist({ UI }) {
         });
       }
 
-      // Row 4: Trial run (only CTA with solid dark background)
+      // Row 4: Waking Claude. Somebody who already had it on has nothing to decide.
+      if (asksWake && wake && (!wake.enabled || wake.here)) {
+        rows.push({
+          key: 'claude-wake',
+          mark: wakePending ? 'spin' : wake.enabled ? 'check' : 'blank',
+          title: t('做完后自动叫醒 Claude'),
+          sub: wake.enabled ? t('已打开，新开的对话生效。在设置里可以关掉。')
+            : t('可选。Claude 派完任务可以先停下，做完后自动接着干。会在 ~/.claude/settings.json 里加两条钩子，关掉就去掉。'),
+          action: wake.enabled ? null : h('button', {
+            type: 'button',
+            className: 'asub-onboard-btn',
+            'data-testid': 'agysub-onboard-wake',
+            disabled: wakePending,
+            'aria-label': t('打开：做完后自动叫醒 Claude'),
+            onClick: () => { void handleEnableWake(); }
+          }, t('打开'))
+        });
+      }
+
+      // Row 5: Trial run (only CTA with solid dark background)
       const trialBackend = status.trial?.backend;
       const hint = failureHint(status.trial?.failure);
       const retry = status.trial?.retryBackend;

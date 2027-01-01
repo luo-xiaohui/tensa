@@ -60,7 +60,7 @@ test('home starts with the last folder and sends exactly what its pickers show',
   findByTestId(render(), 'agysub-home-worktree').props.onClick();
   input(render()).props.onChange({ target: { value: '检查登录流程' } });
   assert.match(textOf(findByTestId(render(), 'agysub-home-model')), /Codex · GPT B/);
-  assert.match(textOf(findByTestId(render(), 'agysub-home-host')), /归属 Claude/);
+  assert.match(textOf(findByTestId(render(), 'agysub-home-host')), /显示在 Claude/);
   assert.equal(send(render()).props.disabled, false);
 
   submit(render()); await tick();
@@ -191,7 +191,7 @@ test('panel home uses host recent folders, hides ownership changes and submits a
   store.state.status={supportedMethods:['workspaces.recent','runs.start']};
   render(); await tick(); render(); render();
   assert.ok(!findByTestId(render(),'agysub-home-host'));
-  assert.match(textOf(render()),/归属 Claude/);
+  assert.match(textOf(render()),/显示在 Claude/);
   input(render()).props.onChange({target:{value:'check'}});
   submit(render()); await tick();
   assert.equal(sent[0].cwd,'/work/app');

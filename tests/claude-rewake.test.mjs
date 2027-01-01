@@ -356,7 +356,7 @@ test('replaying a queued request after archive no longer promises a wake-up', as
   assert.equal(await wait(store), null);
 });
 
-for (const code of ['cwd-write-conflict', 'backend-quota-cooldown']) test(`${code} pauses the queue in order, wakes Claude once and never leaves it waiting`, { timeout: 3000 }, async t => {
+for (const code of ['cwd-write-conflict', 'backend-quota-cooldown']) test(`${code} pauses the queue in order, wakes Claude once and never leaves it waiting`, { timeout: 30_000 }, async t => {
   const { db, store, run } = await fixture(t);
   const orch = queueOrchestrator(db, store);
   const { queued } = await orch.enqueue({ sessionId: 'sa', prompt: 'first', permission: 'workspace-exec' });

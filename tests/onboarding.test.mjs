@@ -817,3 +817,50 @@ test('C17 a new trial cleans up a waiting sample and preserves a replacement fol
   eventBus.emit({kind:'run_status',runId:'r2',status:'completed'});
   assert.equal(readFileSync(join(dirs[1],'README.md'),'utf8'),'mine');
 });
+
+test('the first-run list asks about waking Claude, switches it on by a click only and says so when that fails', async ctx => {
+  ctx.after(() => setUiPreference('zh-CN'));
+  const mount = ({ hosts = [{ id: 'claude', name: 'Claude Code' }], enabled = false, set = { ok: true, enabled: true }, supported = true } = {}) => {
+    const { R, expand, flushEffects } = createMiniReact();
+    const OnboardingChecklist = createOnboardingChecklist({ UI: createUiKit({ React: R }) });
+    const { store } = createStore();
+    const calls = [];
+    store.supportsMethod = method => supported || !method.startsWith('claude.wake');
+    store.request = async (method, params) => {
+      calls.push([method, params]);
+      if (method === 'onboarding.status') return { visible: true, state: 'pending', agents: [{ backend: 'codex', state: 'ready' }], hosts, gemini: null, trial: { backend: 'codex' } };
+      return method === 'claude.wake.status' ? { ok: true, enabled } : set;
+    };
+    const render = async () => {
+      let tree;
+      for (let i = 0; i < 4; i++) {
+        tree = expand(R.createElement(OnboardingChecklist, { store }));
+        flushEffects();
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return tree;
+    };
+    return { render, changes: () => calls.filter(([method]) => method === 'claude.wake.set').map(([, params]) => params) };
+  };
+  const list = mount();
+  let tree = await list.render();
+  assert.match(textOf(tree), /做完后自动叫醒 Claude可选。.*settings\.json.*打开.*试跑一次/);
+  assert.deepEqual(list.changes(), [], 'nothing changes without a click');
+  findByTestId(tree, 'agysub-onboard-wake').props.onClick();
+  tree = await list.render();
+  assert.deepEqual(list.changes(), [{ enabled: true }]);
+  assert.match(textOf(tree), /已打开，新开的对话生效/);
+  assert.equal(findByTestId(tree, 'agysub-onboard-wake'), null);
+
+  const failing = mount({ set: { ok: false } });
+  findByTestId(await failing.render(), 'agysub-onboard-wake').props.onClick();
+  tree = await failing.render();
+  assert.match(textOf(tree), /没改成功/);
+  assert.ok(findByTestId(tree, 'agysub-onboard-wake'), 'it can be tried again');
+
+  for (const options of [{ enabled: true }, { hosts: [{ id: 'codex', name: 'Codex' }] }, { supported: false }]) {
+    assert.doesNotMatch(textOf(await mount(options).render()), /叫醒/, JSON.stringify(options));
+  }
+  setUiPreference('en');
+  assert.doesNotMatch(textOf(await mount().render()), HAN_RE);
+});

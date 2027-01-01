@@ -579,7 +579,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       className: 'asub-hist-filters', 'data-testid': 'agysub-hist-filters',
       onKeyDown: navigate
     },
-      group(t('后端筛选'), [['', t('全部')], ['codex', 'Codex'], ['claude', 'Claude'], ['gemini-desktop', 'Gemini'], ['agy', 'AGY']],
+      group(t('后端筛选'), [['', t('全部')], ['codex', 'Codex'], ['claude', 'Claude'], ['gemini-desktop', 'Gemini'], ['agy', 'Antigravity']],
         backendFilter, setBackendFilter, 0),
       backendFilter && h('span', { role: 'status' }, t`已显示 ${count} 个会话`)
     );
@@ -858,7 +858,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
       }, name, on && archivedTotal > 0 && h('span', { className: 'asub-side-count', 'data-testid': 'agysub-archived-count' }, String(archivedTotal)))));
     // Stays in the tree while folded so the filters keep their place in the accessibility order.
     const renderFilterPanel = () => h('div', { className: 'asub-side-filters', hidden: !filtersOpen },
-      h('span', { className: 'asub-side-label' }, t('归属平台')), hostFilterBar(),
+      h('span', { className: 'asub-side-label' }, t('会话显示在')), hostFilterBar(),
       h('span', { className: 'asub-side-label' }, t('执行后端')), backendFilterBar(),
       shellManage && h('span', { className: 'asub-side-label' }, t('归档')), archiveBar(),
       shellFilterFooter());

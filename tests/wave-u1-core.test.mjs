@@ -808,6 +808,8 @@ for (const backend of ['agy','gemini-desktop']) {
     const {SubagentWorkspaceView}=createWorkspaceView({UI,store,Widgets:createSharedWidgets(UI),adapter:{currentConversationId:()=>''}});
     const render=()=>expand(R.createElement(SubagentWorkspaceView,{initialSessionId:'s'}));
     const input=()=>findAll(render(),n=>n.props.className==='asub-input no-focus-ring')[0];
+    assert.equal(input(),undefined,'the question is the only place to type');
+    findByTestId(render(),'agysub-blocker-fill').props.onClick();
     input().props.onChange({target:{value:'草稿保留',style:{}}});
     const card=()=>findByTestId(render(),'agysub-blocker-card');
     const radios=()=>findAll(card(),n=>n.type==='input'&&n.props.type==='radio');

@@ -72,9 +72,8 @@ export const messages = {
   '可改文件并运行测试、构建等本机命令': 'Edit files and run local commands, including tests and builds',
   '可读写当前目录外路径并执行完整本机操作': 'Access files outside the working directory and run any local command',
   '在独立临时分支副本里改动，不影响当前工作区文件': 'Work in a separate Git worktree. Your current files stay untouched.',
-  '工作台（独立，不归属宿主）': 'Workbench (no host)',
-  '不归属任何宿主，仅在工作台与全局列表可见': 'Appears only in Workbench and the global session list',
-  '归属 Antigravity，可在桌面客户端与工作台继续': 'Resume in Antigravity or Workbench',
-  '归属 Claude Code，会话列表按 Claude 宿主归类': 'Listed under Claude Code',
-  '归属 OpenAI Codex，会话列表按 Codex 宿主归类': 'Listed under Codex'
+  '会话只出现在工作台里': 'The session appears only in Workbench',
+  '会话也会出现在 Antigravity 里': 'The session also appears in Antigravity',
+  '会话也会出现在 Claude 的 Tensa 面板里': 'The session also appears in the Tensa panel of Claude',
+  '会话也会出现在 Codex 的 Tensa 面板里': 'The session also appears in the Tensa panel of Codex'
 };

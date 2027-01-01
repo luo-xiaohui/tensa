@@ -60,7 +60,7 @@ export const messages = {
   '确认归档 {0} {1} 条': 'Confirm archive ({0} · {1})',
   '确认归档{0} {1} 条': 'Confirm archive ({0} · {1})',
   '归档已结束': 'Archive finished',
-  '归属平台': 'Host',
+  '会话显示在': 'Session shown in',
   '执行后端': 'Backend',
   '会话记录': 'Session history',
   '搜索会话、摘要或模型…': 'Search sessions, summaries, or models…',

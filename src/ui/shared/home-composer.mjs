@@ -18,6 +18,8 @@ import {
 } from '../web/dispatch-form.mjs';
 
 const hostShort = key => ({ workbench: t('工作台'), antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex' }[key]);
+/** Says in which list the session will be found. */
+const hostPlace = key => key === 'workbench' ? t('仅工作台') : t`显示在 ${hostShort(key) || t('本宿主')}`;
 const hostNote = key => ({
   workbench: t('只在 Tensa 里看得到'),
   antigravity: t('也会出现在 Antigravity 里'),
@@ -352,10 +354,10 @@ export function createHomeComposer({ UI, Widgets }) {
               )
             )),
             h(UnifiedModelPicker, { form }),
-            props.embedded ? h('span', { className: 'asub-home-hint' }, t`归属 ${hostShort(hostKind) || t('本宿主')}`) : picker({
-              testId: 'agysub-home-host', disabled: form.lockHost, ariaLabel: t('归属平台'), icon: lineIcon(h, 'layers', 15), width: 300,
-              label: t`归属 ${hostShort(hostKind) || hostKind}`
-            }, close => h('div', { role: 'menu', 'aria-label': t('归属平台') }, ...HOST_CHOICES.map(c => row({
+            props.embedded ? h('span', { className: 'asub-home-hint' }, hostPlace(hostKind)) : picker({
+              testId: 'agysub-home-host', disabled: form.lockHost, ariaLabel: t('会话显示在'), icon: lineIcon(h, 'layers', 15), width: 300,
+              label: hostPlace(hostKind), title: hostNote(hostKind)
+            }, close => h('div', { role: 'menu', 'aria-label': t('会话显示在') }, ...HOST_CHOICES.map(c => row({
               key: c.key, active: c.key === hostKind, title: hostShort(c.key), note: hostNote(c.key),
               onClick: () => { form.chooseHost(c.key); close(); }
             })))),

@@ -5,6 +5,21 @@ Pre-open-source beta history (`v0.1.0` → `v7.25.0`) is archived in [docs/histo
 
 ## [Unreleased]
 
+## [1.5.1] - 2027-01-01
+
+Claude Code is no longer reported as signed out when it is signed in, and a few places in the interface say more clearly what they mean.
+
+### Added
+- **The setup list asks whether Claude should be woken when the work is done.** It is optional and stays off until you click **Turn on**, because it adds two hooks to `~/.claude/settings.json`.
+
+### Changed
+- **One place to answer.** While a session waits for an answer, the question card is the only input. **Use the message box** brings the other one back, and a draft that is already there stays in view.
+- The home page says where a new session will show up (**Workbench only**, **Shown in Claude**) instead of naming a host. Filters, the model picker and the usage page write Antigravity in full.
+
+### Fixed
+- **`tensa doctor` and the end of the installer no longer say that Claude Code is signed out when it is signed in.** The check ran without `USER`, which Claude Code needs to find its login and which macOS gives the real service.
+- **When to notify** in the settings no longer squeezes its label. The choices are shorter and explained below the label, and no control can take more than about 60% of a row.
+
 ## [1.5.0] - 2027-01-01
 
 A new Mac needs no Node any more: one command installs Tensa and a sample runs in one click. Tensa speaks English, every session has a menu, the archive has a list of its own, and the quota of Gemini Desktop is shown. Also fixes what several rounds of review by several agents turned up.

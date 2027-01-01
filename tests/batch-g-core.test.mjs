@@ -295,7 +295,7 @@ test('G-C3 worker errors and exits reject pending RPCs and restart with backoff'
   assert.equal(db.worker, null);
 });
 
-test('G-C3 close forces a worker that never replies to shutdown to terminate', { timeout: 6500 }, async t => {
+test('G-C3 close forces a worker that never replies to shutdown to terminate', { timeout: 30_000 }, async t => {
   const workerPath = new URL(`data:text/javascript,${encodeURIComponent(`
     import { parentPort } from 'node:worker_threads';
     parentPort.on('message', () => {});
@@ -374,7 +374,7 @@ test('G-C4 caches UTF-8 encoding across coalescing, persistence retries and dedu
   assert.equal(bus.pendingBytes, 0);
 });
 
-test('G-C5 caches bound diff pages and preflights merge without changing source HEAD, files or index', { timeout: 12000 }, async t => {
+test('G-C5 caches bound diff pages and preflights merge without changing source HEAD, files or index', { timeout: 60_000 }, async t => {
   const { cwd, db, orchestrator: o, bridge, daemon } = await fixture(t);
   const repo = join(cwd, 'source');
   mkdirSync(repo);

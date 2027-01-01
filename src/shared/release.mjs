@@ -1,8 +1,40 @@
-export const PLUGIN_VERSION = '1.5.0';
+export const PLUGIN_VERSION = '1.5.1';
 export const RELEASE_EPOCH = 1;
 // All bundles from one build share this source fingerprint. Direct source runs have no build ID.
 export const BUILD_ID = typeof __SUBAGENTS_BUILD_ID__ === 'string' ? __SUBAGENTS_BUILD_ID__ : null;
 export const RELEASES = [
+  {
+    "version": "1.5.1",
+    "date": "2027-01-01",
+    "summary": "修好 Claude Code 明明已登录却提示未登录的问题；回答子代理提问时只留一个输入框，首次安装会问你要不要自动叫醒 Claude。",
+    "en": {
+      "summary": "Claude Code is no longer reported as signed out when it is signed in. Questions have a single input, and the setup list asks about waking Claude.",
+      "items": [
+        { "type": "fix", "text": "The installer and tensa doctor no longer say that Claude Code is signed out when it is signed in. Tasks were never affected." },
+        { "type": "feat", "text": "After a first install the setup list asks whether Claude should be woken when its subagents are done. It stays off until you click Turn on." },
+        { "type": "improve", "text": "While a session waits for your answer, the question has the only input. Use the message box brings the other one back." },
+        { "type": "improve", "text": "The home page says where a new session will show up, filters and the usage page write Antigravity in full, and the notification choices are shorter." }
+      ]
+    },
+    "items": [
+      {
+        "type": "fix",
+        "text": "安装结尾和 tensa doctor 不再把已登录的 Claude Code 说成未登录。派任务一直不受影响。"
+      },
+      {
+        "type": "feat",
+        "text": "首次安装后的清单会问你，要不要在子代理做完后自动叫醒 Claude。点了“打开”才生效。"
+      },
+      {
+        "type": "improve",
+        "text": "会话等你答复时，只留提问卡里的输入框。想写长一点，点“改用输入框”。"
+      },
+      {
+        "type": "improve",
+        "text": "首页写明新会话会显示在哪里，筛选和用量页写 Antigravity 全名，“什么时候通知”的选项也更短。"
+      }
+    ]
+  },
   {
     "version": "1.5.0",
     "date": "2027-01-01",

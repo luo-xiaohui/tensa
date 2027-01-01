@@ -7,7 +7,7 @@ import { lineIcon } from './line-icon.mjs';
 import { BACKEND_LABEL } from './status-meta.mjs';
 
 const CUSTOM_MODEL = '__custom__';
-export const shortBackend = key => key === 'agy' ? 'AGY' : BACKEND_LABEL[key] || key || '';
+export const shortBackend = key => BACKEND_LABEL[key] || key || '';
 // The menu has room for one word: "超高 (xhigh)" → "超高".
 const effortShort = key => {
   const text = effortOptionLabel(key).replace(/\s*[（(].*$/, '');

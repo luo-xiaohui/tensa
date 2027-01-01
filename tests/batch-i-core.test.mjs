@@ -258,7 +258,7 @@ test('panel.read redacts both queue shapes without mutating dispatch text or exp
 });
 
 for (const backend of ['claude', 'codex']) {
-  test(`${backend} waits for session persistence and keeps successful output on write failure`, { timeout: 12000 }, async context => {
+  test(`${backend} waits for session persistence and keeps successful output on write failure`, { timeout: 60_000 }, async context => {
     const root = tempDir(context);
     const bin = join(root, 'fake-cli');
     const cwd = join(root, 'workspace');

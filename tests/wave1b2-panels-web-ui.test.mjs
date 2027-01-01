@@ -210,7 +210,7 @@ test('UsageInsightsPanel wraps table in .asub-table-scroll, renders .asub-usage-
   assert.ok(legend, 'trend section must render .asub-usage-legend');
   assert.equal(legend.props.className, 'asub-usage-legend');
   assert.match(textOf(legend), /Claude/);
-  assert.match(textOf(legend), /AGY/);
+  assert.match(textOf(legend), /Antigravity/);
   assert.equal(findAll(legend, n => n.props?.['data-series']).length, 2, 'every name in the legend has its colour swatch');
   const peak = findByTestId(tree, 'agysub-usage-peak');
   assert.ok(peak);

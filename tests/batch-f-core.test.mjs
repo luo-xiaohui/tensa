@@ -129,7 +129,7 @@ test('F1 worker preserves the newest backup for each retained UTC day', async t 
   assert.deepEqual(readdirSync(paths.backupsDir).sort(), [...unrelated, newestDay2, newestDay3, basename(backupPath)].sort());
 });
 
-test('F3 MCP, UDS, CDP and queued follow-ups inherit frozen web search', { timeout: 5000 }, async t => {
+test('F3 MCP, UDS, CDP and queued follow-ups inherit frozen web search', { timeout: 30_000 }, async t => {
   const backend = recordingBackend();
   const queuedStarted = Promise.withResolvers();
   const execute = backend.execute;

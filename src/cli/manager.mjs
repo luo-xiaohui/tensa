@@ -13,7 +13,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inspectCliPath, ownsCliLink, pendingDryRun, resolveInstallLayout } from './install-layout.mjs';
@@ -1108,8 +1108,11 @@ async function manageOnce(args,{home=homedir(),paths=getDataPaths(home===homedir
     const serviceNode=report.executables?.find(x=>x.source==='LaunchAgent'&&x.role==='node'&&x.ok);
     let execPath=process.execPath;
     if(serviceNode)try{execPath=realpathSync(serviceNode.path);}catch{}
+    // launchd adds these to a service. Claude Code needs USER to find its login in the keychain.
+    let account={};
+    try{const {username}=userInfo();account={USER:username,LOGNAME:username};}catch{}
     report.loginChecks=await checkLogins({
-      env:serviceEnv,settings:savedSettings,paths:report.paths,clients:report.clients,configs:report.configs,
+      env:{...account,...serviceEnv},settings:savedSettings,paths:report.paths,clients:report.clients,configs:report.configs,
       geminiHost:resident,detectBin,execPath
     });
   }

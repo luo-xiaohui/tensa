@@ -32,7 +32,7 @@ export const messages = {
   '问题或选项较多，已仅展示前 5 问 / 6 项': 'Showing only the first 5 questions and 6 options',
   '请至少选择一个选项或输入补充说明': 'Select at least one option or enter a note',
   '发送答复': 'Send reply',
-  '填入输入框编辑': 'Edit in composer',
+  '改用输入框': 'Use the message box',
 
   // workspace-stream.mjs
   '{0}（改动前）': '{0} (before change)',

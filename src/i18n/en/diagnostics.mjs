@@ -41,7 +41,7 @@ export const messages = {
   '请先在设置中启用另一家后端并确认可用，或切换归属平台后重试。': 'Enable another backend in Settings or choose a different host.',
   '无法判断当前归属平台的模型家族': 'Unknown model family',
   '跨家审查需要知道主代理所属家族以挑选另一家后端。': 'Cross-review needs the main agent’s family to select another backend.',
-  '请先在「归属平台」中选择具体平台，或改用「不用模板」手动选定后端。': 'Choose a host or remove the template and pick a backend.',
+  '请先在「会话显示在」中选择具体平台，或改用「不用模板」手动选定后端。': 'Choose a host or remove the template and pick a backend.',
   '请检查 Gemini 附件': 'Check the attachments in Gemini',
   '登录凭证已失效': 'Session expired',
   '本机工作台的临时认证令牌已过期或已重置，实时同步已暂停。': 'Workbench paused syncing because its access token expired or changed.',

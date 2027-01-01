@@ -177,10 +177,13 @@ test('B3.1 layout restores multiline height on switch, reveal, fill and clear wi
     flushEffects();
     return node;
   };
+  findByTestId(render(), 'agysub-blocker-fill').props.onClick();
   change(input(), 'line one\nline two');
   input();
   assert.equal(el.style.height, '104px');
   select('beta');
+  assert.equal(byClass(render(), 'asub-input'), undefined, 'the question of beta has the only field');
+  findByTestId(render(), 'agysub-blocker-fill').props.onClick();
   assert.equal(input().props.value, '');
   assert.equal(el.style.height, '');
   height = 220;
@@ -209,11 +212,11 @@ test('B3.1 layout restores multiline height on switch, reveal, fill and clear wi
   }
 });
 
-function mount(sessionId, { runId = 'r', question = blocker, fill, sendPrompt = async () => true } = {}) {
+function mount(sessionId, { runId = 'r', question = blocker, openComposer, sendPrompt = async () => true } = {}) {
   const { R, expand, flushEffects } = createMiniReact();
   const Card = createBlockerQuestionCard({ R, h: R.createElement });
   const render = () => {
-    const tree = expand(R.createElement(Card, { sessionId, runId, blocker: question, fill, sendPrompt }));
+    const tree = expand(R.createElement(Card, { sessionId, runId, blocker: question, openComposer, sendPrompt }));
     flushEffects();
     return tree;
   };
@@ -438,7 +441,7 @@ test('B3.2 mounted submit, fill and edit revalidate expiry and reject superseded
   t.after(resetBlockerDrafts);
   let now = 1000;
   t.mock.method(Date, 'now', () => now);
-  const card = mount('ttl', { sendPrompt: assert.fail, fill: assert.fail });
+  const card = mount('ttl', { sendPrompt: assert.fail, openComposer: assert.fail });
   const actions = [
     tree => tree.props.onSubmit({ preventDefault() {} }),
     tree => findByTestId(tree, 'agysub-blocker-fill').props.onClick(),

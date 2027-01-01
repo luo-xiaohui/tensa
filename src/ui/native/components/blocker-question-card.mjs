@@ -48,7 +48,7 @@ function remember(key, entry) {
 }
 
 export function createBlockerQuestionCard({ R, h }) {
-  return function BlockerQuestionCard({ sessionId, runId, blocker, sending, sendPrompt, fill, onChange }) {
+  return function BlockerQuestionCard({ sessionId, runId, blocker, sending, sendPrompt, openComposer, onChange }) {
     useUiLocale(R);
     const prefix = R.useId?.() ?? 'asub-question-' + blocker.questionId;
     const headingId = prefix + '-heading';
@@ -215,8 +215,8 @@ export function createBlockerQuestionCard({ R, h }) {
         h('button', {
           type: 'button', className: 'asub-btn asub-btn-secondary asub-btn-sm',
           'data-testid': 'agysub-blocker-fill', disabled: sending,
-          onClick: () => { const text = reply(); if (text) fill(text); }
-        }, t('填入输入框编辑'))
+          onClick: () => { if (currentDraft()) openComposer(formatBlockerReply(blocker, answers, t)); }
+        }, t('改用输入框'))
       )
     );
   };

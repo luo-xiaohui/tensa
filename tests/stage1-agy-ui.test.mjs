@@ -475,7 +475,7 @@ test('WorkspaceView: agy full telemetry/thinking/tools, fork in docked menu, per
   // Docked header must NOT contain 展开全屏
   const header = findByTestId(tree, 'agysub-ws-header');
   assert.doesNotMatch(textOf(header), /展开全屏/);
-  assert.match(textOf(findByTestId(tree, 'agysub-workspace-model')), /AGY/);
+  assert.match(textOf(findByTestId(tree, 'agysub-workspace-model')), /Antigravity/);
   // Unified activity trace summary + output render; expanding reveals thinking & tool details
   assert.match(textOf(tree), /已完成 1 项操作（读 1）/);
   assert.match(textOf(tree), /全部检查通过/);

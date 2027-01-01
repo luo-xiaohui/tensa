@@ -2347,6 +2347,7 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
           }),
           (g.desktopNotifications || 'blockers') !== 'off' && h(Row, {
             label: t('什么时候通知'),
+            description: t('“需要我时”指等审批、要登录、有提问，和额度到点提醒。'),
             rightElement: h('div', { className: 'asub-row-inline' },
               h('select', {
                 className: 'asub-field',
@@ -2358,9 +2359,9 @@ export function createSettingsView({ UI, store, adapter, pickDirectory } = {}) {
                   d.global.desktopNotifications = e.target.value;
                 })
               },
-                h('option', { value: 'blockers' }, t('仅人工卡点（审批·认证·提问·限额闹钟，推荐）')),
-                h('option', { value: 'attention' }, t('人工卡点 + 失败与整批完成')),
-                h('option', { value: 'all' }, t('全部任务完成'))
+                h('option', { value: 'blockers' }, t('只在需要我时（推荐）')),
+                h('option', { value: 'attention' }, t('还有失败和整批完成')),
+                h('option', { value: 'all' }, t('每个任务完成都通知'))
               ),
               store.supportsMethod?.('notifications.test') && h(UI.Button, {
                 variant: 'ghost',

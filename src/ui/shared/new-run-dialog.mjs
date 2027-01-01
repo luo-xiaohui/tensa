@@ -1005,7 +1005,7 @@ export function createNewRunDialog({ React }) {
             }, displayNotice(backendInfo.note))
           ),
           !embedded && h('label', { className: 'asub-form-field' },
-            h('span', { className: 'asub-form-label' }, t('归属平台')),
+            h('span', { className: 'asub-form-label' }, t('会话显示在')),
             h('select', {
               name: 'hostKind', disabled: form.lockHost,
               value: hostKind,

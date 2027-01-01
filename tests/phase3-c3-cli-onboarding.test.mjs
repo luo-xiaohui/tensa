@@ -864,9 +864,10 @@ test('dry-run skips login, a shell-only executable is unknown to the service', a
   const agent = join(home, 'Library/LaunchAgents/io.tensa.daemon.plist');
   const serviceBin = join(home, 'registered');
   put(join(serviceBin, 'claude'), `#!/bin/sh
-    [ "$PATH" = "$HOME/registered" ] && echo '{"loggedIn":true}'`);
+    [ "$PATH" = "$HOME/registered" ] && [ "$USER" = "$(/usr/bin/id -un)" ] && echo '{"loggedIn":true}'`);
   put(agent, read(agent).replace(/<key>PATH<\/key><string>[^<]*/, '<key>PATH</key><string>' + serviceBin));
-  assert.equal((await cli('doctor')).data.loginChecks.claude.loggedIn, true);
+  assert.equal((await cli('doctor')).data.loginChecks.claude.loggedIn, true, 'Claude Code reports no login without USER, which launchd gives the service');
+  assert.doesNotMatch(read(agent), /<key>USER<|<key>LOGNAME</);
   missing(join(home, 'called'));
 });
 

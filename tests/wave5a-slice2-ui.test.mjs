@@ -416,7 +416,7 @@ test('filter toolbar uses a single tab stop with arrow wrap and Home/End, defers
   assert.equal(bar.props['aria-controls'], role(workspace(), 'listbox')[0].props.id);
   assert.equal(bar.props.focusgroup, undefined);
   assert.deepEqual(role(bar, 'group').map(n => n.props['aria-label']), ['后端筛选']);
-  assert.deepEqual(buttons(bar).map(textOf), ['全部', 'Codex', 'Claude', 'Gemini', 'AGY']);
+  assert.deepEqual(buttons(bar).map(textOf), ['全部', 'Codex', 'Claude', 'Gemini', 'Antigravity']);
   assert.ok(buttons(bar).every(n => n.props.type === 'button'));
   assert.deepEqual(buttons(bar).filter(n => n.props['aria-pressed']).map(textOf), ['全部']);
   let focused = 0;

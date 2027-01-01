@@ -217,7 +217,7 @@ test('blocker-question-card translates chrome in English while keeping model que
   }));
   assert.match(enHtml, /Waiting for your reply/);
   assert.match(enHtml, /Send reply/);
-  assert.match(enHtml, /Edit in composer/);
+  assert.match(enHtml, /Use the message box/);
   assert.match(enHtml, /multiple choice/);
   assert.doesNotMatch(enHtml, /\p{Script=Han}/u);
 
@@ -253,7 +253,7 @@ test('blocker-question-card translates chrome in English while keeping model que
   }));
   assert.match(zhHtml, /等待你答复/);
   assert.match(zhHtml, /发送答复/);
-  assert.match(zhHtml, /填入输入框编辑/);
+  assert.match(zhHtml, /改用输入框/);
 });
 
 test('workspace-composer popovers, permission strip-before-translate, and header diagnostics translate cleanly', ctx => {

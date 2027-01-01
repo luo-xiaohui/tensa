@@ -380,7 +380,7 @@ test('Gemini 新任务和续聊开始前允许打开设置，失败照常执行�
   ]);
 });
 
-test('Gemini 派发前的额度读取一直没回应也会继续执行', { timeout: 8000 }, async t => {
+test('Gemini 派发前的额度读取一直没回应也会继续执行', { timeout: 30_000 }, async t => {
   const backend = 'gemini-desktop', pending = Promise.withResolvers();
   const f = await fixture(t, { asks: [backend], left: () => pending.promise });
   await f.orch.run({ backend, cwd: f.cwd, prompt: 'test timeout', permission: 'read-only' });

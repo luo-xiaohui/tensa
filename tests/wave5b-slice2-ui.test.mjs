@@ -137,8 +137,11 @@ for (const web of [false, true]) {
     }
     let focused = false;
     const input = () => byClass(render(), 'asub-input');
-    input().props.ref.current = { focus() { focused = true; } };
+    assert.equal(input(), undefined);
+    assert.equal(get('composer-send'), null);
     get('blocker-fill').props.onClick();
+    input().props.ref.current = { focus() { focused = true; } };
+    await new Promise(resolve => setTimeout(resolve, 5));
     assert.ok(focused);
     const text = input().props.value;
     assert.match(text, /选择了B[\s\S]*选择了Web、Native\n补充说明：中文/);

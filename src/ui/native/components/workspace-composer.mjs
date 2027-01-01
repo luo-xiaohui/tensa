@@ -190,7 +190,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
   }
 
   function renderComposer({
-    view, route, transfer, preview, forkConfirm, scroll, quota, resumeAfterQuota, handoff, quotaRetryBusy = false, selectSession, contextHandoff, blocker, fillReply, onAnswerChange, usageSummary,
+    view, route, transfer, preview, forkConfirm, scroll, quota, resumeAfterQuota, handoff, quotaRetryBusy = false, selectSession, contextHandoff, blocker, answering, openComposer, onAnswerChange, usageSummary,
     wakeParent: { showWakeParent, effectiveWakeParent, toggleWakeParent },
     input: { inputRef, draft, updateDraft, quotes, updateQuotes },
     notices: { wsNotice, setWsNotice, dismissNotice, actionError, setActionError },
@@ -362,7 +362,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         h('div', { className: 'asub-composer-banners' },
         blocker && h(BlockerQuestionCard, {
           key: JSON.stringify([selectedId, latestRunId, blocker.questionId]),
-          sessionId: selectedId, runId: latestRunId, blocker, sending, sendPrompt, fill: fillReply, onChange: onAnswerChange
+          sessionId: selectedId, runId: latestRunId, blocker, sending, sendPrompt, openComposer, onChange: onAnswerChange
         }),
         wsNotice && h('div', { className: 'asub-alert', 'data-tone': 'ok', style: { padding: '6px 10px' } },
           renderStatusMark(h, 'ok', { decorative: true }),
@@ -470,7 +470,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
           route.fresh && !route.cleanRetry && preview && h(UI.Button, { size: 'sm', disabled: sending, 'data-testid': 'agysub-route-preview', onClick: preview }, t('查看摘要')),
           route.selection && h(UI.Button, { size: 'sm', disabled: sending, onClick: route.reset }, t('还原')))
         ),
-        (() => {
+        !answering && (() => {
           const canSteerNow = Boolean(!route?.fresh && !route?.changed && isRunning && canEnqueueFollowUp && supportsSteer && typeof store.steerFollowUp === 'function' && nativeSid);
           return h('textarea', {
           ref: inputRef,
@@ -516,7 +516,7 @@ export function createWorkspaceComposer({ UI, Widgets, store, adapter, LiveElaps
         });
         })(),
         composerDisabledReason && h('div', { className: 'asub-composer-notice' }, composerDisabledReason),
-        h('div', { className: 'asub-composer-bar' },
+        !answering && h('div', { className: 'asub-composer-bar' },
           h('div', { className: 'asub-composer-meta' },
             route && h(UnifiedModelPicker, { key: selectedId, form: route.form, workspace: true }),
             effectivePermission && (() => {

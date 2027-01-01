@@ -55,8 +55,7 @@ export function backendDisplayName(backend) {
 
 /** Fixed order: a filter never recolors or reorders the backends that remain. */
 export const USAGE_BACKENDS = Object.freeze(['gemini-desktop', 'codex', 'claude', 'agy']);
-const SHORT_LABELS = Object.freeze({ ...BACKEND_LABEL, agy: 'AGY' });
-export const backendShortName = backend => SHORT_LABELS[backend] || backendDisplayName(backend);
+export const backendShortName = backend => BACKEND_LABEL[backend] || backendDisplayName(backend);
 
 /** What the headline figures show and the chart can plot, most asked for first. */
 export const usageMetrics = () => ({
