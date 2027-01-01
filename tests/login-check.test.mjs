@@ -8,6 +8,9 @@ import { detectToolBin } from '../src/shared/executable.mjs';
 import { createGeminiAccountReader } from '../src/backends/gemini-desktop/account.mjs';
 import { formatDoctorResult } from '../src/cli/format.mjs';
 
+// These texts are checked in Chinese, whatever language the Mac is set to.
+process.env.TENSA_LANG = 'zh-CN';
+
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'tensa-login-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));

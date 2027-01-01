@@ -13,6 +13,9 @@ import { failureFields } from '../src/backends/gemini-desktop/failure-evidence.m
 import { DesktopRuntime } from '../src/backends/gemini-desktop/desktop-runtime.mjs';
 import { createNativeDriver } from '../src/backends/gemini-desktop/native-driver.mjs';
 
+// These texts are checked in Chinese, whatever language the Mac is set to.
+process.env.TENSA_LANG = 'zh-CN';
+
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 26);
 const gemini = 'gemini-desktop';

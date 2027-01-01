@@ -150,7 +150,7 @@ test('command guard inspects substitutions and unfiltered find deletions of prot
 // ---- CLI ---------------------------------------------------------------------------------------
 
 test('upgrade output names the Tensa version, never the Node version', () => {
-  const plain = { env: { NO_COLOR: '1' }, isTTY: false };
+  const plain = { env: { NO_COLOR: '1', TENSA_LANG: 'zh-CN' }, isTTY: false };
   const again = formatUpgradeResult({ action: 'upgrade', version: process.version, registrationRoot: '/x', changes: [] }, plain);
   assert.equal(again.includes(process.version), false);
   assert.match(again, new RegExp(`Tensa v${PLUGIN_VERSION} 已重新注册`));
@@ -158,7 +158,7 @@ test('upgrade output names the Tensa version, never the Node version', () => {
 });
 
 test('doctor names stale managed files with a repair command, uninstall names what it keeps', () => {
-  const plain = { env: { NO_COLOR: '1' }, isTTY: false };
+  const plain = { env: { NO_COLOR: '1', TENSA_LANG: 'zh-CN' }, isTTY: false };
   const text = formatDoctorResult({ checks: [], missing: ['/a/missing'], modified: ['/a/missing', '/a/changed'], outdated: ['/a/old'] }, plain);
   assert.match(text, /缺失.*\/a\/missing/); assert.match(text, /内容不符.*\/a\/changed/); assert.match(text, /版本过旧.*\/a\/old/);
   assert.equal(text.match(/\/a\/missing/g).length, 1);

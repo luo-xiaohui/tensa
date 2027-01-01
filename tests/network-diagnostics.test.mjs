@@ -8,6 +8,9 @@ import { formatUpdateCheckResult } from '../src/cli/format.mjs';
 import { redactText } from '../src/shared/redact.mjs';
 import { renderReleaseInfo } from '../src/ui/shared/release-info.mjs';
 
+// These texts are checked in Chinese, whatever language the Mac is set to.
+process.env.TENSA_LANG = 'zh-CN';
+
 test('SOCKS URLs redact passwords, including embedded @', () => {
   for (const scheme of ['socks5', 'socks5h']) {
     assert.equal(redactText(scheme + '://user:pa@ss@localhost:1080'), scheme + '://user:<redacted>@localhost:1080');

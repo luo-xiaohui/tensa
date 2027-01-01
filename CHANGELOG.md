@@ -47,6 +47,7 @@ A new Mac needs no Node any more: one command installs Tensa and a sample runs i
 - **A full-screen Gemini, or one on another desktop, is found** while its settings window is open, also when it is busy with several tasks. Tasks failed with "the main window cannot be seen", and the self-check blamed the accessibility permission.
 - **Local tools that are not available** no longer show a tick.
 - **Archiving a session leaves it**, back to the home page or the list. An archived one says **Restore** in words.
+- **Pictures given to Claude or Antigravity CLI** with `images` were dropped without a word. The task now names the files, and both open them.
 - **The button in Claude opens the panel on this chat again, and faster.** The press was not recognised as coming from this chat, which cost most of a second and left only the list of all chats. Old quotas are asked for a few seconds later, when the panel is there.
 - **The scroll bar of the panel in Claude and Codex** no longer covers the times and marks on the right.
 - **Load more sessions** no longer shows in the panel when only put-away sessions are left. They are under **Show history**.

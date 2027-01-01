@@ -31,7 +31,7 @@ function temp(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
-const plain = { env: { NO_COLOR: '1' }, isTTY: false };
+const plain = { env: { NO_COLOR: '1', TENSA_LANG: 'zh-CN' }, isTTY: false };
 
 test('uninstalling what is not installed says so', () => {
   assert.match(formatUninstallResult({ installed: false, changes: [] }, plain), /未安装/);

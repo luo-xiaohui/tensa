@@ -18,6 +18,9 @@ import { checkForUpdates, probeNativeAccessibilityPostUpgrade, rollbackRelease, 
 import { createDefaultSettings } from '../src/shared/profiles.mjs';
 import { assertSupportedAction, resolvePlatformCapabilities } from '../scripts/install-policy.mjs';
 
+// These texts are checked in Chinese, whatever language the Mac is set to.
+process.env.TENSA_LANG = 'zh-CN';
+
 const root = resolve(import.meta.dirname, '..');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const noop = async () => {};

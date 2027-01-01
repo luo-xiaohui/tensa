@@ -10,6 +10,9 @@ import { explainFailure, failureHint } from '../src/shared/failure-guide.mjs';
 import { NetworkError, classifyNetworkError } from '../src/shared/network-error.mjs';
 import { describeRecoverableError, healthLabels } from '../src/ui/shared/diagnostics-model.mjs';
 
+// These texts are checked in Chinese, whatever language the Mac is set to.
+process.env.TENSA_LANG = 'zh-CN';
+
 function makeStream() {
   let buf = '';
   const stream = new Writable({

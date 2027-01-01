@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -39,7 +40,13 @@ test('the panel starts in the chosen language', () => {
   assert.match(panelHtml(''), /^<!doctype html>\n<html>/i);
 });
 
-test('MCP metadata: Chinese titles, unchanged server name, tool IDs and resource URIs', async () => {
+test('MCP metadata: Chinese titles, unchanged server name, tool IDs and resource URIs', async t => {
+  // The titles follow the setting, and without one the language of the Mac.
+  const data = mkdtempSync(join(tmpdir(), 'tensa-titles-')), before = process.env.TENSA_DATA_DIR;
+  mkdirSync(join(data, 'state'));
+  writeFileSync(join(data, 'state/settings.json'), JSON.stringify({ global: { uiLanguage: 'zh-CN' } }));
+  process.env.TENSA_DATA_DIR = data;
+  t.after(() => { if (before === undefined) delete process.env.TENSA_DATA_DIR; else process.env.TENSA_DATA_DIR = before; rmSync(data, { recursive: true, force: true }); });
   const server = createMcpProxyServer({ call: async () => ({}), sendCancelWait() {}, close() {} });
   const client = new Client({ name: 'brand-test', version: '1' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

@@ -18,6 +18,7 @@ import { codexAuthPath, createCodexAccountFingerprinter, watchCodexAuth } from '
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { promptWithImages } from './task-images.mjs';
 import {
   ACTIVE_BACKENDS, CLI_QUOTA_SYNC, CODEX_ACCOUNT_SYNC, GEMINI_QUOTA_TIMEOUT_MS, QUOTA_REFRESH_INTERVAL_MS,
   LIMITS, TERMINAL_RUN_STATUSES, getDataPaths
@@ -1339,10 +1340,12 @@ export class Orchestrator {
         const promoteRoute = ctx.isResume && ['codex', 'claude'].includes(ctx.backend);
         let routeConfirmed = false;
         if (plan) workspace = captureWorkspaceIdentity(ctx.effectiveCwd);
+        const taskPrompt = promptWithImages(ctx);
         ready.resolve();
         launched = true;
         result = await adapter.execute({
           ...ctx,
+          prompt: taskPrompt,
           settings: liveSettings,
           onRateLimits: (raw, source) => {
             this.quotaGuard.recordRateLimits(ctx.backend, raw, {

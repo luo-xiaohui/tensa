@@ -17,6 +17,9 @@ import { formatDoctorResult } from '../src/cli/format.mjs';
 import { getDataPaths } from '../src/shared/constants.mjs';
 import { FAILURE_EVIDENCE, explainFailure, failureEvidence, failureHint, knownFailureCodes } from '../src/shared/failure-guide.mjs';
 
+// These texts are checked in Chinese, whatever language the Mac is set to.
+process.env.TENSA_LANG = 'zh-CN';
+
 // Every code that ended a real run on the development machine up to 2026-12-23.
 const SEEN = `attachment-not-detected new-chat-failed composer-ambiguous tree-incomplete submission-unknown composer-state-unknown
 composer-cleanup-required send-not-ready selection-unconfirmed no-textarea window-thumbnail selection-drifted quota-exceeded model-not-found
