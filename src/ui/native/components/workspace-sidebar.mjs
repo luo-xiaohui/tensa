@@ -317,7 +317,7 @@ export function createWorkspaceSidebar({ UI, store, adapter }) {
     const deleteDisabledReason = rowBusy ? t('运行中、排队或待确认的会话无法删除')
       : rowHasWorktree ? t('请先清理独立工作区后再删除') : '';
     const canFork = !isHostNative && !rowArchived
-      && (session.backend === 'claude' || session.backend === 'codex')
+      && ['claude', 'codex', 'agy'].includes(session.backend)
       && !rowBusy && !session.worktreePath && !session.startFingerprint?.ephemeral;
     const rowCwd = session.effectiveCwd || session.cwd || '';
 

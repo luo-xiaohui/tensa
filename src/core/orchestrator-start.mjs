@@ -8,7 +8,7 @@ import { normalizeVerifyCommands, validateVerificationOperation } from '../share
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { FALLBACK_BACKEND_ORDER, freshProbes, pickBackend } from '../shared/backend-fallback.mjs';
-import { BACKENDS } from '../shared/constants.mjs';
+import { BACKENDS, FORK_BACKENDS } from '../shared/constants.mjs';
 import { isAgyConcreteModel } from '../backends/agy/index.mjs';
 import {
   assertWebSearchPolicy,
@@ -320,9 +320,9 @@ export function prepareFork(orch, params, parentSessionId, parent) {
     err.code = 'session-busy';
     throw err;
   }
-  if (!['claude', 'codex'].includes(parent.backend)) {
+  if (!FORK_BACKENDS.includes(parent.backend)) {
     const err = new Error(`Backend "${parent.backend}" does not support native session forking.`);
-    err.code = parent.backend === 'agy' ? 'fork-unsupported' : 'unsupported-fork-backend';
+    err.code = 'unsupported-fork-backend';
     throw err;
   }
   const { cooldown, bypass } = checkCooldown(orch, parent.backend, params);

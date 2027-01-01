@@ -822,12 +822,11 @@ export function createWorkspaceView({ UI, Widgets, store, adapter }) {
       ? runs.findLast(run => run.status === 'completed') : latestRun;
     const forkDisabledReason = adapter?.readOnly ? t('当前宿主仅支持查看')
       : session?.backend === 'gemini-desktop' ? t('Gemini Desktop 会话暂不支持分叉')
-      : session?.backend === 'agy' ? t('Antigravity CLI 会话暂不支持分叉')
       : archived ? t('请先恢复会话再创建分叉')
       : isRunning || detailRunning || effectiveStatus === 'cancel_unconfirmed' ? t('请等当前任务结束后再创建分叉')
       : session?.worktreePath ? t('带独立工作区的会话暂不支持分叉')
       : !canResume ? t('后端会话 ID 就绪后可创建分叉') : '';
-    const forkPermission = route?.fresh
+    const forkPermission = session?.backend === 'agy' ? currentPermission : route?.fresh
       ? (backendProfile(store.state.settings, session.backend).options.includes(route.permission) ? route.permission : 'read-only')
       : pendingPermBySession[selectedId] || currentPermission;
     const forkKey = JSON.stringify(['fork', selectedId, latestRunId, draftStore.getRev(selectedId), forkPermission, retryWakeParent]);

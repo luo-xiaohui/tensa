@@ -60,7 +60,7 @@
   "src/shared/profiles.mjs": 3,
   "src/shared/proxy-policy.mjs": 16,
   "src/shared/redact.mjs": 1,
-  "src/shared/release.mjs": 192,
+  "src/shared/release.mjs": 193,
   "src/shared/service-client.mjs": 2,
   "src/shared/status-phase.mjs": 3,
   "src/shared/verification-output.mjs": 2,

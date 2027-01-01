@@ -6,7 +6,7 @@ import { isCompactBoundary } from './event-bus.mjs';
 import { supportsImages as codexSupportsImages } from '../backends/codex/config.mjs';
 import { buildHandoffPackage } from './handoff-builder.mjs';
 import { isReservedSystemEvent } from '../shared/handoff-contract.mjs';
-import { ACTIVE_BACKENDS, QUOTA_REFRESH_INTERVAL_MS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
+import { ACTIVE_BACKENDS, FORK_BACKENDS, QUOTA_REFRESH_INTERVAL_MS, LIMITS, PERMISSION_LEVELS, TERMINAL_RUN_STATUSES } from '../shared/constants.mjs';
 import { publicVerificationPage } from '../shared/service-client.mjs';
 import { toVerificationSummary } from '../shared/verification-contract.mjs';
 import { extractBlockerFromRun } from '../shared/blocker.mjs';
@@ -113,7 +113,7 @@ export async function getBackendCapabilities(orch, catalog) {
       catalogUpdatedAt: meta?.catalogUpdatedAt ?? null,
       catalogStale: meta?.catalogStale === true,
       supportsResume: true,
-      supportsFork: backend === 'claude' || backend === 'codex',
+      supportsFork: FORK_BACKENDS.includes(backend),
       supportsImages: backend === 'codex'
         ? codexSupportsImages(catalog.codex?.find(m => m.id === settings.platforms?.codex?.defaultModel)?.inputModalities)
         : backend === 'gemini-desktop',

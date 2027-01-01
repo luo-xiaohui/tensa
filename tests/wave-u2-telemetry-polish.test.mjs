@@ -177,7 +177,7 @@ test('会话标题栏显示分叉和清理，停止未响应时仍需二次确�
   const { SubagentWorkspaceView } = createWorkspaceView({ UI, Widgets: createSharedWidgets(UI), store, adapter: {} });
   const button = label => findAll(render(SubagentWorkspaceView, { initialSessionId: 's' }),
     n => n.props['aria-label'] === label)[0];
-  assert.match(button('分叉').props.title, /暂不支持分叉/);
+  assert.match(button('分叉').props.title, /请等当前任务结束后再创建分叉/);
   button('归档').props.onClick();
   assert.ok(button('再次点击确认归档'));
 });

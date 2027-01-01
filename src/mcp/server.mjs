@@ -435,17 +435,17 @@ export function createMcpProxyServer(udsClient = new DaemonUdsClient(), { direct
     {
       title: TOOL_TITLES.subagent_fork,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: 'Fork a completed, non-worktree Claude or Codex session into a new branch inheriting history, system instructions, and cwd (for branching or escalating from read-only; start fresh for blind review or new worktrees). Asynchronous: omit waitMs; unless wakeArmed:true, pass returned runId to subagent_wait.',
+      description: 'Fork a completed, non-worktree Claude, Codex or agy session into a new branch inheriting history, system instructions, and cwd (for branching or escalating from read-only; start fresh for blind review or new worktrees). Asynchronous: omit waitMs; unless wakeArmed:true, pass returned runId to subagent_wait.',
       inputSchema: z.object({
-        sessionId: z.string().min(1).max(128).describe('Completed Claude or Codex parent session to fork.'),
+        sessionId: z.string().min(1).max(128).describe('Completed Claude, Codex or agy parent session to fork.'),
         prompt: z.string().min(1).max(200_000).describe('Task prompt for the first turn in the fork.'),
         role: z.string().max(128).optional().describe('Optional role for the fork.'),
         title: z.string().max(200).optional().describe('Optional title for the fork.'),
         systemPrompt: z.string().max(50_000).optional().describe('Reserved for compatibility. The fork inherits the parent system instructions.'),
         conversationId: z.string().max(256).optional().describe('Associate the fork with this conversation. Push delivery requires a verified host claim.'),
-        permission: z.enum(PERMISSION_LEVELS).optional().describe('Requested permission for the fork, subject to the configured ceiling.'),
+        permission: z.enum(PERMISSION_LEVELS).optional().describe('Requested permission for the fork, subject to the configured ceiling. An agy fork keeps the permission of its parent.'),
         idempotencyKey: z.string().min(1).max(128).optional().describe('Retry key unique to this operation and request payload.'),
-        allowWebSearch: z.boolean().optional().describe('Enable live search for a read-only Claude or Codex fork. Claude also enables WebFetch. Omit to inherit the parent session value.'),
+        allowWebSearch: z.boolean().optional().describe('Enable live search for a read-only Claude, Codex or agy fork. Claude also enables WebFetch. Omit to inherit the parent session value.'),
         notifyOnComplete: z.boolean().optional().describe('Allow a native completion wakeup when host ownership is verified. Defaults to true.')
       }).strict()
     },

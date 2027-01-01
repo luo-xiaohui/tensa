@@ -1,7 +1,7 @@
 import { parseAgyUsage } from '../usage-limits.mjs';
 import { asExecutableCommand, resolveToolCommand } from '../base.mjs';
 import { parseSemver, meetsMinVersion } from '../../shared/semver.mjs';
-import { probeAcp, executeAcp } from './acp.mjs';
+import { forkAcpSession, probeAcp, executeAcp } from './acp.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -136,8 +136,8 @@ export function buildAgyArgs({
   settings, hardTimeoutMs = resolveBackendTimeouts(settings, 'agy').hardTimeoutMs,
   permission, settingsFile, turn = 1, isResume = false, isFork = false, backendSessionId, model, effort, startFingerprint
 }) {
-  if (isFork) throw agyError('fork-unsupported', 'Antigravity CLI does not support session forking.');
-  const resume = turn > 1 || isResume;
+  // A fork is copied over ACP first and then continued here under its own ID.
+  const resume = turn > 1 || isResume || isFork;
   const resumeId = typeof backendSessionId === 'string' ? backendSessionId.trim() : '';
   if (resume && (!resumeId || resumeId.startsWith('-'))) {
     throw agyError('missing-conversation-id', 'Antigravity CLI resume requires a recorded conversation ID.');
@@ -736,7 +736,10 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         throw agyError('transport-not-enabled', 'Antigravity CLI ACP transport is disabled in production; use stream-json.');
       }
       const { hardTimeoutMs, idleTimeoutMs } = resolveBackendTimeouts(settings, 'agy');
-      const args = buildAgyArgs({ ...ctx, settingsFile, hardTimeoutMs });
+      const { isFork } = ctx;
+      let conversationId = (isFork ? ctx.forkFromBackendSessionId : ctx.backendSessionId)?.trim() || '';
+      const launchArgs = () => buildAgyArgs({ ...ctx, backendSessionId: conversationId, settingsFile, hardTimeoutMs });
+      let args = launchArgs();
       const executable = Object.hasOwn(startFingerprint || {}, 'agyBin')
         ? findBin(settings, startFingerprint.agyBin ?? '') : findBin(settings);
       if (!executable) throw agyError('agy-not-found', 'Antigravity CLI binary not found.');
@@ -745,12 +748,22 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
         ...(startFingerprint?.memoryIsolated === true && { AGY_DISABLE_MEMORY: '1' })
       },
         process.env, resolveBackendEnvPolicy(settings, 'agy'));
-      const resume = ctx.isResume || ctx.turn > 1;
+      const resume = ctx.isResume || isFork || ctx.turn > 1;
       mkdirSync(paths.runsRuntimeDir, { recursive: true, mode: 0o700 });
       mkdirSync(runRuntimeDir, { mode: 0o700 });
       try {
         writeFileSync(settingsFile, JSON.stringify(policy, null, 2) + '\n', { mode: 0o400, flag: 'wx' });
         assertRunNotAborted(signal);
+        if (isFork) {
+          conversationId = await forkAcpSession(executable, { parentId: conversationId, cwd: effectiveCwd, env, signal })
+            .catch(err => {
+              assertRunNotAborted(signal);
+              if (['fork-unsupported', 'agy-conversation-mismatch'].includes(err.code)) throw err;
+              throw agyError('agy-fork-failed', `Antigravity CLI could not fork the conversation: ${redactText(err.message)}`);
+            });
+          args = launchArgs();
+          assertRunNotAborted(signal);
+        }
         const proc = spawn(executable.command, [...executable.prefixArgs, ...args], {
           cwd: effectiveCwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe']
         });
@@ -776,8 +789,10 @@ export function createAgyBackend({ paths = getDataPaths(), pluginRoot = getPlugi
           void pending.then(() => writes.delete(pending));
         }
         const parser = createAgyStreamParser({
-          initialModel: ctx.model, permission, priorTotals: ctx.priorTotals,
-          expectedConversationId: resume ? ctx.backendSessionId.trim() : '',
+          initialModel: ctx.model, permission,
+          // The first total of a fork includes its parent, which these do not know about.
+          priorTotals: isFork ? null : ctx.priorTotals,
+          expectedConversationId: resume ? conversationId : '',
           modelWindows,
           onInit(id, model) {
             if (!ephemeral || resume) persist(() => onBackendSessionId?.(id, model));

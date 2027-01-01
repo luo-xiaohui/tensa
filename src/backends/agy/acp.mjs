@@ -27,25 +27,42 @@ function capabilities(result) {
   };
 }
 
-// The only real ACP child path. No session or prompt request can reach this process.
-export async function probeAcp(bin, timeoutMs = 3000, settings) {
+// The only real ACP child path. No prompt request can reach this process, so it never runs a model or a tool.
+async function withAcp(bin, { cwd = homedir(), env, signal, timeoutMs }, use) {
   const { command, prefixArgs } = asExecutableCommand(bin);
   const proc = spawn(command, [...prefixArgs, 'acp', '--stdio', '--disable-telemetry', '--log-file=/dev/null',
-    '--include-default-customizations=false', '--sandbox'], {
-    env: buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy')),
-    cwd: homedir(), stdio: 'pipe', detached: true
-  });
+    '--include-default-customizations=false', '--sandbox'], { env, cwd, stdio: 'pipe', detached: true });
   proc.stderr.resume();
   const closed = new Promise(resolve => proc.once('close', () => resolve(true)));
   const rpc = createStdioRpc(proc, { jsonrpc: true });
+  const abort = () => rpc.fail(rpcError('aborted', 'ACP cancelled'));
+  signal?.addEventListener('abort', abort, { once: true });
   try {
-    return capabilities(await rpc.request('initialize', initialize, timeoutMs));
+    return await use(rpc, capabilities(await rpc.request('initialize', initialize, timeoutMs)));
   } finally {
+    signal?.removeEventListener('abort', abort);
     rpc.end();
     await within(closed, 250);
     await terminateProcessGroup(proc.pid, { child: proc, signals: [['SIGTERM', 150], ['SIGKILL', 150]] });
     for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) pipe.destroy();
   }
+}
+
+export function probeAcp(bin, timeoutMs = 3000, settings) {
+  const env = buildSanitizedChildEnv({}, process.env, resolveBackendEnvPolicy(settings, 'agy'));
+  return withAcp(bin, { env, timeoutMs }, (_rpc, caps) => caps);
+}
+
+/** Copies a saved conversation and returns the ID of the copy. Print mode has no flag for this. */
+export function forkAcpSession(bin, { parentId, cwd, env, signal, timeoutMs = 30_000 }) {
+  return withAcp(bin, { cwd, env, signal, timeoutMs }, async (rpc, caps) => {
+    if (!caps.fork) throw rpcError('fork-unsupported', 'This Antigravity CLI cannot fork a conversation. Update it with "agy update".');
+    const { sessionId } = await rpc.request('session/fork', { sessionId: parentId, cwd, mcpServers: [] }, timeoutMs) || {};
+    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.trim() === parentId) {
+      throw rpcError('agy-conversation-mismatch', 'Antigravity CLI did not return a new conversation for the fork.');
+    }
+    return sessionId.trim();
+  });
 }
 
 export function acpPermission(params, cancelled) {

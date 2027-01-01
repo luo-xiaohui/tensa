@@ -390,7 +390,7 @@ test('SettingsView: 4-backend 2x2 health cards, legacy missing agy fallback, def
   assert.equal(select('Antigravity CLI 默认推理强度').props.value, '');
 });
 
-test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked menu, permission caption, and gemini-desktop approval text', () => {
+test('WorkspaceView: agy full telemetry/thinking/tools, fork in docked menu, permission caption, and gemini-desktop approval text', () => {
   const { R, expand } = createMiniReact();
   const UI = createUiKit({ React: R });
   const Widgets = createSharedWidgets(UI);
@@ -442,7 +442,7 @@ test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked 
     request: async () => ({})
   });
 
-  // 1) Test agy docked workspace: orbit icon, telemetry/thinking/tools, disabled fork in ⋯ menu, permission popover
+  // 1) Test agy docked workspace: orbit icon, telemetry/thinking/tools, fork in ⋯ menu, permission popover
   const agyDetails = new Map([
     ['agy_sess_1', {
       session: agySession,
@@ -491,15 +491,15 @@ test('WorkspaceView: agy full telemetry/thinking/tools, disabled fork in docked 
   assert.ok(metricBtns.some(b => textOf(b).includes('%') && findAll(b, n => n.type === 'svg' && n.props.viewBox === '0 0 18 18').length === 1));
   assert.ok(metricBtns.some(b => findAll(b, n => n.type === 'svg' && n.props.viewBox === '0 0 24 24').length === 1));
 
-  // Open docked ⋯ menu and verify fork is disabled with exact agy reason
+  // Open docked ⋯ menu and verify an agy session can be forked
   const moreBtn = findByTestId(tree, 'agysub-ws-more');
   assert.ok(moreBtn);
   moreBtn.props.onClick();
   tree = expand(R.createElement(SubagentWorkspaceView, { initialSessionId: 'agy_sess_1', mode: 'docked' }));
   const forkItem = findByTestId(tree, 'agysub-ws-more-fork');
   assert.ok(forkItem);
-  assert.equal(forkItem.props.disabled, true);
-  assert.match(textOf(forkItem), /Antigravity CLI 会话暂不支持分叉/);
+  assert.equal(forkItem.props.disabled, false);
+  assert.match(textOf(forkItem), /分叉/);
 
   // Open permission popover and verify agy caption
   const permTrigger = findByTestId(tree, 'agysub-perm-trigger');

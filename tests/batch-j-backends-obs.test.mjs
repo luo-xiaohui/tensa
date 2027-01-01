@@ -126,7 +126,7 @@ test('four backend capabilities reach lists and display-only preferences without
   assert.equal(Object.keys(capabilities).length, 4);
   for (const [backend, modelSource, supportsFork, supportsImages, supportsEffort] of [
     ['claude', 'static', true, false, true], ['codex', 'cache', true, true, true],
-    ['agy', 'dynamic', false, false, true], ['gemini-desktop', 'static', false, true, false]
+    ['agy', 'dynamic', true, false, true], ['gemini-desktop', 'static', false, true, false]
   ]) {
     assert.deepEqual(capabilities[backend], { modelSource, catalogUpdatedAt: backend === 'agy' ? 123 : null,
       catalogStale: backend === 'agy', supportsResume: true, supportsFork, supportsImages, supportsEffort,

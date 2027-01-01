@@ -108,7 +108,7 @@ Subagent backends:
 | Claude Code | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Codex (including ChatGPT desktop bundled Codex) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Gemini desktop app | ✓ | ✓ | ✓ | | | |
-| Antigravity CLI | ✓ | ✓ | ✓ | | ✓ | ✓ |
+| Antigravity CLI | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 **Pictures**: Codex and Gemini get them attached to the message. Claude Code and Antigravity CLI open picture files in the working folder, so name the file in the task.
 
@@ -265,7 +265,7 @@ The main agent calls six local tools, and one background service on your Mac car
 | `subagent_wait` | Waits for one or more tasks |
 | `subagent_list` | Lists sessions and shows which backends are available and how much quota is left |
 | `subagent_read` | Reads output, steps, one tool call, the diff or the original prompt, page by page |
-| `subagent_fork` | Branches a new session off a finished Claude or Codex session |
+| `subagent_fork` | Branches a new session off a finished Claude, Codex or Antigravity CLI session |
 | `subagent_abort` | Stops a task |
 
 The server is called `tensa_core` in Antigravity and `tensa` everywhere else.

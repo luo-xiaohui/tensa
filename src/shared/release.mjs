@@ -14,6 +14,7 @@ export const RELEASES = [
         { "type": "feat", "text": "After a first install the home page shows a short setup list and runs a read-only sample in one click. Without a separate Codex, the one inside the ChatGPT app is used." },
         { "type": "feat", "text": "English everywhere: the workbench, all panels, the command line, the installer and notifications. Change it under Settings → Defaults → Language. Existing installs stay in Chinese." },
         { "type": "feat", "text": "Every session in the workbench has a ⋯ menu (or right click): pin, rename, fork, copy the working directory, archive and delete. Deleting takes two clicks, cannot be undone and keeps the usage statistics." },
+        { "type": "feat", "text": "Sessions of the Antigravity CLI can be forked too. The fork keeps the permission of its parent." },
         { "type": "feat", "text": "Archived sessions have their own list, under the filter button next to the search, with search and restore. Archiving can be undone for six seconds." },
         { "type": "feat", "text": "Gemini Desktop shows what is left of its five-hour and weekly quota, also while it works. Gemini comes forward for a second or two before a task or when you refresh." },
         { "type": "feat", "text": "The panel is easy to find again: an optional button above the message box in Claude, and + → More tools → Tensa in Codex." },
@@ -42,6 +43,10 @@ export const RELEASES = [
       {
         "type": "feat",
         "text": "工作台的每条会话有了“⋯”菜单（也可以右键）：置顶、重命名、分叉、复制工作目录、归档和删除。删除要点两次，不能恢复，用量统计会保留。"
+      },
+      {
+        "type": "feat",
+        "text": "Antigravity CLI 的会话也能分叉了，权限沿用原会话。"
       },
       {
         "type": "feat",

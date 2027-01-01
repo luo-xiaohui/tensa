@@ -66,6 +66,7 @@ export const ACTIVE_BACKENDS = Object.freeze([
   'agy'
 ]);
 export const BACKENDS = Object.freeze([...ACTIVE_BACKENDS, 'direct-api']);
+export const FORK_BACKENDS = Object.freeze(['claude', 'codex', 'agy']);
 
 export const QUOTA_FOLLOW_UP_MESSAGE = '后端限额冷却中，排队追问已暂停，切号后可手动重试';
 

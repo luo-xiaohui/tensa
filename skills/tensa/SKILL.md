@@ -31,7 +31,7 @@ description: >-
 Decide in priority order (correctness, isolation, and clean assumptions beat cache reuse):
 1. Need independent blind review, an author-to-verifier role switch, or to discard stale/wrong assumptions -> **`fresh`** (omit `sessionId`).
 2. Changing backend, `cwd`, model, creating a new `worktree`, or changing `agy` permissions (Claude, Codex, and Gemini Desktop allow in-place permission changes on `resume` within `permissionCeiling`, automatically disabling inherited `allowWebSearch` when upgrading `read-only` to writable; `agy` requires `fresh` for model or permission changes) -> **`fresh`**.
-3. Exploring an alternative branch from shared context on a completed, non-worktree Claude or Codex session that has a recorded backend session ID -> **`subagent_fork`** (asynchronous: omit `waitMs`, pass the returned `runId` to `subagent_wait` only if `wakeArmed` is not true).
+3. Exploring an alternative branch from shared context on a completed, non-worktree Claude, Codex or agy session that has a recorded backend session ID -> **`subagent_fork`** (asynchronous: omit `waitMs`, pass the returned `runId` to `subagent_wait` only if `wakeArmed` is not true).
 4. Same goal, same module, same role, and compatible permissions -> **`resume`** (pass `sessionId`).
 
 **Soft checkpoints** (inspect `turnCount` and `contextWindow.usedPercent` from `subagent_list` when present):
@@ -79,7 +79,7 @@ Use `tensa_core` (`subagent_*`) for all external subagent delegation across supp
 | `claude` | Deep architecture review, multi-file refactoring, long-context analysis (1M window) | OS Seatbelt + Fail-Closed `PreToolUse` hook guard | Native 1h prompt cache (`cacheTtl: "native-1h"`), `minimal` MCP profile by default; supports `subagent_fork` |
 | `codex` | Fast surgical implementation, test-driven debugging, strict edge-case/security review | Native Codex sandbox | Does **not** support `workspace-write` (use `read-only` or `workspace-exec`); supports `images` (`--image`) and `subagent_fork` |
 | `gemini-desktop` | Independent third-party review, macOS local tasks via `@mac-agent-host` (`Gemini.app`) | **Soft policy only** (prompt brief + `_run_token` + outbox mailbox) | Launches `/Applications/Gemini.app` by default (enforces configured `platforms.gemini-desktop.launchGuards` when set); built-in macOS Accessibility native Swift driver handles text, model switching, visible sidebar navigation, background image paste, and authorized folder connect/disconnect; auto-recovers cold-start `NSSpellChecker` AB-BA deadlocks on plugin-launched instances only |
-| `agy` | Local Antigravity CLI tasks and model selection | Four permission tiers with per-run CLI settings and a terminal sandbox in the first three tiers | `default` uses the CLI's configured model on turn one. Resume uses the actual model and conversation ID reported by the CLI. Forking is available on Claude and Codex. |
+| `agy` | Local Antigravity CLI tasks and model selection | Four permission tiers with per-run CLI settings and a terminal sandbox in the first three tiers | `default` uses the CLI's configured model on turn one. Resume uses the actual model and conversation ID reported by the CLI. A fork keeps the permission of its parent. |
 
 ## 2. The 6 MCP Primitives (`ServerName: "tensa_core"`)
 

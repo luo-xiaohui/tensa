@@ -7,7 +7,7 @@ Delegate via `tensa_core` (`subagent_*`) (Claude Code, OpenAI Codex, Gemini Desk
 | Sessions, cache ratios, health | `subagent_list` (`probe: true` for live diagnostics) |
 | Start or resume | `subagent_run` (pass absolute `cwd` on new sessions; omit `model`/`effort` unless overriding) |
 | Parallel dispatch | Launch each with `waitMs: 0`, then coalesce via `subagent_wait({ runIds, mode: "all"\|"any", waitMs: 0 })` |
-| Branch warm Claude/Codex session | `subagent_fork({ sessionId, prompt })` |
+| Branch warm Claude/Codex/agy session | `subagent_fork({ sessionId, prompt })` |
 | Read run artifacts | `subagent_read({ runId, section: "output"\|"steps"\|"tool"\|"diff"\|"prompt"\|"verify"\|"handoff", offset, limit })` |
 | Stop a run | `subagent_abort({ runId })` (respect truthful `interrupted` vs `cancel_unconfirmed`) |
 

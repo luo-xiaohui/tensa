@@ -26,7 +26,7 @@ import {
 import { ModelWindowRegistry } from '../shared/context-window.mjs';
 import { kernelProcessInfo, readProcessStartTime } from '../shared/peer-auth.mjs';
 import { assertRunNotAborted, within } from '../shared/process-group.mjs';
-import { assertWebSearchPolicy, resolveEffectivePermission } from '../shared/profiles.mjs';
+import { assertWebSearchPolicy, checkResumePermissionTransition, resolveEffectivePermission } from '../shared/profiles.mjs';
 import { StorageCleanup } from './storage-cleanup.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import { makeId, sessionOwnerKey, newConversationId, releaseReservation, onRequestAccepted } from './orchestrator-helpers.mjs';
@@ -1043,6 +1043,11 @@ export class Orchestrator {
       requested: params.permission || parent.permission,
       settings
     });
+    if (parent.backend === 'agy') {
+      const trans = checkResumePermissionTransition({ backend: 'agy',
+        previousPermission: parent.permission, nextPermission: permRes.effectivePermission });
+      if (!trans.allowed) throw Object.assign(new Error(trans.message), { code: trans.code });
+    }
     const effectiveAllowWebSearch = typeof params.allowWebSearch === 'boolean'
       ? params.allowWebSearch
       : (permRes.effectivePermission === 'read-only' ? Boolean(fp.allowWebSearch) : false);

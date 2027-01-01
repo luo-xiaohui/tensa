@@ -69,7 +69,9 @@ function writeAuth(authPath, value) {
   renameSync(tmp, authPath);
 }
 
-const futureSec = offsetMin => Math.floor(Date.now() / 1000) + offsetMin * 60;
+// One base for the file: two equal readings must not differ because a second passed between them.
+const baseSec = Math.floor(Date.now() / 1000);
+const futureSec = offsetMin => baseSec + offsetMin * 60;
 const limits = (primary, secondary = 10) => ({
   planType: 'plus', limitId: 'codex',
   primary: { usedPercent: primary, windowDurationMins: 300, resetsAt: futureSec(120) },

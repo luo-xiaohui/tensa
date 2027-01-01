@@ -16,7 +16,7 @@
 Decide in priority order (correctness, isolation, and clean assumptions beat cache reuse):
 1. Need independent blind review, an author-to-verifier role switch, or to discard stale/wrong assumptions -> **`fresh`** (omit `sessionId`).
 2. Changing backend, `cwd`, model, creating a new `worktree`, or changing `agy` permissions (Claude, Codex, and Gemini Desktop allow in-place permission changes on `resume` within `permissionCeiling`, automatically disabling inherited `allowWebSearch` when upgrading `read-only` to writable; `agy` requires `fresh` for model or permission changes) -> **`fresh`**.
-3. Exploring an alternative branch from shared context on a completed, non-worktree Claude or Codex session that has a recorded backend session ID -> **`subagent_fork`** (asynchronous: omit `waitMs`, pass the returned `runId` to `subagent_wait` only if `wakeArmed` is not true).
+3. Exploring an alternative branch from shared context on a completed, non-worktree Claude, Codex or agy session that has a recorded backend session ID -> **`subagent_fork`** (asynchronous: omit `waitMs`, pass the returned `runId` to `subagent_wait` only if `wakeArmed` is not true).
 4. Same goal, same module, same role, and compatible permissions -> **`resume`** (pass `sessionId`).
 
 **Soft checkpoints** (inspect `turnCount` and `contextWindow.usedPercent` from `subagent_list` when present):

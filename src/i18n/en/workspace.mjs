@@ -277,7 +277,6 @@ export const messages = {
   '该会话已清理，请先恢复会话后再继续追问': 'This session is archived. Restore it to continue.',
   '等待进程回收，暂不可发送追问': 'Waiting for process cleanup; follow-ups unavailable',
   'Gemini Desktop 会话暂不支持分叉': 'Forking isn’t supported for Gemini Desktop sessions',
-  'Antigravity CLI 会话暂不支持分叉': 'Forking isn’t supported for Antigravity CLI sessions',
   '请先恢复会话再创建分叉': 'Restore the session before forking',
   '请等当前任务结束后再创建分叉': 'Wait for the current task to finish before forking',
   '带独立工作区的会话暂不支持分叉': 'Forking isn’t supported for worktree sessions',

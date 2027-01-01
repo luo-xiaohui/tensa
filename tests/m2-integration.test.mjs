@@ -489,7 +489,8 @@ test('I09 large private evidence is projected before UDS, absolute paths never s
   const {daemon,db,cwd,orch,run,finish,router}=await setup(t);
   const caps={memoryIsolationV1:true,handoffV1:true};
   const frames=channel(t,daemon,'mcp',caps);
-  const request=(method,params)=>daemon._callOwnerUds(method,params);
+  // Masking 17 MB takes seconds here and longer than the usual 15 s on a slow CI machine.
+  const request=(method,params)=>daemon._callOwnerUds(method,params,120_000);
   const sessionId='big',runId='big-run',permission='read-only';
   await db.call('acceptRun',{session:{sessionId,cwd,effectiveCwd:cwd,backend:'claude',permission},
     run:{runId,status:'queued',permission}});

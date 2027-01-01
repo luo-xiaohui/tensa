@@ -52,6 +52,26 @@ if (args[0] === '--version') {
   trace({ kind: 'models' });
   process.stdout.write(scenario.models || '');
   process.exitCode = scenario.exitCode || 0;
+} else if (args[0] === 'acp') {
+  const acp = scenario.acp || {};
+  trace({ kind: 'acp', args, cwd: process.cwd(), pid: process.pid });
+  let buffer = '';
+  process.stdin.on('data', chunk => {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines.filter(Boolean)) {
+      const { id, method, params } = JSON.parse(line);
+      trace({ kind: 'acp-request', method, params });
+      const reply = body => console.log(JSON.stringify({ jsonrpc: '2.0', id, ...body }));
+      if (method === 'initialize') reply({ result: { protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: acp.noFork ? {} : { fork: {} } } } });
+      else if (acp.hang) continue;
+      else if (acp.error) reply({ error: { code: -32603, message: acp.error } });
+      else reply({ result: { sessionId: acp.sessionId } });
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
 } else {
   const settingsFile = args[args.indexOf('--settings') + 1];
   const stdin = readFileSync(0, 'utf8');
@@ -333,7 +353,8 @@ test('agy recursion guard kills a live CLI before accepting subsequent frames or
 
 test('agy preflight validates resume, explicit model and effort, and fork', async t => {
   const { backend, context, traces, setScenario } = fixture(t);
-  await assert.rejects(backend.execute(context({ isFork: true })), { code: 'fork-unsupported' });
+  await assert.rejects(backend.execute(context({ isFork: true })), { code: 'missing-conversation-id' });
+  await assert.rejects(backend.execute(context({ isFork: true, forkFromBackendSessionId: CONVERSATION })), { code: 'missing-conversation-model' });
   await assert.rejects(backend.execute(context({ turn: 2, model: MODEL })), { code: 'missing-conversation-id' });
   await assert.rejects(backend.execute(context({ turn: 2, backendSessionId: CONVERSATION })), { code: 'missing-conversation-model' });
   assert.deepEqual(traces(), []);
@@ -543,7 +564,7 @@ test('agy scheduler enforces the platform cap while admitting other backends', a
   assert.equal(orchestrator.heldSlotsByBackend.get('agy'), 3);
 });
 
-test('agy SQLite dispatch persists actual model and usage, resumes with frozen settings, and refuses fork', async t => {
+test('agy SQLite dispatch persists actual model and usage, resumes with frozen settings, and forks', async t => {
   const { paths, cwd, bin, backend, setScenario, traces } = fixture(t);
   const settingsStore = new SettingsStore(paths.settingsJson);
   settingsStore.update({ platforms: { agy: { bin, defaultEffort: 'high' } } }, 1);
@@ -584,7 +605,29 @@ test('agy SQLite dispatch persists actual model and usage, resumes with frozen s
   assert.deepEqual(traces()[1].args.slice(-4), ['--resume', CONVERSATION, `--model=${MODEL}`, '--effort=high']);
   assert.deepEqual(traces()[1].settings.permissions.allow, [`read_file(${cwd})`, 'read_url(*)']);
   assert.equal((await db.call('getRun', { runId: second.runId })).status, 'completed');
-  await assert.rejects(orchestrator.fork({ sessionId: first.sessionId, prompt: 'fork' }), { code: 'fork-unsupported' });
+
+  await assert.rejects(orchestrator.fork({ sessionId: first.sessionId, prompt: 'fork', permission: 'workspace-write' }), {
+    code: 'permission-transition-requires-new-session'
+  });
+  const COPY = 'agy-forked-conversation';
+  const copyFrames = text => [init([], MODEL, COPY), step(4, 'DONE', 'agent_response', { text, usage: { input_tokens: 5, output_tokens: 3 } }),
+    { event: 'result', result: { conversation_id: COPY, status: 'SUCCESS', response: text, usage: { input_tokens: 105, output_tokens: 53 } } }];
+  setScenario({ acp: { sessionId: COPY }, frames: copyFrames('forked answer') });
+  const fork = await orchestrator.fork({ sessionId: first.sessionId, prompt: 'fork', notifyOnComplete: false });
+  await orchestrator.runPromises.get(fork.runId);
+  const forkRun = await db.call('getRun', { runId: fork.runId });
+  assert.equal(forkRun.status, 'completed');
+  assert.deepEqual([forkRun.usage.inputTokens, forkRun.usage.outputTokens], [5, 3], 'the tokens of the parent are not counted again');
+  const forked = await db.call('getSession', { sessionId: fork.sessionId });
+  assert.deepEqual([forked.backendSessionId, forked.permission, forked.model], [COPY, 'read-only', MODEL]);
+  assert.equal((await db.call('getSession', { sessionId: first.sessionId })).backendSessionId, CONVERSATION, 'the parent keeps its own conversation');
+  assert.deepEqual(traces().find(x => x.method === 'session/fork').params, { sessionId: CONVERSATION, cwd, mcpServers: [] });
+  const launched = traces().filter(x => x.kind === 'run').at(-1);
+  assert.deepEqual(launched.args.slice(-4), ['--resume', COPY, `--model=${MODEL}`, '--effort=high']);
+  assert.deepEqual(launched.settings.permissions.allow, [`read_file(${cwd})`, 'read_url(*)'], 'the fork runs under the policy of its parent');
+  setScenario({ frames: copyFrames('second in the fork') });
+  await run({ sessionId: fork.sessionId, prompt: 'continue the fork' });
+  assert.ok(traces().at(-1).args.includes(COPY));
 
   settingsStore.update({ platforms: { agy: { bin } } }, 3);
   setScenario({ frames: [result('ERROR', { error: 'unknown model' })], models: `${MODEL}\tGemini 4 Neon (High)` });
@@ -593,6 +636,24 @@ test('agy SQLite dispatch persists actual model and usage, resumes with frozen s
   const listing = await orchestrator.list({ backend: 'agy', probe: true });
   assert.ok(listing.probes.agy.available);
   assert.deepEqual(listing.modelCatalog.agy.map(m => m.id), ['default', MODEL]);
+});
+
+test('an agy fork that cannot be copied starts no run and leaves nothing behind', async t => {
+  const { backend, context, traces, setScenario } = fixture(t);
+  const fork = extra => backend.execute(context({ isFork: true, forkFromBackendSessionId: CONVERSATION, model: MODEL, ...extra }));
+  for (const [acp, code] of [[{ noFork: true }, 'fork-unsupported'], [{ sessionId: CONVERSATION }, 'agy-conversation-mismatch'],
+    [{}, 'agy-conversation-mismatch'], [{ error: 'conversation not found' }, 'agy-fork-failed']]) {
+    setScenario({ acp });
+    await assert.rejects(fork(), { code });
+  }
+  setScenario({ acp: { hang: true } });
+  const controller = new AbortController();
+  const pending = fork({ signal: controller.signal });
+  while (traces().filter(x => x.method === 'session/fork').length < 4) await new Promise(resolve => setTimeout(resolve, 20));
+  controller.abort();
+  await assert.rejects(pending, err => err.code !== 'agy-fork-failed');
+  assert.ok(traces().every(x => x.kind !== 'run'));
+  for (const { pid } of traces().filter(x => x.kind === 'acp')) assert.equal(isProcessGroupAlive(pid), false);
 });
 
 test('agy worktrees stay outside the recursively denied plugin data root', async t => {

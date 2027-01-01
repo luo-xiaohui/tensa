@@ -106,7 +106,7 @@ Gemini 的 macOS 应用没有给别的程序用的接口。Tensa 通过 macOS �
 | Claude Code | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Codex（含 ChatGPT 桌面应用自带版本） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Gemini 桌面应用 | ✓ | ✓ | ✓ | | | |
-| Antigravity CLI | ✓ | ✓ | ✓ | | ✓ | ✓ |
+| Antigravity CLI | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 **看图**：Codex 和 Gemini 会把图片附在消息里。Claude Code 和 Antigravity CLI 是自己打开工作目录里的图片，任务里写明文件名就行。
 
@@ -265,7 +265,7 @@ flowchart LR
 | `subagent_wait` | 等一个或几个任务结束 |
 | `subagent_list` | 列出会话，查看各后端能不能用、还剩多少额度 |
 | `subagent_read` | 分页读取输出、步骤、单次工具调用、改动，或当时的提示词 |
-| `subagent_fork` | 从已完成的 Claude 或 Codex 会话分出一个新会话 |
+| `subagent_fork` | 从已完成的 Claude、Codex 或 Antigravity CLI 会话分出一个新会话 |
 | `subagent_abort` | 停止任务 |
 
 在 Antigravity 里服务名是 `tensa_core`，其他应用里是 `tensa`。
