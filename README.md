@@ -105,12 +105,14 @@ Subagent backends:
 
 | Subagent | Sees pictures | Web search | Follow-ups | Fork | Own worktree | Token counts |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Claude Code | | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Claude Code | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Codex (including ChatGPT desktop bundled Codex) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Gemini desktop app | ✓ | | ✓ | | | |
-| Antigravity CLI | | ✓ | ✓ | | ✓ | ✓ |
+| Gemini desktop app | ✓ | ✓ | ✓ | | | |
+| Antigravity CLI | ✓ | ✓ | ✓ | | ✓ | ✓ |
 
-Web search is only available to read-only tasks, so that text from a web page cannot steer an agent that may change files.
+**Pictures**: Codex and Gemini get them attached to the message. Claude Code and Antigravity CLI open picture files in the working folder, so name the file in the task.
+
+**Web search**: for Claude Code, Codex and Antigravity CLI it is off by default and can only be turned on for read-only tasks, so that text from a web page cannot steer an agent that may change files. Gemini searches the web by itself whenever it sees fit, and Tensa cannot turn that off.
 
 ## Interface
 

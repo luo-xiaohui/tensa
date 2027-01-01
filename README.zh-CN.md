@@ -103,12 +103,14 @@ Gemini 的 macOS 应用没有给别的程序用的接口。Tensa 通过 macOS �
 
 | 子代理 | 看图 | 联网检索 | 续聊 | 分叉会话 | 独立工作区 | Token 统计 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Claude Code | | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Claude Code | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Codex（含 ChatGPT 桌面应用自带版本） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Gemini 桌面应用 | ✓ | | ✓ | | | |
-| Antigravity CLI | | ✓ | ✓ | | ✓ | ✓ |
+| Gemini 桌面应用 | ✓ | ✓ | ✓ | | | |
+| Antigravity CLI | ✓ | ✓ | ✓ | | ✓ | ✓ |
 
-联网检索只对只读任务开放，免得网页里的内容影响到能改文件的代理。
+**看图**：Codex 和 Gemini 会把图片附在消息里。Claude Code 和 Antigravity CLI 是自己打开工作目录里的图片，任务里写明文件名就行。
+
+**联网检索**：Claude Code、Codex 和 Antigravity CLI 默认关闭，只能在只读任务里打开，免得网页里的内容影响到能改文件的代理。Gemini 自带联网，需要时会自己搜，Tensa 没法直接关掉。
 
 ## 界面
 
