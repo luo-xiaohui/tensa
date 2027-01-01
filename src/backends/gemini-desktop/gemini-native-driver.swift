@@ -1641,8 +1641,10 @@ func otherDesktopWindows(_ pid: pid_t, deadline: Date, windowId: (AXUIElement) -
           let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
     var wanted = otherDesktopWindowIds(rows, pid: pid, spaces: spaces)
     var found: [AXUIElement] = []
-    // Ten thousand numbers take 0.7 s, and a busy Gemini needs most of the first tenth before it answers at all.
-    let end = min(deadline.addingTimeInterval(-0.1), Date().addingTimeInterval(1))
+    // A busy Gemini needs a tenth of a second before it answers at all, so the first window may take a while. The next ones
+    // may not: the settings window can have a number far out of reach, and looking for it used up the time of the caller.
+    let start = Date()
+    var end = min(deadline.addingTimeInterval(-0.1), start.addingTimeInterval(1))
     var number: UInt64 = 0
     while !wanted.isEmpty && number < 10_000 && Date() < end {
         defer { number += 1 }
@@ -1651,6 +1653,7 @@ func otherDesktopWindows(_ pid: pid_t, deadline: Date, windowId: (AXUIElement) -
         guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
               role as? String == kAXWindowRole, let id = windowId(element), wanted.remove(id) != nil else { continue }
         found.append(element)
+        end = min(end, max(start.addingTimeInterval(0.15), Date().addingTimeInterval(0.03)))
     }
     return found
 }
